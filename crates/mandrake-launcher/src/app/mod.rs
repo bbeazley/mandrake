@@ -401,6 +401,7 @@ impl LauncherApp {
             &state.bagrada_api_base,
             &state.bagrada_api_title,
             state.bagrada_last_instance,
+            state.bagrada_account_collapsed,
         );
         let experimental_m3_maps = read_experimental_m3_maps(&config_dir);
         let m3_in_m2_status =

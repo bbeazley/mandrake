@@ -2541,6 +2541,7 @@ fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_compan
         device_id: 1,
     });
     assert!(app.bagrada.has_linked_key);
+    assert!(app.bagrada.account_card_collapsed);
 
     app.apply_bagrada_event(BagradaEvent::Connected {
         instance_id: 3,
@@ -2627,42 +2628,50 @@ fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_compan
     app.bagrada.selected_member_id = Some(12);
     app.bagrada.whisper_mode = true;
 
-    for width in [980.0_f32, 640.0_f32] {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::Vec2::new(width, 960.0),
-            )),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    app.render_bagrada_tab(ui);
+    for collapsed in [true, false] {
+        app.bagrada.account_card_collapsed = collapsed;
+        for width in [980.0_f32, 640.0_f32] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width, 960.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        app.render_bagrada_tab(ui);
+                    });
                 });
             });
-        });
-        out.textures_delta.clear();
-        let mut texts = Vec::new();
-        for clipped in &out.shapes {
-            assert!(
-                clipped.clip_rect.right() <= width + 1.0,
-                "Bagrada tab overflowed width {width}: {:?}",
-                clipped.clip_rect
-            );
-            collect_shape_texts(&clipped.shape, &mut texts);
-        }
-        for expected in [
-            "Companion mode (following active Myth client)",
-            "TFL Bagrada Co-op",
-            "Wolf Age Clash",
-            "hosting TFL now!",
-            "[whisper from Connacht]:",
-        ] {
-            assert!(
-                texts.iter().any(|t| t.contains(expected)),
-                "missing `{expected}` at width {width}: {texts:?}"
-            );
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                assert!(
+                    clipped.clip_rect.right() <= width + 1.0,
+                    "Bagrada tab (collapsed={collapsed}) overflowed width {width}: {:?}",
+                    clipped.clip_rect
+                );
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+            let expected_companion = if collapsed {
+                "Companion mode"
+            } else {
+                "Companion mode (following active Myth client)"
+            };
+            for expected in [
+                expected_companion,
+                "TFL Bagrada Co-op",
+                "Wolf Age Clash",
+                "hosting TFL now!",
+                "[whisper from Connacht]:",
+            ] {
+                assert!(
+                    texts.iter().any(|t| t.contains(expected)),
+                    "missing `{expected}` (collapsed={collapsed}) at width {width}: {texts:?}"
+                );
+            }
         }
     }
 
@@ -2708,6 +2717,417 @@ fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_compan
         message: "Device key was revoked".to_owned(),
     });
     assert!(!app.bagrada.is_connected());
+    assert!(!app.bagrada.account_card_collapsed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn collect_shape_text_entries(
+    shape: &egui::epaint::Shape,
+    out: &mut Vec<(String, egui::Pos2, egui::Vec2, f32)>,
+) {
+    match shape {
+        egui::epaint::Shape::Text(text) => {
+            let row_h = text
+                .galley
+                .rows
+                .first()
+                .map_or(text.galley.size().y, |r| r.rect().height());
+            out.push((
+                text.galley.text().to_owned(),
+                text.pos,
+                text.galley.size(),
+                row_h,
+            ));
+        }
+        egui::epaint::Shape::Vec(shapes) => {
+            for child in shapes {
+                collect_shape_text_entries(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn bagrada_account_card_minimize_expand_persistence_auto_transitions_and_chat_readability() {
+    use crate::bagrada_api::{
+        ApprovedTitle, BagradaCommand, BagradaEvent, BagradaWorkerHandle, LinkStart, RoomMember,
+        WelcomeRoom, delete_device_key, save_device_key,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-bagrada-minimize-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let run_bagrada_frame =
+        |ctx: &egui::Context, app: &mut LauncherApp, width: f32, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width, 920.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        app.render_bagrada_tab(ui);
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            let mut entries = Vec::new();
+            for clipped in &out.shapes {
+                assert!(
+                    clipped.clip_rect.right() <= width + 1.0,
+                    "Bagrada tab overflowed width {width}: {:?}",
+                    clipped.clip_rect
+                );
+                collect_shape_text_entries(&clipped.shape, &mut entries);
+            }
+            entries
+        };
+
+    let click_label = |ctx: &egui::Context, app: &mut LauncherApp, width: f32, needle: &str| {
+        let entries = run_bagrada_frame(ctx, app, width, Vec::new());
+        let (_, pos, size, _) = entries
+            .iter()
+            .find(|(t, _, _, _)| t == needle || t.contains(needle))
+            .unwrap_or_else(|| panic!("label `{needle}` not found in {entries:?}"));
+        let center = *pos + *size * 0.5;
+        run_bagrada_frame(
+            ctx,
+            app,
+            width,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_bagrada_frame(
+            ctx,
+            app,
+            width,
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+    };
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut unlinked_app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), None);
+    assert!(!unlinked_app.bagrada.has_linked_key);
+    assert!(!unlinked_app.bagrada.account_card_collapsed);
+    assert_eq!(unlinked_app.state.bagrada_account_collapsed, None);
+
+    let entries = run_bagrada_frame(&ctx, &mut unlinked_app, 980.0, Vec::new());
+    assert!(
+        entries
+            .iter()
+            .any(|(t, _, _, _)| t == "▾ Account Link & Room Connection")
+    );
+    assert!(entries.iter().any(|(t, _, _, _)| t == "Minimize"));
+    assert!(
+        entries
+            .iter()
+            .any(|(t, _, _, _)| t.contains("Link your Bagrada account via device code"))
+    );
+
+    let (mock_worker, cmd_rx, _event_tx) = BagradaWorkerHandle::mock_channels();
+    unlinked_app.bagrada.worker = Some(mock_worker);
+    click_label(&ctx, &mut unlinked_app, 980.0, "Minimize");
+    assert!(unlinked_app.bagrada.account_card_collapsed);
+    assert_eq!(
+        LauncherState::load(&dir).bagrada_account_collapsed,
+        Some(true)
+    );
+    let min_unlinked = run_bagrada_frame(&ctx, &mut unlinked_app, 640.0, Vec::new());
+    assert!(
+        min_unlinked
+            .iter()
+            .any(|(t, _, _, _)| t == "▸ Account Link & Room Connection")
+    );
+    assert!(
+        min_unlinked
+            .iter()
+            .any(|(t, _, _, _)| t == "Not linked (mandrake)")
+    );
+    assert!(
+        min_unlinked
+            .iter()
+            .any(|(t, _, _, _)| t == "Link Account...")
+    );
+    assert!(
+        !min_unlinked
+            .iter()
+            .any(|(t, _, _, _)| t.contains("Link your Bagrada account via device code"))
+    );
+
+    click_label(&ctx, &mut unlinked_app, 980.0, "Link Account...");
+    assert!(
+        !unlinked_app.bagrada.account_card_collapsed,
+        "clicking Link Account... from minimized bar must auto-expand the card"
+    );
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(BagradaCommand::StartLink { .. })
+    ));
+
+    unlinked_app.state.bagrada_account_collapsed = None;
+    unlinked_app.save_launcher_state();
+    assert_eq!(LauncherState::load(&dir).bagrada_account_collapsed, None);
+    drop(unlinked_app);
+
+    save_device_key(&dir, "mandrake", "dk_linked_startup").unwrap();
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), None);
+    assert!(app.bagrada.has_linked_key);
+    assert!(
+        app.bagrada.account_card_collapsed,
+        "linked install with bagrada_account_collapsed=None must default to minimized"
+    );
+
+    let (mock_worker, cmd_rx, _event_tx) = BagradaWorkerHandle::mock_channels();
+    app.bagrada.worker = Some(mock_worker);
+    app.bagrada.approved_titles = vec![
+        ApprovedTitle {
+            slug: "mandrake".to_owned(),
+            name: "Mandrake".to_owned(),
+            tag: "MDK".to_owned(),
+            website: String::new(),
+            description: "Myth port".to_owned(),
+        },
+        ApprovedTitle {
+            slug: "bagrada-cli".to_owned(),
+            name: "Bagrada CLI".to_owned(),
+            tag: "CLI".to_owned(),
+            website: String::new(),
+            description: "Terminal client".to_owned(),
+        },
+    ];
+
+    for width in [980.0_f32, 640.0_f32] {
+        let min_entries = run_bagrada_frame(&ctx, &mut app, width, Vec::new());
+        assert!(
+            min_entries
+                .iter()
+                .any(|(t, _, _, _)| t == "▸ Account Link & Room Connection")
+        );
+        assert!(
+            min_entries
+                .iter()
+                .any(|(t, _, _, _)| t == "Linked (mandrake)")
+        );
+        assert!(
+            min_entries
+                .iter()
+                .any(|(t, _, _, _)| t == "Connect Room Chat")
+        );
+        assert!(min_entries.iter().any(|(t, _, _, _)| t == "Expand"));
+        assert!(!min_entries.iter().any(|(t, _, _, _)| t == "Unlink"));
+    }
+    click_label(&ctx, &mut app, 980.0, "Connect Room Chat");
+    assert!(
+        app.bagrada.account_card_collapsed,
+        "Connect Room Chat from minimized bar keeps the card minimized"
+    );
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(BagradaCommand::ConnectRoom { .. })
+    ));
+
+    app.apply_bagrada_event(BagradaEvent::Connecting {
+        instance_id: Some(3),
+    });
+    for width in [980.0_f32, 640.0_f32] {
+        let connecting_entries = run_bagrada_frame(&ctx, &mut app, width, Vec::new());
+        assert!(
+            connecting_entries
+                .iter()
+                .any(|(t, _, _, _)| t.contains("Connecting (#3)..."))
+        );
+        assert!(
+            connecting_entries
+                .iter()
+                .any(|(t, _, _, _)| t == "Disconnect")
+        );
+    }
+    app.apply_bagrada_event(BagradaEvent::Reconnecting {
+        in_seconds: 4,
+        reason: "temporary socket timeout while migrating room instance".to_owned(),
+    });
+    for width in [980.0_f32, 640.0_f32] {
+        let reconnecting_entries = run_bagrada_frame(&ctx, &mut app, width, Vec::new());
+        assert!(
+            reconnecting_entries
+                .iter()
+                .any(|(t, _, _, _)| t.contains("Reconnecting in 4s"))
+        );
+    }
+    click_label(&ctx, &mut app, 980.0, "Disconnect");
+    assert!(matches!(cmd_rx.try_recv(), Ok(BagradaCommand::Disconnect)));
+
+    click_label(&ctx, &mut app, 980.0, "▸ Account Link & Room Connection");
+    assert!(!app.bagrada.account_card_collapsed);
+    assert_eq!(
+        LauncherState::load(&dir).bagrada_account_collapsed,
+        Some(false)
+    );
+    let reloaded_expanded = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), None);
+    assert!(reloaded_expanded.bagrada.has_linked_key);
+    assert!(
+        !reloaded_expanded.bagrada.account_card_collapsed,
+        "persisted bagrada_account_collapsed=false must keep card expanded on startup"
+    );
+    drop(reloaded_expanded);
+
+    app.apply_bagrada_event(BagradaEvent::LinkSucceeded {
+        title: "mandrake".to_owned(),
+        user_id: 42,
+        device_id: 2,
+    });
+    assert!(app.bagrada.account_card_collapsed);
+    assert_eq!(
+        LauncherState::load(&dir).bagrada_account_collapsed,
+        Some(true)
+    );
+
+    app.apply_bagrada_event(BagradaEvent::LinkStarted {
+        title: "mandrake".to_owned(),
+        prompt: LinkStart {
+            device_code: "dc_secret".to_owned(),
+            user_code: "WXYZ-1234".to_owned(),
+            verify_url: "https://bagrada.net/link".to_owned(),
+            expires_in: 300,
+            interval: 2,
+        },
+    });
+    assert!(!app.bagrada.account_card_collapsed);
+
+    app.set_bagrada_account_collapsed(true);
+    assert!(app.bagrada.account_card_collapsed);
+    app.apply_bagrada_event(BagradaEvent::Disconnected {
+        reason: Some("Kicked from room".to_owned()),
+        will_reconnect: false,
+    });
+    assert!(!app.bagrada.account_card_collapsed);
+
+    app.set_bagrada_account_collapsed(true);
+    assert!(app.bagrada.account_card_collapsed);
+    delete_device_key(&dir, "mandrake").unwrap();
+    app.apply_bagrada_event(BagradaEvent::LinkFailed(
+        "Title `mandrake` is not yet registered".to_owned(),
+    ));
+    assert!(!app.bagrada.account_card_collapsed);
+    assert!(app.bagrada.force_open_api_settings);
+
+    let err_entries = run_bagrada_frame(&ctx, &mut app, 980.0, Vec::new());
+    assert!(
+        !app.bagrada.force_open_api_settings,
+        "one-shot force_open_api_settings flag must clear once rendered"
+    );
+    assert!(
+        err_entries
+            .iter()
+            .any(|(t, _, _, _)| t.contains("Title `mandrake` is not yet registered"))
+    );
+    assert!(
+        err_entries
+            .iter()
+            .any(|(t, _, _, _)| t == "Approved Titles:"),
+        "API Settings CollapsingHeader must auto-open on LinkFailed so Approved Titles are visible: {err_entries:?}"
+    );
+    assert!(
+        err_entries
+            .iter()
+            .any(|(t, _, _, _)| t == "[CLI] bagrada-cli")
+    );
+
+    app.apply_bagrada_event(BagradaEvent::Connected {
+        instance_id: 3,
+        room: WelcomeRoom {
+            instance_id: 3,
+            room_id: 40,
+            max_members: 200,
+        },
+        you: RoomMember {
+            user_id: 42,
+            name: "Alric".to_owned(),
+            team: String::new(),
+            game: "myth2".to_owned(),
+            tag: "M2".to_owned(),
+            primary_color: 0x3366cc,
+            secondary_color: 0,
+            in_game: false,
+            system: false,
+        },
+        companion: false,
+    });
+    app.apply_bagrada_event(BagradaEvent::MemberUpsert(RoomMember {
+        user_id: 77,
+        name: "Soulblighter".to_owned(),
+        team: "Fallen".to_owned(),
+        game: "myth2".to_owned(),
+        tag: "M2".to_owned(),
+        primary_color: 0x992222,
+        secondary_color: 0,
+        in_game: false,
+        system: false,
+    }));
+    app.apply_bagrada_event(BagradaEvent::ChatReceived {
+        from: 77,
+        name: "Soulblighter".to_owned(),
+        text: "Anyone up for Gimble in the Wabe or Clash in the Cloudspine tonight? Hosting a 16-player FFA shortly!".to_owned(),
+    });
+    app.apply_bagrada_event(BagradaEvent::NoticeReceived {
+        text: "Welcome to Bagrada Room 40.".to_owned(),
+    });
+    app.set_bagrada_account_collapsed(true);
+
+    for width in [980.0_f32, 640.0_f32] {
+        let chat_entries = run_bagrada_frame(&ctx, &mut app, width, Vec::new());
+        let (_, _, chat_size, chat_row_h) = chat_entries
+            .iter()
+            .find(|(t, _, _, _)| {
+                t.starts_with("Soulblighter: ") && t.contains("Clash in the Cloudspine")
+            })
+            .unwrap_or_else(|| {
+                panic!("expected single LayoutJob chat galley at width {width}: {chat_entries:?}")
+            });
+        assert!(
+            *chat_row_h >= 13.0,
+            "chat line row height should be readable body size (>= 13pt), got {chat_row_h}"
+        );
+        assert!(
+            chat_size.x <= width,
+            "wrapped chat galley width ({}) must fit inside viewport ({width})",
+            chat_size.x
+        );
+
+        let (_, _, _, member_row_h) = chat_entries
+            .iter()
+            .find(|(t, _, _, _)| t == "Soulblighter")
+            .expect("member name rendered");
+        assert!(
+            *member_row_h >= 13.0,
+            "member name row height should be readable body size (>= 13pt), got {member_row_h}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

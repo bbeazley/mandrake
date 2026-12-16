@@ -189,6 +189,21 @@ impl BagradaWorkerHandle {
     pub fn try_recv(&self) -> Option<BagradaEvent> {
         self.event_rx.try_recv().ok()
     }
+
+    #[cfg(test)]
+    pub(crate) fn mock_channels() -> (Self, Receiver<BagradaCommand>, Sender<BagradaEvent>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        (
+            Self {
+                cmd_tx,
+                event_rx,
+                join: None,
+            },
+            cmd_rx,
+            event_tx,
+        )
+    }
 }
 
 impl Drop for BagradaWorkerHandle {

@@ -518,6 +518,7 @@ format-preservingly patched so comments and unknown keys survive):
 | `bagrada_api_title` | `"mandrake"` | Bagrada Metaserver API v1 title slug (`^[a-z0-9][a-z0-9_-]{0,31}$`) used for device-code linking and room chat (`<config_dir>/bagrada_keys/<slug>.key`, written atomically with mode `0600` on Unix) | — |
 | `bagrada_api_base` | unset (`"https://bagrada.net/rank-server"`) | Optional custom HTTPS Bagrada rank-server base URL override (omitted from `launcher.toml` when equal to the default) | — |
 | `bagrada_last_instance` | unset | Last selected Bagrada room server `instance_id` in the Bagrada tab | — |
+| `bagrada_account_collapsed` | unset (auto: `true` when linked, `false` when unlinked) | Explicit collapsed (`true`) or expanded (`false`) state of the Bagrada tab's *Account Link & Room Connection* card (omitted until manually toggled or account linking completes) | — |
 
 `mandrake-launcher` command-line options (`crates/mandrake-launcher/src/lib.rs`):
 

@@ -72,6 +72,8 @@ pub(super) struct BagradaTabState {
     pub(super) approved_titles: Vec<ApprovedTitle>,
     pub(super) selected_instance_id: Option<i32>,
     pub(super) has_linked_key: bool,
+    pub(super) account_card_collapsed: bool,
+    pub(super) force_open_api_settings: bool,
     pub(super) link_prompt: Option<(String, LinkStart)>,
     pub(super) link_error: Option<String>,
     pub(super) connection_phase: BagradaConnectionPhase,
@@ -94,6 +96,7 @@ impl BagradaTabState {
         api_base: &str,
         api_title: &str,
         last_instance: Option<i32>,
+        persisted_collapsed: Option<bool>,
     ) -> Self {
         let has_linked_key = has_device_key(config_dir, api_title);
         Self {
@@ -105,6 +108,8 @@ impl BagradaTabState {
             approved_titles: Vec::new(),
             selected_instance_id: last_instance,
             has_linked_key,
+            account_card_collapsed: persisted_collapsed.unwrap_or(has_linked_key),
+            force_open_api_settings: false,
             link_prompt: None,
             link_error: None,
             connection_phase: BagradaConnectionPhase::Disconnected,
@@ -234,6 +239,37 @@ fn draw_color_swatch(ui: &mut egui::Ui, palette: &LauncherPalette, rgb24: u32) {
     }
 }
 
+fn chat_line_layout_job(
+    prefix: &str,
+    prefix_color: Color32,
+    body: &str,
+    body_color: Color32,
+    body_italics: bool,
+) -> egui::text::LayoutJob {
+    let font_id = egui::FontId::new(13.5, egui::FontFamily::Proportional);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        prefix,
+        0.0,
+        egui::TextFormat {
+            font_id: font_id.clone(),
+            color: prefix_color,
+            ..Default::default()
+        },
+    );
+    job.append(
+        body,
+        0.0,
+        egui::TextFormat {
+            font_id,
+            color: body_color,
+            italics: body_italics,
+            ..Default::default()
+        },
+    );
+    job
+}
+
 fn member_tag_badge(tag: &str, game: &str, system: bool) -> String {
     if system {
         return "[Discord]".to_owned();
@@ -317,9 +353,16 @@ impl LauncherApp {
         let _ = worker.send(BagradaCommand::RefreshStatus { base_url, quiet });
     }
 
+    pub(super) fn set_bagrada_account_collapsed(&mut self, collapsed: bool) {
+        self.bagrada.account_card_collapsed = collapsed;
+        self.state.bagrada_account_collapsed = Some(collapsed);
+        self.save_launcher_state();
+    }
+
     pub(super) fn start_bagrada_link(&mut self, ctx: Option<&egui::Context>, auto_connect: bool) {
         self.bagrada.link_error = None;
         self.bagrada.connection_error = None;
+        self.bagrada.account_card_collapsed = false;
         let base_url = self.state.bagrada_api_base.clone();
         let title = self.state.bagrada_api_title.clone();
         let device_name = default_device_install_name();
@@ -558,12 +601,14 @@ impl LauncherApp {
             BagradaEvent::LinkStarted { title, prompt } => {
                 self.bagrada.link_prompt = Some((title, prompt));
                 self.bagrada.link_error = None;
+                self.bagrada.account_card_collapsed = false;
             }
             BagradaEvent::LinkSucceeded { title, user_id, .. } => {
                 self.bagrada.link_prompt = None;
                 self.bagrada.link_error = None;
                 self.bagrada.has_linked_key =
                     has_device_key(&self.config_dir, &self.state.bagrada_api_title);
+                self.set_bagrada_account_collapsed(true);
                 self.status_notice = Some(format!(
                     "Linked Bagrada account (#{user_id}) for `{title}`."
                 ));
@@ -574,6 +619,8 @@ impl LauncherApp {
             BagradaEvent::LinkFailed(err) => {
                 self.bagrada.link_prompt = None;
                 self.bagrada.link_error = Some(err);
+                self.bagrada.account_card_collapsed = false;
+                self.bagrada.force_open_api_settings = true;
             }
             BagradaEvent::Connecting { instance_id } => {
                 self.bagrada.connection_phase = BagradaConnectionPhase::Connecting { instance_id };
@@ -697,6 +744,7 @@ impl LauncherApp {
                 self.bagrada.has_linked_key =
                     has_device_key(&self.config_dir, &self.state.bagrada_api_title);
                 self.bagrada.connection_error = Some(message);
+                self.bagrada.account_card_collapsed = false;
             }
             BagradaEvent::Disconnected { reason, .. } => {
                 self.bagrada.connection_phase = BagradaConnectionPhase::Disconnected;
@@ -704,6 +752,9 @@ impl LauncherApp {
                 self.bagrada.listings.clear();
                 self.bagrada.selected_member_id = None;
                 self.bagrada.whisper_mode = false;
+                if reason.is_some() {
+                    self.bagrada.account_card_collapsed = false;
+                }
                 self.bagrada.connection_error = reason;
             }
         }
@@ -1013,6 +1064,7 @@ impl LauncherApp {
 
     fn render_bagrada_account_card(&mut self, ui: &mut egui::Ui) {
         let palette = LauncherPalette::for_ui(ui);
+        let mut do_toggle_collapsed = false;
         let mut do_connect = false;
         let mut do_disconnect = false;
         let mut do_start_link = false;
@@ -1024,17 +1076,227 @@ impl LauncherApp {
         let mut apply_base: Option<String> = None;
         let mut reset_base = false;
 
+        let collapsed = self.bagrada.account_card_collapsed;
         let active_slug = self.state.bagrada_api_title.clone();
         let has_key = self.bagrada.has_linked_key;
         let game_running = self.running_rx.is_some();
+        let link_prompt_active = self.bagrada.link_prompt.is_some();
+        let is_disconnected = matches!(
+            self.bagrada.connection_phase,
+            BagradaConnectionPhase::Disconnected
+        );
 
-        Self::section_frame(
-            ui,
-            "Account Link & Room Connection",
-            Some(
-                "Link your Bagrada account via device code to chat, whisper, and stay connected in companion mode while playing.",
-            ),
-            |ui| {
+        egui::Frame::group(ui.style())
+            .fill(palette.card_bg)
+            .stroke(Stroke::new(1.0, palette.card_border))
+            .inner_margin(if collapsed {
+                Margin::symmetric(14, 8)
+            } else {
+                Margin::same(14)
+            })
+            .corner_radius(CornerRadius::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                let disclosure_label = if collapsed {
+                    "▸ Account Link & Room Connection"
+                } else {
+                    "▾ Account Link & Room Connection"
+                };
+                let draw_disclosure = |ui: &mut egui::Ui| -> egui::Response {
+                    ui.add(
+                        egui::Button::new(
+                            RichText::new(disclosure_label)
+                                .size(15.0)
+                                .strong()
+                                .color(palette.heading_text),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if collapsed {
+                        "Expand account link and room connection settings"
+                    } else {
+                        "Minimize account link and room connection section"
+                    })
+                };
+
+                if collapsed {
+                    let phase_snapshot = self.bagrada.connection_phase.clone();
+                    let draw_minimized_status = |ui: &mut egui::Ui| match &phase_snapshot {
+                        BagradaConnectionPhase::Disconnected => {
+                            if has_key {
+                                draw_pill_badge(
+                                    ui,
+                                    &format!("Linked ({active_slug})"),
+                                    palette.info_banner_bg,
+                                    palette.info_banner_border,
+                                    palette.status_ok_text,
+                                );
+                            } else {
+                                draw_pill_badge(
+                                    ui,
+                                    &format!("Not linked ({active_slug})"),
+                                    palette.warn_banner_bg,
+                                    palette.warn_banner_border,
+                                    palette.warn_banner_text,
+                                );
+                            }
+                        }
+                        BagradaConnectionPhase::Connecting { instance_id } => {
+                            ui.spinner();
+                            let desc = match instance_id {
+                                Some(id) => format!("Connecting (#{id})..."),
+                                None => "Connecting...".to_owned(),
+                            };
+                            ui.label(RichText::new(desc).small().color(palette.secondary_text));
+                        }
+                        BagradaConnectionPhase::Connected {
+                            room,
+                            you,
+                            companion,
+                            ..
+                        } => {
+                            let tag = member_tag_badge(&you.tag, &you.game, you.system);
+                            let who = if tag.is_empty() {
+                                you.name.clone()
+                            } else {
+                                format!("{tag} {}", you.name)
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Connected as {who} in Room {}",
+                                    room.room_id
+                                ))
+                                .small()
+                                .strong()
+                                .color(palette.status_ok_text),
+                            );
+                            if *companion || game_running {
+                                draw_pill_badge(
+                                    ui,
+                                    "Companion mode",
+                                    palette.selected_badge_bg,
+                                    palette.selected_badge_border,
+                                    palette.selected_badge_text,
+                                );
+                            }
+                        }
+                        BagradaConnectionPhase::Reconnecting { in_seconds, reason } => {
+                            ui.spinner();
+                            let short_reason: String = reason.chars().take(36).collect();
+                            let desc = if short_reason.trim().is_empty() {
+                                format!("Reconnecting in {in_seconds}s...")
+                            } else if reason.chars().count() > 36 {
+                                format!("Reconnecting in {in_seconds}s ({short_reason}…)...")
+                            } else {
+                                format!("Reconnecting in {in_seconds}s ({short_reason})...")
+                            };
+                            ui.label(RichText::new(desc).small().color(palette.status_warn_text));
+                        }
+                    };
+
+                    let mut draw_minimized_action = |ui: &mut egui::Ui| {
+                        if is_disconnected {
+                            if has_key {
+                                let connect_btn = egui::Button::new(
+                                    RichText::new("Connect Room Chat")
+                                        .small()
+                                        .strong()
+                                        .color(palette.play_enabled_text),
+                                )
+                                .fill(palette.play_enabled_bg);
+                                if ui.add(connect_btn).clicked() {
+                                    do_connect = true;
+                                }
+                            } else {
+                                let link_btn = egui::Button::new(
+                                    RichText::new("Link Account...")
+                                        .small()
+                                        .strong()
+                                        .color(palette.selected_badge_text),
+                                )
+                                .fill(palette.selected_badge_bg)
+                                .stroke(Stroke::new(1.0, palette.selected_badge_border));
+                                if ui.add_enabled(!link_prompt_active, link_btn).clicked() {
+                                    do_start_link = true;
+                                }
+                            }
+                        } else if ui
+                            .add(egui::Button::new(RichText::new("Disconnect").small()))
+                            .clicked()
+                        {
+                            do_disconnect = true;
+                        }
+                    };
+
+                    if ui.available_width() >= 860.0 {
+                        ui.horizontal(|ui| {
+                            if draw_disclosure(ui).clicked() {
+                                do_toggle_collapsed = true;
+                            }
+                            draw_minimized_status(ui);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Expand").small()))
+                                        .clicked()
+                                    {
+                                        do_toggle_collapsed = true;
+                                    }
+                                    draw_minimized_action(ui);
+                                },
+                            );
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            if draw_disclosure(ui).clicked() {
+                                do_toggle_collapsed = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Expand").small()))
+                                        .clicked()
+                                    {
+                                        do_toggle_collapsed = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            draw_minimized_status(ui);
+                            draw_minimized_action(ui);
+                        });
+                    }
+                    return;
+                }
+
+                ui.horizontal(|ui| {
+                    if draw_disclosure(ui).clicked() {
+                        do_toggle_collapsed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Minimize").small()))
+                            .clicked()
+                        {
+                            do_toggle_collapsed = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "Link your Bagrada account via device code to chat, whisper, and stay connected in companion mode while playing.",
+                    )
+                    .small()
+                    .color(palette.muted_text),
+                );
+                ui.add_space(8.0);
+
                 ui.horizontal_wrapped(|ui| {
                     if has_key {
                         draw_pill_badge(
@@ -1077,10 +1339,7 @@ impl LauncherApp {
                                 )
                                 .fill(palette.selected_badge_bg)
                                 .stroke(Stroke::new(1.0, palette.selected_badge_border));
-                                if ui
-                                    .add_enabled(self.bagrada.link_prompt.is_none(), link_btn)
-                                    .clicked()
-                                {
+                                if ui.add_enabled(!link_prompt_active, link_btn).clicked() {
                                     do_start_link = true;
                                 }
                             }
@@ -1203,6 +1462,7 @@ impl LauncherApp {
                 }
 
                 ui.add_space(6.0);
+                let force_open_api = std::mem::take(&mut self.bagrada.force_open_api_settings);
                 egui::CollapsingHeader::new(
                     RichText::new("API Settings")
                         .small()
@@ -1210,6 +1470,7 @@ impl LauncherApp {
                         .color(palette.secondary_text),
                 )
                 .id_salt("bagrada_api_settings")
+                .open(force_open_api.then_some(true))
                 .show(ui, |ui| {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
@@ -1300,10 +1561,12 @@ impl LauncherApp {
                         ui.label(RichText::new(err).small().color(palette.status_error_text));
                     }
                 });
-            },
-        );
+            });
 
         let ctx = ui.ctx().clone();
+        if do_toggle_collapsed {
+            self.set_bagrada_account_collapsed(!collapsed);
+        }
         if let Some(code) = copy_code {
             ctx.copy_text(code);
             self.status_notice = Some("Copied Bagrada device link code to clipboard.".to_owned());
@@ -1312,6 +1575,7 @@ impl LauncherApp {
             && let Err(e) = open_url(&url)
         {
             self.bagrada.link_error = Some(e);
+            self.bagrada.account_card_collapsed = false;
         }
         if do_connect {
             self.connect_bagrada_room(Some(&ctx));
@@ -1625,7 +1889,7 @@ impl LauncherApp {
                     ui.horizontal_top(|ui| {
                         let members_w = 245.0;
                         ui.allocate_ui_with_layout(
-                            Vec2::new(members_w, 260.0),
+                            Vec2::new(members_w, 300.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 self.render_bagrada_members_list(
@@ -1633,6 +1897,7 @@ impl LauncherApp {
                                     &palette,
                                     live_for_selected,
                                     &preview_players,
+                                    true,
                                 );
                             },
                         );
@@ -1648,6 +1913,7 @@ impl LauncherApp {
                         &palette,
                         live_for_selected,
                         &preview_players,
+                        false,
                     );
                     ui.add_space(6.0);
                     ui.separator();
@@ -1668,6 +1934,7 @@ impl LauncherApp {
         palette: &LauncherPalette,
         live_for_selected: bool,
         preview_players: &[StatusPlayerPreview],
+        side_by_side: bool,
     ) {
         let count_label = if live_for_selected {
             format!("Members ({})", self.bagrada.members.len())
@@ -1676,7 +1943,7 @@ impl LauncherApp {
         };
         ui.label(
             RichText::new(count_label)
-                .small()
+                .size(13.5)
                 .strong()
                 .color(palette.secondary_text),
         );
@@ -1691,14 +1958,14 @@ impl LauncherApp {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical()
                     .id_salt("bagrada_members_scroll")
-                    .max_height(215.0)
-                    .auto_shrink([false, false])
+                    .max_height(if side_by_side { 260.0 } else { 160.0 })
+                    .auto_shrink([false, !side_by_side])
                     .show(ui, |ui| {
                         if live_for_selected {
                             if self.bagrada.members.is_empty() {
                                 ui.label(
                                     RichText::new("No members in room.")
-                                        .small()
+                                        .size(13.0)
                                         .italics()
                                         .color(palette.muted_text),
                                 );
@@ -1741,14 +2008,14 @@ impl LauncherApp {
                                                     if !badge.is_empty() {
                                                         ui.label(
                                                             RichText::new(badge)
-                                                                .small()
+                                                                .size(12.5)
                                                                 .monospace()
                                                                 .color(palette.accent_text),
                                                         );
                                                     }
                                                     ui.label(
                                                         RichText::new(&m.name)
-                                                            .small()
+                                                            .size(13.5)
                                                             .strong()
                                                             .color(palette.body_text),
                                                     );
@@ -1789,7 +2056,7 @@ impl LauncherApp {
                                 RichText::new(
                                     "Connect room chat to view live members, or refresh status.",
                                 )
-                                .small()
+                                .size(13.0)
                                 .italics()
                                 .color(palette.muted_text),
                             );
@@ -1803,14 +2070,14 @@ impl LauncherApp {
                                     if !badge.is_empty() {
                                         ui.label(
                                             RichText::new(badge)
-                                                .small()
+                                                .size(12.5)
                                                 .monospace()
                                                 .color(palette.accent_text),
                                         );
                                     }
                                     ui.label(
                                         RichText::new(&p.name)
-                                            .small()
+                                            .size(13.5)
                                             .strong()
                                             .color(palette.body_text),
                                     );
@@ -1854,71 +2121,58 @@ impl LauncherApp {
                 egui::ScrollArea::vertical()
                     .id_salt("bagrada_chat_scroll")
                     .stick_to_bottom(true)
-                    .max_height(185.0)
-                    .min_scrolled_height(140.0)
+                    .max_height(260.0)
+                    .min_scrolled_height(180.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         if self.bagrada.chat_log.is_empty() {
                             let placeholder = if is_connected {
                                 "Connected to Bagrada room chat. Type below to chat or run .help."
                             } else {
                                 "Link your Bagrada account and click Connect Room Chat to join live room chat."
                             };
-                            ui.label(
-                                RichText::new(placeholder)
-                                    .small()
-                                    .italics()
-                                    .color(palette.muted_text),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(placeholder)
+                                        .size(13.5)
+                                        .italics()
+                                        .color(palette.muted_text),
+                                )
+                                .wrap(),
                             );
                         } else {
                             for line in &self.bagrada.chat_log {
                                 match line {
                                     BagradaChatLine::Chat { name, text, .. } => {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("{name}:"))
-                                                    .small()
-                                                    .strong()
-                                                    .color(palette.heading_text),
-                                            );
-                                            ui.label(
-                                                RichText::new(text)
-                                                    .small()
-                                                    .color(palette.body_text),
-                                            );
-                                        });
+                                        let job = chat_line_layout_job(
+                                            &format!("{name}: "),
+                                            palette.title_text,
+                                            text,
+                                            palette.body_text,
+                                            false,
+                                        );
+                                        ui.add(egui::Label::new(job).wrap());
                                     }
                                     BagradaChatLine::WhisperIn { name, text, .. } => {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("[whisper from {name}]:"))
-                                                    .small()
-                                                    .strong()
-                                                    .color(palette.accent_text),
-                                            );
-                                            ui.label(
-                                                RichText::new(text)
-                                                    .small()
-                                                    .italics()
-                                                    .color(palette.accent_text),
-                                            );
-                                        });
+                                        let job = chat_line_layout_job(
+                                            &format!("[whisper from {name}]: "),
+                                            palette.accent_text,
+                                            text,
+                                            palette.accent_text,
+                                            true,
+                                        );
+                                        ui.add(egui::Label::new(job).wrap());
                                     }
                                     BagradaChatLine::WhisperOut { to_name, text, .. } => {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("[whisper to {to_name}]:"))
-                                                    .small()
-                                                    .strong()
-                                                    .color(palette.accent_text),
-                                            );
-                                            ui.label(
-                                                RichText::new(text)
-                                                    .small()
-                                                    .italics()
-                                                    .color(palette.accent_text),
-                                            );
-                                        });
+                                        let job = chat_line_layout_job(
+                                            &format!("[whisper to {to_name}]: "),
+                                            palette.accent_text,
+                                            text,
+                                            palette.accent_text,
+                                            true,
+                                        );
+                                        ui.add(egui::Label::new(job).wrap());
                                     }
                                     BagradaChatLine::Notice { text, is_error } => {
                                         let color = if *is_error {
@@ -1926,8 +2180,13 @@ impl LauncherApp {
                                         } else {
                                             palette.secondary_text
                                         };
-                                        ui.label(
-                                            RichText::new(format!("* {text}")).small().color(color),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("* {text}"))
+                                                    .size(13.5)
+                                                    .color(color),
+                                            )
+                                            .wrap(),
                                         );
                                     }
                                 }
@@ -1986,8 +2245,10 @@ impl LauncherApp {
                 let send_btn_reserve = 66.0;
                 let input_w = (ui.available_width() - send_btn_reserve).max(120.0);
                 let resp = ui.add_sized(
-                    Vec2::new(input_w, 26.0),
-                    egui::TextEdit::singleline(&mut self.bagrada.chat_input).hint_text(hint),
+                    Vec2::new(input_w, 28.0),
+                    egui::TextEdit::singleline(&mut self.bagrada.chat_input)
+                        .font(egui::FontId::new(13.5, egui::FontFamily::Proportional))
+                        .hint_text(hint),
                 );
                 if self.bagrada.refocus_chat_input {
                     resp.request_focus();

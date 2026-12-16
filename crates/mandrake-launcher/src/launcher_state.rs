@@ -82,6 +82,7 @@ pub struct LauncherState {
     pub bagrada_api_base: String,
     pub bagrada_api_title: String,
     pub bagrada_last_instance: Option<i32>,
+    pub bagrada_account_collapsed: Option<bool>,
 }
 
 impl Default for LauncherState {
@@ -101,6 +102,7 @@ impl Default for LauncherState {
             bagrada_api_base: DEFAULT_BAGRADA_RANK_SERVER_BASE.to_owned(),
             bagrada_api_title: DEFAULT_BAGRADA_API_TITLE.to_owned(),
             bagrada_last_instance: None,
+            bagrada_account_collapsed: None,
         }
     }
 }
@@ -201,6 +203,12 @@ impl LauncherState {
             .filter(|&n| n > 0)
         {
             state.bagrada_last_instance = Some(inst);
+        }
+        if let Some(collapsed) = table
+            .get("bagrada_account_collapsed")
+            .and_then(|i| i.as_bool())
+        {
+            state.bagrada_account_collapsed = Some(collapsed);
         }
         state
     }
@@ -330,10 +338,73 @@ impl LauncherState {
             remove_keys.push("bagrada_last_instance");
         }
 
+        if let Some(collapsed) = self.bagrada_account_collapsed {
+            set_pairs.push(("bagrada_account_collapsed", Value::from(collapsed)));
+        } else {
+            remove_keys.push("bagrada_account_collapsed");
+        }
+
         set_file_values(&path, &["launcher"], &set_pairs)?;
         if !remove_keys.is_empty() {
             remove_file_keys(&path, &["launcher"], &remove_keys)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bagrada_account_collapsed_round_trips_and_omits_when_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-launcher-state-collapsed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let toml_path = dir.join(LAUNCHER_STATE_NAME);
+        std::fs::write(&toml_path, "# Keep comment\n[launcher]\n").expect("seed launcher.toml");
+
+        let mut state = LauncherState::default();
+        assert_eq!(state.bagrada_account_collapsed, None);
+        state.save(&dir).expect("save default state");
+        let raw_none = std::fs::read_to_string(&toml_path).expect("read launcher.toml");
+        assert!(raw_none.contains("# Keep comment"));
+        assert!(!raw_none.contains("bagrada_account_collapsed"));
+        assert_eq!(LauncherState::load(&dir).bagrada_account_collapsed, None);
+
+        state.bagrada_account_collapsed = Some(true);
+        state.save(&dir).expect("save collapsed=true");
+        let raw_true = std::fs::read_to_string(&toml_path).expect("read collapsed=true");
+        assert!(raw_true.contains("bagrada_account_collapsed = true"));
+        assert_eq!(
+            LauncherState::load(&dir).bagrada_account_collapsed,
+            Some(true)
+        );
+
+        state.bagrada_account_collapsed = Some(false);
+        state.save(&dir).expect("save collapsed=false");
+        let raw_false = std::fs::read_to_string(&toml_path).expect("read collapsed=false");
+        assert!(raw_false.contains("bagrada_account_collapsed = false"));
+        assert_eq!(
+            LauncherState::load(&dir).bagrada_account_collapsed,
+            Some(false)
+        );
+
+        state.bagrada_account_collapsed = None;
+        state.save(&dir).expect("save collapsed=None");
+        let raw_cleared = std::fs::read_to_string(&toml_path).expect("read cleared");
+        assert!(!raw_cleared.contains("bagrada_account_collapsed"));
+        assert_eq!(LauncherState::load(&dir).bagrada_account_collapsed, None);
+
+        assert_eq!(
+            LauncherState::parse("[launcher]\nbagrada_account_collapsed = \"yes\"\n")
+                .bagrada_account_collapsed,
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
