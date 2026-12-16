@@ -580,7 +580,7 @@ impl LauncherApp {
                         );
                         ui.end_row();
 
-                        let lighting_tip = "Toggle per-map real-time lighting and dynamic fire/light shadows across Myth II, TFL, and Myth III";
+                        let lighting_tip = "Toggle per-map real-time lighting, dynamic point-light shadows, and contact-hardening PCSS directional sun shadows across Myth II, TFL, and Myth III.";
                         ui.label("Real-Time Lighting").on_hover_text(lighting_tip);
                         if ui
                             .checkbox(
@@ -655,15 +655,32 @@ impl LauncherApp {
 
                         let ao_tip = "Half-resolution screen-space ground-truth ambient occlusion (GTAO) on terrain and opaque 3D models (--ao: off, low, or high).";
                         ui.label("Ambient Occlusion (GTAO)").on_hover_text(ao_tip);
-                        changed |= enum_combo_with_tooltip(
-                            ui,
-                            "ambient_occlusion",
-                            200.0,
-                            &mut self.prefs.ao,
-                            &[AoPref::Off, AoPref::Low, AoPref::High],
-                            AoPref::label,
-                            ao_tip,
-                        );
+                        if self.prefs.sampling == SamplingPref::Linear {
+                            let mut disabled_ao = AoPref::Off;
+                            ui.add_enabled_ui(false, |ui| {
+                                let _ = enum_combo(
+                                    ui,
+                                    "ambient_occlusion",
+                                    &mut disabled_ao,
+                                    &[AoPref::Off, AoPref::Low, AoPref::High],
+                                    AoPref::label,
+                                );
+                            })
+                            .response
+                            .on_disabled_hover_text(
+                                "GTAO is disabled when Landscape Sampling is set to Linear (Original OpenGL mode).",
+                            );
+                        } else {
+                            changed |= enum_combo_with_tooltip(
+                                ui,
+                                "ambient_occlusion",
+                                200.0,
+                                &mut self.prefs.ao,
+                                &[AoPref::Off, AoPref::Low, AoPref::High],
+                                AoPref::label,
+                                ao_tip,
+                            );
+                        }
                         ui.end_row();
 
                         let water_tip = "Enable enhanced water only on maps that have a [water.map.*] configuration";
@@ -696,28 +713,98 @@ impl LauncherApp {
                         );
                         ui.end_row();
 
-                        ui.label("Detail Textures");
+                        let detail_tip = "Blend high-frequency plugin detail textures across Myth II, The Fallen Lords terrain, and submerged water beds (--detail-textures).";
+                        ui.label("Detail Textures").on_hover_text(detail_tip);
                         if ui
                             .checkbox(
                                 &mut self.prefs.detail_textures,
                                 "Enable plugin detail textures",
                             )
+                            .on_hover_text(detail_tip)
                             .changed()
                         {
                             changed = true;
                         }
                         ui.end_row();
 
-                        ui.label("HD Sprites");
+                        let hd_tip = "Substitute high-resolution plugin sprite collections and 3D model textures (d256 tags) when installed (--hd-sprites).";
+                        ui.label("HD Sprites").on_hover_text(hd_tip);
                         if ui
                             .checkbox(
                                 &mut self.prefs.hd_sprites,
-                                "Enable plugin high-res sprites (d256)",
+                                "Enable plugin high-res sprites and 3D model textures (d256)",
                             )
+                            .on_hover_text(hd_tip)
                             .changed()
                         {
                             changed = true;
                         }
+                        ui.end_row();
+
+                        let async_tip = "Decode detail textures, HD sprites, and Myth III textures in background worker threads with budgeted per-frame GPU uploads (--async-streaming: on or off).";
+                        ui.label("Async Asset Streaming").on_hover_text(async_tip);
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.async_streaming,
+                                "Stream detail textures, HD sprites, and Myth III textures asynchronously",
+                            )
+                            .on_hover_text(async_tip)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        let budget_tip = "Per-frame GPU upload budget in MiB for async asset streaming (--stream-budget-mb: 0.5..=64.0, default 4.0).";
+                        ui.label("Streaming Upload Budget").on_hover_text(budget_tip);
+                        ui.add_enabled_ui(self.prefs.async_streaming, |ui| {
+                            ui.vertical(|ui| {
+                                let clamped_tenths = self
+                                    .prefs
+                                    .stream_budget_mb_tenths
+                                    .clamp(STREAM_BUDGET_TENTHS_MIN, STREAM_BUDGET_TENTHS_MAX);
+                                let mut budget_mb = f32::from(clamped_tenths) / 10.0;
+                                let slider = egui::Slider::new(
+                                    &mut budget_mb,
+                                    (f32::from(STREAM_BUDGET_TENTHS_MIN) / 10.0)
+                                        ..=(f32::from(STREAM_BUDGET_TENTHS_MAX) / 10.0),
+                                )
+                                .step_by(0.5)
+                                .fixed_decimals(1)
+                                .suffix(" MiB");
+                                if ui.add(slider).on_hover_text(budget_tip).changed() {
+                                    let next_tenths = ((budget_mb * 10.0).round() as u16)
+                                        .clamp(STREAM_BUDGET_TENTHS_MIN, STREAM_BUDGET_TENTHS_MAX);
+                                    if next_tenths != self.prefs.stream_budget_mb_tenths {
+                                        self.prefs.stream_budget_mb_tenths = next_tenths;
+                                        changed = true;
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for (tenths, label) in [
+                                        (20u16, "2 MB"),
+                                        (STREAM_BUDGET_TENTHS_DEFAULT, "4 MB Default"),
+                                        (80, "8 MB"),
+                                        (160, "16 MB"),
+                                    ] {
+                                        let active = self.prefs.stream_budget_mb_tenths == tenths;
+                                        if ui
+                                            .selectable_label(active, label)
+                                            .on_hover_text(budget_tip)
+                                            .clicked()
+                                            && !active
+                                        {
+                                            self.prefs.stream_budget_mb_tenths = tenths;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            });
+                        })
+                        .response
+                        .on_disabled_hover_text(
+                            "Enable Async Asset Streaming to adjust the per-frame GPU upload budget.",
+                        );
                         ui.end_row();
 
                         ui.label("VSync");
@@ -1121,16 +1208,15 @@ impl LauncherApp {
                         }
                         ui.end_row();
 
-                        ui.label("HRTF Binaural");
+                        let hrtf_tip = "Measured MIT KEMAR HRIR binaural headphone spatialization with inter-aural time delay, head shadowing, and elevation/front-back pinna cues. Requires 3D Sound.";
+                        ui.label("HRTF Binaural").on_hover_text(hrtf_tip);
                         ui.add_enabled_ui(self.prefs.sound_3d, |ui| {
                             if ui
                                 .checkbox(
                                     &mut self.prefs.hrtf,
                                     "Enable HRTF binaural 3D audio for headphones (Myth II, TFL, Myth III)",
                                 )
-                                .on_hover_text(
-                                    "Synthesizes inter-aural time delay, spherical head shadowing, and elevation/front-back pinna cues for headphones. Requires 3D Sound.",
-                                )
+                                .on_hover_text(hrtf_tip)
                                 .changed()
                             {
                                 changed = true;

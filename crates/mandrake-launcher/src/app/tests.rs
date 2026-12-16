@@ -1710,3 +1710,358 @@ fn footer_and_modals_clamp_within_narrow_200_percent_viewport_and_track_session_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn display_and_controls_tabs_render_async_streaming_gtao_hint_and_builtin_shortcuts() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-streaming-and-console-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), None);
+    assert!(app.prefs.async_streaming);
+    assert_eq!(
+        app.prefs.stream_budget_mb_tenths,
+        STREAM_BUDGET_TENTHS_DEFAULT
+    );
+
+    app.select_preset(PresetId::Shipped(ShippedPreset::Original));
+    assert_eq!(app.prefs.sampling, SamplingPref::Linear);
+
+    let mut display_texts = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.render_display_tab(ui);
+        });
+    });
+    for clipped in &output.shapes {
+        collect_shape_texts(&clipped.shape, &mut display_texts);
+    }
+    output.textures_delta.clear();
+    for expected in [
+        "Async Asset Streaming",
+        "Stream detail textures, HD sprites, and Myth III textures asynchronously",
+        "Streaming Upload Budget",
+        "2 MB",
+        "4 MB Default",
+        "8 MB",
+        "16 MB",
+        "Enable plugin high-res sprites and 3D model textures (d256)",
+    ] {
+        assert!(
+            display_texts.iter().any(|t| t.contains(expected)),
+            "Display tab missing `{expected}`"
+        );
+    }
+
+    for matching in [
+        "",
+        "console",
+        "settings",
+        "cvar",
+        "tilde",
+        "backquote",
+        "~",
+        "F8",
+        "zoom",
+        "scale",
+        "ctrl+",
+        "brightness",
+        "night",
+    ] {
+        assert!(
+            LauncherApp::matches_builtin_shortcuts_query(matching),
+            "expected `{matching}` to match built-in shortcuts card"
+        );
+    }
+    for non_matching in ["taunt", "quicksave", "formation", "w"] {
+        assert!(
+            !LauncherApp::matches_builtin_shortcuts_query(non_matching),
+            "expected `{non_matching}` not to match built-in shortcuts card"
+        );
+    }
+
+    app.controls_search = "cvar".to_owned();
+    let mut controls_texts = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.render_controls_tab(ui);
+        });
+    });
+    for clipped in &output.shapes {
+        collect_shape_texts(&clipped.shape, &mut controls_texts);
+    }
+    output.textures_delta.clear();
+    for expected in [
+        "In-Game Console & Built-In Shortcuts",
+        "Shift + ~ (Backquote)",
+        "Toggle floating In-Game Settings Console",
+        "Ctrl + + / Ctrl + -",
+        "Step in-game UI zoom live",
+        "[ / ] (rebindable below)",
+        "Step Night Brightness (-50% to +100%)",
+    ] {
+        assert!(
+            controls_texts.iter().any(|t| t.contains(expected)),
+            "Controls tab missing `{expected}` when searching `cvar`"
+        );
+    }
+
+    app.controls_search = "taunt".to_owned();
+    let mut filtered_texts = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.render_controls_tab(ui);
+        });
+    });
+    for clipped in &output.shapes {
+        collect_shape_texts(&clipped.shape, &mut filtered_texts);
+    }
+    output.textures_delta.clear();
+    assert!(
+        !filtered_texts
+            .iter()
+            .any(|t| t.contains("In-Game Console & Built-In Shortcuts")),
+        "Built-in shortcuts card must hide for unrelated search `taunt`"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reload_after_game_exit_picks_up_disk_changes_and_preserves_dirty_launcher_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-post-game-reload-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    let custom_id = app
+        .store
+        .clone_preset(
+            &PresetId::Shipped(ShippedPreset::ModernRetro),
+            "LiveSession",
+            None,
+            None,
+            None,
+        )
+        .expect("clone preset");
+    app.select_preset(custom_id.clone());
+    assert!(app.prefs.async_streaming);
+    assert_eq!(app.prefs.stream_budget_mb_tenths, 40);
+    assert_eq!(app.prefs.night_brightness, 0);
+
+    let custom_path = app.store.custom_path("LiveSession");
+    let updated_preset = "\
+[display]
+ui_scale = 250
+night_brightness = 40
+async_streaming = false
+stream_budget_mb = 16.0
+
+[interface]
+status_bar_visible = false
+control_bar = true
+
+[fog.map.cr01]
+opacity = 0.25
+";
+    std::fs::write(&custom_path, updated_preset).expect("simulate in-game preset save");
+    std::fs::write(
+        dir.join("mandrake.ExternalNew.toml"),
+        "[display]\nvsync = true\n",
+    )
+    .expect("write external custom preset");
+    std::fs::write(
+        dir.join("mandrake.toml"),
+        "[experimental]\nm3_maps_in_myth2 = true\n\n[plugins]\nauto_fetch = false\nallow_peer_uploads = true\nregistry_url = \"https://tain.totalcodex.net/registry.json\"\n",
+    )
+    .expect("simulate in-game mandrake.toml updates");
+    std::fs::write(
+        dir.join(NET_PROFILE_NAME),
+        "[net.metaserver]\nhost_override = \"meta.example:6321\"\n",
+    )
+    .expect("simulate net_profile.toml update");
+
+    let ctx = egui::Context::default();
+    let (tx, rx) = mpsc::channel();
+    app.running_rx = Some(rx);
+    tx.send(LaunchOutcome {
+        success: true,
+        exit_code: Some(0),
+        signal: None,
+        stderr_tail: String::new(),
+        spawn_error: None,
+    })
+    .expect("send game exit outcome");
+    app.poll_background_tasks(&ctx);
+
+    assert!(app.running_rx.is_none());
+    assert_eq!(app.prefs.ui_scale, UiScalePref::Pct250);
+    assert_eq!(app.prefs.night_brightness, 40);
+    assert!(!app.prefs.async_streaming);
+    assert_eq!(app.prefs.stream_budget_mb_tenths, 160);
+    assert!(!app.prefs.status_bar_visible);
+    assert!(app.prefs.control_bar);
+    assert!(app.per_map_text.contains("[fog.map.cr01]"));
+    assert!(!app.per_map_is_dirty());
+    assert!(app.store.custom_names().contains(&"ExternalNew".to_owned()));
+    assert!(app.experimental_m3_maps);
+    assert_eq!(app.metaserver_host_myth2_input, "meta.example:6321");
+    let (reg_settings, reg_input) = app.plugins_tab.registry_settings_and_input();
+    assert!(!reg_settings.auto_fetch);
+    assert!(reg_settings.allow_peer_uploads);
+    assert_eq!(
+        reg_settings.registry_url,
+        "https://tain.totalcodex.net/registry.json"
+    );
+    assert_eq!(reg_input, "https://tain.totalcodex.net/registry.json");
+
+    app.per_map_text
+        .push_str("\n[fog.map.84fd]\nopacity = 0.4\n");
+    assert!(app.per_map_is_dirty());
+    std::fs::write(
+        &custom_path,
+        "[display]\nnight_brightness = -30\n[fog.map.cr01]\nopacity = 0.1\n",
+    )
+    .expect("external edit while per_map dirty");
+    app.reload_after_game_exit();
+    assert_eq!(
+        app.prefs.night_brightness, 40,
+        "dirty per-map editor must not be clobbered by reload"
+    );
+    assert!(app.per_map_text.contains("[fog.map.84fd]"));
+
+    app.select_preset(PresetId::Shipped(ShippedPreset::ModernRetro));
+    app.prefs.night_brightness = 50;
+    app.on_preferences_edited();
+    assert!(app.shipped_modified);
+    app.reload_after_game_exit();
+    assert!(app.shipped_modified);
+    assert_eq!(app.prefs.night_brightness, 50);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_and_play_footer_and_clone_modal_save_custom_preset_and_launch() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-save-and-play-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m2_dir = dir.join("myth2");
+    let mut dng2 = vec![0u8; 128];
+    dng2[0..2].copy_from_slice(&2u16.to_be_bytes());
+    dng2[124..128].copy_from_slice(b"dng2");
+    std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
+    std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), Some(200));
+    app.apply_active_theme(&ctx);
+    app.folders
+        .set_dir(&dir, Game::Myth2, &m2_dir)
+        .expect("set m2 dir");
+
+    app.prefs.async_streaming = false;
+    app.prefs.stream_budget_mb_tenths = 80;
+    app.on_preferences_edited();
+    assert!(app.shipped_modified);
+    assert!(
+        app.can_play().is_err(),
+        "can_play() invariant must keep returning Err while shipped_modified is true"
+    );
+    assert!(app.can_play_ignoring_shipped_modified().is_ok());
+
+    for width in [980.0_f32, 460.0_f32] {
+        app.modal = Some(ModalDialog::ClonePreset {
+            name_input: app.store.suggest_clone_name(&app.state.preset),
+            save_pending_edits: true,
+            play_after_save: true,
+        });
+        let mut last_output = None;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::bottom("save_play_footer").show(ui, |ui| {
+                    app.render_footer(ui);
+                });
+                egui::CentralPanel::default().show(ui, |_ui| {});
+                let inner_ctx = ui.ctx().clone();
+                app.render_modals(&inner_ctx);
+            });
+            output.textures_delta.clear();
+            last_output = Some(output);
+        }
+        let output = last_output.expect("rendered frame");
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            assert!(
+                clipped.clip_rect.right() <= width + 1.0,
+                "Save & Play footer/modal overflowed width {width}: {:?}",
+                clipped.clip_rect
+            );
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        for expected in [
+            "Save & Play...",
+            "Discard",
+            "Save Custom Preset & Play",
+            "Save & Play",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "missing `{expected}` at width {width}: {texts:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        app.mandrake_bin = PathBuf::from("true");
+        app.submit_clone_preset_modal(&ctx, "QuickPlay".to_owned(), true, true);
+        assert!(app.modal.is_none());
+        assert!(!app.shipped_modified);
+        assert_eq!(app.state.preset, PresetId::Custom("QuickPlay".to_owned()));
+        let saved = app
+            .store
+            .load(&PresetId::Custom("QuickPlay".to_owned()))
+            .expect("load saved custom preset");
+        assert!(!saved.preferences.async_streaming);
+        assert_eq!(saved.preferences.stream_budget_mb_tenths, 80);
+        assert!(
+            app.running_rx.is_some(),
+            "play_after_save must immediately launch after saving custom preset"
+        );
+        if let Some(rx) = app.running_rx.take() {
+            let outcome = rx.recv().expect("receive dummy game completion");
+            assert!(outcome.success);
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        app.state.extra_args = "\"unclosed".to_owned();
+        app.submit_clone_preset_modal(&ctx, "QuickPlay".to_owned(), true, true);
+        assert!(app.modal.is_none());
+        assert!(!app.shipped_modified);
+        assert_eq!(app.state.preset, PresetId::Custom("QuickPlay".to_owned()));
+        assert!(app.error_notice.is_some());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

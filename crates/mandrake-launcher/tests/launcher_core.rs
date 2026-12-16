@@ -239,6 +239,8 @@ fullscreen = true
         ao: AoPref::High,
         detail_textures: true,
         hd_sprites: true,
+        async_streaming: false,
+        stream_budget_mb_tenths: 85,
         detail_shadows: false,
         vsync: true,
         fps_cap: FpsCapPref::Fps144,
@@ -276,6 +278,8 @@ fullscreen = true
 
     let reloaded = read_preferences(&patched).expect("read preferences back");
     assert_eq!(reloaded, prefs);
+    assert!(patched.contains("async_streaming = false"));
+    assert!(patched.contains("stream_budget_mb = 8.50"));
 }
 
 #[test]

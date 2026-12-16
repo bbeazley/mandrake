@@ -10,6 +10,10 @@ pub const NIGHT_BRIGHTNESS_MIN: i16 = -50;
 pub const NIGHT_BRIGHTNESS_MAX: i16 = 100;
 pub const NIGHT_BRIGHTNESS_STEP: i16 = 10;
 pub const NIGHT_BRIGHTNESS_DEFAULT: i16 = 0;
+pub const STREAM_BUDGET_TENTHS_MIN: u16 = 5;
+pub const STREAM_BUDGET_TENTHS_MAX: u16 = 640;
+pub const STREAM_BUDGET_TENTHS_DEFAULT: u16 = 40;
+pub const ASYNC_STREAMING_DEFAULT: bool = true;
 pub const SOUND_3D_DEFAULT: bool = true;
 pub const HRTF_DEFAULT: bool = false;
 
@@ -411,6 +415,8 @@ pub struct PreferencesState {
     pub fire: FirePref,
     pub detail_textures: bool,
     pub hd_sprites: bool,
+    pub async_streaming: bool,
+    pub stream_budget_mb_tenths: u16,
     pub detail_shadows: bool,
     pub vsync: bool,
     pub fps_cap: FpsCapPref,
@@ -559,6 +565,8 @@ pub fn shipped_base_preferences() -> PreferencesState {
         fire: FirePref::Off,
         detail_textures: false,
         hd_sprites: false,
+        async_streaming: ASYNC_STREAMING_DEFAULT,
+        stream_budget_mb_tenths: STREAM_BUDGET_TENTHS_DEFAULT,
         detail_shadows: true,
         vsync: false,
         fps_cap: FpsCapPref::Auto,
@@ -783,6 +791,26 @@ pub fn parse_night_brightness_item(item: Option<&toml_edit::Item>) -> Option<i16
     parse_night_brightness_str(item.as_str()?)
 }
 
+pub fn parse_stream_budget_tenths_item(item: Option<&toml_edit::Item>) -> Option<u16> {
+    let item = item?;
+    let raw = if let Some(f) = item.as_float() {
+        f
+    } else if let Some(i) = item.as_integer() {
+        i as f64
+    } else {
+        item.as_str()?.trim().parse::<f64>().ok()?
+    };
+    if !raw.is_finite() {
+        return None;
+    }
+    let min_mb = f64::from(STREAM_BUDGET_TENTHS_MIN) / 10.0;
+    let max_mb = f64::from(STREAM_BUDGET_TENTHS_MAX) / 10.0;
+    let clamped = raw.clamp(min_mb, max_mb);
+    Some(
+        ((clamped * 10.0).round() as u16).clamp(STREAM_BUDGET_TENTHS_MIN, STREAM_BUDGET_TENTHS_MAX),
+    )
+}
+
 pub fn write_resolution_scale(text: &str, pct: u16) -> Result<String, String> {
     let clamped = pct.clamp(RESOLUTION_SCALE_MIN, RESOLUTION_SCALE_MAX);
     with_values(
@@ -899,6 +927,12 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         }
         if let Some(v) = parse_switch(display.get("hd_sprites")) {
             prefs.hd_sprites = v;
+        }
+        if let Some(v) = parse_switch(display.get("async_streaming")) {
+            prefs.async_streaming = v;
+        }
+        if let Some(tenths) = parse_stream_budget_tenths_item(display.get("stream_budget_mb")) {
+            prefs.stream_budget_mb_tenths = tenths;
         }
         if let Some(v) = parse_switch(display.get("detail_shadows")) {
             prefs.detail_shadows = v;
@@ -1190,6 +1224,17 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
         ("fire", Value::from(prefs.fire.as_toml_str())),
         ("detail_textures", Value::from(prefs.detail_textures)),
         ("hd_sprites", Value::from(prefs.hd_sprites)),
+        ("async_streaming", Value::Bool(prefs.async_streaming)),
+        (
+            "stream_budget_mb",
+            Value::Float(
+                f64::from(
+                    prefs
+                        .stream_budget_mb_tenths
+                        .clamp(STREAM_BUDGET_TENTHS_MIN, STREAM_BUDGET_TENTHS_MAX),
+                ) / 10.0,
+            ),
+        ),
         ("detail_shadows", Value::from(prefs.detail_shadows)),
         ("vsync", Value::from(prefs.vsync)),
         ("fps_cap", fps_cap_val),
@@ -1724,5 +1769,104 @@ night_brightness = -20 # OLED night
         assert_eq!(orig.preset(), PreferencesPreset::Original);
         orig.ao = AoPref::Low;
         assert_eq!(orig.preset(), PreferencesPreset::Custom);
+    }
+
+    #[test]
+    fn async_streaming_and_stream_budget_round_trip_clamp_and_preserve_preset_kind() {
+        let base = read_preferences("").expect("empty prefs");
+        assert_eq!(base.async_streaming, ASYNC_STREAMING_DEFAULT);
+        assert_eq!(base.stream_budget_mb_tenths, STREAM_BUDGET_TENTHS_DEFAULT);
+
+        for (raw_async, expected_async) in [
+            ("true", true),
+            ("false", false),
+            ("\"on\"", true),
+            ("\"off\"", false),
+            ("\"ON\"", true),
+            ("\"OFF\"", false),
+            ("123", true),
+            ("\"invalid\"", true),
+        ] {
+            let text = format!("[display]\nasync_streaming = {raw_async}\n");
+            assert_eq!(
+                read_preferences(&text).unwrap().async_streaming,
+                expected_async,
+                "{raw_async}"
+            );
+        }
+
+        for (raw_budget, expected_tenths) in [
+            ("4.0", 40),
+            ("8", 80),
+            ("\"12.5\"", 125),
+            ("0.5", STREAM_BUDGET_TENTHS_MIN),
+            ("64.0", STREAM_BUDGET_TENTHS_MAX),
+            ("0.1", STREAM_BUDGET_TENTHS_MIN),
+            ("-4.0", STREAM_BUDGET_TENTHS_MIN),
+            ("128.0", STREAM_BUDGET_TENTHS_MAX),
+            ("\"999\"", STREAM_BUDGET_TENTHS_MAX),
+            ("\"NaN\"", STREAM_BUDGET_TENTHS_DEFAULT),
+            ("\"inf\"", STREAM_BUDGET_TENTHS_DEFAULT),
+            ("\"bogus\"", STREAM_BUDGET_TENTHS_DEFAULT),
+            ("true", STREAM_BUDGET_TENTHS_DEFAULT),
+        ] {
+            let text = format!("[display]\nstream_budget_mb = {raw_budget}\n");
+            assert_eq!(
+                read_preferences(&text).unwrap().stream_budget_mb_tenths,
+                expected_tenths,
+                "{raw_budget}"
+            );
+        }
+
+        let initial = "\
+# Display header
+[display]
+sampling = \"software\"
+async_streaming = true # streaming note
+stream_budget_mb = 4.0 # budget note
+";
+        let mut prefs = read_preferences(initial).expect("read initial");
+        assert!(prefs.async_streaming);
+        assert_eq!(prefs.stream_budget_mb_tenths, 40);
+
+        prefs.async_streaming = false;
+        prefs.stream_budget_mb_tenths = 125;
+        let patched = write_preferences(initial, &prefs).expect("write streaming");
+        assert!(patched.contains("# Display header"));
+        assert!(patched.contains("async_streaming = false # streaming note"));
+        assert!(patched.contains("stream_budget_mb = 12.50 # budget note"));
+        assert_eq!(read_preferences(&patched).expect("reload"), prefs);
+
+        prefs.stream_budget_mb_tenths = 0;
+        let clamped_lo = write_preferences(&patched, &prefs).expect("write lo");
+        assert_eq!(
+            read_preferences(&clamped_lo)
+                .unwrap()
+                .stream_budget_mb_tenths,
+            STREAM_BUDGET_TENTHS_MIN
+        );
+
+        prefs.stream_budget_mb_tenths = 5000;
+        let clamped_hi = write_preferences(&patched, &prefs).expect("write hi");
+        assert_eq!(
+            read_preferences(&clamped_hi)
+                .unwrap()
+                .stream_budget_mb_tenths,
+            STREAM_BUDGET_TENTHS_MAX
+        );
+
+        for (shipped, expected_kind) in [
+            (ShippedPreset::Original, PreferencesPreset::Original),
+            (ShippedPreset::ModernRetro, PreferencesPreset::ModernRetro),
+            (ShippedPreset::TwiceBornHd, PreferencesPreset::TwiceBornHd),
+        ] {
+            let mut p = read_preferences(&shipped.template_toml()).unwrap();
+            assert!(p.async_streaming);
+            assert_eq!(p.stream_budget_mb_tenths, STREAM_BUDGET_TENTHS_DEFAULT);
+            assert_eq!(p.preset(), expected_kind);
+            p.async_streaming = false;
+            p.stream_budget_mb_tenths = 160;
+            assert_eq!(p.preset(), expected_kind);
+        }
     }
 }

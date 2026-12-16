@@ -19,9 +19,10 @@ use mandrake_conf::{
     AoPref, CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref,
     MenuArtPref, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
     NIGHT_BRIGHTNESS_STEP, PreferencesState, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN,
-    ReverbPref, SamplingPref, SpriteFilterPref, TflSelectionPref, TflSoundRulesPref,
-    TflStatusBarPref, UiFilterPref, UiScalePref, clamp_night_brightness,
-    format_night_brightness_label, step_night_brightness,
+    ReverbPref, STREAM_BUDGET_TENTHS_DEFAULT, STREAM_BUDGET_TENTHS_MAX, STREAM_BUDGET_TENTHS_MIN,
+    SamplingPref, SpriteFilterPref, TflSelectionPref, TflSoundRulesPref, TflStatusBarPref,
+    UiFilterPref, UiScalePref, clamp_night_brightness, format_night_brightness_label,
+    step_night_brightness,
 };
 use mandrake_session::metaserver::DEFAULT_METASERVER_HOST;
 use mandrake_tag::tfl::Game;
@@ -134,6 +135,7 @@ enum ModalDialog {
     ClonePreset {
         name_input: String,
         save_pending_edits: bool,
+        play_after_save: bool,
     },
     RenamePreset {
         old_name: String,

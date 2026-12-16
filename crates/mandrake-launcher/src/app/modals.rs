@@ -10,13 +10,21 @@ impl LauncherApp {
             ModalDialog::ClonePreset {
                 mut name_input,
                 save_pending_edits,
+                play_after_save,
             } => {
                 let mut open = true;
                 let mut submitted = false;
-                let title = if save_pending_edits {
+                let title = if play_after_save {
+                    "Save Custom Preset & Play"
+                } else if save_pending_edits {
                     "Save as Custom Preset"
                 } else {
                     "Clone Preset"
+                };
+                let primary_label = if play_after_save {
+                    "Save & Play"
+                } else {
+                    "Create"
                 };
                 let max_modal_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 420.0);
                 let input_w = (max_modal_w - 28.0).clamp(180.0, 320.0);
@@ -47,10 +55,21 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(validation.is_ok(), egui::Button::new("Create"))
-                                .clicked()
-                            {
+                            let can_submit = validation.is_ok();
+                            let primary_btn = if play_after_save {
+                                let (fill, text_color) = if can_submit {
+                                    (palette.play_enabled_bg, palette.play_enabled_text)
+                                } else {
+                                    (palette.play_disabled_bg, palette.play_disabled_text)
+                                };
+                                egui::Button::new(
+                                    RichText::new(primary_label).strong().color(text_color),
+                                )
+                                .fill(fill)
+                            } else {
+                                egui::Button::new(primary_label)
+                            };
+                            if ui.add_enabled(can_submit, primary_btn).clicked() {
                                 submitted = true;
                             }
                             if ui.button("Cancel").clicked() {
@@ -60,37 +79,17 @@ impl LauncherApp {
                     });
 
                 if submitted {
-                    let override_prefs = save_pending_edits.then_some(&self.prefs);
-                    let override_controls = save_pending_edits.then_some(&self.controls);
-                    let override_per_map = (self.state.preset.custom_name().is_some()
-                        && self.per_map_is_dirty()
-                        && self.per_map_validation.is_ok())
-                    .then_some(self.per_map_text.as_str());
-                    match self.store.clone_preset(
-                        &self.state.preset,
-                        &name_input,
-                        override_prefs,
-                        override_controls,
-                        override_per_map,
-                    ) {
-                        Ok(new_id) => {
-                            let label = new_id.display_name();
-                            self.select_preset(new_id);
-                            self.status_notice = Some(format!("Created custom preset `{label}`"));
-                            self.modal = None;
-                        }
-                        Err(e) => {
-                            self.error_notice = Some(e);
-                            self.modal = Some(ModalDialog::ClonePreset {
-                                name_input,
-                                save_pending_edits,
-                            });
-                        }
-                    }
+                    self.submit_clone_preset_modal(
+                        ctx,
+                        name_input,
+                        save_pending_edits,
+                        play_after_save,
+                    );
                 } else if open {
                     self.modal = Some(ModalDialog::ClonePreset {
                         name_input,
                         save_pending_edits,
+                        play_after_save,
                     });
                 } else {
                     self.modal = None;

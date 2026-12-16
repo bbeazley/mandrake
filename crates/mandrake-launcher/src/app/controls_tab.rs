@@ -1,6 +1,30 @@
 use super::*;
 
 impl LauncherApp {
+    pub(super) fn matches_builtin_shortcuts_query(raw_query: &str) -> bool {
+        let q = raw_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        const KEYWORDS: [&str; 12] = [
+            "console",
+            "settings",
+            "cvar",
+            "tilde",
+            "backquote",
+            "~",
+            "f8",
+            "zoom",
+            "scale",
+            "ctrl+",
+            "brightness",
+            "night",
+        ];
+        KEYWORDS
+            .iter()
+            .any(|kw| q.contains(kw) || (q.len() >= 3 && kw.contains(&q)))
+    }
+
     pub(super) fn poll_key_capture(&mut self, ctx: &egui::Context) {
         if self.modal.is_some() {
             self.key_capture = None;
@@ -383,6 +407,48 @@ impl LauncherApp {
                     });
             },
         );
+
+        if Self::matches_builtin_shortcuts_query(&self.controls_search) {
+            ui.add_space(8.0);
+            Self::section_frame(
+                ui,
+                "In-Game Console & Built-In Shortcuts",
+                Some("Live settings overlay and built-in hotkeys available during gameplay."),
+                |ui| {
+                    egui::Grid::new("controls_builtin_shortcuts_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 5.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for (shortcut, description) in [
+                                (
+                                    "Shift + ~ (Backquote)",
+                                    "Toggle floating In-Game Settings Console (F8 also toggles when Show Key Bindings is unbound from F8)",
+                                ),
+                                ("Ctrl + + / Ctrl + -", "Step in-game UI zoom live"),
+                                (
+                                    "[ / ] (rebindable below)",
+                                    "Step Night Brightness (-50% to +100%)",
+                                ),
+                            ] {
+                                ui.label(
+                                    RichText::new(shortcut)
+                                        .monospace()
+                                        .strong()
+                                        .color(palette.heading_text),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(description).color(palette.body_text),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
+        }
 
         ui.add_space(8.0);
         let duplicates = self.controls.profile(active_profile).duplicate_bindings();

@@ -318,6 +318,17 @@ impl PluginsTabState {
         self.preset_index_scan = None;
     }
 
+    pub fn reload_registry_settings(&mut self, config_dir: &Path) {
+        self.registry.reload_settings(config_dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registry_settings_and_input(
+        &self,
+    ) -> (&mandrake_conf::plugin_settings::PluginsSettings, &str) {
+        (&self.registry.settings, &self.registry.registry_url_input)
+    }
+
     pub fn on_game_changed(&mut self) {
         self.selected = None;
         self.search.clear();

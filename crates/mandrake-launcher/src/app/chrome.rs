@@ -347,6 +347,7 @@ impl LauncherApp {
                 self.modal = Some(ModalDialog::ClonePreset {
                     name_input: self.store.suggest_clone_name(&self.state.preset),
                     save_pending_edits: self.shipped_modified,
+                    play_after_save: false,
                 });
             }
 
@@ -393,6 +394,7 @@ impl LauncherApp {
                     self.modal = Some(ModalDialog::ClonePreset {
                         name_input: self.store.suggest_clone_name(&self.state.preset),
                         save_pending_edits: true,
+                        play_after_save: false,
                     });
                 }
                 if ui.button("Discard").clicked() {
@@ -630,14 +632,19 @@ impl LauncherApp {
     pub(super) fn render_footer(&mut self, ui: &mut egui::Ui) {
         let palette = LauncherPalette::for_ui(ui);
         ui.add_space(2.0);
-        let compact = ui.available_width() < 520.0;
+        let showing_save_and_play = self.shipped_modified && self.running_rx.is_none();
+        let compact = ui.available_width() < if showing_save_and_play { 590.0 } else { 520.0 };
         let render_status_labels = |this: &Self, ui: &mut egui::Ui| {
+            let preset_display = if this.shipped_modified {
+                format!("{} (Modified)", this.state.preset.display_name())
+            } else {
+                this.state.preset.display_name()
+            };
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "{}  |  Preset: {}",
+                        "{}  |  Preset: {preset_display}",
                         game_label(this.state.game),
-                        this.state.preset.display_name()
                     ))
                     .strong()
                     .color(palette.body_text),
@@ -648,6 +655,17 @@ impl LauncherApp {
                 ui.add(
                     egui::Label::new(RichText::new(status).small().color(palette.status_ok_text))
                         .truncate(),
+                );
+            } else if this.shipped_modified {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Unsaved edits on shipped preset — click Save & Play... to keep changes.",
+                        )
+                        .small()
+                        .color(palette.status_warn_text),
+                    )
+                    .truncate(),
                 );
             } else {
                 ui.add(
@@ -661,6 +679,73 @@ impl LauncherApp {
             }
         };
         let render_action_buttons = |this: &mut Self, ui: &mut egui::Ui, compact_btns: bool| {
+            if this.shipped_modified && this.running_rx.is_none() {
+                let ready_check = this.can_play_ignoring_shipped_modified();
+                let (fill, text_color) = if ready_check.is_ok() {
+                    (palette.play_enabled_bg, palette.play_enabled_text)
+                } else {
+                    (palette.selected_badge_bg, palette.selected_badge_text)
+                };
+                let save_play_min = if compact_btns {
+                    Vec2::new(126.0, 34.0)
+                } else {
+                    Vec2::new(148.0, 36.0)
+                };
+                let discard_min = if compact_btns {
+                    Vec2::new(64.0, 34.0)
+                } else {
+                    Vec2::new(72.0, 36.0)
+                };
+                let report_min = if compact_btns {
+                    Vec2::new(98.0, 34.0)
+                } else {
+                    Vec2::new(112.0, 36.0)
+                };
+                let save_play_tip = match &ready_check {
+                    Ok(()) => format!(
+                        "Save your edits as a custom preset and launch {}",
+                        game_short_label(this.state.game)
+                    ),
+                    Err(reason) => format!("Save your edits as a custom preset ({reason})"),
+                };
+                let save_play_btn = egui::Button::new(
+                    RichText::new("Save & Play...")
+                        .size(if compact_btns { 14.0 } else { 15.0 })
+                        .strong()
+                        .color(text_color),
+                )
+                .fill(fill)
+                .min_size(save_play_min);
+                if ui.add(save_play_btn).on_hover_text(save_play_tip).clicked() {
+                    this.modal = Some(ModalDialog::ClonePreset {
+                        name_input: this.store.suggest_clone_name(&this.state.preset),
+                        save_pending_edits: true,
+                        play_after_save: true,
+                    });
+                }
+
+                if ui
+                    .add(egui::Button::new("Discard").min_size(discard_min))
+                    .on_hover_text("Discard unsaved edits and revert to the shipped preset")
+                    .clicked()
+                {
+                    let id = this.state.preset.clone();
+                    this.select_preset(id);
+                }
+
+                if ui
+                    .add(egui::Button::new("Report a Bug").min_size(report_min))
+                    .on_hover_text(
+                        "Review and send a diagnostic bug report or save an offline bundle",
+                    )
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    this.open_manual_bug_report(Some(ctx));
+                }
+                return;
+            }
+
             let play_check = this.can_play();
             let enabled = play_check.is_ok();
             let btn_label = if this.running_rx.is_some() {
@@ -719,8 +804,9 @@ impl LauncherApp {
                 render_action_buttons(self, ui, true);
             });
         } else {
+            let right_reserve = if showing_save_and_play { 390.0 } else { 315.0 };
             ui.horizontal(|ui| {
-                let left_width = (ui.available_width() - 315.0).max(160.0);
+                let left_width = (ui.available_width() - right_reserve).max(160.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(left_width, 38.0),
                     egui::Layout::top_down(egui::Align::LEFT),

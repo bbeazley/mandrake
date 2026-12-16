@@ -349,6 +349,49 @@ impl LauncherApp {
         Ok(cmd.display_command())
     }
 
+    pub(super) fn can_play_ignoring_shipped_modified(&self) -> Result<(), String> {
+        if self.running_rx.is_some() {
+            return Err("Mandrake is already running".to_owned());
+        }
+        if self.is_update_installing() {
+            return Err("Wait for the Mandrake update to finish before launching.".to_owned());
+        }
+        if self.state.game == Game::Tfl && self.tfl_sprite_cache.is_busy() {
+            return Err(
+                "Wait for the TFL sprite cache operation to finish or cancel it first.".to_owned(),
+            );
+        }
+        if self.state.game == Game::Myth2 && self.m3_import_rx.is_some() {
+            return Err(
+                "Wait for the Myth III MP asset import to finish before launching Myth II."
+                    .to_owned(),
+            );
+        }
+        match self.folders.validation(self.state.game) {
+            FolderValidation::Valid { .. } => {}
+            FolderValidation::Unconfigured => {
+                return Err(format!(
+                    "Configure your {} data folder in Games & Folders before playing.",
+                    game_label(self.state.game)
+                ));
+            }
+            FolderValidation::Invalid { hint } => {
+                return Err(format!(
+                    "{} folder is invalid ({hint}). Fix it in Games & Folders before playing.",
+                    game_short_label(self.state.game)
+                ));
+            }
+        }
+        if self.state.preset.custom_name().is_some()
+            && self.per_map_is_dirty()
+            && self.per_map_validation.is_err()
+        {
+            return Err("Fix the TOML error in Per-Map Options before launching.".to_owned());
+        }
+        split_extra_args(&self.state.extra_args)?;
+        Ok(())
+    }
+
     pub(super) fn can_play(&self) -> Result<(), String> {
         if self.running_rx.is_some() {
             return Err("Mandrake is already running".to_owned());
@@ -396,6 +439,46 @@ impl LauncherApp {
         }
         split_extra_args(&self.state.extra_args)?;
         Ok(())
+    }
+
+    pub(super) fn submit_clone_preset_modal(
+        &mut self,
+        ctx: &egui::Context,
+        name_input: String,
+        save_pending_edits: bool,
+        play_after_save: bool,
+    ) {
+        let override_prefs = save_pending_edits.then_some(&self.prefs);
+        let override_controls = save_pending_edits.then_some(&self.controls);
+        let override_per_map = (self.state.preset.custom_name().is_some()
+            && self.per_map_is_dirty()
+            && self.per_map_validation.is_ok())
+        .then_some(self.per_map_text.as_str());
+        match self.store.clone_preset(
+            &self.state.preset,
+            &name_input,
+            override_prefs,
+            override_controls,
+            override_per_map,
+        ) {
+            Ok(new_id) => {
+                let label = new_id.display_name();
+                self.select_preset(new_id);
+                self.status_notice = Some(format!("Created custom preset `{label}`"));
+                self.modal = None;
+                if play_after_save {
+                    self.trigger_play(ctx);
+                }
+            }
+            Err(e) => {
+                self.error_notice = Some(e);
+                self.modal = Some(ModalDialog::ClonePreset {
+                    name_input,
+                    save_pending_edits,
+                    play_after_save,
+                });
+            }
+        }
     }
 
     pub(super) fn trigger_play(&mut self, ctx: &egui::Context) {
@@ -1110,6 +1193,27 @@ impl LauncherApp {
         }
     }
 
+    pub(super) fn reload_after_game_exit(&mut self) {
+        self.store.refresh();
+        self.plugins_tab.invalidate_caches();
+        self.plugins_tab.reload_registry_settings(&self.config_dir);
+        self.map_catalog.clear();
+        self.interface_plugins_cache = (None, Vec::new());
+        self.reload_metaserver_host_overrides();
+        self.experimental_m3_maps = read_experimental_m3_maps(&self.config_dir);
+        if !self.shipped_modified
+            && !self.per_map_is_dirty()
+            && self.store.exists(&self.state.preset)
+            && let Ok(loaded) = self.store.load(&self.state.preset)
+        {
+            self.prefs = loaded.preferences;
+            self.controls = loaded.controls;
+            self.per_map_text = loaded.per_map_toml.clone();
+            self.saved_per_map_text = loaded.per_map_toml;
+            self.per_map_validation = validate_per_map_toml(&self.per_map_text);
+        }
+    }
+
     pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.running_rx
             && let Ok(outcome) = rx.try_recv()
@@ -1119,6 +1223,7 @@ impl LauncherApp {
             if launch_ctx.as_ref().is_some_and(|lc| lc.game == Game::Tfl) {
                 self.tfl_sprite_cache.invalidate();
             }
+            self.reload_after_game_exit();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

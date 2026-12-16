@@ -31,6 +31,7 @@ impl LauncherApp {
                             self.modal = Some(ModalDialog::ClonePreset {
                                 name_input: self.store.suggest_clone_name(&self.state.preset),
                                 save_pending_edits: self.shipped_modified,
+                                play_after_save: false,
                             });
                         }
                     });
@@ -671,6 +672,7 @@ impl LauncherApp {
                         self.folders = GlobalGameFolders::load(&self.config_dir);
                         self.map_catalog.clear();
                         self.plugins_tab.invalidate_caches();
+                        self.plugins_tab.reload_registry_settings(&self.config_dir);
                         self.interface_plugins_cache = (None, Vec::new());
                         for g in ALL_GAMES {
                             self.sync_folder_input(g);

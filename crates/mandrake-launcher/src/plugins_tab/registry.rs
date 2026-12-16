@@ -288,6 +288,27 @@ impl PluginRegistryUiState {
         }
     }
 
+    pub(super) fn reload_settings(&mut self, config_dir: &Path) {
+        let settings = read_plugins_settings_file(&config_dir.join("mandrake.toml"));
+        let url_changed = self.settings.registry_url != settings.registry_url;
+        self.registry_url_input = settings.registry_url.clone();
+        self.settings = settings;
+        if url_changed || self.manifest.is_none() {
+            self.manifest = if self.settings.registry_url.trim().is_empty() {
+                let sidecar = resolve_plugin_registry_sidecar(config_dir);
+                sidecar
+                    .is_file()
+                    .then(|| fs::read(&sidecar).ok())
+                    .flatten()
+                    .and_then(|bytes| parse_plugin_registry_manifest(&bytes).ok())
+            } else {
+                let cache =
+                    plugin_registry_cache_path_in_dir(config_dir, &self.settings.registry_url);
+                read_cached_manifest_if_fresh(&cache, parse_plugin_registry_manifest)
+            };
+        }
+    }
+
     pub(super) fn start_manifest_fetch(
         &mut self,
         config_dir: &Path,

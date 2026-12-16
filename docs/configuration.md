@@ -171,7 +171,7 @@ These are the dialog's pop-ups and check boxes (`ControlOptions`).
 | `caps_lock` | `"selection_boxes"` | `ignored`, `selection_boxes` (every unit's frame and bar), `health_bars`, `player_stats` (score table), `chat_backlog` |
 | `horiz_mouse_movement` | `"move"` | what the left and right screen edges do: `ignored`, `move`, `rotate`, `orbit` |
 | `enable_mouse_movement` | `true` | edge scrolling |
-| `confine_cursor` | `true` | in fullscreen, a mouse that leaves the game's window is put back on the edge it crossed, so the edge keeps scrolling beside another monitor (not part of the original dialog; Myth II only) |
+| `confine_cursor` | `true` | in fullscreen, a mouse that leaves the game's window is put back on the edge it crossed, so the edge keeps scrolling beside another monitor (not part of the original dialog; Myth II, The Fallen Lords, and Myth III) |
 | `top_corners_rotate_camera` | `false` | the top corners rotate the camera |
 | `bottom_corners_orbit_camera` | `false` | the bottom corners orbit the camera |
 | `left_click_doesnt_gesture` | `false` | a left drag never becomes a facing gesture |
@@ -442,8 +442,8 @@ write inside the game directory.
 | `ao` | `"off"`, `"low"` (default; `"off"` when `sampling = "linear"`), or `"high"`: half-resolution depth-only terrain and model-base GTAO across Myth II, TFL, and Myth III (`"off"` in Original template, `"low"` in Modern-Retro). Live console cvars: `render.ao`, `render.ao_radius`, `render.ao_strength` | `--ao` |
 | `detail_textures` | `true` draws a plugin's landscape detail textures (default off) | `--detail-textures` |
 | `hd_sprites` | `true` substitutes a plugin's high-resolution sprite collections (`d256` tags; default off) | `--hd-sprites` |
-| `async_streaming` | `true` (default) decodes terrain detail textures, HD sprites, and Myth III `txst` textures in background worker threads (chunked step fallback on `wasm32`) and schedules budgeted per-frame GPU uploads; `false` forces synchronous load-time/headless uploads. Live console cvar: `stream.enabled` | `--async-streaming` (`on`/`off`) |
-| `stream_budget_mb` | Per-frame GPU upload budget in MiB for async asset streaming (`0.5..=64.0`, default `4.0`). Live console cvar: `stream.budget_mb` | `--stream-budget-mb` |
+| `async_streaming` | `true` (default) decodes terrain detail textures, HD sprites, and Myth III `txst` textures in background worker threads (chunked step fallback on `wasm32`) and schedules budgeted per-frame GPU uploads; `false` forces synchronous load-time/headless uploads. Configurable in launcher Display controls and live console cvar: `stream.enabled` | `--async-streaming` (`on`/`off`) |
+| `stream_budget_mb` | Per-frame GPU upload budget in MiB for async asset streaming (`0.5..=64.0`, default `4.0`). Configurable in launcher Display controls and live console cvar: `stream.budget_mb` | `--stream-budget-mb` |
 | `enhancement_packs` | Explicit list (or single string) of type-6 enhancement packs in precedence order, overriding automatic discovery and ranking (default `[]`: auto-discovers installed packs and auto-resolves conflicting detail texture packs against active plugins) | `--enhancement-packs` |
 | `vsync` | `true` waits for the display refresh (default off) | `--vsync` |
 | `ten_bit` | `true` requests a 10-bit surface (`Rgb10a2Unorm`) where offered (default on; browser always 8-bit) | `--ten-bit` |
