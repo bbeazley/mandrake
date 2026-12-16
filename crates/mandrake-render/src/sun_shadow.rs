@@ -766,6 +766,44 @@ impl SunShadowMap {
         billboards: &[BillboardInstance],
         billboard_range: core::ops::Range<u32>,
     ) {
+        self.render_myth2_tfl_with_terrain_vertices(
+            device,
+            queue,
+            encoder,
+            config,
+            terrain_mesh,
+            None,
+            opaque_models,
+            opaque_model_bounds,
+            billboard_renderer,
+            atlas,
+            team_atlas,
+            team_flag,
+            billboard_buf,
+            billboards,
+            billboard_range,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_myth2_tfl_with_terrain_vertices<'a>(
+        &'a self,
+        device: Option<&wgpu::Device>,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        config: &SunShadowConfig,
+        terrain_mesh: &'a TerrainMesh,
+        terrain_vertices: Option<&'a wgpu::Buffer>,
+        opaque_models: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        opaque_model_bounds: Option<&[([f32; 3], f32)]>,
+        billboard_renderer: &'a BillboardRenderer,
+        atlas: &'a TextureAtlas,
+        team_atlas: Option<&'a TextureAtlas>,
+        team_flag: u32,
+        billboard_buf: &'a wgpu::Buffer,
+        billboards: &[BillboardInstance],
+        billboard_range: core::ops::Range<u32>,
+    ) {
         if !config.is_active() {
             self.upload_disabled(queue);
             return;
@@ -876,8 +914,9 @@ impl SunShadowMap {
         pass.set_bind_group(0, &storage.face_bind_group, &[0]);
 
         if terrain_mesh.num_indices > 0 {
+            let terrain_vb = terrain_vertices.unwrap_or(&terrain_mesh.vertex_buffer);
             pass.set_pipeline(&pipelines.terrain_pipeline);
-            pass.set_vertex_buffer(0, terrain_mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(0, terrain_vb.slice(..));
             let chunks = terrain_mesh.shadow_chunks();
             if chunks.is_empty() {
                 pass.set_index_buffer(
@@ -2404,6 +2443,175 @@ mod tests {
         assert!(
             shaded_roof[2] > shaded_wall[2],
             "upward-facing roof must receive stronger zenith sky-dome blue fill than shaded vertical wall: roof={shaded_roof:?} wall={shaded_wall:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_lowered_terrain_vertices_override_prevents_raised_water_surface_shadowing_riverbed() {
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let waker = core::task::Waker::noop();
+            let mut cx = core::task::Context::from_waker(waker);
+            loop {
+                match f.as_mut().poll(&mut cx) {
+                    core::task::Poll::Ready(v) => return v,
+                    core::task::Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let size = (64u32, 64u32);
+        let config = crate::RenderPipelineConfig {
+            width: size.0,
+            height: size.1,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let mut terrain_renderer = crate::TerrainRenderer::new(&device, &queue, &config);
+        let mut billboard_renderer = crate::BillboardRenderer::new(&device, &queue, &config);
+
+        let raised_water_mesh = TerrainMesh::create_grid(&device, 24, 24, 1.0, |_, _| 1.5);
+        let lowered_riverbed_mesh = TerrainMesh::create_grid(&device, 24, 24, 1.0, |_, _| 0.0);
+
+        let solid_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
+        let sprite_atlas = crate::create_atlas_from_images(
+            &device,
+            &queue,
+            &billboard_renderer.texture_bind_group_layout,
+            &[solid_img],
+        );
+        let empty_buf = billboard_renderer.upload_instances(&device, &queue, &[]);
+
+        let view = mandrake_view::camera::Mat4::look_at_rh(
+            [0.0, 18.0, 0.001],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+        );
+        let proj =
+            mandrake_view::camera::Mat4::perspective_rh_zo(55.0f32.to_radians(), 1.0, 0.5, 100.0);
+        let vp = proj.mul_mat4(&view);
+
+        terrain_renderer.update_uniforms(
+            &queue,
+            &crate::SceneUniforms {
+                view_proj: vp.to_cols_array_2d(),
+                camera_pos: [0.0, 18.0, 0.001, 1.0],
+                ..Default::default()
+            },
+        );
+
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Riverbed Shadow Test Depth"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let sun_map = SunShadowMap::new(&device);
+        terrain_renderer.attach_sun_shadow_map(&device, &sun_map);
+
+        let sun_cfg = SunShadowConfig {
+            sun_dir: mandrake_view::water::light_from_angles(25.0, 0.0),
+            sun_color: [1.0, 0.9, 0.8],
+            sun_intensity: 0.75,
+            sun_shadow_strength: 0.85,
+            sun_softness: DEFAULT_SUN_SOFTNESS,
+            focus: [0.0, 0.0, 0.0],
+            half_x: 16.0,
+            half_y: 16.0,
+            cam_right_xz: [0.0, 0.0],
+        };
+
+        let render_center_luma = |terrain_vertices: Option<&wgpu::Buffer>| -> f32 {
+            let target =
+                crate::interface_scale::OffscreenTarget::new(&device, config.target_format, size);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            sun_map.render_myth2_tfl_with_terrain_vertices(
+                Some(&device),
+                &queue,
+                &mut encoder,
+                &sun_cfg,
+                &raised_water_mesh,
+                terrain_vertices,
+                &[],
+                None,
+                &billboard_renderer,
+                &sprite_atlas,
+                None,
+                0,
+                &empty_buf,
+                &[],
+                0..0,
+            );
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Riverbed Shadow Test Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        depth_slice: None,
+                        view: &target.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                terrain_renderer.render_terrain(&mut pass, &lowered_riverbed_mesh, None);
+            }
+            queue.submit(Some(encoder.finish()));
+            let rgba = target.read(&device, &queue);
+            let idx = (((size.1 / 2) * size.0 + (size.0 / 2)) * 4) as usize;
+            (f32::from(rgba[idx]) + f32::from(rgba[idx + 1]) + f32::from(rgba[idx + 2]))
+                / (3.0 * 255.0)
+        };
+
+        let shadowed_luma = render_center_luma(None);
+        let lit_luma = render_center_luma(Some(&lowered_riverbed_mesh.vertex_buffer));
+        assert!(
+            lit_luma > shadowed_luma + 0.08,
+            "passing lowered riverbed vertices must stop the raised water surface from shadowing the riverbed: lit={lit_luma:.4} shadowed={shadowed_luma:.4}"
         );
     }
 }
