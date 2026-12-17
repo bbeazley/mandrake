@@ -668,6 +668,8 @@ pub(crate) fn prepare_landscape_detail_job(
         landscape_tag: id,
         submesh_w: mesh.submesh_w,
         submesh_h: mesh.submesh_h,
+        cell_width: mesh.cell_width,
+        cell_height: mesh.cell_height,
         pack_archives: detail_packs.to_vec(),
         fallback_dmap_blobs,
         fallback_dtex_blobs: std::sync::Arc::new(fallback_dtex_blobs),

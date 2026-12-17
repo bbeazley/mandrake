@@ -886,6 +886,8 @@ mod tests {
                 landscape_tag: map_id,
                 submesh_w: 1,
                 submesh_h: 1,
+                cell_width: 32,
+                cell_height: 32,
                 pack_archives: vec![pack],
                 fallback_dmap_blobs: Vec::new(),
                 fallback_dtex_blobs: Arc::new(HashMap::new()),
@@ -925,6 +927,89 @@ mod tests {
     }
 
     #[test]
+    fn streamer_resamples_2x_dmap_and_accepts_native_cells_for_tfl_mesh() {
+        let tex_id = FourCC::new(*b"dtx3");
+        let map_id = FourCC::new(*b"01tf");
+
+        let megapack = Arc::new(make_test_archive(
+            "megapack-tfl",
+            vec![
+                (*b"dmap", map_id, synthetic_dmap_bytes(64, 32, &[tex_id])),
+                (*b"dtex", tex_id, synthetic_dtex_bytes(4, 4)),
+            ],
+        ));
+        let mut streamer = AssetStreamer::new(true, 4.0);
+        let batch_id = streamer.next_batch_id();
+        streamer.submit(
+            UploadPriority::High,
+            StreamDecodeJob::LandscapeDetail(Box::new(LandscapeDetailJob {
+                batch_id,
+                priority: UploadPriority::High,
+                landscape_tag: map_id,
+                submesh_w: 2,
+                submesh_h: 1,
+                cell_width: 32,
+                cell_height: 16,
+                pack_archives: vec![megapack],
+                fallback_dmap_blobs: Vec::new(),
+                fallback_dtex_blobs: Arc::new(HashMap::new()),
+                max_texture_dimension_2d: 256,
+                max_texture_array_layers: 16,
+            })),
+        );
+
+        let mut resampled_dims = None;
+        streamer.drain_all_blocking(|payload| match payload {
+            StreamUploadPayload::LandscapeDetailStart(start) => {
+                resampled_dims = Some((start.detail.table.width, start.detail.table.height));
+                assert_eq!(start.detail.textures.len(), 1);
+                StreamUploadOutcome::NONE
+            }
+            StreamUploadPayload::LandscapeDetailLayer(_) => StreamUploadOutcome::detail_layer(64),
+            _ => StreamUploadOutcome::NONE,
+        });
+        assert_eq!(resampled_dims, Some((32, 16)));
+
+        let native_pack = Arc::new(make_test_archive(
+            "native-tfl",
+            vec![
+                (*b"dmap", map_id, synthetic_dmap_bytes(32, 16, &[tex_id])),
+                (*b"dtex", tex_id, synthetic_dtex_bytes(4, 4)),
+            ],
+        ));
+        let native_batch = streamer.next_batch_id();
+        streamer.submit(
+            UploadPriority::High,
+            StreamDecodeJob::LandscapeDetail(Box::new(LandscapeDetailJob {
+                batch_id: native_batch,
+                priority: UploadPriority::High,
+                landscape_tag: map_id,
+                submesh_w: 2,
+                submesh_h: 1,
+                cell_width: 32,
+                cell_height: 16,
+                pack_archives: vec![native_pack],
+                fallback_dmap_blobs: Vec::new(),
+                fallback_dtex_blobs: Arc::new(HashMap::new()),
+                max_texture_dimension_2d: 256,
+                max_texture_array_layers: 16,
+            })),
+        );
+
+        let mut native_dims = None;
+        streamer.drain_all_blocking(|payload| match payload {
+            StreamUploadPayload::LandscapeDetailStart(start) => {
+                native_dims = Some((start.detail.table.width, start.detail.table.height));
+                assert_eq!(start.detail.textures.len(), 1);
+                StreamUploadOutcome::NONE
+            }
+            StreamUploadPayload::LandscapeDetailLayer(_) => StreamUploadOutcome::detail_layer(64),
+            _ => StreamUploadOutcome::NONE,
+        });
+        assert_eq!(native_dims, Some((32, 16)));
+    }
+
+    #[test]
     fn streamer_cancel_pending_discards_stale_jobs_cleanly() {
         let tex_id = FourCC::new(*b"dtx2");
         let map_id = FourCC::new(*b"dmp2");
@@ -946,6 +1031,8 @@ mod tests {
                 landscape_tag: map_id,
                 submesh_w: 1,
                 submesh_h: 1,
+                cell_width: 32,
+                cell_height: 32,
                 pack_archives: vec![pack],
                 fallback_dmap_blobs: Vec::new(),
                 fallback_dtex_blobs: Arc::new(HashMap::new()),

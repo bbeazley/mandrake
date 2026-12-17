@@ -14,6 +14,8 @@ pub(crate) struct LandscapeDetailJob {
     pub(crate) landscape_tag: FourCC,
     pub(crate) submesh_w: u16,
     pub(crate) submesh_h: u16,
+    pub(crate) cell_width: u16,
+    pub(crate) cell_height: u16,
     pub(crate) pack_archives: Vec<Arc<TagArchive>>,
     pub(crate) fallback_dmap_blobs: Vec<Vec<u8>>,
     pub(crate) fallback_dtex_blobs: Arc<HashMap<FourCC, Vec<u8>>>,
@@ -82,17 +84,30 @@ pub(super) fn process_landscape_detail(
                 continue;
             }
         };
-        if !map.matches_mesh(job.submesh_w, job.submesh_h) {
+        if !map.matches_mesh_cells(
+            job.submesh_w,
+            job.submesh_h,
+            job.cell_width,
+            job.cell_height,
+        ) {
+            let expected_w = if job.cell_width > 0 {
+                u32::from(job.cell_width)
+            } else {
+                u32::from(job.submesh_w) * 32
+            };
+            let expected_h = if job.cell_height > 0 {
+                u32::from(job.cell_height)
+            } else {
+                u32::from(job.submesh_h) * 32
+            };
             warnings.push(format!(
                 "Warning: Detail map not applied because its dimensions do not match mesh \
-                 (dmap {id} {}x{}, mesh {}x{} cells)",
-                map.width,
-                map.height,
-                u32::from(job.submesh_w) * 32,
-                u32::from(job.submesh_h) * 32
+                 (dmap {id} {}x{}, mesh {expected_w}x{expected_h} cells)",
+                map.width, map.height
             ));
             continue;
         }
+        let map = map.resampled_to_cells(job.cell_width, job.cell_height);
         let mut dtex_errors = Vec::new();
         let detail = LandscapeDetail::new(&map, |tex| {
             if token.is_cancelled() {
