@@ -774,6 +774,7 @@ mod tests {
                 flags: 0x3,
                 order: 0,
                 max_teams: 8,
+                plugins: Vec::new(),
             }],
             0x22cb_50e1,
         );
@@ -813,6 +814,7 @@ mod tests {
             flags: 0x1,
             order: 0,
             max_teams: 8,
+            plugins: Vec::new(),
         }];
         let mut options = sample_tfl_options(plugins.clone(), base_maps, 0x22cb_50e1);
         let mut open = Open::push(&options, &mut res, &mut stack).expect("nepd opens");
@@ -865,6 +867,7 @@ mod tests {
             flags: 0x2,
             order: 0,
             max_teams: 4,
+            plugins: Vec::new(),
         }];
         let mut out = FrameOutput::default();
         {
@@ -899,6 +902,7 @@ mod tests {
             flags: 0x10_0000,
             order,
             max_teams: 0,
+            plugins: Vec::new(),
         }
     }
 
@@ -926,6 +930,7 @@ mod tests {
                 flags: 0x1,
                 order: 0,
                 max_teams: 8,
+                plugins: Vec::new(),
             }],
             0x22cb_50e1,
         );
@@ -1174,6 +1179,7 @@ mod tests {
                 flags: 0x1,
                 order: 0,
                 max_teams: 8,
+                plugins: Vec::new(),
             }],
             0x22cb_50e1,
         );
@@ -1268,6 +1274,7 @@ mod tests {
                 flags: 0x1,
                 order: 0,
                 max_teams: 8,
+                plugins: Vec::new(),
             }],
             0x22cb_50e1,
         );

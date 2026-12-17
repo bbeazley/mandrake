@@ -398,6 +398,7 @@ pub fn coop_mapset(
                 flags: LEVEL_SOLO | rules::ENTRY_LISTED,
                 order: i as i16,
                 max_teams: 0,
+                plugins: Vec::new(),
             })
             .collect(),
     }

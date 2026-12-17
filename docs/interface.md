@@ -172,7 +172,7 @@ interface)`. Each dialog comes from these tags:
 | `unit_trading` | Modeless network unit trading (the only `modeless_rect` user) |
 | `net_player` | Network player setup |
 | `net_join` | Host, join by address, LAN list |
-| `join_failed`, `lobby_failed`, `plugins_missing`, `plugins_download`, `plugin_fetch` | Join, missing-plugin, server-download, and curated-registry/M2PT plugin-fetch confirmation & progress dialogs |
+| `join_failed`, `lobby_failed`, `net_notice`, `plugins_missing`, `plugins_download`, `plugin_fetch` | Join, post-lobby notice (`HostLost`, `LoadFailed`), missing-plugin, server-download, and curated-registry/M2PT plugin-fetch confirmation & progress dialogs |
 | `lobby` | Lobby |
 | `game_options` | Host's game options |
 | `net_postgame` | Network postgame |

@@ -950,3 +950,271 @@ fn open_new_game_and_game_options_repopulate_lists_when_catalog_changes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn synthetic_solid_dot256(rgb: [u8; 3]) -> Vec<u8> {
+    let hdr = 320usize;
+    let clut_pos = 0x160usize;
+    let clut_size = 256 * 8;
+    let bref_rel = 32 + clut_size;
+    let binst_rel = bref_rel + 128;
+    let seq_rel = binst_rel + 64;
+    let bmp_rel = seq_rel + 128;
+    let w = 16usize;
+    let h = 16usize;
+    let bmp_size = 48 + h * 4 + w * h;
+    let seq_hdr_rel = bmp_rel + bmp_size;
+    let seq_size = 64 + 48;
+    let mut data = vec![0u8; hdr + seq_hdr_rel + seq_size];
+    data[0x06..0x08].copy_from_slice(&16i16.to_be_bytes());
+    data[0x40..0x44].copy_from_slice(&1u32.to_be_bytes());
+    data[0x60..0x64].copy_from_slice(&1u32.to_be_bytes());
+    data[0x64..0x68].copy_from_slice(&(bref_rel as u32).to_be_bytes());
+    data[0x70..0x74].copy_from_slice(&1u32.to_be_bytes());
+    data[0x74..0x78].copy_from_slice(&(binst_rel as u32).to_be_bytes());
+    data[0x80..0x84].copy_from_slice(&1u32.to_be_bytes());
+    data[0x84..0x88].copy_from_slice(&(seq_rel as u32).to_be_bytes());
+    let c16 = |v: u8| ((u16::from(v)) << 8) | u16::from(v);
+    for i in 1..256 {
+        let o = clut_pos + i * 8;
+        data[o..o + 2].copy_from_slice(&c16(rgb[0]).to_be_bytes());
+        data[o + 2..o + 4].copy_from_slice(&c16(rgb[1]).to_be_bytes());
+        data[o + 4..o + 6].copy_from_slice(&c16(rgb[2]).to_be_bytes());
+    }
+    let bref_pos = hdr + bref_rel;
+    data[bref_pos..bref_pos + 6].copy_from_slice(b"tile00");
+    data[bref_pos + 64..bref_pos + 68].copy_from_slice(&(bmp_rel as u32).to_be_bytes());
+    data[bref_pos + 68..bref_pos + 72].copy_from_slice(&(bmp_size as u32).to_be_bytes());
+    let binst_pos = hdr + binst_rel;
+    data[binst_pos + 12..binst_pos + 14].copy_from_slice(&8i16.to_be_bytes());
+    data[binst_pos + 14..binst_pos + 16].copy_from_slice(&16i16.to_be_bytes());
+    let sref = hdr + seq_rel;
+    data[sref..sref + 4].copy_from_slice(b"tile");
+    data[sref + 64..sref + 68].copy_from_slice(&(seq_hdr_rel as u32).to_be_bytes());
+    let bmp_pos = hdr + bmp_rel;
+    data[bmp_pos..bmp_pos + 2].copy_from_slice(&(w as i16).to_be_bytes());
+    data[bmp_pos + 2..bmp_pos + 4].copy_from_slice(&(h as i16).to_be_bytes());
+    data[bmp_pos + 4..bmp_pos + 6].copy_from_slice(&(w as i16).to_be_bytes());
+    data[bmp_pos + 6..bmp_pos + 8].copy_from_slice(&0x0002u16.to_be_bytes());
+    let px_start = bmp_pos + 48 + h * 4;
+    for px in &mut data[px_start..px_start + w * h] {
+        *px = 1;
+    }
+    let shdr = hdr + seq_hdr_rel;
+    data[shdr + 4..shdr + 6].copy_from_slice(&16i16.to_be_bytes());
+    data[shdr + 8..shdr + 10].copy_from_slice(&1i16.to_be_bytes());
+    data[shdr + 10..shdr + 12].copy_from_slice(&1i16.to_be_bytes());
+    data[shdr + 12..shdr + 14].copy_from_slice(&4i16.to_be_bytes());
+    data[shdr + 64..shdr + 66].copy_from_slice(&(-1i16).to_be_bytes());
+    data
+}
+
+#[test]
+fn net_notice_draws_modal_over_main_menu_and_dismisses_or_auto_acks_when_tagless() {
+    use mandrake_dialogs::screens::{join_failed, main_menu};
+    use mandrake_session::net::NetNotice;
+
+    let mut tagless = EngineDialogs::new(TagLookup::empty());
+    let input0 = FrameInput {
+        now_ms: 0,
+        size: (640, 480),
+        events: &[],
+        sound_busy: false,
+        shift_held: false,
+        ctrl_held: false,
+    };
+    assert_eq!(
+        tagless
+            .frame(
+                &Screen::Net(NetScreen::Notice(NetNotice::LoadFailed)),
+                &input0
+            )
+            .actions,
+        vec![Action::Ok]
+    );
+    assert_eq!(
+        tagless
+            .frame(
+                &Screen::Net(NetScreen::Notice(NetNotice::HostLost)),
+                &input0
+            )
+            .actions,
+        vec![Action::Ok]
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-dialogs-net-notice-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let archive_path = dir.join("synthetic-net-notice");
+
+    let mut inmn_lines = Vec::new();
+    for idx in 0..=20 {
+        let line = match idx {
+            3 => "Unable to join game because %s",
+            14 => "OK",
+            20 => "Myth lost connection to the host.",
+            _ => "placeholder",
+        };
+        if idx > 0 {
+            inmn_lines.push(b'\r');
+        }
+        inmn_lines.extend_from_slice(line.as_bytes());
+    }
+    inmn_lines.push(0);
+
+    write_synthetic_monolith(
+        &archive_path,
+        &[
+            (
+                FourCC(*b"bina"),
+                main_menu::IMM6,
+                encode_bina(640, 480, &[]),
+            ),
+            (
+                FourCC(*b"bina"),
+                join_failed::PRDN,
+                encode_bina(
+                    320,
+                    120,
+                    &[
+                        (FourCC(*b"stat"), 1, [16, 16, 68, 304], "Message"),
+                        (FourCC(*b"butt"), 2, [82, 110, 106, 210], "OK"),
+                    ],
+                ),
+            ),
+            (
+                FourCC(*b".256"),
+                FourCC(*b"innb"),
+                synthetic_solid_dot256([196, 174, 128]),
+            ),
+            (FourCC(*b"stli"), FourCC(*b"inmn"), inmn_lines),
+        ],
+    );
+    let files = EngineTagFiles {
+        paths: vec![archive_path],
+        missing_patches: Vec::new(),
+        missing_plugins: Vec::new(),
+    };
+    let mut fe = EngineDialogs::new(TagLookup::open(&files));
+    let mut now_ms = 0u64;
+    let run_events = |fe: &mut EngineDialogs,
+                      screen: &Screen<'_>,
+                      now_ms: &mut u64,
+                      events: &[UiEvent]|
+     -> Vec<Action> {
+        let mut actions = fe
+            .frame(
+                screen,
+                &FrameInput {
+                    now_ms: *now_ms,
+                    size: (640, 480),
+                    events,
+                    sound_busy: false,
+                    shift_held: false,
+                    ctrl_held: false,
+                },
+            )
+            .actions;
+        for _ in 0..5 {
+            *now_ms += 34;
+            actions.extend(
+                fe.frame(
+                    screen,
+                    &FrameInput {
+                        now_ms: *now_ms,
+                        size: (640, 480),
+                        events: &[],
+                        sound_busy: false,
+                        shift_held: false,
+                        ctrl_held: false,
+                    },
+                )
+                .actions,
+            );
+        }
+        actions
+    };
+
+    let load_failed = Screen::Net(NetScreen::Notice(NetNotice::LoadFailed));
+    assert!(run_events(&mut fe, &load_failed, &mut now_ms, &[]).is_empty());
+    assert!(fe.stack().find(main_menu::IMM6).is_some());
+    let prdn = fe.stack().find(join_failed::PRDN).expect("PRDN open");
+    assert_eq!(
+        prdn.control(1).and_then(|c| match &c.behaviour {
+            Behaviour::StaticText(t) => Some(t.text()),
+            _ => None,
+        }),
+        Some(&b"Unable to join game because the map didn't load."[..])
+    );
+    assert!(
+        fe.canvas().pixels.iter().any(|&px| (px & 0x00ff_ffff) != 0),
+        "NetNotice::LoadFailed canvas must not be solid black"
+    );
+    assert_eq!(
+        run_events(
+            &mut fe,
+            &load_failed,
+            &mut now_ms,
+            &[
+                UiEvent::Key {
+                    key: UiKey::Return,
+                    pressed: true,
+                    repeat: false,
+                    shift: false,
+                    alt: false,
+                },
+                UiEvent::Key {
+                    key: UiKey::Return,
+                    pressed: false,
+                    repeat: false,
+                    shift: false,
+                    alt: false,
+                },
+            ],
+        ),
+        vec![Action::Ok]
+    );
+
+    let host_lost = Screen::Net(NetScreen::Notice(NetNotice::HostLost));
+    assert!(run_events(&mut fe, &host_lost, &mut now_ms, &[]).is_empty());
+    assert!(fe.stack().find(main_menu::IMM6).is_some());
+    let prdn = fe.stack().find(join_failed::PRDN).expect("PRDN open");
+    let prdn_bounds = prdn.bounds();
+    let ok_rect = prdn.control(2).unwrap().item.rect;
+    let ok_x = prdn_bounds.left + (ok_rect.left + ok_rect.right) / 2;
+    let ok_y = prdn_bounds.top + (ok_rect.top + ok_rect.bottom) / 2;
+    assert_eq!(
+        prdn.control(1).and_then(|c| match &c.behaviour {
+            Behaviour::StaticText(t) => Some(t.text()),
+            _ => None,
+        }),
+        Some(&b"Myth lost connection to the host."[..])
+    );
+    assert!(
+        fe.canvas().pixels.iter().any(|&px| (px & 0x00ff_ffff) != 0),
+        "NetNotice::HostLost canvas must not be solid black"
+    );
+    assert_eq!(
+        run_events(
+            &mut fe,
+            &host_lost,
+            &mut now_ms,
+            &[
+                UiEvent::PointerMoved { x: ok_x, y: ok_y },
+                UiEvent::Button {
+                    left: true,
+                    pressed: true,
+                },
+                UiEvent::Button {
+                    left: true,
+                    pressed: false,
+                },
+            ],
+        ),
+        vec![Action::Ok]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

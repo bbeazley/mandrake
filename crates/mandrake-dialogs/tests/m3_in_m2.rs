@@ -29,6 +29,7 @@ fn make_m3_mapset(mesh: [u8; 4], checksum: u32, url: &[u8]) -> NetMapset {
             flags: 0x0016_0005,
             order: 0,
             max_teams: 4,
+            plugins: Vec::new(),
         }],
     }
 }
@@ -45,6 +46,7 @@ fn mapset_of_disambiguates_m3_virtual_plugin_from_same_fourcc_m2_map() {
             flags: 0x0010_0001,
             order: 0,
             max_teams: 2,
+            plugins: Vec::new(),
         }],
     };
     let m3_base = make_m3_mapset(*b"10ph", 0xabcd_1234, b"mandrake://myth3/base/v1");

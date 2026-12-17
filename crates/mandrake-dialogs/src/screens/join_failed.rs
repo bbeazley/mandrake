@@ -119,7 +119,8 @@ pub fn push(notice: &Notice, res: &mut Resources, stack: &mut DialogStack) {
     match notice {
         Notice::Error(text) => {
             dialog.set_static_text(PRDN_TEXT, text);
-            dialog.set_button_caption(PRDN_OK, res.string_line(INMN, STRING_OK));
+            let ok = res.string_line(INMN, STRING_OK);
+            dialog.set_button_caption(PRDN_OK, if ok.is_empty() { b"OK" } else { ok });
             dialog.set_default_item(PRDN_OK);
         }
         Notice::Password => {

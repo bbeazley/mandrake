@@ -710,6 +710,7 @@ pub fn coop_mapset(archive: &TagArchive, prefs: &M3Prefs) -> NetMapset {
                 flags: LEVEL_SOLO | rules::ENTRY_LISTED,
                 order: i as i16,
                 max_teams,
+                plugins: Vec::new(),
             }
         })
         .collect();

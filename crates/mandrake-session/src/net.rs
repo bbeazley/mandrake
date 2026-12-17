@@ -770,10 +770,14 @@ pub struct NetMap {
     pub flags: u32,
     pub order: i16,
     pub max_teams: i16,
+    pub plugins: Vec<Plugin>,
 }
 
-pub fn net_maps(entries: &[crate::catalog::ListEntry], mask: u32) -> Vec<NetMap> {
-    let mut maps: Vec<NetMap> = entries
+fn filtered_net_entries(
+    entries: &[crate::catalog::ListEntry],
+    mask: u32,
+) -> Vec<&crate::catalog::ListEntry> {
+    let mut out: Vec<&crate::catalog::ListEntry> = entries
         .iter()
         .rev()
         .filter(|e| {
@@ -781,16 +785,23 @@ pub fn net_maps(entries: &[crate::catalog::ListEntry], mask: u32) -> Vec<NetMap>
                 && e.flags & crate::rules::ENTRY_LISTED != 0
                 && e.flags & crate::rules::ENTRY_OPEN_HIDDEN == 0
         })
+        .collect();
+    out.sort_by_key(|e| e.order);
+    out
+}
+
+pub fn net_maps(entries: &[crate::catalog::ListEntry], mask: u32) -> Vec<NetMap> {
+    filtered_net_entries(entries, mask)
+        .into_iter()
         .map(|e| NetMap {
             mesh: e.mesh,
             name: e.name.clone(),
             flags: e.flags,
             order: e.order,
             max_teams: 0,
+            plugins: Vec::new(),
         })
-        .collect();
-    maps.sort_by_key(|m| m.order);
-    maps
+        .collect()
 }
 
 pub fn net_mapsets(
@@ -799,20 +810,58 @@ pub fn net_mapsets(
     mask: u32,
     max_teams: &[crate::catalog::MaxTeams],
 ) -> Vec<NetMapset> {
-    let teams = |checksum: i32, mesh| {
+    let teams = |entry_checksum: i32, campaign_checksum: i32, mesh| {
         max_teams
             .iter()
-            .find(|(key, _)| *key == (checksum, mesh))
+            .find(|(key, _)| *key == (entry_checksum, mesh))
+            .or_else(|| {
+                (entry_checksum != campaign_checksum)
+                    .then(|| {
+                        max_teams
+                            .iter()
+                            .find(|(key, _)| *key == (campaign_checksum, mesh))
+                    })
+                    .flatten()
+            })
             .map_or(0, |&(_, most)| most)
+    };
+    let default_maps_bytes = crate::catalog::DEFAULT_MAPS.as_bytes();
+    let entry_plugins = |campaign_checksum: i32, entry_checksum: i32| -> Vec<Plugin> {
+        if campaign_checksum == -1 && entry_checksum != -1 {
+            let wanted = entry_checksum as u32;
+            let plugin = installed
+                .iter()
+                .find(|p| {
+                    p.checksum == wanted
+                        && until_nul(&p.name).eq_ignore_ascii_case(default_maps_bytes)
+                })
+                .or_else(|| installed.iter().find(|p| p.checksum == wanted))
+                .cloned()
+                .unwrap_or_else(|| Plugin {
+                    checksum: wanted,
+                    name: default_maps_bytes.to_vec(),
+                    url: Vec::new(),
+                });
+            vec![plugin]
+        } else {
+            Vec::new()
+        }
     };
     campaigns
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let mut maps = net_maps(&c.entries, mask);
-            for m in &mut maps {
-                m.max_teams = teams(c.checksum, m.mesh);
-            }
+            let maps: Vec<NetMap> = filtered_net_entries(&c.entries, mask)
+                .into_iter()
+                .map(|e| NetMap {
+                    mesh: e.mesh,
+                    name: e.name.clone(),
+                    flags: e.flags,
+                    order: e.order,
+                    max_teams: teams(e.plugin_checksum, c.checksum, e.mesh),
+                    plugins: entry_plugins(c.checksum, e.plugin_checksum),
+                })
+                .collect();
             (i, c, maps)
         })
         .filter(|(i, _, maps)| *i == 0 || !maps.is_empty())
@@ -827,7 +876,18 @@ pub fn net_mapsets(
                     installed
                         .iter()
                         .find(|p| p.checksum == c.checksum as u32 && until_nul(&p.name) == encoded)
+                        .or_else(|| {
+                            installed.iter().find(|p| {
+                                p.checksum == c.checksum as u32
+                                    && until_nul(&p.name).eq_ignore_ascii_case(&encoded)
+                            })
+                        })
                         .or_else(|| installed.iter().find(|p| until_nul(&p.name) == encoded))
+                        .or_else(|| {
+                            installed
+                                .iter()
+                                .find(|p| until_nul(&p.name).eq_ignore_ascii_case(&encoded))
+                        })
                         .cloned()
                 })
                 .collect(),
@@ -839,11 +899,16 @@ pub fn net_mapsets(
 pub fn choose_map(description: &mut GameDescription, mapset: &NetMapset, map: &NetMap) {
     description.parameters.mesh = map.mesh.0;
     description.map_name = map.name.0.clone();
+    let plugins = if map.plugins.is_empty() {
+        mapset.plugins.as_slice()
+    } else {
+        map.plugins.as_slice()
+    };
     description.plugins = match GameKind::of(description) {
         GameKind::Myth2 => {
-            PluginList::for_entry_point(Some(GAMEPLAY_PREFERENCE.saturating_abs()), &mapset.plugins)
+            PluginList::for_entry_point(Some(GAMEPLAY_PREFERENCE.saturating_abs()), plugins)
         }
-        GameKind::Tfl | GameKind::Myth3 => PluginList(mapset.plugins.clone()),
+        GameKind::Tfl | GameKind::Myth3 => PluginList(plugins.to_vec()),
     };
     description.parameters.plugin_count = description.plugins.0.len() as u16;
 }
@@ -1380,6 +1445,7 @@ mod m3_lobby_tests {
             flags: 0x0016_09ff,
             order: 0,
             max_teams: 5,
+            plugins: Vec::new(),
         };
         choose_map(&mut d, &mapset, &map);
         assert_eq!(d.parameters.mesh, *b"45ju");

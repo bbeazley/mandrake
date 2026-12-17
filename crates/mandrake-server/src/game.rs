@@ -177,6 +177,45 @@ impl Server {
                 description.map_name = name;
             }
             GameKind::Myth2 => {
+                if config.game.description_file.is_none()
+                    && config.game.map.is_some()
+                    && !description
+                        .plugins
+                        .0
+                        .iter()
+                        .any(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin)
+                    && crate::owner::check_description_with_name(&game_dir, &description).is_err()
+                {
+                    let mesh = FourCC::new(description.parameters.mesh);
+                    let files =
+                        engine_tag_files(&game_dir, &[mandrake_session::catalog::DEFAULT_MAPS]);
+                    if files.missing_plugins.is_empty()
+                        && let Some(path) = files.paths.last()
+                        && let Ok(file) = std::fs::File::open(path)
+                        && let Ok(archive) = TagArchive::from_reader(Box::new(file))
+                        && archive
+                            .find_tag_by_id(FourCC::new(*b"mesh"), mesh)
+                            .is_some()
+                    {
+                        let header = archive.header();
+                        let plugin_name = mandrake_tag::tag_files::plugin_name(path)
+                            .map(|n| mandrake_rec::mac_roman::encode(&n))
+                            .unwrap_or_else(|| {
+                                mandrake_session::catalog::DEFAULT_MAPS.as_bytes().to_vec()
+                            });
+                        let default_maps_plugin = mandrake_net::game_description::Plugin {
+                            checksum: u32::from_be_bytes(header.checksum),
+                            name: plugin_name,
+                            url: mandrake_net::player_data::until_nul(&header.description).to_vec(),
+                        };
+                        description.plugins =
+                            mandrake_net::game_description::PluginList::for_entry_point(
+                                Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16),
+                                &[default_maps_plugin],
+                            );
+                        description.parameters.plugin_count = description.plugins.0.len() as u16;
+                    }
+                }
                 if config.experimental_m3_maps {
                     let mut sources = mandrake_m3_in_m2::discover_m3_assets_with_dirs(
                         Some(&config.m3_assets_dir),
@@ -2197,5 +2236,163 @@ mod tests {
             ),
             vec![b"https://cdn.example.com/plugins/".to_vec()]
         );
+    }
+
+    #[test]
+    fn server_new_auto_attaches_default_maps_plugin_when_map_is_in_default_maps() {
+        use mandrake_net::game_description::Plugin;
+        use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
+        use mandrake_tag::tag_files::{TYPE_PATCH, TYPE_PLUGIN};
+        use mandrake_tag::tagset::TYPE_FOUNDATION;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn write_synth_archive(
+            path: &Path,
+            file_type: i16,
+            version: u16,
+            name: &str,
+            description: &str,
+            checksum: u32,
+            mesh: Option<(&[u8; 4], &str)>,
+        ) {
+            let entry_count = u16::from(mesh.is_some());
+            let header = SBMonoHeader {
+                r#type: file_type,
+                version,
+                name: encode_c_string(name),
+                description: encode_c_string(description),
+                entry_tag_count: entry_count,
+                tag_list_count: entry_count,
+                checksum: checksum.to_be_bytes(),
+                flags: 1,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_MTH2,
+            };
+            let mut out = Vec::new();
+            header.write(&mut out).unwrap();
+            if let Some((id, title)) = mesh {
+                let mut display_name = [0u8; 32];
+                display_name[..title.len()].copy_from_slice(title.as_bytes());
+                SBEntryTag {
+                    tag_id: FourCC(*id),
+                    reserved1: [0; 12],
+                    internal_name: encode_c_string(title),
+                    display_name,
+                    description: [0; 32],
+                }
+                .write(&mut out)
+                .unwrap();
+                let mut mesh_bytes = vec![0u8; 0x400];
+                mesh_bytes[0x4c..0x50].copy_from_slice(&0x0010_0001u32.to_be_bytes());
+                let offset = SBMonoHeader::SIZE + SBEntryTag::SIZE + SBTagHeader::SIZE;
+                SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: file_type as i8,
+                    name: encode_c_string(title),
+                    tag_type: FourCC(*b"mesh"),
+                    tag_id: FourCC(*id),
+                    tag_data_offset: offset as i32,
+                    tag_data_size: mesh_bytes.len() as i32,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: SBTagHeader::SIGNATURE,
+                }
+                .write(&mut out)
+                .unwrap();
+                out.extend_from_slice(&mesh_bytes);
+            }
+            std::fs::write(path, out).unwrap();
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-server-default-maps-{}-{stamp}",
+            std::process::id()
+        ));
+        let tags_dir = dir.join("tags");
+        let plugins_dir = dir.join("plugins");
+        let films_dir = dir.join("films");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        write_synth_archive(
+            &tags_dir.join("small install"),
+            TYPE_FOUNDATION,
+            0,
+            "small install",
+            "",
+            0x1122_3344,
+            Some((b"85gi", "Gimble in the Wabe")),
+        );
+        for (version, patch_name, csum) in [
+            (2u16, "Patch 1.2", 0x2200_0002u32),
+            (3u16, "Patch 1.3", 0x2200_0003u32),
+            (4u16, "Patch 1.4", 0x2200_0004u32),
+            (5u16, "Patch 1.5", 0x2200_0005u32),
+        ] {
+            write_synth_archive(
+                &plugins_dir.join(patch_name),
+                TYPE_PATCH,
+                version,
+                patch_name,
+                "",
+                csum,
+                None,
+            );
+        }
+        let default_maps_checksum: u32 = 0x3377_99bb;
+        let default_maps_url = "www.projectmagma.net";
+        write_synth_archive(
+            &plugins_dir.join(mandrake_session::catalog::DEFAULT_MAPS),
+            TYPE_PLUGIN,
+            0,
+            mandrake_session::catalog::DEFAULT_MAPS,
+            default_maps_url,
+            default_maps_checksum,
+            Some((b"50gu", "Going to Town")),
+        );
+
+        let stock_cfg = Config::parse(
+            &format!(
+                "data_dir = {:?}\nfilms_dir = {:?}\nname = \"Dedicated\"\n[game]\nmap = \"85gi\"\n",
+                dir.display(),
+                films_dir.display()
+            ),
+            Path::new("/"),
+        )
+        .unwrap();
+        let stock_server = Server::new(stock_cfg).expect("stock map server");
+        assert_eq!(stock_server.description.parameters.mesh, *b"85gi");
+        assert_eq!(stock_server.description.map_name, b"Gimble in the Wabe");
+        assert_eq!(stock_server.description.plugins.0.len(), 1);
+
+        let default_cfg = Config::parse(
+            &format!(
+                "data_dir = {:?}\nfilms_dir = {:?}\nname = \"Dedicated\"\n[game]\nmap = \"50gu\"\n",
+                dir.display(),
+                films_dir.display()
+            ),
+            Path::new("/"),
+        )
+        .unwrap();
+        let default_server = Server::new(default_cfg).expect("Patch 1.8.5 Maps server");
+        assert_eq!(default_server.description.parameters.mesh, *b"50gu");
+        assert_eq!(default_server.description.map_name, b"Going to Town");
+        assert_eq!(default_server.description.parameters.plugin_count, 2);
+        assert!(default_server.description.plugins.0.contains(&Plugin {
+            checksum: default_maps_checksum,
+            name: mandrake_session::catalog::DEFAULT_MAPS.as_bytes().to_vec(),
+            url: default_maps_url.as_bytes().to_vec(),
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

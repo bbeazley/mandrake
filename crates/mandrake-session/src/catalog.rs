@@ -185,22 +185,20 @@ fn mesh_max_teams(header: &[u8]) -> i16 {
 fn net_mapsets(tags: &CampaignTags) -> (Vec<Campaign>, Vec<MaxTeams>) {
     let in_net_count =
         |e: &CachedEntry| e.flags & ENTRY_NET_MASK != 0 && e.flags & ENTRY_LISTED != 0;
+    let to_entry = |e: &CachedEntry, plugin_checksum: i32| ListEntry {
+        mesh: e.mesh,
+        name: Text(e.name.clone()),
+        flags: e.flags,
+        order: e.order,
+        extra_flags: e.extra_flags,
+        plugin_checksum,
+    };
     let mapset =
         |name: &[u8], checksum: i32, plugins: Vec<String>, entries: &[CachedEntry]| Campaign {
             name: Text(name.to_vec()),
             checksum,
             plugins,
-            entries: entries
-                .iter()
-                .map(|e| ListEntry {
-                    mesh: e.mesh,
-                    name: Text(e.name.clone()),
-                    flags: e.flags,
-                    order: e.order,
-                    extra_flags: e.extra_flags,
-                    plugin_checksum: checksum,
-                })
-                .collect(),
+            entries: entries.iter().map(|e| to_entry(e, checksum)).collect(),
         };
     let mut teams = Vec::new();
     let mut max_teams = |search: &TagSearch<'_>, checksum: i32, entries: &[CachedEntry]| {
@@ -212,24 +210,37 @@ fn net_mapsets(tags: &CampaignTags) -> (Vec<Campaign>, Vec<MaxTeams>) {
         }
     };
     max_teams(&tags.base_search(), NO_PLUGIN, &tags.base_entries);
-    let mut base = tags.base_entries.clone();
-    if let Some(index) = tags.plugins.iter().position(|p| p.name == DEFAULT_MAPS) {
-        let entries = &tags.plugins[index].entries;
-        max_teams(&tags.plugin_search(index), NO_PLUGIN, entries);
-        base.extend(entries.iter().cloned());
+    let mut base_entries: Vec<ListEntry> = tags
+        .base_entries
+        .iter()
+        .map(|e| to_entry(e, NO_PLUGIN))
+        .collect();
+    if let Some(index) = tags
+        .plugins
+        .iter()
+        .position(|p| p.name.eq_ignore_ascii_case(DEFAULT_MAPS))
+    {
+        let plugin = &tags.plugins[index];
+        max_teams(&tags.plugin_search(index), plugin.checksum, &plugin.entries);
+        base_entries.extend(plugin.entries.iter().map(|e| to_entry(e, plugin.checksum)));
     }
-    let mut out = vec![mapset(
-        b"Myth II: Soulblighter",
-        NO_PLUGIN,
-        Vec::new(),
-        &base,
-    )];
+    let mut out = vec![Campaign {
+        name: Text(b"Myth II: Soulblighter".to_vec()),
+        checksum: NO_PLUGIN,
+        plugins: Vec::new(),
+        entries: base_entries,
+    }];
     let mut plugins: Vec<(usize, usize)> = tags
         .plugins
         .iter()
         .enumerate()
         .map(|(i, p)| (i, p.entries.iter().filter(|e| in_net_count(e)).count()))
-        .filter(|&(i, count)| count > 0 && !NOT_MAPSETS.contains(&tags.plugins[i].name.as_str()))
+        .filter(|&(i, count)| {
+            count > 0
+                && !NOT_MAPSETS
+                    .iter()
+                    .any(|n| tags.plugins[i].name.eq_ignore_ascii_case(n))
+        })
         .collect();
     let name_key = |i: usize| tags.plugins[i].name.to_ascii_lowercase();
     plugins.sort_by(|a, b| {
@@ -249,7 +260,7 @@ fn net_mapsets(tags: &CampaignTags) -> (Vec<Campaign>, Vec<MaxTeams>) {
     (out, teams)
 }
 
-const DEFAULT_MAPS: &str = "Patch 1.8.5 Maps";
+pub const DEFAULT_MAPS: &str = "Patch 1.8.5 Maps";
 
 const NOT_MAPSETS: [&str; 3] = [DEFAULT_MAPS, "Patch 1.5 Unity", "Patch 1.8.5 Unity"];
 
