@@ -14,7 +14,7 @@ use mandrake_launcher::bagrada_api::{
     MAX_OUTBOUND_WS_FRAME_BYTES, MetaserverLaunchIntent, ServerMessage, StatusInstance, WsClient,
     WsError, WsIncoming, build_metaserver_host_args, build_metaserver_join_args,
     build_metaserver_launch_args, build_metaserver_room_args, delete_device_key,
-    game_from_bagrada_title, has_device_key, key_dir, key_file_path, load_device_key,
+    game_from_bagrada_title, has_device_key, key_file_path, load_device_key,
     normalize_rank_server_base_url, normalize_title_slug, parse_and_validate_ws_url,
     sanitize_chat_text, save_device_key, validate_title_slug, websocket_accept_key,
 };
@@ -413,6 +413,9 @@ fn key_store_enforces_slug_pattern_and_private_permissions() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+
+        use mandrake_launcher::bagrada_api::key_dir;
+
         let dir_mode = std::fs::metadata(key_dir(&dir))
             .unwrap()
             .permissions()

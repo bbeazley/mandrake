@@ -2407,7 +2407,7 @@ fn join_invite_modal_and_replay_film_quick_launch_leave_extra_args_untouched() {
 fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_companion_session() {
     use crate::bagrada_api::{
         ApprovedTitle, BagradaEvent, LinkStart, RoomListing, RoomMember, StatusInstance,
-        StatusRoom, WelcomeRoom, build_metaserver_join_args, save_device_key,
+        StatusRoom, WelcomeRoom, save_device_key,
     };
 
     let dir = std::env::temp_dir().join(format!(
@@ -2677,6 +2677,8 @@ fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_compan
 
     #[cfg(unix)]
     {
+        use crate::bagrada_api::build_metaserver_join_args;
+
         app.mandrake_bin = PathBuf::from("true");
         app.select_game(Game::Myth2);
         let tfl_join_args = build_metaserver_join_args(40, Some(12), Some("TFL Bagrada Co-op"));
