@@ -27,9 +27,10 @@ Quick Start
      arguments; passing any CLI flags launches ./mandrake directly)
 
    The launcher lets you pick your Myth II / TFL / Myth III data folders,
-   choose or customize visual and control presets, and click Play. It can also
-   check for and install new Mandrake releases automatically via the Update
-   button or startup notification.
+   choose or customize visual and control presets, browse live Bagrada
+   metaserver rooms and games, and click Play. It can also check for and
+   install new Mandrake releases automatically via the Update button or
+   startup notification.
 
    To open Mandrake Ballistic — the Myth II 3D viewport, live Preset Studio &
    tag editor and Myth III 3D map & tag editor — click Ballistic Studio in
