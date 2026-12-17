@@ -27,6 +27,18 @@ impl M3GpuScene {
         })
     }
 
+    pub(in crate::m3) fn resolve_unit_team_colors(
+        &mut self,
+        archive: &TagArchive,
+        unit_tag: Option<FourCC>,
+        team_colors: Option<([u8; 3], [u8; 3])>,
+    ) -> (Option<[u8; 3]>, Option<[u8; 3]>) {
+        if let Some((primary, secondary)) = team_colors {
+            return (Some(primary), Some(secondary));
+        }
+        unit_tag.map_or((None, None), |ut| self.unit_team_colors(archive, ut))
+    }
+
     pub(in crate::m3) fn resolve_mons_ambient_lpgr(
         &mut self,
         archive: &TagArchive,
@@ -292,40 +304,53 @@ impl M3GpuScene {
         let mut visited_projs: std::collections::HashSet<SkmdCacheKey> =
             std::collections::HashSet::new();
 
+        let mp_team_colors = sim.distinct_multiplayer_team_colors();
         for (&unit_id, unit) in &sim.data.unit_defs {
             let (pcol, scol) = self.unit_team_colors(&map.archive, unit_id);
-            if let Some(mons) = sim.data.monster_defs.get(&unit.monster_tag) {
-                if let Some(skmd_id) = mons.skmd_tag {
-                    self.prewarm_skmd_recursive(
-                        &map.archive,
-                        skmd_id,
-                        "idle",
-                        pcol.or(unit.primary_color),
-                        scol.or(unit.secondary_color),
-                        0,
-                        &mut visited,
-                        device,
-                        queue,
-                    );
+            let mut color_variants =
+                vec![(pcol.or(unit.primary_color), scol.or(unit.secondary_color))];
+            if sim.unit_allows_team_color_override(unit_id) {
+                for &(mp_p, mp_s) in &mp_team_colors {
+                    let pair = (Some(mp_p), Some(mp_s));
+                    if !color_variants.contains(&pair) {
+                        color_variants.push(pair);
+                    }
                 }
-                for proj_id in mons
-                    .attacks
-                    .iter()
-                    .filter_map(|atk| atk.projectile)
-                    .chain(mons.proj_ammo)
-                {
-                    self.prewarm_proj_assets(
-                        &map.archive,
-                        sim,
-                        proj_id,
-                        pcol.or(unit.primary_color),
-                        scol.or(unit.secondary_color),
-                        0,
-                        &mut visited,
-                        &mut visited_projs,
-                        device,
-                        queue,
-                    );
+            }
+            if let Some(mons) = sim.data.monster_defs.get(&unit.monster_tag) {
+                for &(cp, cs) in &color_variants {
+                    if let Some(skmd_id) = mons.skmd_tag {
+                        self.prewarm_skmd_recursive(
+                            &map.archive,
+                            skmd_id,
+                            "idle",
+                            cp,
+                            cs,
+                            0,
+                            &mut visited,
+                            device,
+                            queue,
+                        );
+                    }
+                    for proj_id in mons
+                        .attacks
+                        .iter()
+                        .filter_map(|atk| atk.projectile)
+                        .chain(mons.proj_ammo)
+                    {
+                        self.prewarm_proj_assets(
+                            &map.archive,
+                            sim,
+                            proj_id,
+                            cp,
+                            cs,
+                            0,
+                            &mut visited,
+                            &mut visited_projs,
+                            device,
+                            queue,
+                        );
+                    }
                 }
             }
             if let Some(lpgr_id) = self.resolve_mons_ambient_lpgr(&map.archive, unit.monster_tag) {
@@ -499,25 +524,36 @@ impl M3GpuScene {
             }
         };
 
+        let mp_team_colors = sim.distinct_multiplayer_team_colors();
         for (&unit_id, unit) in &sim.data.unit_defs {
             let (pcol, scol) = self.unit_team_colors(&map.archive, unit_id);
-            let cp = pcol.or(unit.primary_color);
-            let cs = scol.or(unit.secondary_color);
-            if let Some(mons) = sim.data.monster_defs.get(&unit.monster_tag) {
-                if let Some(skmd_id) = mons.skmd_tag {
-                    collect_skmd(self, skmd_id, cp, cs);
+            let mut color_variants =
+                vec![(pcol.or(unit.primary_color), scol.or(unit.secondary_color))];
+            if sim.unit_allows_team_color_override(unit_id) {
+                for &(mp_p, mp_s) in &mp_team_colors {
+                    let pair = (Some(mp_p), Some(mp_s));
+                    if !color_variants.contains(&pair) {
+                        color_variants.push(pair);
+                    }
                 }
-                for proj_id in mons
-                    .attacks
-                    .iter()
-                    .filter_map(|atk| atk.projectile)
-                    .chain(mons.proj_ammo)
-                {
-                    if visited_projs.insert((proj_id, cp, cs))
-                        && let Some(proj) = sim.data.proj_defs.get(&proj_id)
-                        && let Some(skmd_id) = proj.tag.skmd_tag
-                    {
+            }
+            if let Some(mons) = sim.data.monster_defs.get(&unit.monster_tag) {
+                for &(cp, cs) in &color_variants {
+                    if let Some(skmd_id) = mons.skmd_tag {
                         collect_skmd(self, skmd_id, cp, cs);
+                    }
+                    for proj_id in mons
+                        .attacks
+                        .iter()
+                        .filter_map(|atk| atk.projectile)
+                        .chain(mons.proj_ammo)
+                    {
+                        if visited_projs.insert((proj_id, cp, cs))
+                            && let Some(proj) = sim.data.proj_defs.get(&proj_id)
+                            && let Some(skmd_id) = proj.tag.skmd_tag
+                        {
+                            collect_skmd(self, skmd_id, cp, cs);
+                        }
                     }
                 }
             }

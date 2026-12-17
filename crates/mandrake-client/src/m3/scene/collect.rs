@@ -1092,7 +1092,8 @@ impl M3GpuScene {
             if !coarse_in_cam && !coarse_in_shadow {
                 continue;
             }
-            let (pcol, scol) = self.unit_team_colors(&map.archive, m.unit_tag);
+            let (pcol, scol) =
+                self.resolve_unit_team_colors(&map.archive, Some(m.unit_tag), m.team_colors);
             let Some(skmd_idx) =
                 self.ensure_skmd(&map.archive, skmd_id, "idle", pcol, scol, device, queue)
             else {
@@ -1391,6 +1392,7 @@ impl M3GpuScene {
                             && c.skmd_tag == skmd_id
                             && c.skmd_part == p.skmd_part
                             && c.unit_tag == p.unit_tag
+                            && c.team_colors == p.team_colors
                             && c.skelmodel_id == p.skelmodel_id
                             && (snap.tick > c.stable_tick || alpha >= 0.9999)
                     })
@@ -1507,9 +1509,8 @@ impl M3GpuScene {
                 if !coarse_in_cam && !coarse_in_shadow {
                     continue;
                 }
-                let (pcol, scol) = p
-                    .unit_tag
-                    .map_or((None, None), |ut| self.unit_team_colors(&map.archive, ut));
+                let (pcol, scol) =
+                    self.resolve_unit_team_colors(&map.archive, p.unit_tag, p.team_colors);
                 let Some(skmd_idx) =
                     self.ensure_skmd(&map.archive, skmd_id, "", pcol, scol, device, queue)
                 else {
@@ -1625,6 +1626,7 @@ impl M3GpuScene {
                         skmd_tag: skmd_id,
                         skmd_part: p.skmd_part,
                         unit_tag: p.unit_tag,
+                        team_colors: p.team_colors,
                         skelmodel_id: p.skelmodel_id,
                         stable_tick: snap.tick,
                         skmd_idx,
@@ -1919,9 +1921,8 @@ impl M3GpuScene {
                 if !coarse_in_cam && !coarse_in_shadow {
                     continue;
                 }
-                let (pcol, scol) = vp
-                    .unit_tag
-                    .map_or((None, None), |ut| self.unit_team_colors(&map.archive, ut));
+                let (pcol, scol) =
+                    self.resolve_unit_team_colors(&map.archive, vp.unit_tag, vp.team_colors);
                 let Some(skmd_idx) =
                     self.ensure_skmd(&map.archive, vp.skmd_id, "idle", pcol, scol, device, queue)
                 else {

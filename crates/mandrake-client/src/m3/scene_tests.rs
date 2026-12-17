@@ -413,6 +413,7 @@ fn projectile_casts_shadow_skips_tiny_resting_debris_and_keeps_flying_or_large()
         attached_skmds: Default::default(),
         team_index: None,
         unit_tag: None,
+        team_colors: None,
         spri_tag: None,
         scale: 256,
         fade_counter: -1,

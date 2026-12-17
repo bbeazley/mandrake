@@ -497,6 +497,7 @@ pub(in crate::m3) struct CachedProjectileTransform {
     pub(in crate::m3) skmd_tag: FourCC,
     pub(in crate::m3) skmd_part: u16,
     pub(in crate::m3) unit_tag: Option<FourCC>,
+    pub(in crate::m3) team_colors: Option<([u8; 3], [u8; 3])>,
     pub(in crate::m3) skelmodel_id: u64,
     pub(in crate::m3) stable_tick: u32,
     pub(in crate::m3) skmd_idx: usize,

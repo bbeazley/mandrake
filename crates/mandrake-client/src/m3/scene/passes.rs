@@ -264,9 +264,9 @@ impl M3GpuScene {
         self.last_lpgr_tick = sim_tick;
 
         for ev in pending_visual_lpgrs {
-            let owner_color = ev
-                .unit_tag
-                .and_then(|ut| self.unit_team_colors(&map.archive, ut).0);
+            let owner_color = self
+                .resolve_unit_team_colors(&map.archive, ev.unit_tag, ev.team_colors)
+                .0;
             let chain =
                 std::sync::Arc::clone(self.lpgr_cache.entry(ev.lpgr_tag).or_insert_with(|| {
                     std::sync::Arc::new(walk_lpgr_chain(&map.archive, ev.lpgr_tag))
@@ -291,9 +291,9 @@ impl M3GpuScene {
                 }
                 self.last_lpgr_spawn_id = ev.id;
                 let world_pos = m3_fixed_to_world(&map.mesh.mesh, ev.x, ev.y, ev.z);
-                let owner_color = ev
-                    .unit_tag
-                    .and_then(|ut| self.unit_team_colors(&map.archive, ut).0);
+                let owner_color = self
+                    .resolve_unit_team_colors(&map.archive, ev.unit_tag, ev.team_colors)
+                    .0;
                 let chain =
                     std::sync::Arc::clone(self.lpgr_cache.entry(ev.lpgr_tag).or_insert_with(
                         || std::sync::Arc::new(walk_lpgr_chain(&map.archive, ev.lpgr_tag)),
@@ -361,9 +361,8 @@ impl M3GpuScene {
                 let dx = render_world_pos[0] - cam_target[0];
                 let dz = render_world_pos[2] - cam_target[2];
                 if dx * dx + dz * dz <= cull_radius_sq {
-                    let (pcol, _) = p
-                        .unit_tag
-                        .map_or((None, None), |ut| self.unit_team_colors(&map.archive, ut));
+                    let (pcol, _) =
+                        self.resolve_unit_team_colors(&map.archive, p.unit_tag, p.team_colors);
                     let contrail_owner = if p.skelmodel_id != 0 {
                         DynamicEffectOwner::SkelModel(p.skelmodel_id)
                     } else {
