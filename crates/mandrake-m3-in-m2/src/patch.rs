@@ -5,6 +5,7 @@ use mandrake_tag::m3::{
     M3_DAMAGE_TYPE_FIRE, M3EditableProjectileGroupTag, M3EditableProjectileTag, M3MediTag,
     M3SceneryTag,
 };
+use mandrake_tag::mesh::{MediaCoverage, MeshLod};
 use mandrake_tag::{
     MESH_HEIGHT_VOID, MarkerEntry, MarkerPaletteEntry, MeshHeightCorner, MeshHeightMode, MeshTag,
     TagArchive, get_mesh_height,
@@ -25,6 +26,7 @@ const UNIT_PALETTE_FLAG_ADJUSTABLE: u16 = 0x0002;
 const UNIT_PALETTE_FLAG_NO_TRADING: u16 = 0x0008;
 const TERRAIN_M3_SLOPED: u16 = 4;
 const TERRAIN_M2_ROCKY: u16 = 8;
+const CELL_MEDIA_FLAGS_MASK: u16 = 0x1d00;
 
 // Preserve intentional flying/elevated unit placements above half a world cell; snap grounded or
 // stale/underground markers cleanly onto the terrain surface.
@@ -328,6 +330,188 @@ fn remap_sloped_terrain_cells(
     remapped
 }
 
+fn normalize_m3_cells(
+    data: &mut [u8],
+    cells_base: Option<usize>,
+    cell_w: usize,
+    cell_h: usize,
+    has_mapped_media: bool,
+) {
+    let Some(base) = cells_base else {
+        return;
+    };
+    let Some(cell_count) = cell_w.checked_mul(cell_h) else {
+        return;
+    };
+    for idx in 0..cell_count {
+        let Some(off) = idx
+            .checked_mul(MeshTag::CELL_SIZE)
+            .and_then(|rel| base.checked_add(rel))
+        else {
+            break;
+        };
+        if !off
+            .checked_add(MeshTag::CELL_SIZE)
+            .is_some_and(|end| end <= data.len())
+        {
+            break;
+        }
+        let physical_height = i16::from_be_bytes([data[off], data[off + 1]]);
+        let old_flags = u16::from_be_bytes([data[off + 4], data[off + 5]]);
+        let media_height = i16::from_be_bytes([data[off + 8], data[off + 9]]);
+        if !has_mapped_media || physical_height > media_height {
+            let new_flags = old_flags & !CELL_MEDIA_FLAGS_MASK;
+            if new_flags != old_flags {
+                data[off + 4..off + 6].copy_from_slice(&new_flags.to_be_bytes());
+            }
+        }
+        data[off + 10..off + 12].copy_from_slice(&(-1i16).to_be_bytes());
+    }
+}
+
+fn normalize_media_coverage(
+    data: &mut Vec<u8>,
+    mesh_id: FourCC,
+    cells_base: Option<usize>,
+    cell_w: usize,
+    cell_h: usize,
+    has_mapped_media: bool,
+) -> Result<()> {
+    let cov_off = MediaCoverage::SECTION_OFFSET;
+    if !has_mapped_media || cell_w == 0 || cell_h == 0 {
+        data[cov_off..cov_off + 8].fill(0);
+        return Ok(());
+    }
+    let old_off = u32::from_be_bytes([
+        data[cov_off],
+        data[cov_off + 1],
+        data[cov_off + 2],
+        data[cov_off + 3],
+    ]) as usize;
+    let old_size = u32::from_be_bytes([
+        data[cov_off + 4],
+        data[cov_off + 5],
+        data[cov_off + 6],
+        data[cov_off + 7],
+    ]) as usize;
+    if old_size == 0 {
+        data[cov_off..cov_off + 8].fill(0);
+        return Ok(());
+    }
+    let Some(old_start) = MeshTag::HEADER_SIZE.checked_add(old_off) else {
+        data[cov_off..cov_off + 8].fill(0);
+        return Ok(());
+    };
+    let Some(old_end) = old_start.checked_add(old_size) else {
+        data[cov_off..cov_off + 8].fill(0);
+        return Ok(());
+    };
+    if old_end > data.len() {
+        data[cov_off..cov_off + 8].fill(0);
+        return Ok(());
+    }
+    let (Ok(cw_u16), Ok(ch_u16)) = (u16::try_from(cell_w), u16::try_from(cell_h)) else {
+        return Ok(());
+    };
+    let width = i32::from(cw_u16) * 8;
+    let height = i32::from(ch_u16) * 8;
+    let Ok(width_i16) = i16::try_from(width) else {
+        data[cov_off..cov_off + 8].fill(0);
+        return Ok(());
+    };
+
+    let orig_cov = MediaCoverage::from_mesh_bytes(data, cw_u16, ch_u16);
+    let term_bytes = width_i16.to_be_bytes();
+    let mut new_bytes = Vec::with_capacity(old_size);
+    for py in 0..height {
+        let row_all_dry = orig_cov
+            .rows
+            .get(py as usize)
+            .is_none_or(|r| r.len() == 1 && i32::from(r[0]) >= width);
+        if row_all_dry {
+            new_bytes.extend_from_slice(&term_bytes);
+            continue;
+        }
+        let cy = (py / 8) as usize;
+        let cy1 = (cy + 1).min(cell_h - 1);
+        let wy = (py << 6) + 0x20;
+        let mut cur = false;
+        for cx in 0..cell_w {
+            let cx1 = (cx + 1).min(cell_w - 1);
+            let (p00, m00, _) = read_cell_corner(data, cells_base, cell_w, cx, cy);
+            let (p10, m10, _) = read_cell_corner(data, cells_base, cell_w, cx1, cy);
+            let (p01, m01, _) = read_cell_corner(data, cells_base, cell_w, cx, cy1);
+            let (p11, m11, _) = read_cell_corner(data, cells_base, cell_w, cx1, cy1);
+            let px0 = cx as i32 * 8;
+            if p00 >= m00 && p10 >= m10 && p01 >= m01 && p11 >= m11 {
+                if cur {
+                    new_bytes.extend_from_slice(&((px0 - 1) as i16).to_be_bytes());
+                    cur = false;
+                }
+            } else if p00 < m00 && p10 < m10 && p01 < m01 && p11 < m11 {
+                for px in px0..px0 + 8 {
+                    let wet = orig_cov.pixel_is_media(px, py);
+                    if wet != cur {
+                        new_bytes.extend_from_slice(&((px - 1) as i16).to_be_bytes());
+                        cur = wet;
+                    }
+                }
+            } else {
+                for px in px0..px0 + 8 {
+                    let wet = if orig_cov.pixel_is_media(px, py) {
+                        let wx = (px << 6) + 0x20;
+                        let phys_h = get_mesh_height(
+                            cell_w,
+                            cell_h,
+                            wx,
+                            wy,
+                            MeshHeightMode::Physical,
+                            |x, y| read_cell_corner(data, cells_base, cell_w, x, y),
+                        );
+                        let media_h = get_mesh_height(
+                            cell_w,
+                            cell_h,
+                            wx,
+                            wy,
+                            MeshHeightMode::Media,
+                            |x, y| read_cell_corner(data, cells_base, cell_w, x, y),
+                        );
+                        media_h > phys_h
+                    } else {
+                        false
+                    };
+                    if wet != cur {
+                        new_bytes.extend_from_slice(&((px - 1) as i16).to_be_bytes());
+                        cur = wet;
+                    }
+                }
+            }
+        }
+        new_bytes.extend_from_slice(&term_bytes);
+    }
+
+    let new_size = u32::try_from(new_bytes.len()).map_err(|_| {
+        M3InM2Error::InvalidMesh(format!("M3 mesh '{mesh_id}' media coverage size overflow"))
+    })?;
+    if new_bytes.len() <= old_size {
+        data[old_start..old_start + new_bytes.len()].copy_from_slice(&new_bytes);
+        if new_bytes.len() < old_size {
+            data[old_start + new_bytes.len()..old_end].fill(0);
+        }
+        data[cov_off + 4..cov_off + 8].copy_from_slice(&new_size.to_be_bytes());
+    } else {
+        let new_off = u32::try_from(data.len() - MeshTag::HEADER_SIZE).map_err(|_| {
+            M3InM2Error::InvalidMesh(format!(
+                "M3 mesh '{mesh_id}' media coverage offset overflow"
+            ))
+        })?;
+        data.extend_from_slice(&new_bytes);
+        data[cov_off..cov_off + 4].copy_from_slice(&new_off.to_be_bytes());
+        data[cov_off + 4..cov_off + 8].copy_from_slice(&new_size.to_be_bytes());
+    }
+    Ok(())
+}
+
 fn stamp_obstacle_cell(
     data: &mut [u8],
     cells_base: Option<usize>,
@@ -415,6 +599,7 @@ pub fn patch_m3_mesh_for_m2(
     clear_header_fourcc_if_missing(&mut data, 0xe4, b"wind", m2_archive);
 
     data[0x80..0x8c].fill(0);
+    data[MeshLod::SECTION_OFFSET..MeshLod::SECTION_OFFSET + 8].fill(0);
 
     let map_balance = options.balance.and_then(|b| b.maps.get(&mesh_id));
     if let Some(ov) = map_balance {
@@ -457,6 +642,16 @@ pub fn patch_m3_mesh_for_m2(
     let cells_base = MeshTag::HEADER_SIZE.checked_add(cells_off);
     summary.remapped_sloped_cells =
         remap_sloped_terrain_cells(&mut data, cells_base, cell_w, cell_h);
+    let has_mapped_media = summary.mapped_media.is_some();
+    normalize_m3_cells(&mut data, cells_base, cell_w, cell_h, has_mapped_media);
+    normalize_media_coverage(
+        &mut data,
+        mesh_id,
+        cells_base,
+        cell_w,
+        cell_h,
+        has_mapped_media,
+    )?;
 
     let mut unit_plans: Vec<UnitPalettePlan> = Vec::new();
     let mut next_unit_pal_idx: i16 = 0;

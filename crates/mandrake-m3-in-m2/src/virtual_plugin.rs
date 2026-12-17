@@ -1,7 +1,7 @@
 use mandrake_common::FourCC;
 use mandrake_tag::{MarkerPaletteEntry, MeshTag, TagArchive, myth_crc32, myth_crc32_update};
 
-pub const PATCH_SCHEMA_V: u32 = 2;
+pub const PATCH_SCHEMA_V: u32 = 3;
 pub const M3_VIRTUAL_URL_PREFIX: &str = "mandrake://myth3/";
 pub const STOCK_MAPSET_NAME: &str = "Myth III: The Wolf Age";
 pub const COMPACT_BASE_ARCHIVE_NAME: &str = "myth3_mp_base.tag";
@@ -125,6 +125,9 @@ pub fn derive_virtual_checksum(schema_v: u32, content_crc: u32) -> u32 {
 }
 
 pub fn is_solid_m3_scenery_flags(flags: u32) -> bool {
+    if (flags & 0x0008) != 0 {
+        return false;
+    }
     (flags & 0x0001) != 0 || (flags & 0x1880) == 0x1880
 }
 

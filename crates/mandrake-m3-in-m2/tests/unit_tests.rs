@@ -10,9 +10,10 @@ use mandrake_tag::m3::{
     M3EditableProjectileGroupTag, M3EditableProjectileTag, M3MediTag, M3SceneryTag, M3TextTag,
     M3UnitTag,
 };
+use mandrake_tag::mesh::{MediaCoverage, MeshLod};
 use mandrake_tag::{
-    MarkerEntry, MarkerPaletteEntry, MeshTag, MonolithTag, SBMonoHeader, SBTagHeader, TagArchive,
-    encode_c_string, write_monolith,
+    MarkerEntry, MarkerPaletteEntry, MeshHeightMode, MeshTag, MonolithTag, SBMonoHeader,
+    SBTagHeader, TagArchive, encode_c_string, write_monolith,
 };
 
 struct TempDir(PathBuf);
@@ -100,9 +101,11 @@ fn make_m3_unit_bytes(mons_id: [u8; 4]) -> Vec<u8> {
 struct SyntheticMeshBuilder {
     header: Vec<u8>,
     submesh_w: u16,
-    cells: Vec<(i16, u16, i16)>,
+    cells: Vec<(i16, u16, i16, i16)>,
     palettes: Vec<(i16, i16, FourCC, [u8; 24])>,
     markers: Vec<(u32, i16, i16, i16, i32, i32, i32)>,
+    media_coverage: Option<Vec<u8>>,
+    mesh_lod_words: Option<Vec<u16>>,
 }
 
 impl SyntheticMeshBuilder {
@@ -130,9 +133,11 @@ impl SyntheticMeshBuilder {
         Self {
             header,
             submesh_w,
-            cells: vec![(phys_h, cell_flags, -1024); count],
+            cells: vec![(phys_h, cell_flags, -1024, -1); count],
             palettes: Vec::new(),
             markers: Vec::new(),
+            media_coverage: None,
+            mesh_lod_words: None,
         }
     }
 
@@ -140,9 +145,36 @@ impl SyntheticMeshBuilder {
         self.header[0x04..0x08].copy_from_slice(&id);
     }
 
+    fn set_all_media_height(&mut self, media_h: i16) {
+        for cell in &mut self.cells {
+            cell.2 = media_h;
+        }
+    }
+
     fn set_cell(&mut self, cx: usize, cy: usize, phys_h: i16, flags: u16) {
         let cw = self.submesh_w as usize * 32;
-        self.cells[cy * cw + cx] = (phys_h, flags, -1024);
+        self.cells[cy * cw + cx] = (phys_h, flags, -1024, -1);
+    }
+
+    fn set_cell_full(
+        &mut self,
+        cx: usize,
+        cy: usize,
+        phys_h: i16,
+        flags: u16,
+        media_h: i16,
+        model_index: i16,
+    ) {
+        let cw = self.submesh_w as usize * 32;
+        self.cells[cy * cw + cx] = (phys_h, flags, media_h, model_index);
+    }
+
+    fn set_media_coverage(&mut self, bytes: Vec<u8>) {
+        self.media_coverage = Some(bytes);
+    }
+
+    fn set_mesh_lod(&mut self, words: Vec<u16>) {
+        self.mesh_lod_words = Some(words);
     }
 
     fn add_palette(&mut self, mtype: i16, tag: [u8; 4]) -> i16 {
@@ -172,6 +204,8 @@ impl SyntheticMeshBuilder {
         let pal_off = cells_size;
         let pal_size = (self.palettes.len() * MarkerPaletteEntry::SIZE) as u32;
         let mkr_off = pal_off + pal_size;
+        let mkr_size = (self.markers.len() * MarkerEntry::SIZE) as u32;
+        let mut tail_off = mkr_off + mkr_size;
 
         self.header[12..16].copy_from_slice(&cells_off.to_be_bytes());
         self.header[16..20].copy_from_slice(&cells_size.to_be_bytes());
@@ -180,14 +214,30 @@ impl SyntheticMeshBuilder {
         self.header[52..56].copy_from_slice(&(self.markers.len() as u32).to_be_bytes());
         self.header[56..60].copy_from_slice(&mkr_off.to_be_bytes());
 
+        if let Some(ref cov) = self.media_coverage {
+            let cov_size = cov.len() as u32;
+            self.header[MediaCoverage::SECTION_OFFSET..MediaCoverage::SECTION_OFFSET + 4]
+                .copy_from_slice(&tail_off.to_be_bytes());
+            self.header[MediaCoverage::SECTION_OFFSET + 4..MediaCoverage::SECTION_OFFSET + 8]
+                .copy_from_slice(&cov_size.to_be_bytes());
+            tail_off += cov_size;
+        }
+        if let Some(ref lod) = self.mesh_lod_words {
+            let lod_size = (lod.len() * 2) as u32;
+            self.header[MeshLod::SECTION_OFFSET..MeshLod::SECTION_OFFSET + 4]
+                .copy_from_slice(&tail_off.to_be_bytes());
+            self.header[MeshLod::SECTION_OFFSET + 4..MeshLod::SECTION_OFFSET + 8]
+                .copy_from_slice(&lod_size.to_be_bytes());
+        }
+
         let mut out = self.header;
-        for (ph, fl, mh) in self.cells {
+        for (ph, fl, mh, mi) in self.cells {
             let mut rec = [0u8; MeshTag::CELL_SIZE];
             rec[0..2].copy_from_slice(&ph.to_be_bytes());
             rec[4..6].copy_from_slice(&fl.to_be_bytes());
             rec[6..8].copy_from_slice(&(-1i16).to_be_bytes());
             rec[8..10].copy_from_slice(&mh.to_be_bytes());
-            rec[10..12].copy_from_slice(&(-1i16).to_be_bytes());
+            rec[10..12].copy_from_slice(&mi.to_be_bytes());
             out.extend_from_slice(&rec);
         }
         for (mtype, flags, tag, user_data) in self.palettes {
@@ -208,6 +258,14 @@ impl SyntheticMeshBuilder {
             rec[16..20].copy_from_slice(&y.to_be_bytes());
             rec[20..24].copy_from_slice(&z.to_be_bytes());
             out.extend_from_slice(&rec);
+        }
+        if let Some(cov) = self.media_coverage {
+            out.extend_from_slice(&cov);
+        }
+        if let Some(lod) = self.mesh_lod_words {
+            for word in lod {
+                out.extend_from_slice(&word.to_be_bytes());
+            }
         }
         out
     }
@@ -523,7 +581,8 @@ fn patch_m3_mesh_handles_z_normalization_type9_and_obstacles() {
 
     let mut builder = SyntheticMeshBuilder::new(1, 1, -512, 0x0866);
     builder.set_media(*b"lava");
-    builder.set_cell(4, 4, -512, 0x02ff);
+    builder.set_all_media_height(-512);
+    builder.set_cell_full(4, 4, -512, 0x02ff, -512, -1);
 
     let obs_p = builder.add_palette(MarkerPaletteEntry::TYPE_OBSERVER, *b"obsv");
     let flag_p = builder.add_palette(MarkerPaletteEntry::TYPE_SCENERY, *b"nelf");
@@ -1597,12 +1656,13 @@ fn patch_m3_mesh_remaps_sloped_terrain_and_preserves_obstacles() {
 
     let mut builder = SyntheticMeshBuilder::new(1, 1, 0, 0x0066);
     builder.set_cell(1, 1, 0, 0x0044);
-    builder.set_cell(2, 1, 0, 0x1846);
-    builder.set_cell(3, 1, 0, 0x0464);
+    builder.set_cell_full(2, 1, -1024, 0x1846, -1024, -1);
+    builder.set_cell_full(3, 1, -1536, 0x0464, -1024, -1);
     builder.set_cell(4, 1, 0, 0x0055);
     builder.set_cell(5, 1, 0, 0x00ee);
     builder.set_cell(6, 1, 0, 0x02ff);
-    builder.set_cell(7, 1, 0, 0x0844);
+    builder.set_cell_full(7, 1, -1024, 0x0844, -1024, -1);
+    builder.set_cell_full(8, 1, 0, 0x1d46, -1024, -400);
 
     let tree_p = builder.add_palette(MarkerPaletteEntry::TYPE_SCENERY, *b"petr");
     builder.add_marker(
@@ -1617,7 +1677,7 @@ fn patch_m3_mesh_remaps_sloped_terrain_and_preserves_obstacles() {
     let (_, patched, summary) =
         patch_m3_mesh_for_m2(&raw, FourCC(*b"slop"), &m2, &m3, M3PatchOptions::default()).unwrap();
 
-    assert_eq!(summary.remapped_sloped_cells, 4);
+    assert_eq!(summary.remapped_sloped_cells, 5);
     assert_eq!(summary.blocked_obstacle_cells, 1);
 
     let cw = patched.cell_width as usize;
@@ -1628,4 +1688,231 @@ fn patch_m3_mesh_remaps_sloped_terrain_and_preserves_obstacles() {
     assert_eq!(patched.cells[cw + 5].flags, 0x00ee);
     assert_eq!(patched.cells[cw + 6].flags, 0x02ff);
     assert_eq!(patched.cells[cw + 7].flags, 0x08ee);
+    assert_eq!(patched.cells[cw + 8].flags, 0x0086);
+    assert_eq!(patched.cells[cw + 8].model_index, -1);
+}
+
+#[test]
+fn patch_m3_mesh_normalizes_bridge_cells_mesh_lod_and_media_coverage() {
+    let m2 = synthetic_m2_archive();
+    let m3 = TagArchive::from_monolith_tags("m3_bridge_test", Vec::new()).unwrap();
+
+    let mut builder = SyntheticMeshBuilder::new(1, 1, 256, 0x0066);
+    builder.set_media(*b"pehw");
+    builder.set_all_media_height(-1152);
+
+    for cy in 8..=16 {
+        for cx in 0..24 {
+            builder.set_cell_full(cx, cy, -2048, 0x3d33, -1152, -1);
+        }
+    }
+    for cy in 6..=18 {
+        for cx in 10..=14 {
+            builder.set_cell_full(cx, cy, 1068, 0x3d66, -1152, -3130);
+        }
+    }
+
+    let cov_width = 32i16 * 8;
+    let mut raw_cov = Vec::new();
+    for py in 0..(32 * 8) {
+        if (8 * 8..16 * 8).contains(&py) {
+            raw_cov.extend_from_slice(&(-1i16).to_be_bytes());
+            raw_cov.extend_from_slice(&(24i16 * 8 - 1).to_be_bytes());
+        }
+        raw_cov.extend_from_slice(&cov_width.to_be_bytes());
+    }
+    builder.set_media_coverage(raw_cov);
+    builder.set_mesh_lod(vec![0xfff0u16; 16 * 16]);
+
+    let raw = builder.build();
+    let unpatched = MeshTag::from_bytes(&raw).unwrap();
+    let cw = unpatched.cell_width;
+    let ch = unpatched.cell_height;
+
+    assert!(MeshLod::from_mesh_bytes(&raw, cw, ch).is_some());
+    let orig_cov = MediaCoverage::from_mesh_bytes(&raw, cw, ch);
+
+    let bridge_x = 12 * 512 + 256;
+    let bridge_y = 12 * 512 + 256;
+    let west_river_x = 4 * 512 + 256;
+    let east_river_x = 18 * 512 + 256;
+    let river_y = 12 * 512 + 256;
+    let dry_bank_x = 28 * 512 + 256;
+
+    assert_eq!(
+        unpatched.mesh_height(bridge_x, bridge_y, MeshHeightMode::Surface),
+        -1152
+    );
+    assert!(orig_cov.pixel_is_media(0, 12 * 8 + 4));
+    assert!(orig_cov.point_is_media(bridge_x, bridge_y));
+    assert!(orig_cov.point_is_media(east_river_x, river_y));
+
+    let (patched_bytes, patched_mesh, summary) =
+        patch_m3_mesh_for_m2(&raw, FourCC(*b"brid"), &m2, &m3, M3PatchOptions::default()).unwrap();
+    assert_eq!(summary.mapped_media, Some(FourCC(*b"wate")));
+
+    let bridge_cell = patched_mesh.cell_at(12, 12).unwrap();
+    assert_eq!(bridge_cell.flags, 0x2066);
+    assert_eq!(bridge_cell.flags & 0x0100, 0);
+    assert_eq!(bridge_cell.model_index, -1);
+    assert_eq!(bridge_cell.physical_height, 1068);
+    assert_eq!(
+        patched_mesh.mesh_height(bridge_x, bridge_y, MeshHeightMode::Surface),
+        1068
+    );
+
+    let river_cell = patched_mesh.cell_at(4, 12).unwrap();
+    assert_eq!(river_cell.flags, 0x3d33);
+    assert_eq!(river_cell.model_index, -1);
+    assert_eq!(
+        patched_mesh.mesh_height(west_river_x, river_y, MeshHeightMode::Surface),
+        -1152
+    );
+    assert_eq!(
+        patched_mesh.mesh_height(east_river_x, river_y, MeshHeightMode::Surface),
+        -1152
+    );
+
+    assert_eq!(
+        &patched_bytes[MeshLod::SECTION_OFFSET..MeshLod::SECTION_OFFSET + 8],
+        &[0u8; 8]
+    );
+    assert!(MeshLod::from_mesh_bytes(&patched_bytes, cw, ch).is_none());
+
+    let patched_cov = MediaCoverage::from_mesh_bytes(&patched_bytes, cw, ch);
+    assert!(patched_cov.pixel_is_media(0, 12 * 8 + 4));
+    assert!(patched_cov.point_is_media(16, river_y));
+    assert!(patched_cov.point_is_media(west_river_x, river_y));
+    assert!(!patched_cov.point_is_media(bridge_x, bridge_y));
+    assert!(patched_cov.point_is_media(east_river_x, river_y));
+    assert!(!patched_cov.point_is_media(dry_bank_x, river_y));
+    assert!(patched_bytes.len() > raw.len());
+
+    let mut shrink_builder = SyntheticMeshBuilder::new(1, 1, -2048, 0x3d33);
+    shrink_builder.set_media(*b"pehw");
+    shrink_builder.set_all_media_height(-1152);
+    for cy in 0..16 {
+        for cx in 0..32 {
+            shrink_builder.set_cell_full(cx, cy, 1068, 0x3d66, -1152, -500);
+        }
+    }
+    let mut full_wet_cov = Vec::new();
+    for _ in 0..(32 * 8) {
+        full_wet_cov.extend_from_slice(&(-1i16).to_be_bytes());
+        full_wet_cov.extend_from_slice(&cov_width.to_be_bytes());
+    }
+    shrink_builder.set_media_coverage(full_wet_cov);
+    let shrink_raw = shrink_builder.build();
+    let (shrink_patched_bytes, _, _) = patch_m3_mesh_for_m2(
+        &shrink_raw,
+        FourCC(*b"shrk"),
+        &m2,
+        &m3,
+        M3PatchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(shrink_patched_bytes.len(), shrink_raw.len());
+    let shrink_cov = MediaCoverage::from_mesh_bytes(&shrink_patched_bytes, cw, ch);
+    assert!(!shrink_cov.point_is_media(256, 4 * 512 + 256));
+    assert!(shrink_cov.point_is_media(256, 24 * 512 + 256));
+
+    let empty_m2 = TagArchive::from_monolith_tags("empty_m2", Vec::new()).unwrap();
+    let (no_media_bytes, no_media_mesh, no_media_summary) = patch_m3_mesh_for_m2(
+        &raw,
+        FourCC(*b"brid"),
+        &empty_m2,
+        &m3,
+        M3PatchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(no_media_summary.mapped_media, None);
+    assert_eq!(
+        &no_media_bytes[MediaCoverage::SECTION_OFFSET..MediaCoverage::SECTION_OFFSET + 8],
+        &[0u8; 8]
+    );
+    assert_eq!(no_media_mesh.cell_at(4, 12).unwrap().flags, 0x2033);
+    assert_eq!(no_media_mesh.cell_at(12, 12).unwrap().flags, 0x2066);
+}
+
+#[test]
+fn netgame_target_scenery_never_stamps_impassable_cells_and_schema_is_v3() {
+    assert_eq!(PATCH_SCHEMA_V, 3);
+
+    for flag_bits in [0x0449u32, 0x0409, 0x0009, 0x1888] {
+        assert!(
+            !is_solid_m3_scenery_flags(flag_bits),
+            "netgame target scenery {flag_bits:#06x} must not be solid"
+        );
+    }
+    assert!(is_solid_m3_scenery_flags(0x0001));
+    assert!(is_solid_m3_scenery_flags(0x1880));
+
+    let m2 = synthetic_m2_archive();
+    let m3 = TagArchive::from_monolith_tags(
+        "m3_netgame_flags",
+        vec![
+            make_tag(b"scen", b"fg49", "ctf flag", &make_m3_scen_bytes(0x0449)),
+            make_tag(b"scen", b"fg09", "ball", &make_m3_scen_bytes(0x0409)),
+            make_tag(b"scen", b"fg00", "target", &make_m3_scen_bytes(0x0009)),
+            make_tag(b"scen", b"st01", "statue", &make_m3_scen_bytes(0x0001)),
+            make_tag(b"scen", b"tr80", "tree", &make_m3_scen_bytes(0x1880)),
+        ],
+    )
+    .unwrap();
+
+    let mut builder = SyntheticMeshBuilder::new(1, 1, 1068, 0x3d66);
+    builder.set_all_media_height(-1152);
+    let p_fg49 = builder.add_palette(MarkerPaletteEntry::TYPE_SCENERY, *b"fg49");
+    let p_fg09 = builder.add_palette(MarkerPaletteEntry::TYPE_SCENERY, *b"fg09");
+    let p_fg00 = builder.add_palette(MarkerPaletteEntry::TYPE_SCENERY, *b"fg00");
+    let p_st01 = builder.add_palette(MarkerPaletteEntry::TYPE_SCENERY, *b"st01");
+    let p_tr80 = builder.add_palette(MarkerPaletteEntry::TYPE_SCENERY, *b"tr80");
+
+    builder.add_marker(
+        0,
+        MarkerPaletteEntry::TYPE_SCENERY,
+        p_fg49,
+        1,
+        (11 * 512 + 256, 11 * 512 + 256, 1068),
+    );
+    builder.add_marker(
+        0,
+        MarkerPaletteEntry::TYPE_SCENERY,
+        p_fg09,
+        2,
+        (12 * 512 + 256, 12 * 512 + 256, 1068),
+    );
+    builder.add_marker(
+        0,
+        MarkerPaletteEntry::TYPE_SCENERY,
+        p_fg00,
+        3,
+        (13 * 512 + 256, 13 * 512 + 256, 1068),
+    );
+    builder.add_marker(
+        0,
+        MarkerPaletteEntry::TYPE_SCENERY,
+        p_st01,
+        4,
+        (2 * 512 + 256, 2 * 512 + 256, 1068),
+    );
+    builder.add_marker(
+        0,
+        MarkerPaletteEntry::TYPE_SCENERY,
+        p_tr80,
+        5,
+        (3 * 512 + 256, 3 * 512 + 256, 1068),
+    );
+
+    let raw = builder.build();
+    let (_, patched, summary) =
+        patch_m3_mesh_for_m2(&raw, FourCC(*b"flag"), &m2, &m3, M3PatchOptions::default()).unwrap();
+
+    assert_eq!(summary.stripped_scenery_palettes, 5);
+    assert_eq!(summary.blocked_obstacle_cells, 2);
+    assert_eq!(patched.cell_at(11, 11).unwrap().flags, 0x2066);
+    assert_eq!(patched.cell_at(12, 12).unwrap().flags, 0x2066);
+    assert_eq!(patched.cell_at(13, 13).unwrap().flags, 0x2066);
+    assert_eq!(patched.cell_at(2, 2).unwrap().flags, 0x20ee);
+    assert_eq!(patched.cell_at(3, 3).unwrap().flags, 0x20ee);
 }
