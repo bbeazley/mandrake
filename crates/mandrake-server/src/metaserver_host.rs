@@ -20,7 +20,7 @@ use mandrake_net::metaserver::wire::{
     MetaserverPlayerData, message_code, player_mode, verb,
 };
 use mandrake_net::player_data::{APPEARANCE_SIZE, Appearance, PlayerData, until_nul};
-use mandrake_net::transport::{CONNECT_TIMEOUT, Connection};
+use mandrake_net::transport::CONNECT_TIMEOUT;
 use mandrake_rec::CommandPacket;
 use mandrake_rec::header::MonsterInitializer;
 use mandrake_rec::m3::{M3PlayerInfo, M3RecordingHeader};
@@ -344,7 +344,7 @@ struct ActiveGame {
 
 struct PendingProxyDial {
     target: String,
-    rx: mpsc::Receiver<io::Result<Connection>>,
+    rx: mpsc::Receiver<io::Result<TcpStream>>,
     deadline: Instant,
 }
 
@@ -1239,7 +1239,7 @@ impl DedicatedMetaserver {
         let mut ready = Vec::new();
         for dial in self.pending_proxy_dials.drain(..) {
             match dial.rx.try_recv() {
-                Ok(Ok(conn)) => ready.push((dial.target, conn)),
+                Ok(Ok(stream)) => ready.push((dial.target, stream)),
                 Ok(Err(err)) => {
                     warn!(
                         "metaserver: reverse-connect to {} failed: {err}",
@@ -1260,9 +1260,9 @@ impl DedicatedMetaserver {
         }
         self.pending_proxy_dials = still_pending;
         if let Some(ep) = endpoint {
-            for (target, conn) in ready {
-                if let Some(id) = ep.accept_outbound_peer(conn) {
-                    info!("metaserver: accepted reverse-connect peer {target} as id {id}");
+            for (target, stream) in ready {
+                if ep.accept_outbound_stream(stream) {
+                    info!("metaserver: accepted reverse-connect peer {target}");
                 } else {
                     warn!("metaserver: host rejected reverse-connect peer {target}");
                 }
@@ -1449,7 +1449,7 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream
     connect_tcp_addrs(&addrs, timeout)
 }
 
-fn dial_proxy_peer(host: &str, port: u16, allow_private: bool) -> io::Result<Connection> {
+fn dial_proxy_peer(host: &str, port: u16, allow_private: bool) -> io::Result<TcpStream> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()?
@@ -1476,8 +1476,8 @@ fn dial_proxy_peer(host: &str, port: u16, allow_private: bool) -> io::Result<Con
             ));
             break;
         }
-        match Connection::connect_outbound_host_peer(addr, remaining) {
-            Ok(conn) => return Ok(conn),
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => return Ok(stream),
             Err(err) => last_err = Some(err),
         }
     }

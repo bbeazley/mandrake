@@ -21,7 +21,7 @@ pub use wire::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{fetch_peer_plugin_to_writer, format_m2pt_source_url, query_peer_plugins};
 #[cfg(not(target_arch = "wasm32"))]
-pub use demux::{PendingAccept, partition_accepted_streams};
+pub use demux::{DemuxedMythStream, PendingAccept, partition_accepted_streams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{
     HostPluginHashCache, HostSharedPlugin, PeerPluginHostState, handle_incoming_m2pt,

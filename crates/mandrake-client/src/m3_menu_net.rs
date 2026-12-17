@@ -227,7 +227,7 @@ impl M3MenuNet {
             let mut ready = Vec::new();
             for peer in self.pending_proxy_peers.drain(..) {
                 match peer.poll() {
-                    Some(Ok(conn)) => ready.push((peer.target, conn)),
+                    Some(Ok(stream)) => ready.push((peer.target, stream)),
                     Some(Err(err)) => {
                         warn!("m3 net: reverse-connect to {} failed: {err}", peer.target);
                     }
@@ -235,15 +235,15 @@ impl M3MenuNet {
                 }
             }
             self.pending_proxy_peers = still_pending;
-            for (target, conn) in ready {
+            for (target, stream) in ready {
                 if let HeldEndpoint::Lobby(core) = &mut self.held
                     && core
                         .endpoint
                         .as_host()
                         .is_some_and(|h| h.topology().accepting())
                 {
-                    if let Some(id) = core.endpoint.accept_outbound_peer(conn) {
-                        info!("m3 net: accepted reverse-connect peer {target} as id {id}");
+                    if core.endpoint.accept_outbound_stream(stream) {
+                        info!("m3 net: accepted reverse-connect peer {target}");
                     } else {
                         warn!("m3 net: host rejected reverse-connect peer {target}");
                     }

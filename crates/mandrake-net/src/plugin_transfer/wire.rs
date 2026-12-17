@@ -13,11 +13,11 @@ use mandrake_common::plugin_registry::{
 
 pub const M2PT_MAGIC: [u8; 4] = *b"M2PT";
 pub const M2PT_VERSION: u8 = 1;
-pub const M2PT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const M2PT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const M2PT_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 pub const M2PT_BODY_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 pub const M2PT_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-pub const M2PT_PEEK_GRACE: Duration = Duration::from_millis(80);
+pub const M2PT_PEEK_GRACE: Duration = Duration::from_millis(500);
 pub const M2PT_MAX_PENDING_PEEK_CONNS: usize = 32;
 pub const M2PT_MAX_QUERY_CHECKSUMS: usize = 32;
 pub const M2PT_MAX_OFFER_PLUGINS: usize = 32;

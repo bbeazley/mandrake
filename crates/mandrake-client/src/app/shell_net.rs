@@ -97,25 +97,63 @@ pub(crate) fn sync_host_peer_plugins_for_allow_flag(
         let Ok(clean_name) =
             mandrake_common::plugin_registry::sanitize_peer_plugin_filename(&raw_name)
         else {
+            tracing::debug!("peer-plugins: skipping unsafe plugin name `{raw_name}`");
             continue;
         };
         let files = mandrake_tag::tag_files::engine_tag_files(game_dir, &[clean_name.as_str()]);
-        if files.missing_plugins.is_empty()
-            && let Some(path) = files.paths.last()
-            && let Ok(file) = std::fs::File::open(path)
-            && mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
-                Box::new(file),
-                &clean_name,
-                Some(p.checksum),
-                max_bytes,
-            )
-            .is_ok_and(|v| v.header_type == mandrake_tag::tag_files::TYPE_PLUGIN)
-            && let Ok(entry) =
-                peer_hash_cache.load_shared_plugin(clean_name, p.checksum, path.clone(), max_bytes)
-        {
-            shared.push(entry);
+        if !files.missing_plugins.is_empty() {
+            warn!("peer-plugins: active plugin `{clean_name}` not found on disk for sharing");
+            continue;
+        }
+        let Some(path) = files.paths.last() else {
+            continue;
+        };
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(err) => {
+                warn!("peer-plugins: failed to open `{clean_name}` for sharing: {err}");
+                continue;
+            }
+        };
+        match mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
+            Box::new(file),
+            &clean_name,
+            Some(p.checksum),
+            max_bytes,
+        ) {
+            Ok(v) if v.header_type == mandrake_tag::tag_files::TYPE_PLUGIN => {}
+            Ok(v) => {
+                tracing::debug!(
+                    "peer-plugins: skipping `{clean_name}` with non-plugin header type 0x{:08x}",
+                    v.header_type
+                );
+                continue;
+            }
+            Err(err) => {
+                warn!(
+                    "peer-plugins: active plugin `{clean_name}` (0x{:08x}) failed verification for sharing: {err}",
+                    p.checksum
+                );
+                continue;
+            }
+        }
+        match peer_hash_cache.load_shared_plugin(
+            clean_name.clone(),
+            p.checksum,
+            path.clone(),
+            max_bytes,
+        ) {
+            Ok(entry) => shared.push(entry),
+            Err(err) => {
+                warn!("peer-plugins: failed to load `{clean_name}` for sharing: {err}");
+            }
         }
     }
+    info!(
+        "peer-plugins: sharing {} active plugin(s) (max {} bytes)",
+        shared.len(),
+        max_bytes
+    );
     endpoint.set_peer_shared_plugins(shared);
 }
 
@@ -1091,7 +1129,7 @@ impl Myth2Scene {
             let mut ready = Vec::new();
             for peer in self.pending_proxy_peers.drain(..) {
                 match peer.poll() {
-                    Some(Ok(conn)) => ready.push((peer.target, conn)),
+                    Some(Ok(stream)) => ready.push((peer.target, stream)),
                     Some(Err(err)) => {
                         warn!("net: reverse-connect to {} failed: {err}", peer.target);
                     }
@@ -1099,13 +1137,13 @@ impl Myth2Scene {
                 }
             }
             self.pending_proxy_peers = still_pending;
-            for (target, conn) in ready {
+            for (target, stream) in ready {
                 if self.app.is_none()
                     && let Some(net) = self.pending_net.as_mut()
                     && net.is_host_accepting()
                 {
-                    if let Some(id) = net.accept_outbound_peer(conn) {
-                        info!("net: accepted reverse-connect peer {target} as id {id}");
+                    if net.accept_outbound_stream(stream) {
+                        info!("net: accepted reverse-connect peer {target}");
                     } else {
                         warn!("net: host rejected reverse-connect peer {target}");
                     }

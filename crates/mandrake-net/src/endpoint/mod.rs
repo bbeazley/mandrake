@@ -26,6 +26,31 @@ impl Drop for HostPeerPlugins {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn accept_demuxed_myth_stream(
+    entry: crate::plugin_transfer::DemuxedMythStream,
+    listener: &Listener,
+    host: &mut Host,
+    connections: &mut BTreeMap<u8, Connection>,
+    notify: &Arc<Notify>,
+) {
+    let accepted = if entry.outbound {
+        host.accept_outbound_peer().map(|id| (id, 0, false))
+    } else {
+        host.accept()
+            .map(|id| (id, listener.udp_port(), host.use_greeting()))
+    };
+    if let Some((id, udp_port, use_greeting)) = accepted {
+        match Connection::accepted_with_greeting(entry.stream, udp_port, use_greeting) {
+            Ok(mut c) => {
+                c.set_notify(notify.clone());
+                connections.insert(id, c);
+            }
+            Err(_) => host.connection_lost(id),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Endpoint {
     role: Role,
@@ -242,6 +267,42 @@ impl Endpoint {
         Some(id)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn accept_outbound_stream(&mut self, stream: std::net::TcpStream) -> bool {
+        let notify = self.notify.clone();
+        let Role::Host {
+            listener,
+            host,
+            connections,
+            pending_accept,
+            ..
+        } = &mut self.role
+        else {
+            return false;
+        };
+        let _ = stream.set_nonblocking(true);
+        if pending_accept.len() >= crate::plugin_transfer::M2PT_MAX_PENDING_PEEK_CONNS {
+            let oldest = pending_accept.remove(0);
+            accept_demuxed_myth_stream(
+                crate::plugin_transfer::DemuxedMythStream {
+                    stream: oldest.stream,
+                    outbound: oldest.outbound,
+                },
+                listener,
+                host,
+                connections,
+                &notify,
+            );
+        }
+        pending_accept.push(crate::plugin_transfer::PendingAccept {
+            stream,
+            accepted_at: std::time::Instant::now(),
+            outbound: true,
+        });
+        notify.notify();
+        true
+    }
+
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         self.notify.wait(timeout)
     }
@@ -293,7 +354,7 @@ impl Endpoint {
                 peer_plugins,
             } => {
                 #[cfg(not(target_arch = "wasm32"))]
-                let incoming_myth = {
+                {
                     let (m2pt_streams, myth_streams) =
                         crate::plugin_transfer::partition_accepted_streams(
                             listener.accept_all(),
@@ -307,11 +368,12 @@ impl Endpoint {
                             Arc::clone(&peer_plugins.0),
                         );
                     }
-                    myth_streams
-                };
+                    for entry in myth_streams {
+                        accept_demuxed_myth_stream(entry, listener, host, connections, notify);
+                    }
+                }
                 #[cfg(target_arch = "wasm32")]
-                let incoming_myth = listener.accept_all();
-                for stream in incoming_myth {
+                for stream in listener.accept_all() {
                     if let Some(id) = host.accept() {
                         match Connection::accepted_with_greeting(
                             stream,

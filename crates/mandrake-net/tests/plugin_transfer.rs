@@ -505,3 +505,152 @@ fn host_plugin_hash_cache_caps_entries_at_512() {
     assert_eq!(cache.len(), M2PT_MAX_HASH_CACHE_ENTRIES);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn endpoint_accept_outbound_stream_demuxes_m2pt_and_myth2_over_reverse_connect() {
+    let dir = test_temp_dir("reverse-connect");
+    let plugin_path = dir.join("Proxy Arena");
+    let payload = vec![0x6c; 64 * 1024];
+    std::fs::write(&plugin_path, &payload).unwrap();
+
+    let shared =
+        HostSharedPlugin::from_path("Proxy Arena".to_owned(), 0x3344_5566, plugin_path, 1 << 20)
+            .unwrap();
+
+    let mut host = host_with_opts(true);
+    host.set_peer_shared_plugins(vec![shared.clone()]);
+
+    let (outbound_tx, outbound_rx) = std::sync::mpsc::channel::<TcpStream>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let host_thread = std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut joined_ok = false;
+        while !stop_srv.load(Ordering::Acquire) {
+            while let Ok(stream) = outbound_rx.try_recv() {
+                assert!(host.accept_outbound_stream(stream));
+            }
+            let now = start.elapsed().as_millis() as u64;
+            host.poll(now);
+            if host
+                .as_host()
+                .is_some_and(|h| h.topology().joined().count() >= 2)
+            {
+                joined_ok = true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (host, joined_ok)
+    });
+
+    // Simulate a metaserver host proxy: each inbound joiner connection triggers an outbound
+    // TCP connection from the host and bridges the two streams.
+    let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    proxy_listener.set_nonblocking(true).unwrap();
+    let stop_proxy = Arc::clone(&stop);
+    let proxy_thread = std::thread::spawn(move || {
+        let mut relays = Vec::new();
+        while !stop_proxy.load(Ordering::Acquire) {
+            match proxy_listener.accept() {
+                Ok((joiner_stream, _)) => {
+                    let back_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    let back_addr = back_listener.local_addr().unwrap();
+                    let host_outbound = TcpStream::connect(back_addr).unwrap();
+                    let (proxy_host_stream, _) = back_listener.accept().unwrap();
+                    if outbound_tx.send(host_outbound).is_err() {
+                        break;
+                    }
+                    let mut j_read = joiner_stream.try_clone().unwrap();
+                    let mut h_write = proxy_host_stream.try_clone().unwrap();
+                    relays.push(std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut j_read, &mut h_write);
+                        let _ = h_write.shutdown(Shutdown::Write);
+                    }));
+                    let mut h_read = proxy_host_stream;
+                    let mut j_write = joiner_stream;
+                    relays.push(std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut h_read, &mut j_write);
+                        let _ = j_write.shutdown(Shutdown::Write);
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        relays
+    });
+
+    let offers = query_peer_plugins(proxy_addr, &[0x3344_5566, 0x9999_9999], M2PT_QUERY_TIMEOUT)
+        .expect("M2PT query over reverse-connect succeeds");
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].name, "Proxy Arena");
+    assert_eq!(offers[0].checksum, 0x3344_5566);
+    assert_eq!(offers[0].size_bytes, payload.len() as u64);
+    assert_eq!(offers[0].sha256, shared.sha256);
+
+    let cancel = AtomicBool::new(false);
+    let mut out = Vec::new();
+    let summary = fetch_peer_plugin_to_writer(
+        proxy_addr,
+        offers[0].checksum,
+        &offers[0].sha256,
+        offers[0].size_bytes,
+        1 << 20,
+        M2PT_QUERY_TIMEOUT,
+        &cancel,
+        &mut out,
+        &mut |_, _| {},
+    )
+    .expect("M2PT fetch over reverse-connect succeeds");
+    assert_eq!(summary.bytes_written, payload.len() as u64);
+    assert_eq!(out, payload);
+
+    let mut joiner = Endpoint::join_metaserver(
+        proxy_addr,
+        JoinRequest {
+            name: b"ProxyJoiner".to_vec(),
+            password: Vec::new(),
+            player: PlayerData::new(b"ProxyJoiner", b"Team", [0; 8]),
+        },
+        None,
+        0,
+    )
+    .unwrap();
+
+    // Joining endpoints must reject outbound host streams.
+    let dummy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dummy_stream = TcpStream::connect(dummy_listener.local_addr().unwrap()).unwrap();
+    assert!(!joiner.accept_outbound_stream(dummy_stream));
+
+    let start = Instant::now();
+    let mut got_desc = false;
+    while start.elapsed() < Duration::from_secs(3) {
+        for ev in joiner.poll(start.elapsed().as_millis() as u64) {
+            if matches!(ev, Event::Description(_)) {
+                got_desc = true;
+            }
+        }
+        if got_desc {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        got_desc,
+        "normal Myth II lobby join over reverse-connect must succeed"
+    );
+    joiner.leave();
+
+    stop.store(true, Ordering::Release);
+    let (host, joined_ok) = host_thread.join().unwrap();
+    assert!(joined_ok);
+    host.leave();
+    let relays = proxy_thread.join().unwrap();
+    for relay in relays {
+        let _ = relay.join();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

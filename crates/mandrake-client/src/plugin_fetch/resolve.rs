@@ -179,68 +179,90 @@ pub(crate) fn resolve_missing_plugins_with_peer_and_policy(
     let mut resolved_indices = vec![false; plugins.len()];
     let mut peer_notice: Option<String> = None;
 
-    if let Some(target) = peer
-        && let Some(addr) = resolve_peer_socket(target)
-    {
-        let mut query_checksums = Vec::new();
-        for spec in plugins {
-            if spec.checksum == 0 || spec.checksum == u32::MAX {
-                continue;
+    if let Some(target) = peer {
+        if let Some(addr) = resolve_peer_socket(target) {
+            let mut query_checksums = Vec::new();
+            for spec in plugins {
+                if spec.checksum == 0 || spec.checksum == u32::MAX {
+                    continue;
+                }
+                let virtual_url = mandrake_rec::mac_roman::decode(
+                    mandrake_net::player_data::until_nul(&spec.url),
+                );
+                if mandrake_m3_in_m2::is_m3_virtual_url(&virtual_url)
+                    || is_protected_stock_archive_name(&spec.display_name())
+                {
+                    continue;
+                }
+                if !query_checksums.contains(&spec.checksum) {
+                    query_checksums.push(spec.checksum);
+                }
             }
-            let virtual_url =
-                mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&spec.url));
-            if mandrake_m3_in_m2::is_m3_virtual_url(&virtual_url)
-                || is_protected_stock_archive_name(&spec.display_name())
-            {
-                continue;
-            }
-            if !query_checksums.contains(&spec.checksum) {
-                query_checksums.push(spec.checksum);
-            }
-        }
-        if !query_checksums.is_empty() {
-            match mandrake_net::plugin_transfer::query_peer_plugins(
-                addr,
-                &query_checksums,
-                mandrake_net::plugin_transfer::M2PT_QUERY_TIMEOUT,
-            ) {
-                Ok(offers) => {
-                    for (idx, spec) in plugins.iter().enumerate() {
-                        if let Some(offer) = offers.iter().find(|o| o.checksum == spec.checksum)
-                            && !is_protected_stock_archive_name(&offer.name)
-                            && offer.size_bytes > 0
-                            && offer.size_bytes <= max_bytes
-                            && let Ok(clean_name) = sanitize_peer_plugin_filename(&offer.name)
-                            && peer_offer_matches_spec_name(&clean_name, spec)
-                        {
-                            resolved_indices[idx] = true;
-                            if !items.iter().any(|existing| {
-                                existing.plugin_name.eq_ignore_ascii_case(&clean_name)
-                                    && existing.plugin_checksum == offer.checksum
-                            }) {
-                                items.push(PluginFetchConfirmItem {
-                                    plugin_name: clean_name.clone(),
-                                    plugin_checksum: offer.checksum,
-                                    source_url:
-                                        mandrake_net::plugin_transfer::format_m2pt_source_url(
-                                            addr,
-                                            offer.checksum,
-                                        ),
-                                    sha256: mandrake_common::report::hex_encode(&offer.sha256),
-                                    size_bytes: offer.size_bytes,
-                                    archive_kind: ArchiveKind::Raw,
-                                    checksum_mismatch_warning: None,
-                                    target_filename: clean_name,
-                                });
+            if !query_checksums.is_empty() {
+                tracing::info!(
+                    "plugin-fetch: querying host {addr} via M2PT for {} plugin(s)",
+                    query_checksums.len()
+                );
+                match mandrake_net::plugin_transfer::query_peer_plugins(
+                    addr,
+                    &query_checksums,
+                    mandrake_net::plugin_transfer::M2PT_QUERY_TIMEOUT,
+                ) {
+                    Ok(offers) => {
+                        tracing::info!(
+                            "plugin-fetch: host {addr} offered {} plugin(s)",
+                            offers.len()
+                        );
+                        for (idx, spec) in plugins.iter().enumerate() {
+                            if let Some(offer) = offers.iter().find(|o| o.checksum == spec.checksum)
+                                && !is_protected_stock_archive_name(&offer.name)
+                                && offer.size_bytes > 0
+                                && offer.size_bytes <= max_bytes
+                                && let Ok(clean_name) = sanitize_peer_plugin_filename(&offer.name)
+                                && peer_offer_matches_spec_name(&clean_name, spec)
+                            {
+                                resolved_indices[idx] = true;
+                                if !items.iter().any(|existing| {
+                                    existing.plugin_name.eq_ignore_ascii_case(&clean_name)
+                                        && existing.plugin_checksum == offer.checksum
+                                }) {
+                                    items.push(PluginFetchConfirmItem {
+                                        plugin_name: clean_name.clone(),
+                                        plugin_checksum: offer.checksum,
+                                        source_url:
+                                            mandrake_net::plugin_transfer::format_m2pt_source_url(
+                                                addr,
+                                                offer.checksum,
+                                            ),
+                                        sha256: mandrake_common::report::hex_encode(&offer.sha256),
+                                        size_bytes: offer.size_bytes,
+                                        archive_kind: ArchiveKind::Raw,
+                                        checksum_mismatch_warning: None,
+                                        target_filename: clean_name,
+                                    });
+                                }
                             }
                         }
                     }
+                    Err(mandrake_net::plugin_transfer::PeerTransferError::UnsupportedHost) => {
+                        tracing::debug!(
+                            "plugin-fetch: host {addr} did not answer M2PT query (unsupported or timed out)"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::info!("plugin-fetch: M2PT query to {addr} failed: {err}");
+                        peer_notice = Some(err.to_string());
+                    }
                 }
-                Err(mandrake_net::plugin_transfer::PeerTransferError::UnsupportedHost) => {}
-                Err(err) => {
-                    peer_notice = Some(err.to_string());
-                }
+            } else {
+                tracing::debug!(
+                    "plugin-fetch: skipping M2PT query to {addr} (no eligible checksums)"
+                );
             }
+        } else {
+            tracing::debug!(
+                "plugin-fetch: skipping M2PT query (could not resolve or allow peer target)"
+            );
         }
     }
 

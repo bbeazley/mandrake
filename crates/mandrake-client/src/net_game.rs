@@ -180,7 +180,7 @@ fn dial_proxy_peer(
     port: u16,
     allow_private: bool,
     timeout: Duration,
-) -> std::io::Result<mandrake_net::transport::Connection> {
+) -> std::io::Result<std::net::TcpStream> {
     let deadline = std::time::Instant::now() + timeout;
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()?
@@ -208,8 +208,8 @@ fn dial_proxy_peer(
             break;
         }
         info!("net: opening reverse-connect peer to {addr}");
-        match mandrake_net::transport::Connection::connect_outbound_host_peer(addr, remaining) {
-            Ok(conn) => return Ok(conn),
+        match std::net::TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => return Ok(stream),
             Err(err) => last_err = Some(err),
         }
     }
@@ -226,7 +226,7 @@ fn dial_proxy_peer(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PendingProxyPeer {
-    result: mpsc::Receiver<std::io::Result<mandrake_net::transport::Connection>>,
+    result: mpsc::Receiver<std::io::Result<std::net::TcpStream>>,
     pub(crate) target: String,
 }
 
@@ -300,7 +300,7 @@ impl PendingProxyPeer {
         Ok(Self { result, target })
     }
 
-    pub(crate) fn poll(&self) -> Option<std::io::Result<mandrake_net::transport::Connection>> {
+    pub(crate) fn poll(&self) -> Option<std::io::Result<std::net::TcpStream>> {
         match self.result.try_recv() {
             Ok(r) => Some(r),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -491,11 +491,8 @@ impl NetPlay {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn accept_outbound_peer(
-        &mut self,
-        connection: mandrake_net::transport::Connection,
-    ) -> Option<u8> {
-        self.core.endpoint.accept_outbound_peer(connection)
+    pub(crate) fn accept_outbound_stream(&mut self, stream: std::net::TcpStream) -> bool {
+        self.core.endpoint.accept_outbound_stream(stream)
     }
 
     pub(crate) fn as_owner(

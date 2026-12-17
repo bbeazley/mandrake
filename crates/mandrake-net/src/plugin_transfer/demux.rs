@@ -8,14 +8,21 @@ use super::wire::{M2PT_MAGIC, M2PT_MAX_PENDING_PEEK_CONNS};
 pub struct PendingAccept {
     pub stream: TcpStream,
     pub accepted_at: Instant,
+    pub outbound: bool,
 }
 
 impl fmt::Debug for PendingAccept {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingAccept")
             .field("peer", &self.stream.peer_addr().ok())
+            .field("outbound", &self.outbound)
             .finish()
     }
+}
+
+pub struct DemuxedMythStream {
+    pub stream: TcpStream,
+    pub outbound: bool,
 }
 
 pub fn partition_accepted_streams(
@@ -23,7 +30,7 @@ pub fn partition_accepted_streams(
     pending: &mut Vec<PendingAccept>,
     now: Instant,
     grace: Duration,
-) -> (Vec<TcpStream>, Vec<TcpStream>) {
+) -> (Vec<TcpStream>, Vec<DemuxedMythStream>) {
     let mut m2pt = Vec::new();
     let mut myth = Vec::new();
 
@@ -31,11 +38,15 @@ pub fn partition_accepted_streams(
         let _ = stream.set_nonblocking(true);
         if pending.len() >= M2PT_MAX_PENDING_PEEK_CONNS {
             let oldest = pending.remove(0);
-            myth.push(oldest.stream);
+            myth.push(DemuxedMythStream {
+                stream: oldest.stream,
+                outbound: oldest.outbound,
+            });
         }
         pending.push(PendingAccept {
             stream,
             accepted_at: now,
+            outbound: false,
         });
     }
 
@@ -46,11 +57,17 @@ pub fn partition_accepted_streams(
             Ok(0) => {}
             Ok(n) => {
                 if buf[..n] != M2PT_MAGIC[..n] {
-                    myth.push(entry.stream);
+                    myth.push(DemuxedMythStream {
+                        stream: entry.stream,
+                        outbound: entry.outbound,
+                    });
                 } else if n == M2PT_MAGIC.len() {
                     m2pt.push(entry.stream);
                 } else if now.saturating_duration_since(entry.accepted_at) >= grace {
-                    myth.push(entry.stream);
+                    myth.push(DemuxedMythStream {
+                        stream: entry.stream,
+                        outbound: entry.outbound,
+                    });
                 } else {
                     pending.push(entry);
                 }
@@ -62,7 +79,10 @@ pub fn partition_accepted_streams(
                 ) =>
             {
                 if now.saturating_duration_since(entry.accepted_at) >= grace {
-                    myth.push(entry.stream);
+                    myth.push(DemuxedMythStream {
+                        stream: entry.stream,
+                        outbound: entry.outbound,
+                    });
                 } else {
                     pending.push(entry);
                 }
