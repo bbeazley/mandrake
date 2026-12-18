@@ -665,6 +665,9 @@ const ALL_WATER_KEYS: &[&str] = &[
     "turbidity_absorption",
     "backscatter_ratio",
     "scatter_tint",
+    "subsurface_scattering",
+    "caustics",
+    "caustics_strength",
     "absorption",
     "shallow_tint",
     "deep_max",
@@ -732,6 +735,9 @@ fn water_field_repr(w: &WaterSettings, key: &str) -> Option<String> {
         "turbidity_absorption" => Some(fmt3(w.turbidity_absorption.max(0.0))),
         "backscatter_ratio" => Some(fmt4(w.backscatter_ratio.clamp(0.0, 0.25))),
         "scatter_tint" => Some(w.scatter_tint.to_string()),
+        "subsurface_scattering" => Some(fmt3(w.subsurface_scattering.max(0.0))),
+        "caustics" => Some(w.caustics.to_string()),
+        "caustics_strength" => Some(fmt3(w.caustics_strength.max(0.0))),
         "absorption" => Some(fmt_nonneg_float3(w.absorption)),
         "shallow_tint" => Some(fmt3(w.shallow_tint.clamp(0.0, 1.0))),
         "deep_max" => Some(fmt3(w.deep_max.clamp(0.0, 1.0))),
@@ -804,6 +810,9 @@ fn water_field_differs_from_default(w: &WaterSettings, d: &WaterSettings, key: &
         "turbidity_absorption" => fdiff(w.turbidity_absorption, d.turbidity_absorption),
         "backscatter_ratio" => fdiff(w.backscatter_ratio, d.backscatter_ratio),
         "scatter_tint" => w.scatter_tint != d.scatter_tint,
+        "subsurface_scattering" => fdiff(w.subsurface_scattering, d.subsurface_scattering),
+        "caustics" => w.caustics != d.caustics,
+        "caustics_strength" => fdiff(w.caustics_strength, d.caustics_strength),
         "absorption" => f3diff(w.absorption, d.absorption),
         "shallow_tint" => fdiff(w.shallow_tint, d.shallow_tint),
         "deep_max" => fdiff(w.deep_max, d.deep_max),
@@ -882,7 +891,12 @@ fn is_core_water_field(w: &WaterSettings, key: &str) -> bool {
         | "shore_swash"
         | "wet_sand" => true,
         "water_color" => w.color_mode == WaterColorMode::Color,
-        "turbidity" | "backscatter_ratio" | "scatter_tint" => w.physical,
+        "turbidity"
+        | "backscatter_ratio"
+        | "scatter_tint"
+        | "subsurface_scattering"
+        | "caustics" => w.physical,
+        "caustics_strength" => w.physical && w.caustics,
         "absorption" | "shallow_tint" | "deep_max" | "surface_opacity" | "reflection_min"
         | "fresnel_power" => !w.physical,
         "gust_strength" => w.gusts,
@@ -1016,6 +1030,9 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     if let Some(b) = tbl.get("river_bed").and_then(|i| i.as_bool()) {
         w.river_bed = b;
     }
+    if let Some(b) = tbl.get("caustics").and_then(|i| i.as_bool()) {
+        w.caustics = b;
+    }
     if let Some(c) = tbl.get("water_color").and_then(toml_rgb) {
         w.water_color = c;
     }
@@ -1030,6 +1047,7 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     }
     if let Some(c) = tbl.get("light_direction").and_then(toml_triple) {
         w.light_direction = Some(c);
+        w.sun_aligned_light = false;
     }
     macro_rules! f32_field {
         ($key:literal, $slot:ident) => {
@@ -1058,6 +1076,8 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     f32_field!("turbidity", turbidity);
     f32_field!("turbidity_absorption", turbidity_absorption);
     f32_field!("backscatter_ratio", backscatter_ratio);
+    f32_field!("subsurface_scattering", subsurface_scattering);
+    f32_field!("caustics_strength", caustics_strength);
     f32_field!("refraction_strength", refraction_strength);
     f32_field!("ripple_strength", ripple_strength);
     f32_field!("ripple_damping", ripple_damping);

@@ -38,6 +38,9 @@ pub struct WaterSettings {
     pub turbidity_absorption: f32,
     pub backscatter_ratio: f32,
     pub scatter_tint: bool,
+    pub subsurface_scattering: f32,
+    pub caustics: bool,
+    pub caustics_strength: f32,
     pub refraction: bool,
     pub refraction_strength: f32,
     pub ripples: bool,
@@ -66,6 +69,7 @@ pub struct WaterSettings {
     pub bed_blur: f32,
     pub shore_swash: f32,
     pub min_depth: f32,
+    pub sun_aligned_light: bool,
 }
 
 pub const WATER_IOR: f32 = 1.33;
@@ -107,6 +111,9 @@ impl Default for WaterSettings {
             turbidity_absorption: 0.05,
             backscatter_ratio: 0.019,
             scatter_tint: true,
+            subsurface_scattering: 0.45,
+            caustics: true,
+            caustics_strength: 0.5,
             refraction: true,
             refraction_strength: 1.0,
             ripples: true,
@@ -120,9 +127,9 @@ impl Default for WaterSettings {
             wet_distance: 1.5,
             wind_ripples: true,
             ripple_wind_scale: 1.5,
-            ripple_calm: 1.5,
+            ripple_calm: 2.8,
             ripple_min_wavelength: 0.03,
-            ripple_max_wavelength: 6.0,
+            ripple_max_wavelength: 16.0,
             gusts: true,
             gust_scale: 12.0,
             gust_strength: 0.7,
@@ -135,6 +142,7 @@ impl Default for WaterSettings {
             bed_blur: 0.25,
             shore_swash: 1.0,
             min_depth: 0.03,
+            sun_aligned_light: false,
         }
     }
 }

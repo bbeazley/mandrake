@@ -339,6 +339,9 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `turbidity_absorption` | `0.05` | Particle absorption per metre per unit of turbidity |
 | `backscatter_ratio` | `0.019` | Share of particle scattering that goes back toward the eye |
 | `scatter_tint` | `true` | Tint the backscatter with the map's water hue |
+| `subsurface_scattering` | `0.45` | Forward subsurface scattering through sunlit shallow columns and elevated wave crests (0 is off) |
+| `caustics` | `true` | Refractive sunlight caustics focused by waves and ripples onto shallow beds |
+| `caustics_strength` | `0.5` | Strength of shallow-water caustics when `caustics = true` |
 | `bed_blur` | `0.25` | Blur of the bed seen through the water, cells per cell of path |
 | `shore_swash` | `1.0` | How much waves move the waterline (0 is a still line) |
 | `min_depth` | `0.03` | Water thinner than this (metres) counts as dry |
@@ -357,8 +360,8 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 |---|---|---|
 | `wind_ripples` | `true` | FFT wind-wave cascades in the surface normal |
 | `ripple_wind_scale` | `1.5` | Ripple wind, m/s per m/s of the game's wind |
-| `ripple_calm` | `1.5` | Ripple wind with no game wind, m/s |
-| `ripple_min_wavelength` / `ripple_max_wavelength` | `0.03` / `6.0` | Spectrum's soft cuts, metres |
+| `ripple_calm` | `2.8` | Ripple wind with no game wind, m/s |
+| `ripple_min_wavelength` / `ripple_max_wavelength` | `0.03` / `16.0` | Spectrum's soft cuts, metres |
 | `gusts` | `true` | Drifting gust patches that scale the ripples |
 | `gust_scale` | `12.0` | Patch size, metres |
 | `gust_strength` | `0.7` | 0 is none, 1 goes from glassy to double |

@@ -114,9 +114,13 @@ pub(super) fn build_water_shading(
     preset: &M2PresetState,
 ) -> mandrake_render::water::WaterShading {
     let mut settings = preset.water;
-    if preset.sun_enabled && (preset.sun_intensity > 0.0 || preset.sun_shadow_strength > 0.0) {
+    if settings.light_direction.is_none()
+        && preset.sun_enabled
+        && (preset.sun_intensity > 0.0 || preset.sun_shadow_strength > 0.0)
+    {
         settings.light_direction =
             Some(light_from_angles(preset.sun_elevation, preset.sun_azimuth));
+        settings.sun_aligned_light = true;
     }
     let mut water = mandrake_render::water::WaterShading::new(
         device,

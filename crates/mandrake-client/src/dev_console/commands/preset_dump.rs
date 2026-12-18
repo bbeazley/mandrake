@@ -121,6 +121,15 @@ pub fn format_preset_dump(data: &PresetDumpData) -> String {
         out.push_str(&format!("[{water_table}]\n"));
         out.push_str(&format!("turbidity = {:.3}\n", water.turbidity));
         out.push_str(&format!(
+            "subsurface_scattering = {:.3}\n",
+            water.subsurface_scattering
+        ));
+        out.push_str(&format!("caustics = {}\n", water.caustics));
+        out.push_str(&format!(
+            "caustics_strength = {:.3}\n",
+            water.caustics_strength
+        ));
+        out.push_str(&format!(
             "reflection_strength = {:.3}\n",
             water.reflection_strength
         ));

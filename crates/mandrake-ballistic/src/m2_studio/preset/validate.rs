@@ -577,7 +577,7 @@ fn validate_water_key(
                 })
         }
         "physical" | "scatter_tint" | "refraction" | "ripples" | "wet_sand" | "wind_ripples"
-        | "gusts" | "shelter" | "river_bed" => v.as_bool().is_some(),
+        | "gusts" | "shelter" | "river_bed" | "caustics" => v.as_bool().is_some(),
         "water_color" => toml_rgb(v).is_some(),
         "pure_absorption" | "dissolved_absorption" | "absorption" => {
             toml_triple(v).is_some_and(|arr| arr.iter().all(|c| *c >= 0.0))
@@ -856,6 +856,8 @@ fn is_known_water_float_key(key: &str) -> bool {
             | "turbidity"
             | "turbidity_absorption"
             | "backscatter_ratio"
+            | "subsurface_scattering"
+            | "caustics_strength"
             | "refraction_strength"
             | "ripple_strength"
             | "ripple_damping"

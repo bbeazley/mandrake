@@ -42,6 +42,7 @@ impl WaterTablePatch {
                     "refraction" => settings.refraction = v,
                     "ripples" => settings.ripples = v,
                     "scatter_tint" => settings.scatter_tint = v,
+                    "caustics" => settings.caustics = v,
                     _ => unreachable!("unknown water bool key {key}"),
                 },
                 WaterEntry::Triple(key, v) => match key {
@@ -49,7 +50,10 @@ impl WaterTablePatch {
                     "dissolved_absorption" => settings.dissolved_absorption = v,
                     "water_color" => settings.water_color = v,
                     "absorption" => settings.absorption = v,
-                    "light_direction" => settings.light_direction = Some(v),
+                    "light_direction" => {
+                        settings.light_direction = Some(v);
+                        settings.sun_aligned_light = false;
+                    }
                     _ => unreachable!("unknown water triple key {key}"),
                 },
                 WaterEntry::Float(key, v) => match key {
@@ -73,6 +77,8 @@ impl WaterTablePatch {
                     "turbidity" => settings.turbidity = v,
                     "turbidity_absorption" => settings.turbidity_absorption = v,
                     "backscatter_ratio" => settings.backscatter_ratio = v,
+                    "subsurface_scattering" => settings.subsurface_scattering = v,
+                    "caustics_strength" => settings.caustics_strength = v,
                     "refraction_strength" => settings.refraction_strength = v,
                     "ripple_strength" => settings.ripple_strength = v,
                     "ripple_damping" => settings.ripple_damping = v,
@@ -172,6 +178,7 @@ fn water_bool_key(key: &str) -> Option<&'static str> {
         "gusts" => Some("gusts"),
         "shelter" => Some("shelter"),
         "river_bed" => Some("river_bed"),
+        "caustics" => Some("caustics"),
         _ => None,
     }
 }
@@ -209,6 +216,8 @@ fn water_float_key(key: &str) -> Option<&'static str> {
         "turbidity" => Some("turbidity"),
         "turbidity_absorption" => Some("turbidity_absorption"),
         "backscatter_ratio" => Some("backscatter_ratio"),
+        "subsurface_scattering" => Some("subsurface_scattering"),
+        "caustics_strength" => Some("caustics_strength"),
         "refraction_strength" => Some("refraction_strength"),
         "ripple_strength" => Some("ripple_strength"),
         "ripple_damping" => Some("ripple_damping"),
@@ -535,10 +544,17 @@ pub(crate) fn align_with_sun(
     settings: &mut WaterSettings,
     sun: Option<crate::lighting::DirectionalSun>,
 ) {
-    if settings.light_direction.is_none()
-        && let Some(sun) = sun
-    {
-        settings.light_direction = Some(sun.direction());
+    if settings.light_direction.is_none() || settings.sun_aligned_light {
+        match sun {
+            Some(sun) => {
+                settings.light_direction = Some(sun.direction());
+                settings.sun_aligned_light = true;
+            }
+            None => {
+                settings.light_direction = None;
+                settings.sun_aligned_light = false;
+            }
+        }
     }
 }
 
@@ -559,9 +575,15 @@ mod tests {
         let mut s = WaterSettings::default();
         align_with_sun(&mut s, None);
         assert_eq!(s.light_direction, None);
+        assert!(!s.sun_aligned_light);
 
         align_with_sun(&mut s, Some(sun));
         assert_eq!(s.light_direction, Some(sun.direction()));
+        assert!(s.sun_aligned_light);
+
+        align_with_sun(&mut s, None);
+        assert_eq!(s.light_direction, None);
+        assert!(!s.sun_aligned_light);
 
         let mut explicit = WaterSettings {
             light_direction: Some([0.0, 1.0, 0.0]),
@@ -569,6 +591,35 @@ mod tests {
         };
         align_with_sun(&mut explicit, Some(sun));
         assert_eq!(explicit.light_direction, Some([0.0, 1.0, 0.0]));
+        assert!(!explicit.sun_aligned_light);
+    }
+
+    #[test]
+    fn default_water_toml_matches_settings_defaults_and_parses_phase1_keys() {
+        let doc = toml_edit::Document::parse(DEFAULT_WATER_TOML.clone()).expect("valid toml");
+        let mut diags = Vec::new();
+        let line = |_: &dyn toml_edit::TableLike, _: &str| None;
+        let layer =
+            parse_water_section(doc.as_table(), "water", Game::Myth2, &line, &mut |_, m| {
+                diags.push(m);
+            });
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let mut from_shipped = WaterSettings::default();
+        layer.apply_for(&mut from_shipped, Game::Myth2, Some("00tm"));
+        assert_eq!(from_shipped, WaterSettings::default());
+
+        let mut custom = WaterSettings::default();
+        merge_in(
+            &mut custom,
+            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\n",
+            "test.toml",
+            Game::Myth2,
+            None,
+        );
+        assert!(!custom.caustics);
+        assert!((custom.caustics_strength - 0.85).abs() < 1e-6);
+        assert!((custom.subsurface_scattering - 0.72).abs() < 1e-6);
     }
 }
 

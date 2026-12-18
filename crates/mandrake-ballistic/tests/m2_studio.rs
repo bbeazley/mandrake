@@ -1490,6 +1490,9 @@ turbidity = 0.42 # murky bog comment
 turbidity_absorption = 0.12
 backscatter_ratio = 0.05
 scatter_tint = true
+subsurface_scattering = 0.65
+caustics = true
+caustics_strength = 0.72
 shore_fade = 0.65
 surface_fade = 0.35
 wave_depth = 1.25
@@ -1580,6 +1583,15 @@ wet_distance = 1.80
     );
     assert!(
         roundtripped.contains("glint_facet = 0.0080"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("subsurface_scattering = 0.650"),
+        "{roundtripped}"
+    );
+    assert!(roundtripped.contains("caustics = true"), "{roundtripped}");
+    assert!(
+        roundtripped.contains("caustics_strength = 0.720"),
         "{roundtripped}"
     );
     let rt_rep = validate_preset_toml_strict(&roundtripped, "hand.preset.toml");

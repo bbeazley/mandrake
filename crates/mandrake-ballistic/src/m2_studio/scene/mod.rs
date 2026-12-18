@@ -360,13 +360,16 @@ impl M2ViewportScene {
                 ));
                 self.last_water_tick = -1;
             } else if let Some(water) = self.water.as_mut() {
-                let _ = water.update_settings(queue, &self.mesh, 1.0, &next.water);
-            }
-            if let Some(water) = self.water.as_mut() {
-                let dir = (next.sun_enabled
-                    && (next.sun_intensity > 0.0 || next.sun_shadow_strength > 0.0))
-                    .then(|| light_from_angles(next.sun_elevation, next.sun_azimuth));
-                water.set_light_direction(queue, dir.or(next.water.light_direction));
+                let mut water_settings = next.water;
+                if water_settings.light_direction.is_none()
+                    && next.sun_enabled
+                    && (next.sun_intensity > 0.0 || next.sun_shadow_strength > 0.0)
+                {
+                    water_settings.light_direction =
+                        Some(light_from_angles(next.sun_elevation, next.sun_azimuth));
+                    water_settings.sun_aligned_light = true;
+                }
+                let _ = water.update_settings(queue, &self.mesh, 1.0, &water_settings);
             }
             self.water_waves_pending = 1;
         }

@@ -30,6 +30,126 @@ fn water_shader_parses_and_validates() {
 }
 
 #[test]
+fn water_shaders_translate_to_webgl2_glsl_es_300() {
+    use naga::back::glsl;
+    for (name, src) in [
+        ("water", WaterShading::SHADER_SRC),
+        ("water_category4", WaterCategory4::SHADER_SRC),
+    ] {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (module, info) = naga::back::pipeline_constants::process_overrides(
+            &module,
+            &info,
+            None,
+            &naga::back::PipelineConstants::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name} overrides: {e:?}"));
+        let options = glsl::Options {
+            version: glsl::Version::Embedded {
+                version: 300,
+                is_webgl: true,
+            },
+            ..Default::default()
+        };
+        for ep in &module.entry_points {
+            let pipeline = glsl::PipelineOptions {
+                shader_stage: ep.stage,
+                entry_point: ep.name.clone(),
+                multiview: None,
+            };
+            let mut out = String::new();
+            glsl::Writer::new(
+                &mut out,
+                &module,
+                &info,
+                &options,
+                &pipeline,
+                naga::proc::BoundsCheckPolicies::default(),
+            )
+            .and_then(|mut w| w.write().map(|_| ()))
+            .unwrap_or_else(|e| panic!("{name} {}: {e:?}", ep.name));
+            assert!(out.starts_with("#version 300 es"), "{name} {}", ep.name);
+        }
+    }
+}
+
+#[test]
+fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
+    let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::SHADER_SRC)));
+    let (_, ty) = module
+        .types
+        .iter()
+        .find(|(_, t)| t.name.as_deref() == Some("WaterUniforms"))
+        .expect("WaterUniforms in water.wgsl");
+    let naga::TypeInner::Struct { span, .. } = ty.inner else {
+        panic!("WaterUniforms must be a struct");
+    };
+    assert_eq!(span as usize, std::mem::size_of::<WaterUniforms>());
+    assert_eq!(std::mem::size_of::<WaterUniforms>() % 16, 0);
+
+    let mesh = synthetic_mesh(4, 4, |_, _| 0);
+    let wobble = MediaWobble::default();
+    let defaults = WaterSettings::default();
+    assert!((defaults.ripple_calm - 2.8).abs() < 1e-6);
+    assert!((defaults.ripple_max_wavelength - 16.0).abs() < 1e-6);
+    assert!(defaults.caustics);
+    assert!((defaults.caustics_strength - 0.5).abs() < 1e-6);
+    assert!((defaults.subsurface_scattering - 0.45).abs() < 1e-6);
+
+    let u0 = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &defaults,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert!((u0.optics[0] - 0.5).abs() < 1e-6);
+    assert!((u0.optics[1] - 0.45).abs() < 1e-6);
+    assert_eq!(u0.optics[2], 0.0);
+    assert!((u0.optics[3] - defaults.specular).abs() < 1e-6);
+
+    let sun_aligned = WaterSettings {
+        light_direction: Some([0.3, 0.8, -0.5]),
+        sun_aligned_light: true,
+        ..defaults
+    };
+    let u_sun = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &sun_aligned,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert_eq!(u_sun.optics[2], 0.0);
+
+    let explicit = WaterSettings {
+        light_direction: Some([0.3, 0.8, -0.5]),
+        sun_aligned_light: false,
+        caustics: false,
+        subsurface_scattering: 0.9,
+        ..defaults
+    };
+    let u_exp = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &explicit,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert_eq!(u_exp.optics[0], 0.0);
+    assert!((u_exp.optics[1] - 0.9).abs() < 1e-6);
+    assert_eq!(u_exp.optics[2], 1.0);
+}
+
+#[test]
 fn water_detail_entry_points_match_group2_bindings() {
     let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::SHADER_SRC)));
@@ -121,16 +241,33 @@ fn physical_bed_mirror(bed: [f32; 3], light: f32, tint: [f32; 3], depth: f32, mu
             1.055 * c.powf(1.0 / 2.4) - 0.055
         }
     };
-    let path = depth / mu.max(0.05);
+    let mu = mu.max(0.05);
+    let path = depth / mu;
+    let shared = s.light_fallback.expect("fallback");
+    let l_dir = light_from_angles(shared.0, shared.1);
+    let l_y = l_dir[1].max(0.22);
+    let s_sun = depth / l_y;
+    let eta = 1.0 / WATER_IOR;
+    let sin2_t = eta * eta * (1.0 - l_dir[1] * l_dir[1]).max(0.0);
+    let l_down_y = (1.0 - sin2_t).max(0.0).sqrt().max(0.35);
+    let cos_scatter = (l_down_y * mu).clamp(-1.0, 1.0);
+    let g_hg = 0.42f32;
+    let hg_denom = (1.0 + g_hg * g_hg - 2.0 * g_hg * cos_scatter).max(0.08);
+    let ph_hg = ((1.0 - g_hg * g_hg) / (hg_denom * hg_denom.sqrt())).min(1.65);
+    let sss_boost = 0.42 + 0.48 * s.subsurface_scattering.min(1.5);
     std::array::from_fn(|k| {
-        let a = (s.pure_absorption[k]
-            + s.dissolved_absorption[k]
-            + s.turbidity * s.turbidity_absorption)
-            * per;
+        let a_sel = (s.pure_absorption[k] + s.dissolved_absorption[k]) * per;
+        let a = a_sel + s.turbidity * s.turbidity_absorption * per;
         let b = (PURE_BACKSCATTER[k] + s.turbidity * s.backscatter_ratio * tint[k]) * per;
-        let kk = (a + b) * (1.0 + mu);
-        let t = (-kk * path).exp();
-        enc(lin(bed[k]) * t + light * b * 0.5 / kk * (1.0 - t))
+        let c_up = (a + b).max(1e-5);
+        let t_up = (-c_up * path).exp();
+        let t_down = (-a_sel * 0.40 * s_sun).exp();
+        let t_bed = t_up * t_down;
+        let k_amb = c_up * (1.0 + 0.65 * mu);
+        let in_amb = light * 0.58 * (b * 0.5 / k_amb) * (1.0 - (-k_amb * path).exp());
+        let k_sun = c_up + (a_sel * 0.42 + b) * (mu / l_down_y);
+        let in_sun = light * sss_boost * ph_hg * (b * 0.5 / k_sun) * (1.0 - (-k_sun * path).exp());
+        enc(lin(bed[k]) * t_bed + in_amb + in_sun)
     })
 }
 
@@ -726,7 +863,13 @@ fn sample_sub_band_lut_linear(lut: &[u16; SUB_BAND_LUT_LEN], r: f32) -> f32 {
 #[test]
 fn sub_band_variance_lut_matches_analytical_formula() {
     let lowest = crate::water::fft::band(crate::water::fft::CASCADES - 1).1 as f32;
-    let configs = [(0.03f32, 6.0f32), (0.015, 10.0), (0.05, 4.0), (0.5, 6.0)];
+    let configs = [
+        (0.03f32, 16.0f32),
+        (0.03, 6.0),
+        (0.015, 10.0),
+        (0.05, 4.0),
+        (0.5, 6.0),
+    ];
     let winds = [0.0f64, 0.1, 0.5, 1.0, 1.5, 3.0, 6.0, 12.0, 25.0];
     let mut max_texel_abs_err = 0.0f32;
     let mut max_texel_rel_err = 0.0f32;
@@ -967,6 +1110,17 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
     assert_eq!(water_off.uniforms.fft[1], expected_scalar);
     assert!(expected_scalar > 0.0);
     assert!(read_lut(&water_off).iter().all(|&b| b == 0));
+
+    let live_next = WaterSettings {
+        caustics: false,
+        caustics_strength: 0.9,
+        subsurface_scattering: 0.8,
+        ..shelter_off
+    };
+    assert!(!water_off.requires_rebuild_for(&live_next, 1.0));
+    assert!(water_off.update_settings(&queue, &mesh, 1.0, &live_next));
+    assert_eq!(water_off.uniforms.optics[0], 0.0);
+    assert!((water_off.uniforms.optics[1] - 0.8).abs() < 1e-6);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

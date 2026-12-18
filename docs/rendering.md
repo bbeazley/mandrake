@@ -329,8 +329,11 @@ when the water is the original's: a textured, wobbling surface with reflections.
 [configuration.md](configuration.md#enhanced-water-water).
 
 - **The bed.** The landscape under the water is drawn at its real height and seen through the
-  surface. It is refracted (Snell's law), absorbed and in-scattered by the water's depth, and
-  blurred with path length.
+  surface. Eye rays and submerged wading/media sprites (`t_submerged`) are refracted (Snell's law,
+  with alpha-safe fallback at dry/clip edges), sunlit shallow beds are filtered by dual-path
+  downward spectral absorption plus upward column extinction and Henyey-Greenberg forward/subsurface
+  in-scattering (`subsurface_scattering`), focused analytic ray-divergence caustics (`caustics`,
+  `caustics_strength`) dance across sunlit shallows, and the bed blurs smoothly with path length.
 - **The river bed repaint** (`water::bed::repaint_water_paint`, `crates/mandrake-client/src/water_bed.rs`).
   The original maps paint their water into the colour map. At load, the painted water is replaced
   by patches of the map's own dry ground. Only the map's own colour indices are used, so no new art
@@ -338,15 +341,21 @@ when the water is the original's: a textured, wobbling surface with reflections.
 - **The surface.** It moves with the original wobble (scaled by `swell`), plus three things:
   - interactive ripples: a wave-equation height field driven by moving units and splashes
     (`water::ripples::RippleField`, `crates/mandrake-client/src/water_ripples_input.rs`);
-  - wind waves: three FFT cascades of a Tessendorf spectrum driven by the game's wind
-    (`water::fft::FftWaves`);
+  - wind waves: three incommensurate FFT cascades (`43.0`, `9.7`, and `2.1` m) of a Tessendorf
+    spectrum driven by the game's wind (`water::fft::FftWaves`), replacing the un-mipped plane-wave
+    wobble slope when `wind_ripples` is active;
   - gust patches and fetch-limited shelter.
 
-  The wind waves, gusts, shore swash and glint points are generated, and are the second named
-  exception to the art rule.
+  The wind waves, gusts, shore swash, caustics and glint points are generated, and are the second
+  named exception to the art rule.
 - **Lighting the water.** Reflections are drawn into their own layer and distorted by the wave
-  slope, with Fresnel. The light direction for the sun glint is fitted from the map's baked shading
-  (`water::fit_light`), because the original data has no light direction.
+  slope, combined with an atmospheric Rayleigh/Mie sky dome via 2-point Gauss-Hermite microfacet
+  Fresnel integration over unresolved wave-slope variance so rough gusts contrast naturally against
+  calm sheltered lees. Sun glint uses Trowbridge-Reitz GGX microfacet specular with fringe sparkles
+  (`glint_points`) and filmic highlight rolloff, coupled to the active `DirectionalSun` and gated by
+  `SunShadowMap` visibility (or fitted from the map's baked shading via `water::fit_light` when no
+  directional sun or explicit `light_direction` is active), alongside shadowed GGX specular and
+  local volume scatter from dynamic point lights (`scene.lights`).
 - **Live preset preview.** `mandrake-ballistic`'s Myth II viewport (`m2_studio::M2ViewportScene`) reuses
   `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `SunShadowMap`, `WaterShading`,
   `GtaoPass`, and `SceneUniforms` directly inside its `wgpu` viewport (`WaterShading::update_settings`

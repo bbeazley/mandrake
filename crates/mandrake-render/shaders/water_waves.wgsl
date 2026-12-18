@@ -25,14 +25,11 @@ fn water_waves_at(
     fetch_r: f32,
 ) -> WaterWaves {
     let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
-    let wave = cos(WATER_TAU * fract(turns));
     let info = grid_info(cr);
     let depth = max(info.y - info.x, 0.0);
-    let k = water.wobble.x * wave * WATER_TAU / 65536.0 * water.wobble.y
-        * wave_scale(depth) * water.falloff.z;
-    let dh_dcol = k * water.phase.y;
-    let dh_drow = k * water.phase.z;
     let ripple = ripple_slope(cr);
+    var dh_dcol = 0.0;
+    var dh_drow = 0.0;
     var wind = vec3<f32>(0.0);
     var wave_height = 0.0;
     if (water.fft.x > 0.5) {
@@ -41,6 +38,13 @@ fn water_waves_at(
         let local = gust_at(world);
         wind = vec3<f32>(fft.xy * local, fft.z * local * local);
         wave_height = fft.w;
+    } else {
+        let wave = cos(WATER_TAU * fract(turns));
+        let mip_fade = 1.0 / (1.0 + 2.5 * footprint * water.grid.z);
+        let k = water.wobble.x * wave * WATER_TAU / 65536.0 * water.wobble.y
+            * wave_scale(depth) * water.falloff.z * mip_fade;
+        dh_dcol = k * water.phase.y;
+        dh_drow = k * water.phase.z;
     }
     let dh_dx = -(dh_dcol + ripple.x) * water.grid.z + wind.x;
     let dh_dz = (dh_drow + ripple.y) * water.grid.z + wind.y;

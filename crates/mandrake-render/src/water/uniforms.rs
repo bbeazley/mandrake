@@ -36,8 +36,12 @@ pub(super) struct WaterUniforms {
     pub(super) glint: [f32; 4],
     /// The reflections: unused, strength, distortion (render units), blur (screen heights).
     pub(super) reflection: [f32; 4],
-    /// `glint_size` (pixels), `bed_blur`, unused x2.
+    /// `glint_size` (pixels), `bed_blur`, `shore_swash`, `min_depth` (render units).
     pub(super) reflection_extra: [f32; 4],
+    /// Selective downward absorption `(pure + dissolved) * per_cell` (RGB), and `turbidity`.
+    pub(super) selective_absorption: [f32; 4],
+    /// `[caustics_strength_if_on, subsurface_scattering, explicit_light_override, configured_specular]`.
+    pub(super) optics: [f32; 4],
 }
 
 /// A 16-bit phase step as the alias nearest zero, in 1/65536 turns.
@@ -235,6 +239,30 @@ pub(super) fn build_uniforms(
             0.0,
             per_cell,
             std::f32::consts::TAU / settings.ripple_max_wavelength.max(1e-3),
+        ],
+        selective_absorption: {
+            let a = settings.pure_absorption;
+            let d = settings.dissolved_absorption;
+            [
+                (a[0].max(0.0) + d[0].max(0.0)) * per_cell,
+                (a[1].max(0.0) + d[1].max(0.0)) * per_cell,
+                (a[2].max(0.0) + d[2].max(0.0)) * per_cell,
+                settings.turbidity.max(0.0),
+            ]
+        },
+        optics: [
+            if settings.caustics {
+                settings.caustics_strength.max(0.0)
+            } else {
+                0.0
+            },
+            settings.subsurface_scattering.max(0.0),
+            if settings.light_direction.is_some() && !settings.sun_aligned_light {
+                1.0
+            } else {
+                0.0
+            },
+            settings.specular.max(0.0),
         ],
     }
 }

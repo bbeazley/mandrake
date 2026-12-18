@@ -1256,6 +1256,12 @@ backscatter_ratio = 0.019
 # Tint the particles' backscatter by the water colour of color_mode (above), normalized to its
 # brightest channel, so each map keeps its own hue. false = neutral particles.
 scatter_tint = true
+# Forward subsurface scattering through sunlit shallow columns and elevated wave crests (0 = off).
+subsurface_scattering = 0.45
+# Refractive sunlight caustics focused by mid/fine waves and ripples onto shallow beds (false = off).
+caustics = true
+# Strength of shallow-water caustics when caustics = true (0 = none).
+caustics_strength = 0.5
 
 # How much the water blurs the bed seen through it (forward scattering, the surface's jitter):
 # blur radius in cells per cell of path through the water (0 = none). At the waterline there is
@@ -1296,7 +1302,7 @@ ripple_damping = 0.8
 
 # --- Wind ripples (default on) ---
 # Small directional waves in the surface's normal (no geometry), Tessendorf-style: three periodic
-# tiles (31, 7.3 and 1.7 m, not commensurate) of a random spectrum (fixed seed), one band of
+# tiles (43, 9.7 and 2.1 m, not commensurate) of a random spectrum (fixed seed), one band of
 # wavelengths each, updated up to 60 times a second; irregular, no visible pattern. The spectrum
 # is Phillips-like around the wind direction between the two wavelengths below, with Cox & Munk's
 # total slope, slowed in the shallows (w^2 = g k tanh(k h)); what a pixel averages away widens the
@@ -1306,10 +1312,10 @@ wind_ripples = true
 # Metres per second of ripple wind per metre per second of the game's wind.
 ripple_wind_scale = 1.5
 # Ripple wind (metres per second) with no game wind; with wind the two add.
-ripple_calm = 1.5
+ripple_calm = 2.8
 # Shortest and longest ripple wavelengths, metres (the spectrum's soft cuts).
 ripple_min_wavelength = 0.03
-ripple_max_wavelength = 6.0
+ripple_max_wavelength = 16.0
 
 # Gusts (cat's paws): a slow, smooth patch field drifting with the wind scales the ripples
 # locally, rough patches and glassy calm between (generated too).

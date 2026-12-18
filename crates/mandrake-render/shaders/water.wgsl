@@ -22,6 +22,8 @@ struct WaterUniforms {
     glint: vec4<f32>,
     reflection: vec4<f32>,
     reflection_extra: vec4<f32>,
+    selective_absorption: vec4<f32>,
+    optics: vec4<f32>,
 };
 
 const WATER_G: f32 = 9.81;
@@ -167,3 +169,43 @@ fn water_grid(world: vec3<f32>) -> vec2<f32> {
 }
 
 const WATER_TAU: f32 = 6.28318530718;
+
+struct WaterLight {
+    dir: vec3<f32>,
+    color_srgb: vec3<f32>,
+    specular: f32,
+    sun_coupled: bool,
+};
+
+fn active_water_light() -> WaterLight {
+    let explicit_override = water.optics.z > 0.5;
+    let sun_active = sun_shadow.shadow_params.x > 0.0;
+    if (sun_active && !explicit_override) {
+        let sun_len = length(sun_shadow.sun_dir_intensity.xyz);
+        let dir = select(
+            water.light.xyz,
+            sun_shadow.sun_dir_intensity.xyz / max(sun_len, 1.0e-5),
+            sun_len > 1.0e-4,
+        );
+        let sun_gain = 0.65 + 0.55 * max(sun_shadow.sun_dir_intensity.w, 0.0);
+        let color_srgb = sun_shadow.sun_color_shadow.rgb * water.light_color.rgb * sun_gain;
+        return WaterLight(dir, color_srgb, water.optics.w, true);
+    }
+    return WaterLight(water.light.xyz, water.light_color.rgb, water.light.w, false);
+}
+
+fn water_sun_visibility(world_pos: vec3<f32>) -> f32 {
+    if (sun_shadow.shadow_params.x <= 0.0) {
+        return 1.0;
+    }
+    let raw_vis = sun_shadow_visibility(world_pos, vec3<f32>(0.0, 0.035, 0.0));
+    return mix(1.0, raw_vis, clamp(sun_shadow.sun_color_shadow.w, 0.0, 1.0));
+}
+
+fn water_filmic(x_in: vec3<f32>) -> vec3<f32> {
+    let x = max(x_in, vec3<f32>(0.0));
+    let peak = max(x.r, max(x.g, x.b));
+    let hue_preserved = x / (1.0 + peak * 0.35);
+    let channel_rolled = x / (vec3<f32>(1.0) + x * 0.35);
+    return mix(hue_preserved, channel_rolled, clamp((peak - 1.0) * 0.4, 0.0, 0.65));
+}

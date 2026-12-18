@@ -292,6 +292,29 @@ impl BallisticApp {
                                             .text("Turbidity"),
                                     )
                                     .changed();
+                                preset_changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut p.water.subsurface_scattering,
+                                            0.0..=1.5,
+                                        )
+                                        .text("Subsurface"),
+                                    )
+                                    .changed();
+                                preset_changed |= ui
+                                    .checkbox(&mut p.water.caustics, "Shallow Caustics")
+                                    .changed();
+                                if p.water.caustics {
+                                    preset_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut p.water.caustics_strength,
+                                                0.0..=1.5,
+                                            )
+                                            .text("Caustics"),
+                                        )
+                                        .changed();
+                                }
                             } else {
                                 preset_changed |= ui
                                     .add(

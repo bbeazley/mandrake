@@ -18,7 +18,7 @@
 
 /// Cascades and their tile sizes (metres).
 pub const CASCADES: usize = 3;
-pub const TILE_METERS: [f32; CASCADES] = [31.0, 7.3, 1.7];
+pub const TILE_METERS: [f32; CASCADES] = [43.0, 9.7, 2.1];
 /// Tile side in texels.
 pub const N: usize = 64;
 const LOG_N: u32 = 6;

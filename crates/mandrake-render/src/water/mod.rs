@@ -52,6 +52,7 @@ pub struct WaterShading {
     color_mode: WaterColorMode,
     color_radius: f32,
     light_direction: Option<[f32; 3]>,
+    sun_aligned_light: bool,
     fitted_light: Option<[f32; 3]>,
     specular: f32,
     light_fit_min_r2: f32,
@@ -394,6 +395,7 @@ impl WaterShading {
             color_mode: settings.color_mode,
             color_radius: settings.color_radius,
             light_direction: settings.light_direction,
+            sun_aligned_light: settings.sun_aligned_light,
             fitted_light: None,
             specular: settings.specular,
             light_fit_min_r2: settings.light_fit_min_r2,
@@ -686,6 +688,8 @@ impl WaterShading {
 
     pub fn set_light_direction(&mut self, queue: &wgpu::Queue, direction: Option<[f32; 3]>) {
         self.light_direction = direction;
+        self.sun_aligned_light = direction.is_some();
+        self.uniforms.optics[2] = 0.0;
         let resolved = direction.map(normalized).or(self.fitted_light).or_else(|| {
             self.light_fallback
                 .map(|(elevation, azimuth)| light_from_angles(elevation, azimuth))
@@ -744,6 +748,7 @@ impl WaterShading {
         self.light_fit_min_r2 = settings.light_fit_min_r2;
         self.light_fallback = settings.light_fallback;
         self.light_direction = settings.light_direction;
+        self.sun_aligned_light = settings.sun_aligned_light;
         let resolved_light = settings
             .light_direction
             .map(normalized)
