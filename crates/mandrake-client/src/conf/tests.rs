@@ -1024,6 +1024,56 @@ fn plugins_settings_fall_back_to_mandrake_toml_for_shipped_and_custom_presets() 
 }
 
 #[test]
+fn game_data_dirs_fall_back_to_sibling_mandrake_toml_without_inheriting_game() {
+    let dir = scratch("game-dirs-preset-fallback");
+    let main_conf = dir.join("mandrake.toml");
+    std::fs::write(
+        &main_conf,
+        "[game]\ngame = \"myth3\"\nmyth2_data = \"rel-myth2\"\n\
+         tfl_data = \"/opt/games/tfl\"\nmyth3_data = \"rel-myth3\"\n",
+    )
+    .unwrap();
+
+    let shipped_dir = dir.join("shipped");
+    std::fs::create_dir_all(&shipped_dir).unwrap();
+    let shipped_conf = shipped_dir.join("mandrake.modernretro.toml");
+    std::fs::write(&shipped_conf, "[display]\nsampling = \"sharp\"\n").unwrap();
+
+    let custom_conf = dir.join("mandrake.custom.toml");
+    std::fs::write(
+        &custom_conf,
+        "[game]\nmyth2_data = \"/custom/myth2\"\n\n[display]\nsampling = \"sharp\"\n",
+    )
+    .unwrap();
+
+    let shipped_text = std::fs::read_to_string(&shipped_conf).unwrap();
+    let (shipped_game, shipped_problems) = parse_game_with_fallback(&shipped_conf, &shipped_text);
+    assert!(shipped_problems.is_empty(), "{shipped_problems:?}");
+    assert_eq!(shipped_game.game, None);
+    assert_eq!(shipped_game.myth2_data, Some(dir.join("rel-myth2")));
+    assert_eq!(shipped_game.tfl_data, Some(PathBuf::from("/opt/games/tfl")));
+    assert_eq!(shipped_game.myth3_data, Some(dir.join("rel-myth3")));
+
+    let custom_text = std::fs::read_to_string(&custom_conf).unwrap();
+    let (custom_game, custom_problems) = parse_game_with_fallback(&custom_conf, &custom_text);
+    assert!(custom_problems.is_empty(), "{custom_problems:?}");
+    assert_eq!(custom_game.game, None);
+    assert_eq!(custom_game.myth2_data, Some(PathBuf::from("/custom/myth2")));
+    assert_eq!(custom_game.tfl_data, Some(PathBuf::from("/opt/games/tfl")));
+    assert_eq!(custom_game.myth3_data, Some(dir.join("rel-myth3")));
+
+    let parsed = parse_args(words(&[
+        "--conf",
+        shipped_conf.to_str().unwrap(),
+        "--headless",
+    ]))
+    .expect("parse shipped preset with fallback [game]");
+    assert_eq!(parsed.game, None);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn open_url_rejects_extra_cli_flags_to_prevent_quote_breakout() {
     let ok = parse_args(words(&[
         "--open-url",

@@ -345,6 +345,7 @@ impl LauncherApp {
             extra_args: &self.state.extra_args,
             session_args: &[],
             experimental_m3_maps: self.experimental_m3_maps,
+            myth2_dir: self.folders.effective_dir(Game::Myth2),
             myth3_dir: self.folders.effective_dir(Game::Myth3),
         })?;
         Ok(cmd.display_command())
@@ -491,6 +492,7 @@ impl LauncherApp {
             extra_args: &self.state.extra_args,
             session_args,
             experimental_m3_maps: self.experimental_m3_maps,
+            myth2_dir: self.folders.effective_dir(Game::Myth2),
             myth3_dir: self.folders.effective_dir(Game::Myth3),
         }) {
             Ok(cmd) => cmd,

@@ -310,9 +310,9 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         }
         None => text,
     };
-    let (game, problems) = parse_game(&table_text(&text, &["game"]), path.parent());
-    for p in problems {
-        eprintln!("game: {}: {p}; left out", path.display());
+    let (game, problems) = parse_game_with_fallback(&path, &text);
+    for (source, p) in problems {
+        eprintln!("game: {}: {p}; left out", source.display());
     }
     let (experimental, exp_problems) =
         mandrake_conf::parse_experimental_table(&table_text(&text, &["experimental"]));
@@ -493,6 +493,35 @@ pub fn parse_game(text: &str, folder: Option<&Path>) -> (GameTable, Vec<String>)
         }
     }
     (table, problems)
+}
+
+fn parse_game_with_fallback(path: &Path, text: &str) -> (GameTable, Vec<(PathBuf, String)>) {
+    let (mut game, problems) = parse_game(&table_text(text, &["game"]), path.parent());
+    let mut all_problems: Vec<(PathBuf, String)> = problems
+        .into_iter()
+        .map(|p| (path.to_path_buf(), p))
+        .collect();
+    if (game.myth2_data.is_none() || game.tfl_data.is_none() || game.myth3_data.is_none())
+        && let Some(fallback_path) = plugins_settings_path(Some(path))
+            .filter(|p| p != path && crate::config_store::is_file(p))
+        && let Ok(fallback_text) = crate::config_store::read_to_string(&fallback_path)
+    {
+        let (fallback, fb_problems) = parse_game(
+            &table_text(&fallback_text, &["game"]),
+            fallback_path.parent(),
+        );
+        all_problems.extend(fb_problems.into_iter().map(|p| (fallback_path.clone(), p)));
+        if game.myth2_data.is_none() {
+            game.myth2_data = fallback.myth2_data;
+        }
+        if game.tfl_data.is_none() {
+            game.tfl_data = fallback.tfl_data;
+        }
+        if game.myth3_data.is_none() {
+            game.myth3_data = fallback.myth3_data;
+        }
+    }
+    (game, all_problems)
 }
 
 const OLD_FILES: [(&str, TablePath); 7] = [

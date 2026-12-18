@@ -22,6 +22,7 @@ pub struct LaunchSpec<'a> {
     pub extra_args: &'a str,
     pub session_args: &'a [OsString],
     pub experimental_m3_maps: bool,
+    pub myth2_dir: Option<&'a Path>,
     pub myth3_dir: Option<&'a Path>,
 }
 
@@ -106,7 +107,7 @@ pub fn split_extra_args(raw: &str) -> Result<Vec<String>, String> {
 pub fn build_launch_command(spec: &LaunchSpec<'_>) -> Result<LaunchCommand, String> {
     let extra = split_extra_args(spec.extra_args)?;
     let mut args: Vec<OsString> =
-        Vec::with_capacity(6 + spec.plugin_args.len() + extra.len() + spec.session_args.len());
+        Vec::with_capacity(8 + spec.plugin_args.len() + extra.len() + spec.session_args.len());
     args.push(OsString::from("--game"));
     args.push(OsString::from(game_cli_name(spec.game)));
     match spec.game {
@@ -122,6 +123,10 @@ pub fn build_launch_command(spec: &LaunchSpec<'_>) -> Result<LaunchCommand, Stri
         Game::Tfl => {
             args.push(OsString::from("--tfl-data"));
             args.push(spec.game_dir.as_os_str().to_owned());
+            if let Some(m2_dir) = spec.myth2_dir {
+                args.push(OsString::from("--archive"));
+                args.push(m2_dir.join("tags").join("small install").into_os_string());
+            }
         }
         Game::Myth3 => {
             args.push(OsString::from("--m3-data"));
@@ -325,6 +330,7 @@ mod tests {
             extra_args: persistent_extra,
             session_args: &join_session,
             experimental_m3_maps: false,
+            myth2_dir: None,
             myth3_dir: None,
         })
         .expect("build launch command");
@@ -342,6 +348,64 @@ mod tests {
                 "on",
                 "--net-join",
                 "play.example.com:3456"
+            ]
+        );
+    }
+
+    #[test]
+    fn build_launch_command_passes_myth2_archive_for_tfl_when_myth2_dir_is_set() {
+        let with_m2 = build_launch_command(&LaunchSpec {
+            binary: Path::new("/opt/mandrake/mandrake"),
+            game: Game::Tfl,
+            game_dir: Path::new("/games/tfl"),
+            conf_path: Path::new("/cfg/mandrake.custom.toml"),
+            plugin_args: &[],
+            extra_args: "",
+            session_args: &[],
+            experimental_m3_maps: false,
+            myth2_dir: Some(Path::new("/games/myth2")),
+            myth3_dir: None,
+        })
+        .expect("build tfl launch command with myth2_dir");
+        assert_eq!(
+            with_m2.args,
+            vec![
+                OsString::from("--game"),
+                OsString::from("tfl"),
+                OsString::from("--tfl-data"),
+                OsString::from("/games/tfl"),
+                OsString::from("--archive"),
+                Path::new("/games/myth2")
+                    .join("tags")
+                    .join("small install")
+                    .into_os_string(),
+                OsString::from("--conf"),
+                OsString::from("/cfg/mandrake.custom.toml"),
+            ]
+        );
+
+        let without_m2 = build_launch_command(&LaunchSpec {
+            binary: Path::new("/opt/mandrake/mandrake"),
+            game: Game::Tfl,
+            game_dir: Path::new("/games/tfl"),
+            conf_path: Path::new("/cfg/mandrake.custom.toml"),
+            plugin_args: &[],
+            extra_args: "",
+            session_args: &[],
+            experimental_m3_maps: false,
+            myth2_dir: None,
+            myth3_dir: None,
+        })
+        .expect("build tfl launch command without myth2_dir");
+        assert_eq!(
+            without_m2.args,
+            vec![
+                OsString::from("--game"),
+                OsString::from("tfl"),
+                OsString::from("--tfl-data"),
+                OsString::from("/games/tfl"),
+                OsString::from("--conf"),
+                OsString::from("/cfg/mandrake.custom.toml"),
             ]
         );
     }

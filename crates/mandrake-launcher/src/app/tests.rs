@@ -103,6 +103,7 @@ fn launch_preview_reflects_saved_plugin_profiles_for_each_game() {
         extra_args: "",
         session_args: &[],
         experimental_m3_maps: false,
+        myth2_dir: None,
         myth3_dir: None,
     })
     .expect("build TFL launch command");
