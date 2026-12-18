@@ -21,12 +21,12 @@ const {
   compute_report_signature, detect_recording_game,
 } = await import(codeUrl('./pkg/mandrake_web.js'));
 const { M2WebAudio } = await import(codeUrl('./js/mandrake-web-audio.js'));
-const {
-  ROOM_CODE_RE: ROOM_RE,
-  installNet,
-  sanitizeExtraArgs,
-  sanitizeMetaserverParam,
-} = await import(codeUrl('./js/mandrake-net-ws.js'));
+const { installNet, ROOM_CODE_RE: ROOM_RE, sanitizeExtraArgs, sanitizeMetaserverParam } = await import(
+  codeUrl('./js/mandrake-net-ws.js')
+);
+const { installTouchControls, parseTouchEnabled } = await import(
+  codeUrl('./js/mandrake-touch.js')
+);
 
 const DIRS = ['tags', 'plugins', 'recordings', 'preferences', 'm3_maps'];
 const OS_JUNK_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
@@ -681,6 +681,7 @@ async function run(files, picked, words0) {
   start_game(words);
   $('landing').hidden = !params.has('keep-status');
   reporter.syncUi();
+  touchControls.syncUi();
   const canvas = $('myth2');
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.focus();
@@ -783,6 +784,12 @@ function readChoices(c) {
 }
 
 const coarsePointer = () => Boolean(globalThis.matchMedia?.('(pointer: coarse)').matches);
+const touchControls = installTouchControls({
+  canvas: $('myth2'),
+  enabled: parseTouchEnabled(location.search, coarsePointer()),
+  isGameActive: () => engineStarted && $('landing').hidden,
+  isModalOpen: () => !$('report-modal').hidden,
+});
 const clientCaps = () => ({
   gpu: navigator.gpu ? '1' : '0',
   opfs: navigator.storage?.getDirectory ? '1' : '0',
@@ -805,6 +812,7 @@ function showError(e) {
   }
   $('landing').hidden = false;
   reporter.syncUi();
+  touchControls.syncUi();
   $('error').hidden = false;
   $('error').textContent = (engineStarted ? 'The game could not start: ' : 'Could not load the game data: ')
     + msg;

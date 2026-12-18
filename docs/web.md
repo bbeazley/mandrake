@@ -83,6 +83,7 @@ page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the cl
 | `mandrake-audio-worklet.js` | `"m2-mixer-output"` worklet: plays the posted blocks and reports what it consumed. All mixing happens in wasm on the main thread. |
 | `mandrake-net-ws.js` | `installNet()` sets `globalThis.m2Net` (`open`, `state`, `take`, `send`, `close`, `url`, `why`), enforcing same-origin WebSocket targets (`wss:` on https) on public origins while permitting cross-port localhost URLs during local development. Also exports `sanitizeMetaserverParam` and `sanitizeExtraArgs`. |
 | `mandrake-report.js` | `installReporter(...)`: opt-in redacted bug/crash report UI (`globalThis.m2Report`), Proof-of-Work solver, offline bundle download, and `mandrake-reports` submission hook. |
+| `mandrake-touch.js` | `installTouchControls(...)`: optional mobile/tablet touch-controls shell overlay (auto-enabled on coarse pointers, overridden with `?touch=1`/`?touch=0`). Maps single-finger tap/drag to left (`Sel`) or right (`Ord`) mouse events, two-finger drag to camera pan (`W`/`S`/`Z`/`X`), and two-finger pinch to zoom (`WheelEvent`), with edge buttons for `Q`/`E` orbit, `Shift`, `T` (`Spec`), `Ctrl` (`Atk`), `Space` (`Stop`), and `G` (`Guard`). |
 
 The page itself is `scripts/web/client.html` and `scripts/web/client.js`. It is the landing page:
 a display preset, the player's name and colours, an optional **Private Room** row when multi-room
@@ -111,7 +112,7 @@ multiplayer connection straight to `/?room=CODE` or `/myth2-ws?room=CODE`; ignor
 the URL when `?game=tfl` is loaded or selected), `?metaserver=/metaserver-ws` (restricted to same-origin relative paths on public
 origins), `?args=...` (extra command-line words; network-redirecting flags such as
 `--metaserver-host`, `--net-join`, and `--open-url` are permitted only on localhost dev origins),
-`?mute`, `?own`.
+`?mute`, `?own`, `?touch=1` / `?touch=0` (force-enable or disable the mobile touch-controls overlay).
 
 ## Networking and metaserver in the browser
 
