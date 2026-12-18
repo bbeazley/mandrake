@@ -365,7 +365,39 @@ pub(crate) fn encode_world(
             mark(encoder, Mark::SoftEdgeMask);
         });
     }
-    if let (Some(water), PassRule::Myth2, false) = (draws.water, rule, passes.skip.scene) {
+    let water_active = match (draws.water, rule, passes.skip.scene) {
+        (Some(water), PassRule::Myth2, false) => Some(water),
+        _ => None,
+    };
+    let water_lowered = water_active.filter(|w| w.lowered_buffer().is_some());
+    let pre_water_dry =
+        water_lowered.is_some_and(mandrake_render::water::WaterShading::is_physical);
+    if let Some(water) = water_lowered
+        && pre_water_dry
+        && !passes.skip.opaque
+    {
+        let mut pass = begin_opaque_continue(encoder, targets.color, targets.depth);
+        water.render_dry(
+            &mut pass,
+            draws.terrain_renderer,
+            draws.terrain_mesh,
+            draws.landscape,
+        );
+        water.render_wet(
+            &mut pass,
+            draws.terrain_renderer,
+            draws.terrain_mesh,
+            draws.landscape,
+        );
+    }
+    if let Some(water) = water_active {
+        water.capture_ssr_scene(
+            draws.device,
+            draws.queue,
+            encoder,
+            targets.color_texture,
+            targets.depth,
+        );
         let mut pass = begin_opaque_continue(encoder, targets.interface, targets.depth);
         water.render_under(
             &mut pass,
@@ -380,14 +412,9 @@ pub(crate) fn encode_world(
             PassRule::Myth2 => begin_opaque_continue(encoder, targets.color, targets.depth),
             PassRule::Tfl => begin_depth_cleared(encoder, targets.color, targets.depth),
         };
-        let water = match (draws.water, rule, passes.skip.scene) {
-            (Some(water), PassRule::Myth2, false) if water.lowered_buffer().is_some() => {
-                Some(water)
-            }
-            _ => None,
-        };
+        let water = water_lowered;
         if let Some(water) = water {
-            if !passes.skip.opaque {
+            if !pre_water_dry && !passes.skip.opaque {
                 water.render_dry(
                     &mut pass,
                     draws.terrain_renderer,

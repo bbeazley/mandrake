@@ -289,6 +289,7 @@ impl M2ViewportScene {
 
         if use_enhanced_water {
             let water = self.water.as_ref().expect("checked");
+            let pre_water_dry = water.is_physical();
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("M2 Water Bed Scene Pass"),
@@ -319,7 +320,28 @@ impl M2ViewportScene {
                     &self.terrain_mesh,
                     landscape_bg,
                 );
+                if pre_water_dry {
+                    water.render_dry(
+                        &mut pass,
+                        &self.terrain_renderer,
+                        &self.terrain_mesh,
+                        landscape_bg,
+                    );
+                    water.render_wet(
+                        &mut pass,
+                        &self.terrain_renderer,
+                        &self.terrain_mesh,
+                        landscape_bg,
+                    );
+                }
             }
+            water.capture_ssr_scene(
+                Some(device),
+                Some(queue),
+                encoder,
+                Some(color_srgb.texture()),
+                depth,
+            );
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("M2 Water Under Pass"),
@@ -375,18 +397,20 @@ impl M2ViewportScene {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                water.render_dry(
-                    &mut pass,
-                    &self.terrain_renderer,
-                    &self.terrain_mesh,
-                    landscape_bg,
-                );
-                water.render_wet(
-                    &mut pass,
-                    &self.terrain_renderer,
-                    &self.terrain_mesh,
-                    landscape_bg,
-                );
+                if !pre_water_dry {
+                    water.render_dry(
+                        &mut pass,
+                        &self.terrain_renderer,
+                        &self.terrain_mesh,
+                        landscape_bg,
+                    );
+                    water.render_wet(
+                        &mut pass,
+                        &self.terrain_renderer,
+                        &self.terrain_mesh,
+                        landscape_bg,
+                    );
+                }
                 water.render_surface_depth(
                     &mut pass,
                     &self.terrain_renderer,

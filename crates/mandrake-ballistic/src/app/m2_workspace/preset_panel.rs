@@ -347,6 +347,19 @@ impl BallisticApp {
                                         .text("Reflections"),
                                 )
                                 .changed();
+                            if p.water.physical {
+                                preset_changed |= ui
+                                    .checkbox(&mut p.water.ssr, "Terrain Reflections (SSR)")
+                                    .changed();
+                                if p.water.ssr {
+                                    preset_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut p.water.ssr_strength, 0.0..=2.0)
+                                                .text("SSR Strength"),
+                                        )
+                                        .changed();
+                                }
+                            }
                             preset_changed |= ui
                                 .add(
                                     egui::Slider::new(&mut p.water.shore_swash, 0.0..=1.5)
@@ -356,6 +369,14 @@ impl BallisticApp {
                             preset_changed |= ui
                                 .checkbox(&mut p.water.wind_ripples, "Wind Waves (FFT)")
                                 .changed();
+                            if p.water.wind_ripples {
+                                preset_changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.water.choppiness, 0.0..=2.0)
+                                            .text("Choppiness"),
+                                    )
+                                    .changed();
+                            }
                             preset_changed |= ui
                                 .checkbox(&mut p.water.ripples, "Surface Ripples")
                                 .changed();

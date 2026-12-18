@@ -68,6 +68,9 @@ var t_smooth_floor: texture_2d<f32>;
 @group(3) @binding(12)
 var s_clamp_linear: sampler;
 
+@group(3) @binding(14)
+var t_ssr_half: texture_2d<f32>;
+
 struct WaterVertexOutput {
     @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -139,17 +142,69 @@ fn vs_bed_detail(in: DetailVertexInput) -> WaterDetailVertexOutput {
     return out;
 }
 
+fn surface_grid(uv: vec2<f32>) -> vec2<f32> {
+    let dims = vec2<f32>(textureDimensions(t_floor)) - vec2<f32>(1.0);
+    return round(uv * dims * 24.0) / 24.0;
+}
+
 @vertex
 fn vs_surface(in: VertexInput) -> WaterVertexOutput {
-    let cr = vertex_grid(in.uv);
+    let cr = surface_grid(in.uv);
     let info = grid_info(cr);
     let cell = 1.0 / water.grid.z;
     var p = vec3<f32>(water.grid.x - cr.x * cell, info.y, cr.y * cell - water.grid.y);
-    if (info.w > 0.999 && all(fract(cr) == vec2<f32>(0.0))) {
-        let depth = max(info.y - info.x, 0.0);
-        var d = (in.position - p) * wave_scale(depth) * water.falloff.z;
-        d.y = max(d.y, -0.9 * depth);
-        p = p + d;
+    if (info.z > 0.999) {
+        let floor_h = smooth_floor(cr);
+        let depth = max(info.y - min_depth() - floor_h, 0.0);
+        if (depth > 0.0) {
+            let w_scale = wave_scale(depth);
+            let shore_taper = smoothstep(0.0, 0.08, depth);
+            let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
+            var dy = 0.0;
+            var dxz = vec2<f32>(0.0);
+            if (water.fft.x > 0.5) {
+                var fetch_r = 1.0;
+                if (water.fetch.x >= 0.5) {
+                    fetch_r = fetch_sample(cr).x;
+                }
+                let k_p = fetch_peak_from_r(fetch_r);
+                let local = gust_at(p);
+                let ds = cell * max(water.fft.w, 0.25);
+                var fft_h = 0.0;
+                var fft_d = vec2<f32>(0.0);
+                for (var c = 0; c < 3; c++) {
+                    let cascade = water.cascades[c];
+                    let pw = peak_weight(cascade.z, k_p);
+                    if (pw > 0.02) {
+                        let lod = clamp(log2(max(ds * cascade.x * 128.0, 1.0)), 0.0, 7.0);
+                        let shoal = sqrt(tanh(cascade.y * max(depth, 1.0e-4)));
+                        let keep = shoal * pw * local;
+                        let uv = p.xz * cascade.x;
+                        let wt = textureSampleLevel(t_waves, s_waves, uv, c, lod);
+                        let ct = textureSampleLevel(t_waves, s_waves, uv, c + 3, lod);
+                        fft_h += wt.w * keep;
+                        fft_d += ct.xy * keep;
+                    }
+                }
+                let inv_per_cell = 1.0 / max(water.fetch.z, 1.0e-4);
+                dy += fft_h * inv_per_cell * shore_taper;
+                let horiz_fade = shore_taper * smoothstep(0.0, 0.25, depth) * clamp(info.w, 0.0, 1.0);
+                dxz += fft_d * (water.fft.z * inv_per_cell * horiz_fade);
+                dy += water.wobble.x * sin(WATER_TAU * fract(turns)) * water.falloff.z * 0.2 * w_scale * shore_taper;
+            } else {
+                dy += water.wobble.x * sin(WATER_TAU * fract(turns)) * water.falloff.z * w_scale * shore_taper;
+            }
+            if (water.ripple.x > 0.5) {
+                let r_dims = vec2<f32>(textureDimensions(t_ripple));
+                let r_uv = (cr - water.ripple.yz) * water.ripple.w / r_dims;
+                if (all(r_uv > vec2<f32>(0.0)) && all(r_uv < vec2<f32>(1.0))) {
+                    dy += textureSampleLevel(t_ripple, s_clamp_linear, r_uv, 0.0).r * shore_taper;
+                }
+            }
+            let clearance = max(info.y - max(info.x, floor_h), 0.0);
+            dy = max(dy, -0.82 * clearance);
+            p = vec3<f32>(p.x + dxz.x, p.y + dy, p.z + dxz.y);
+        }
     }
     return water_vertex(p, in.uv, info);
 }
@@ -198,7 +253,13 @@ fn water_sun_visibility(world_pos: vec3<f32>) -> f32 {
     if (sun_shadow.shadow_params.x <= 0.0) {
         return 1.0;
     }
-    let raw_vis = sun_shadow_visibility(world_pos, vec3<f32>(0.0, 0.035, 0.0));
+    let sun_len = length(sun_shadow.sun_dir_intensity.xyz);
+    let sun_dir = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        sun_shadow.sun_dir_intensity.xyz / max(sun_len, 1.0e-5),
+        sun_len > 1.0e-4,
+    );
+    let raw_vis = sun_shadow_visibility(world_pos, vec3<f32>(0.0, 0.045, 0.0) + sun_dir * 0.08);
     return mix(1.0, raw_vis, clamp(sun_shadow.sun_color_shadow.w, 0.0, 1.0));
 }
 

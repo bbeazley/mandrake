@@ -6,6 +6,7 @@ pub mod fft;
 mod pipelines;
 pub mod ripples;
 mod shelter;
+mod ssr;
 #[cfg(test)]
 mod tests;
 mod uniforms;
@@ -18,6 +19,7 @@ use mandrake_view::water::light::*;
 use mandrake_view::water::settings::*;
 use pipelines::*;
 use shelter::*;
+use ssr::*;
 use uniforms::*;
 
 pub use shelter::{FETCH_MAX, ShelterMap};
@@ -31,6 +33,8 @@ use bytemuck::{Pod, Zeroable};
 pub struct WaterShading {
     pipelines: WaterPipelines,
     physical: bool,
+    ssr_enabled: bool,
+    ssr: Box<WaterSsr>,
     uniform_buffer: wgpu::Buffer,
     bind_groups: [wgpu::BindGroup; 2],
     bindings: Box<WaterBindings>,
@@ -60,6 +64,7 @@ pub struct WaterShading {
     lowered: Option<wgpu::Buffer>,
     full: Option<FullGrid>,
     water_indices: Option<WaterIndices>,
+    surface_mesh: Option<Box<SurfaceMesh>>,
     full_media_hash: Option<u64>,
     uniforms: WaterUniforms,
     wobble: MediaWobble,
@@ -214,6 +219,7 @@ impl WaterShading {
                 crate::water::fft::FftSettings {
                     min_wavelength: settings.ripple_min_wavelength,
                     max_wavelength: settings.ripple_max_wavelength,
+                    choppiness: settings.choppiness,
                 },
             ));
             let view = fft.texture().create_view(&wgpu::TextureViewDescriptor {
@@ -227,7 +233,7 @@ impl WaterShading {
                 size: wgpu::Extent3d {
                     width: 1,
                     height: 1,
-                    depth_or_array_layers: 1,
+                    depth_or_array_layers: crate::water::fft::LAYERS,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
@@ -333,6 +339,8 @@ impl WaterShading {
         let sub_band_lut_view = sub_band_lut.create_view(&wgpu::TextureViewDescriptor::default());
         let map_colors_view = map_colors.create_view(&wgpu::TextureViewDescriptor::default());
         let cell_light_view = cell_light.create_view(&wgpu::TextureViewDescriptor::default());
+        let ssr = Box::new(WaterSsr::new(device, queue));
+        let ssr_enabled = settings.physical && settings.ssr && settings.ssr_strength > 0.0;
         let layer = reflection_layer_texture(device, display_format, (1, 1));
         let submerged = reflection_layer_texture(device, display_format, (1, 1));
         let submerged_height = reflection_layer_texture(device, SUBMERGED_HEIGHT_FORMAT, (1, 1));
@@ -355,12 +363,15 @@ impl WaterShading {
             smooth_floor: smooth_floor_view,
             clamp_linear_sampler,
             sub_band_lut: sub_band_lut_view,
+            ssr_half: ssr.dummy_view(),
         });
         let bind_groups = bindings.groups(device);
         let pipelines = WaterPipelines::new(device, terrain, &layout, settings, display_format);
         let water = Self {
             pipelines,
             physical: settings.physical,
+            ssr_enabled,
+            ssr,
             uniform_buffer,
             bind_groups,
             bindings,
@@ -403,6 +414,7 @@ impl WaterShading {
             lowered: None,
             full: None,
             water_indices: None,
+            surface_mesh: None,
             full_media_hash: None,
             uniforms,
             wobble,
@@ -500,8 +512,19 @@ impl WaterShading {
                     near,
                     total,
                 });
+                self.upload_surface_mesh(
+                    device,
+                    queue,
+                    vertices,
+                    &indices[..near as usize],
+                    (w, h),
+                );
             }
-            None => self.full = None,
+            None => {
+                self.full = None;
+                self.set_surface_subdiv(queue, 1);
+                self.surface_mesh = None;
+            }
         }
         self.upload_lowered_vertices(device, queue, vertices);
     }
@@ -581,6 +604,72 @@ impl WaterShading {
             media,
             near,
         });
+        self.upload_surface_mesh(
+            device,
+            queue,
+            vertices,
+            &indices[..near as usize],
+            grid_size,
+        );
+    }
+
+    fn set_surface_subdiv(&mut self, queue: &wgpu::Queue, subdiv: u32) {
+        let inv = 1.0 / (subdiv.max(1) as f32);
+        if (self.uniforms.fft[3] - inv).abs() > 1e-6 {
+            self.uniforms.fft[3] = inv;
+            queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
+        }
+    }
+
+    fn upload_surface_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        base_vertices: &[TerrainVertex],
+        near_indices: &[u32],
+        grid_size: (u32, u32),
+    ) {
+        let (verts, indices, subdiv) =
+            build_subdivided_surface_mesh(base_vertices, near_indices, grid_size);
+        self.set_surface_subdiv(queue, subdiv);
+        if subdiv <= 1 || verts.is_empty() || indices.is_empty() {
+            self.surface_mesh = None;
+            return;
+        }
+        let v_bytes: &[u8] = bytemuck::cast_slice(&verts);
+        let i_bytes: &[u8] = bytemuck::cast_slice(&indices);
+        let count = indices.len() as u32;
+        match self.surface_mesh.take() {
+            Some(mut existing)
+                if existing.vertices.size() >= v_bytes.len() as u64
+                    && existing.indices.size() >= i_bytes.len() as u64 =>
+            {
+                queue.write_buffer(&existing.vertices, 0, v_bytes);
+                queue.write_buffer(&existing.indices, 0, i_bytes);
+                existing.count = count;
+                existing.subdiv = subdiv;
+                self.surface_mesh = Some(existing);
+            }
+            _ => {
+                use wgpu::util::DeviceExt;
+                let v_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Water Subdivided Surface Vertices"),
+                    contents: v_bytes,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+                let i_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Water Subdivided Surface Indices"),
+                    contents: i_bytes,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                });
+                self.surface_mesh = Some(Box::new(SurfaceMesh {
+                    vertices: v_buf,
+                    indices: i_buf,
+                    count,
+                    subdiv,
+                }));
+            }
+        }
     }
 
     pub fn set_landscape(
@@ -736,11 +825,17 @@ impl WaterShading {
         next.absorb[3] = self.uniforms.absorb[3];
         next.ripple = self.uniforms.ripple;
         next.fft[1] = self.uniforms.fft[1];
+        next.fft[3] = self.uniforms.fft[3];
         next.spectrum = self.uniforms.spectrum;
         next.fetch[1] = self.uniforms.fetch[1];
         next.glint[3] = self.uniforms.glint[3];
         next.gust[2] = self.uniforms.gust[2];
         next.gust[3] = self.uniforms.gust[3];
+
+        self.ssr_enabled = settings.physical && settings.ssr && settings.ssr_strength > 0.0;
+        if let Some(fft) = self.fft.as_mut() {
+            fft.set_choppiness(settings.choppiness);
+        }
 
         self.gust_drift.1 = f64::from(settings.gust_speed);
         self.gust_drift.2 = f64::from(settings.gust_scale.max(1e-3));
@@ -929,23 +1024,58 @@ impl WaterShading {
         }
     }
 
+    pub fn is_physical(&self) -> bool {
+        self.physical
+    }
+
     pub fn ensure_reflection_layer(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) {
         let Some(layer) = &self.layer else {
             return;
         };
-        if (layer.width(), layer.height()) == (width.max(1), height.max(1)) {
+        let mut dirty = false;
+        if (layer.width(), layer.height()) != (width.max(1), height.max(1)) {
+            let next_layer = reflection_layer_texture(device, self.display_format, (width, height));
+            self.bindings.layer = next_layer.create_view(&wgpu::TextureViewDescriptor::default());
+            self.bindings.submerged =
+                reflection_layer_texture(device, self.display_format, (width, height))
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+            self.bindings.submerged_height =
+                reflection_layer_texture(device, SUBMERGED_HEIGHT_FORMAT, (width, height))
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+            self.layer = Some(next_layer);
+            dirty = true;
+        }
+        if let Some(ssr_view) = self
+            .ssr
+            .ensure_target(device, (width, height), self.ssr_enabled)
+        {
+            self.bindings.ssr_half = ssr_view;
+            dirty = true;
+        }
+        if dirty {
+            self.bind_groups = self.bindings.groups(device);
+        }
+    }
+
+    pub fn capture_ssr_scene(
+        &self,
+        device: Option<&wgpu::Device>,
+        queue: Option<&wgpu::Queue>,
+        encoder: &mut wgpu::CommandEncoder,
+        color_texture: Option<&wgpu::Texture>,
+        depth_view: &wgpu::TextureView,
+    ) {
+        if !self.physical {
             return;
         }
-        let layer = reflection_layer_texture(device, self.display_format, (width, height));
-        self.bindings.layer = layer.create_view(&wgpu::TextureViewDescriptor::default());
-        self.bindings.submerged =
-            reflection_layer_texture(device, self.display_format, (width, height))
-                .create_view(&wgpu::TextureViewDescriptor::default());
-        self.bindings.submerged_height =
-            reflection_layer_texture(device, SUBMERGED_HEIGHT_FORMAT, (width, height))
-                .create_view(&wgpu::TextureViewDescriptor::default());
-        self.bind_groups = self.bindings.groups(device);
-        self.layer = Some(layer);
+        self.ssr.capture(
+            device,
+            queue,
+            encoder,
+            color_texture,
+            depth_view,
+            self.ssr_enabled,
+        );
     }
 
     pub fn reflection_layer(&self) -> Option<&wgpu::TextureView> {
@@ -1049,6 +1179,100 @@ struct WaterIndices {
     indices: wgpu::Buffer,
     media: u32,
     near: u32,
+}
+
+pub(super) struct SurfaceMesh {
+    pub(super) vertices: wgpu::Buffer,
+    pub(super) indices: wgpu::Buffer,
+    pub(super) count: u32,
+    pub(super) subdiv: u32,
+}
+
+fn build_subdivided_surface_mesh(
+    base_vertices: &[TerrainVertex],
+    near_indices: &[u32],
+    (w, h): (u32, u32),
+) -> (Vec<TerrainVertex>, Vec<u32>, u32) {
+    let num_tris = near_indices.len() / 3;
+    if num_tris == 0 || w < 2 || h < 2 {
+        return (Vec::new(), Vec::new(), 1);
+    }
+    let k: u32 = if num_tris <= 12_000 {
+        3
+    } else if num_tris <= 40_000 {
+        2
+    } else {
+        return (Vec::new(), Vec::new(), 1);
+    };
+    let cols_f = (w - 1) as f32;
+    let rows_f = (h - 1) as f32;
+    let inv_k = 1.0 / (k as f32);
+    let est_verts = (num_tris * (k as usize) * (k as usize) / 2).max(16);
+    let mut vert_map: std::collections::HashMap<(i32, i32), u32> =
+        std::collections::HashMap::with_capacity(est_verts);
+    let mut out_verts: Vec<TerrainVertex> = Vec::with_capacity(est_verts);
+    let mut out_indices: Vec<u32> =
+        Vec::with_capacity(near_indices.len() * (k as usize) * (k as usize));
+
+    for &[ia, ib, ic] in near_indices.as_chunks::<3>().0 {
+        let (Some(&va), Some(&vb), Some(&vc)) = (
+            base_vertices.get(ia as usize),
+            base_vertices.get(ib as usize),
+            base_vertices.get(ic as usize),
+        ) else {
+            continue;
+        };
+        let mut local = [0u32; 16];
+        for r in 0..=k {
+            for c in 0..=(k - r) {
+                let w_a = (k - r - c) as f32 * inv_k;
+                let w_b = c as f32 * inv_k;
+                let w_c = r as f32 * inv_k;
+                let uv = [
+                    va.uv[0] * w_a + vb.uv[0] * w_b + vc.uv[0] * w_c,
+                    va.uv[1] * w_a + vb.uv[1] * w_b + vc.uv[1] * w_c,
+                ];
+                let key = (
+                    (uv[0] * cols_f * 24.0).round() as i32,
+                    (uv[1] * rows_f * 24.0).round() as i32,
+                );
+                let idx = *vert_map.entry(key).or_insert_with(|| {
+                    let position = [
+                        va.position[0] * w_a + vb.position[0] * w_b + vc.position[0] * w_c,
+                        va.position[1] * w_a + vb.position[1] * w_b + vc.position[1] * w_c,
+                        va.position[2] * w_a + vb.position[2] * w_b + vc.position[2] * w_c,
+                    ];
+                    let id = out_verts.len() as u32;
+                    out_verts.push(TerrainVertex {
+                        position,
+                        uv,
+                        cell_flags: va.cell_flags,
+                    });
+                    id
+                });
+                local[(r * 4 + c) as usize] = idx;
+            }
+        }
+        for r in 0..k {
+            for c in 0..(k - r) {
+                out_indices.extend_from_slice(&[
+                    local[(r * 4 + c) as usize],
+                    local[(r * 4 + c + 1) as usize],
+                    local[((r + 1) * 4 + c) as usize],
+                ]);
+            }
+        }
+        for r in 0..(k - 1) {
+            for c in 0..(k - 1 - r) {
+                out_indices.extend_from_slice(&[
+                    local[(r * 4 + c + 1) as usize],
+                    local[((r + 1) * 4 + c + 1) as usize],
+                    local[((r + 1) * 4 + c) as usize],
+                ]);
+            }
+        }
+    }
+    (out_verts, out_indices, k)
 }
 
 pub(super) const SUB_BAND_LUT_LEN: usize = 256;

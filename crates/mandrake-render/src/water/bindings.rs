@@ -17,6 +17,7 @@ pub(super) struct WaterBindings {
     pub(super) smooth_floor: wgpu::TextureView,
     pub(super) clamp_linear_sampler: wgpu::Sampler,
     pub(super) sub_band_lut: wgpu::TextureView,
+    pub(super) ssr_half: wgpu::TextureView,
 }
 
 impl WaterBindings {
@@ -83,6 +84,10 @@ impl WaterBindings {
                     wgpu::BindGroupEntry {
                         binding: 13,
                         resource: view(&self.sub_band_lut),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: view(&self.ssr_half),
                     },
                 ],
             })
@@ -163,7 +168,7 @@ pub(super) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 4,
-                visibility: fragment,
+                visibility: vertex_fragment,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2,
@@ -173,7 +178,7 @@ pub(super) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
-                visibility: fragment,
+                visibility: vertex_fragment,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2Array,
@@ -183,13 +188,13 @@ pub(super) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 6,
-                visibility: fragment,
+                visibility: vertex_fragment,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 7,
-                visibility: fragment,
+                visibility: vertex_fragment,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2,
@@ -229,7 +234,7 @@ pub(super) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 11,
-                visibility: fragment,
+                visibility: vertex_fragment,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2,
@@ -239,7 +244,7 @@ pub(super) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 12,
-                visibility: fragment,
+                visibility: vertex_fragment,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
@@ -248,6 +253,16 @@ pub(super) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 visibility: fragment,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 14,
+                visibility: fragment,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },

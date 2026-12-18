@@ -1316,6 +1316,9 @@ ripple_calm = 2.8
 # Shortest and longest ripple wavelengths, metres (the spectrum's soft cuts).
 ripple_min_wavelength = 0.03
 ripple_max_wavelength = 16.0
+# Horizontal choppy wave pinching (Tessendorf displacement): sharpens wave crests into trochoidal
+# ridges and broadens troughs (0 = symmetric linear waves).
+choppiness = 1.15
 
 # Gusts (cat's paws): a slow, smooth patch field drifting with the wind scales the ripples
 # locally, rough patches and glassy calm between (generated too).
@@ -1400,6 +1403,11 @@ reflection_distortion = 1.0
 # How much rough water (the slope a pixel averages away) blurs a reflection, screen heights per
 # unit of slope (0 = never blurred).
 reflection_blur = 0.05
+# Hybrid screen-space and heightfield terrain reflections (physical = true): reflects lit cliffs,
+# rock islands, banks, and off-screen opposite shores alongside unit/scenery reflections.
+ssr = true
+# Strength of terrain screen-space and heightfield reflections when ssr = true (0 = off).
+ssr_strength = 1.0
 # With physical = false: share of a reflection kept looking straight down; grazing views keep
 # all of it (1 = Fresnel off).
 reflection_min = 0.55

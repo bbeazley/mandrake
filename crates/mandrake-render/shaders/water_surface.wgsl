@@ -22,7 +22,7 @@ fn swash_with_waves(cr: vec2<f32>, turns: f32, waves: f32) -> f32 {
     if (water.ripple.x > 0.5) {
         let dims = vec2<f32>(textureDimensions(t_ripple));
         let uv = (cr - water.ripple.yz) * water.ripple.w / dims;
-        h += textureSampleLevel(t_ripple, s_diffuse, uv, 0.0).r;
+        h += textureSampleLevel(t_ripple, s_clamp_linear, uv, 0.0).r;
     }
     if (water.fft.x > 0.5) {
         h += waves / max(water.fetch.z, 1.0e-6);
@@ -166,10 +166,15 @@ fn ggx_water_brdf_cos(
     let gl = n_dot_v * sqrt(a2 + (1.0 - a2) * n_dot_l * n_dot_l);
     let v_smith = 0.5 / max(gv + gl, 1.0e-5);
     let f_spec = 0.02 + 0.98 * pow(1.0 - v_dot_h, 5.0);
-    let base_exp = max(water.light_color.w, 24.0);
-    let sparkle_exp = max(base_exp / (1.0 + base_exp * max(normal_variance, 0.0)), 18.0);
-    let lobe_norm = pow(n_dot_h, sparkle_exp);
-    return vec2<f32>(d_ggx * v_smith * f_spec * n_dot_l, lobe_norm);
+    let nh2 = max(n_dot_h * n_dot_h, 1.0e-5);
+    let tan2_theta_h = (1.0 - nh2) / nh2;
+    let sigma2 = clamp(
+        1.0 / max(water.light_color.w, 16.0) + 0.85 * max(normal_variance, 0.0),
+        0.006,
+        0.065,
+    );
+    let lobe_cox_munk = exp(-tan2_theta_h / max(2.0 * sigma2, 0.012));
+    return vec2<f32>(d_ggx * v_smith * f_spec * n_dot_l, lobe_cox_munk);
 }
 
 fn surface_point_lights_ggx(
@@ -288,7 +293,7 @@ fn surface_sheen_with_fog(
             let sun_lin = srgb_to_linear(max(wlight.color_srgb * night_scale, vec3<f32>(0.0)));
             let sparkles = 1.35 * water.glint.x
                 * glint_points(in.world_pos, footprint, ggx.y)
-                * smoothstep(0.003, 0.04, ggx.x);
+                * smoothstep(0.025, 0.14, ggx.x);
             spec_lin += sun_lin * (wlight.specular * 5.2 * ggx.x + wlight.specular * 4.2 * sparkles) * sun_vis;
         }
     }
@@ -407,7 +412,7 @@ fn shore_swash_lip(depth: f32, wave_height: f32, wlight: WaterLight, fog: f32) -
 const GLINT_CELL: f32 = 0.4;
 
 fn glint_points(world: vec3<f32>, footprint: f32, lobe: f32) -> f32 {
-    if (water.glint.x <= 0.0 || lobe <= 1.0e-4) {
+    if (water.glint.x <= 0.0 || lobe <= 0.003) {
         return 0.0;
     }
     let per_facet = max(footprint / max(water.glint.y, 1.0e-5), 1.0);
@@ -465,6 +470,285 @@ fn reflected(in: WaterVertexOutput, normal: vec4<f32>) -> vec4<f32> {
     return sum;
 }
 
+fn ssr_sample_valid(uv: vec2<f32>, half_dims: vec2<i32>) -> vec4<f32> {
+    let dims_f = vec2<f32>(half_dims);
+    let last = max(half_dims - vec2<i32>(1), vec2<i32>(0));
+    let tc = uv * dims_f - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(tc));
+    let f = tc - floor(tc);
+
+    let p00 = clamp(base, vec2<i32>(0), last);
+    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last);
+    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last);
+    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last);
+
+    let s00 = textureLoad(t_ssr_half, p00, 0);
+    let s10 = textureLoad(t_ssr_half, p10, 0);
+    let s01 = textureLoad(t_ssr_half, p01, 0);
+    let s11 = textureLoad(t_ssr_half, p11, 0);
+
+    let w00 = select(0.0, (1.0 - f.x) * (1.0 - f.y), s00.a > 0.0);
+    let w10 = select(0.0, f.x * (1.0 - f.y), s10.a > 0.0);
+    let w01 = select(0.0, (1.0 - f.x) * f.y, s01.a > 0.0);
+    let w11 = select(0.0, f.x * f.y, s11.a > 0.0);
+    let w_sum = w00 + w10 + w01 + w11;
+    if (w_sum <= 1.0e-4) {
+        return vec4<f32>(0.0);
+    }
+    let rgb = (s00.rgb * w00 + s10.rgb * w10 + s01.rgb * w01 + s11.rgb * w11) / w_sum;
+    return vec4<f32>(rgb, clamp(w_sum, 0.0, 1.0));
+}
+
+fn trace_ssr(
+    world_pos: vec3<f32>,
+    r: vec3<f32>,
+    normal_var: f32,
+    frag_xy: vec2<f32>,
+) -> vec4<f32> {
+    let half_dims = vec2<i32>(textureDimensions(t_ssr_half));
+    if (half_dims.x <= 1 && half_dims.y <= 1) {
+        return vec4<f32>(0.0);
+    }
+    let cell = 1.0 / max(water.grid.z, 1.0e-4);
+    let max_dist = 42.0 * cell;
+    let clip0 = scene.view_proj * vec4<f32>(world_pos, 1.0);
+    if (clip0.w <= 0.1) {
+        return vec4<f32>(0.0);
+    }
+    var clip1 = scene.view_proj * vec4<f32>(world_pos + r * max_dist, 1.0);
+    if (clip1.w < 0.2) {
+        let tc = clamp((clip0.w - 0.2) / max(clip0.w - clip1.w, 1.0e-4), 0.0, 1.0);
+        clip1 = mix(clip0, clip1, tc);
+    }
+    let ndc0 = clip0.xyz / clip0.w;
+    let ndc1 = clip1.xyz / max(clip1.w, 1.0e-4);
+    let uv0 = vec2<f32>(ndc0.x * 0.5 + 0.5, 0.5 - ndc0.y * 0.5);
+    let uv1_raw = vec2<f32>(ndc1.x * 0.5 + 0.5, 0.5 - ndc1.y * 0.5);
+    let duv = uv1_raw - uv0;
+
+    var t_box = 1.0;
+    if (duv.x > 1.0e-5) {
+        t_box = min(t_box, (0.998 - uv0.x) / duv.x);
+    } else if (duv.x < -1.0e-5) {
+        t_box = min(t_box, (0.002 - uv0.x) / duv.x);
+    }
+    if (duv.y > 1.0e-5) {
+        t_box = min(t_box, (0.998 - uv0.y) / duv.y);
+    } else if (duv.y < -1.0e-5) {
+        t_box = min(t_box, (0.002 - uv0.y) / duv.y);
+    }
+    t_box = clamp(t_box, 0.0, 1.0);
+
+    let uv_end = uv0 + duv * t_box;
+    let z_end = mix(ndc0.z, ndc1.z, t_box);
+    let inv_z0 = max(1.0 - ndc0.z, 1.0e-6);
+    let inv_z_end = max(1.0 - z_end, 1.0e-6);
+    let dims_f = vec2<f32>(half_dims);
+    let len_px = length((uv_end - uv0) * dims_f);
+    if (len_px < 1.25) {
+        return vec4<f32>(0.0);
+    }
+
+    let s_min = min(1.25 / len_px, 0.08);
+    let p_frag = floor(frag_xy);
+    let jitter = fract(52.9829189 * fract(dot(p_frag, vec2<f32>(0.06711056, 0.00583715))));
+    let last = half_dims - vec2<i32>(1);
+    let max_thick_base = 14.0 * cell;
+
+    var hit = false;
+    var s_prev = s_min;
+    var s_hit = 1.0;
+    for (var i = 0; i < 14; i++) {
+        if (!hit) {
+            let u_step = (f32(i) + 0.2 + 0.8 * jitter) / 14.0;
+            let s = mix(s_min, 1.0, pow(u_step, 1.5));
+            let uv = mix(uv0, uv_end, s);
+            let ray_inv_z = mix(inv_z0, inv_z_end, s);
+            let hpx = clamp(vec2<i32>(floor(uv * dims_f)), vec2<i32>(0), last);
+            let scene_inv_z = textureLoad(t_ssr_half, hpx, 0).a;
+            if (scene_inv_z > 0.0 && ray_inv_z <= scene_inv_z * 0.9985) {
+                let z_scene = 0.5 / max(scene_inv_z, 1.0e-5);
+                let z_ray = 0.5 / max(ray_inv_z, 1.0e-5);
+                if (z_ray - z_scene <= max(max_thick_base, 0.45 * z_scene)) {
+                    hit = true;
+                    s_hit = s;
+                } else {
+                    s_prev = s;
+                }
+            } else {
+                s_prev = s;
+            }
+        }
+    }
+    if (!hit) {
+        return vec4<f32>(0.0);
+    }
+
+    var lo = s_prev;
+    var hi = s_hit;
+    for (var b = 0; b < 3; b++) {
+        let mid = 0.5 * (lo + hi);
+        let uv_m = mix(uv0, uv_end, mid);
+        let inv_zm = mix(inv_z0, inv_z_end, mid);
+        let hpx_m = clamp(vec2<i32>(floor(uv_m * dims_f)), vec2<i32>(0), last);
+        let sz_m = textureLoad(t_ssr_half, hpx_m, 0).a;
+        if (sz_m > 0.0) {
+            let zs = 0.5 / max(sz_m, 1.0e-5);
+            let zr = 0.5 / max(inv_zm, 1.0e-5);
+            if (inv_zm <= sz_m * 0.999 && zr - zs <= max(max_thick_base, 0.48 * zs)) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        } else {
+            lo = mid;
+        }
+    }
+    let s_final = hi;
+    let uv_hit = mix(uv0, uv_end, s_final);
+
+    var sample = ssr_sample_valid(uv_hit, half_dims);
+    if (sample.a <= 0.001) {
+        return vec4<f32>(0.0);
+    }
+    let blur_r = water.reflection.w * sqrt(max(normal_var, 0.0));
+    if (blur_r * dims_f.y > 0.75) {
+        let dir_2d = uv_end - uv0;
+        let dir_len = length(dir_2d);
+        let perp = select(
+            vec2<f32>(1.0, 0.0),
+            vec2<f32>(-dir_2d.y, dir_2d.x) / max(dir_len, 1.0e-5),
+            dir_len > 1.0e-4,
+        );
+        let off = vec2<f32>(perp.x * blur_r * dims_f.y / max(dims_f.x, 1.0), perp.y * blur_r);
+        let s_l = ssr_sample_valid(
+            clamp(uv_hit + off, vec2<f32>(0.001), vec2<f32>(0.999)),
+            half_dims,
+        );
+        let s_r = ssr_sample_valid(
+            clamp(uv_hit - off, vec2<f32>(0.001), vec2<f32>(0.999)),
+            half_dims,
+        );
+        let w_tot = sample.a + 0.65 * (s_l.a + s_r.a);
+        sample = vec4<f32>(
+            (sample.rgb * sample.a + 0.65 * (s_l.rgb * s_l.a + s_r.rgb * s_r.a))
+                / max(w_tot, 1.0e-5),
+            sample.a,
+        );
+    }
+    let edge_x = smoothstep(0.0, 0.05, uv_hit.x) * smoothstep(1.0, 0.95, uv_hit.x);
+    let edge_y = smoothstep(0.0, 0.07, uv_hit.y) * smoothstep(1.0, 0.95, uv_hit.y);
+    let ray_fade = 1.0 - smoothstep(0.88, 1.0, s_final);
+    return vec4<f32>(sample.rgb, sample.a * edge_x * edge_y * ray_fade);
+}
+
+fn trace_heightfield_reflection(
+    world_pos: vec3<f32>,
+    r: vec3<f32>,
+    frag_xy: vec2<f32>,
+) -> vec4<f32> {
+    if (r.y > 0.88) {
+        return vec4<f32>(0.0);
+    }
+    let cell = 1.0 / max(water.grid.z, 1.0e-4);
+    let map_cells = vec2<f32>(textureDimensions(t_floor)) - vec2<f32>(1.0);
+    if (map_cells.x <= 1.0 || map_cells.y <= 1.0) {
+        return vec4<f32>(0.0);
+    }
+    let p_frag = floor(frag_xy);
+    let jitter = fract(52.9829189 * fract(dot(p_frag + vec2<f32>(17.0, 31.0), vec2<f32>(0.06711056, 0.00583715))));
+    let t_min = 0.75 * cell;
+    let t_max = 42.0 * cell;
+    var prev_t = t_min;
+    var hit = false;
+    var hi_t = t_max;
+    for (var step = 0; step < 8; step++) {
+        if (!hit) {
+            let u_step = (f32(step) + 0.2 + 0.8 * jitter) / 8.0;
+            let t = mix(t_min, t_max, pow(u_step, 1.45));
+            let p = world_pos + r * t;
+            let cr = water_grid(p);
+            if (all(cr >= vec2<f32>(0.5)) && all(cr <= map_cells - vec2<f32>(0.5))) {
+                let info = grid_info(cr);
+                let ground_y = info.x;
+                let level_y = select(-1.0e5, info.y, info.z > 0.5);
+                if (p.y <= ground_y && ground_y > level_y + 0.015) {
+                    hi_t = t;
+                    hit = true;
+                } else {
+                    prev_t = t;
+                }
+            }
+        }
+    }
+    if (!hit) {
+        return vec4<f32>(0.0);
+    }
+    var lo_t = prev_t;
+    for (var b = 0; b < 3; b++) {
+        let mid_t = 0.5 * (lo_t + hi_t);
+        let p_m = world_pos + r * mid_t;
+        let cr_m = clamp(water_grid(p_m), vec2<f32>(0.5), map_cells - vec2<f32>(0.5));
+        let info_m = grid_info(cr_m);
+        let level_m = select(-1.0e5, info_m.y, info_m.z > 0.5);
+        if (p_m.y <= info_m.x && info_m.x > level_m + 0.01) {
+            hi_t = mid_t;
+        } else {
+            lo_t = mid_t;
+        }
+    }
+    let p_lo = world_pos + r * lo_t;
+    let p_hi = world_pos + r * hi_t;
+    let c_lo = max(p_lo.y - grid_info(clamp(water_grid(p_lo), vec2<f32>(0.5), map_cells - vec2<f32>(0.5))).x, 0.0);
+    let c_hi = p_hi.y - grid_info(clamp(water_grid(p_hi), vec2<f32>(0.5), map_cells - vec2<f32>(0.5))).x;
+    let hit_t = mix(lo_t, hi_t, clamp(c_lo / max(c_lo - c_hi, 1.0e-4), 0.0, 1.0));
+    let p_hit = world_pos + r * hit_t;
+    let cr_hit = clamp(water_grid(p_hit), vec2<f32>(0.5), map_cells - vec2<f32>(0.5));
+    let info_hit = grid_info(cr_hit);
+    let level_hit = select(-1.0e5, info_hit.y, info_hit.z > 0.5);
+    if (info_hit.x <= level_hit + 0.01) {
+        return vec4<f32>(0.0);
+    }
+    let uv_hit = cr_hit / map_cells;
+    var terr_srgb = textureSampleLevel(t_diffuse, s_diffuse, uv_hit, 0.0).rgb;
+    let amb_blend = clamp(scene.ambient_tint.a, 0.0, 1.0);
+    if (amb_blend > 0.0) {
+        terr_srgb *= mix(vec3<f32>(1.0), scene.ambient_tint.rgb, amb_blend);
+    }
+    if (sun_shadow.shadow_params.x > 0.0) {
+        let hx = grid_info(cr_hit + vec2<f32>(1.0, 0.0)).x
+            - grid_info(cr_hit - vec2<f32>(1.0, 0.0)).x;
+        let hz = grid_info(cr_hit + vec2<f32>(0.0, 1.0)).x
+            - grid_info(cr_hit - vec2<f32>(0.0, 1.0)).x;
+        let n_terr = normalize(
+            vec3<f32>(hx * 0.5 * water.grid.z, 1.0, -hz * 0.5 * water.grid.z),
+        );
+        let s_len = length(sun_shadow.sun_dir_intensity.xyz);
+        let s_dir = select(
+            vec3<f32>(0.0, 1.0, 0.0),
+            sun_shadow.sun_dir_intensity.xyz / max(s_len, 1.0e-5),
+            s_len > 1.0e-4,
+        );
+        let ndotl = clamp(0.35 + 0.65 * max(dot(n_terr, s_dir), 0.0), 0.0, 1.0);
+        let sun_boost = sun_shadow.sun_color_shadow.rgb
+            * (sun_shadow.sun_dir_intensity.w * 0.28 * ndotl);
+        terr_srgb = terr_srgb * (vec3<f32>(1.0) + sun_boost)
+            / (vec3<f32>(1.0) + terr_srgb * sun_boost * 0.35);
+    }
+    if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
+        let clip_hit = scene.view_proj * vec4<f32>(p_hit, 1.0);
+        let inv_w = 1.0 / max(clip_hit.w, 1.0e-4);
+        let frag_hit = vec4<f32>(0.0, 0.0, clip_hit.z * inv_w, inv_w);
+        let fog_f = height_fog_factor(frag_hit, p_hit);
+        terr_srgb = mix(scene.fog.rgb, terr_srgb, fog_f);
+    }
+    let dist_fade = 1.0 - smoothstep(26.0 * cell, 42.0 * cell, hit_t);
+    return vec4<f32>(
+        srgb_to_linear(clamp(terr_srgb, vec3<f32>(0.0), vec3<f32>(1.0))),
+        dist_fade,
+    );
+}
+
 @fragment
 fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let footprint = water_footprint(in.world_pos);
@@ -483,7 +767,10 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let sun_vis = water_sun_visibility(in.world_pos);
     let mf = microfacet_fresnel_and_sky(normal, v, wlight, fog);
     let fresnel = mf.w;
-    let keep = clamp(fresnel * water.reflection.y, 0.0, 1.0);
+    let sky_keep = clamp(fresnel * water.reflection.y, 0.0, 1.0);
+    let ndotv = clamp(dot(normal.xyz, v), 0.0, 1.0);
+    let rts_env_fresnel = max(fresnel, mix(0.22, 1.0, pow(1.0 - ndotv, 2.5)));
+    let env_keep = clamp(rts_env_fresnel * water.reflection.y, 0.0, 1.0);
     let layer = reflected(in, normal);
     let still = in.level.x - min_depth() - smooth_floor(cr);
     let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), max(still, 0.0));
@@ -504,12 +791,40 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
             + shore_swash_lip(depth, sample.wave_height, wlight, fog),
     );
     let sky_out = water_out(water_filmic(mf.xyz));
-    let sky_share = (1.0 - clamp(layer.a, 0.0, 1.0)) * shore;
-    let refl_rgb = layer.rgb + sky_out * sky_share;
-    let refl_a = clamp(layer.a + sky_share, 0.0, 1.0);
+    let c4_a = clamp(layer.a, 0.0, 1.0);
+    var env_rgb = layer.rgb;
+    var env_a = c4_a;
+    let ssr_strength = water.reflection.x;
+    if (ssr_strength > 0.0 && c4_a < 0.995) {
+        let dist_scale = clamp(water.reflection.z * water.grid.z, 0.0, 2.5);
+        let n_refl = normalize(
+            vec3<f32>(normal.x * dist_scale, max(normal.y, 0.15), normal.z * dist_scale),
+        );
+        let r_raw = reflect(-v, n_refl);
+        let r_dir = normalize(vec3<f32>(r_raw.x, max(r_raw.y, 0.01), r_raw.z));
+        let ssr_hit = trace_ssr(in.world_pos, r_dir, normal.w, in.clip_position.xy);
+        var hf_hit = vec4<f32>(0.0);
+        if (ssr_hit.a < 0.98) {
+            hf_hit = trace_heightfield_reflection(in.world_pos, r_dir, in.clip_position.xy);
+        }
+        let raw_a = clamp(ssr_hit.a + (1.0 - ssr_hit.a) * hf_hit.a, 0.0, 1.0);
+        if (raw_a > 0.001) {
+            let w_hf = (1.0 - ssr_hit.a) * hf_hit.a;
+            let terr_lin = (ssr_hit.rgb * ssr_hit.a + hf_hit.rgb * w_hf)
+                / max(ssr_hit.a + w_hf, 1.0e-5);
+            let shore_refl = smoothstep(0.0, 0.035, max(still, 0.0));
+            let terr_a = clamp(raw_a * min(ssr_strength, 1.0) * shore_refl, 0.0, 1.0);
+            let terr_out = water_out(water_filmic(terr_lin * max(ssr_strength, 1.0)));
+            env_rgb = layer.rgb + terr_out * terr_a * (1.0 - c4_a);
+            env_a = clamp(c4_a + terr_a * (1.0 - c4_a), 0.0, 1.0);
+        }
+    }
+    let sky_share = (1.0 - env_a) * shore;
+    let refl_rgb = env_rgb * env_keep + sky_out * (sky_share * sky_keep);
+    let refl_a = clamp(env_a * env_keep + sky_share * sky_keep, 0.0, 1.0);
     let wetted = smoothstep(0.0, 0.01, depth);
     let cover = sample.cover * wetted;
-    return vec4<f32>(refl_rgb * keep + sheen, refl_a * keep) * cover;
+    return vec4<f32>(refl_rgb + sheen, refl_a) * cover;
 }
 
 @fragment

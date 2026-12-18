@@ -43,6 +43,7 @@ impl WaterTablePatch {
                     "ripples" => settings.ripples = v,
                     "scatter_tint" => settings.scatter_tint = v,
                     "caustics" => settings.caustics = v,
+                    "ssr" => settings.ssr = v,
                     _ => unreachable!("unknown water bool key {key}"),
                 },
                 WaterEntry::Triple(key, v) => match key {
@@ -87,6 +88,7 @@ impl WaterTablePatch {
                     "ripple_calm" => settings.ripple_calm = v,
                     "ripple_min_wavelength" => settings.ripple_min_wavelength = v,
                     "ripple_max_wavelength" => settings.ripple_max_wavelength = v,
+                    "choppiness" => settings.choppiness = v,
                     "gust_scale" => settings.gust_scale = v,
                     "gust_strength" => settings.gust_strength = v,
                     "gust_speed" => settings.gust_speed = v,
@@ -94,6 +96,7 @@ impl WaterTablePatch {
                     "reflection_strength" => settings.reflection_strength = v,
                     "reflection_distortion" => settings.reflection_distortion = v,
                     "reflection_blur" => settings.reflection_blur = v,
+                    "ssr_strength" => settings.ssr_strength = v,
                     "glint_facet" => settings.glint_facet = v,
                     "glint_lifetime" => settings.glint_lifetime = v,
                     "glint_size" => settings.glint_size = v,
@@ -179,6 +182,7 @@ fn water_bool_key(key: &str) -> Option<&'static str> {
         "shelter" => Some("shelter"),
         "river_bed" => Some("river_bed"),
         "caustics" => Some("caustics"),
+        "ssr" => Some("ssr"),
         _ => None,
     }
 }
@@ -226,6 +230,7 @@ fn water_float_key(key: &str) -> Option<&'static str> {
         "ripple_calm" => Some("ripple_calm"),
         "ripple_min_wavelength" => Some("ripple_min_wavelength"),
         "ripple_max_wavelength" => Some("ripple_max_wavelength"),
+        "choppiness" => Some("choppiness"),
         "gust_scale" => Some("gust_scale"),
         "gust_strength" => Some("gust_strength"),
         "gust_speed" => Some("gust_speed"),
@@ -233,6 +238,7 @@ fn water_float_key(key: &str) -> Option<&'static str> {
         "reflection_strength" => Some("reflection_strength"),
         "reflection_distortion" => Some("reflection_distortion"),
         "reflection_blur" => Some("reflection_blur"),
+        "ssr_strength" => Some("ssr_strength"),
         "glint_facet" => Some("glint_facet"),
         "glint_lifetime" => Some("glint_lifetime"),
         "glint_size" => Some("glint_size"),
@@ -612,7 +618,7 @@ mod tests {
         let mut custom = WaterSettings::default();
         merge_in(
             &mut custom,
-            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\n",
+            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\n",
             "test.toml",
             Game::Myth2,
             None,
@@ -620,6 +626,9 @@ mod tests {
         assert!(!custom.caustics);
         assert!((custom.caustics_strength - 0.85).abs() < 1e-6);
         assert!((custom.subsurface_scattering - 0.72).abs() < 1e-6);
+        assert!(!custom.ssr);
+        assert!((custom.ssr_strength - 1.25).abs() < 1e-6);
+        assert!((custom.choppiness - 1.40).abs() < 1e-6);
     }
 }
 

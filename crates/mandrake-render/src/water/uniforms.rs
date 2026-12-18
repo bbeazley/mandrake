@@ -19,7 +19,7 @@ pub(super) struct WaterUniforms {
     pub(super) refraction: [f32; 4],
     pub(super) ripple: [f32; 4],
     pub(super) wet: [f32; 4],
-    /// `[wind_ripples_on, developed_sub_band_variance, 0, 0]`.
+    /// `[wind_ripples_on, developed_sub_band_variance, choppiness, surface_subdiv_inv]`.
     pub(super) fft: [f32; 4],
     /// Per cascade: tile scale (uv per render unit), the band's middle wavenumber (per render
     /// unit), unused x2.
@@ -34,7 +34,7 @@ pub(super) struct WaterUniforms {
     pub(super) fetch: [f32; 4],
     /// `glint_sparkle`: strength, a facet's size (render units), a point's lifetime, the clock.
     pub(super) glint: [f32; 4],
-    /// The reflections: unused, strength, distortion (render units), blur (screen heights).
+    /// `[ssr_strength_if_on, reflection_strength, distortion (render units), blur (screen heights)]`.
     pub(super) reflection: [f32; 4],
     /// `glint_size` (pixels), `bed_blur`, `shore_swash`, `min_depth` (render units).
     pub(super) reflection_extra: [f32; 4],
@@ -189,7 +189,16 @@ pub(super) fn build_uniforms(
             },
             settings.wet_distance,
         ],
-        fft: [if settings.wind_ripples { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        fft: [
+            if settings.wind_ripples { 1.0 } else { 0.0 },
+            0.0,
+            if settings.wind_ripples {
+                settings.choppiness.max(0.0)
+            } else {
+                0.0
+            },
+            1.0,
+        ],
         gust: [
             if settings.gusts && settings.wind_ripples {
                 settings.gust_strength
@@ -211,7 +220,11 @@ pub(super) fn build_uniforms(
             ]
         }),
         reflection: [
-            0.0,
+            if settings.ssr && settings.physical {
+                settings.ssr_strength.max(0.0)
+            } else {
+                0.0
+            },
             settings.reflection_strength,
             settings.reflection_distortion * cell_size,
             settings.reflection_blur,

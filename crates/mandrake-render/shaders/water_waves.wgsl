@@ -85,22 +85,30 @@ fn fft_slope(
     var slope = vec2<f32>(0.0);
     var lost = 0.0;
     var waves = 0.0;
+    let chop = water.fft.z;
+    let inv_per_cell = 1.0 / max(water.fetch.z, 1.0e-4);
     for (var c = 0; c < 3; c++) {
         let cascade = water.cascades[c];
         let pw = peak_weight(cascade.z, k_p);
+        let shoal = sqrt(tanh(cascade.y * max(depth, 1.0e-4)));
+        let keep = shoal * pw;
         let g = footprint * cascade.x;
-        let t = textureSampleGrad(
-            t_waves,
-            s_waves,
-            world.xz * cascade.x,
-            c,
-            vec2<f32>(g, 0.0),
-            vec2<f32>(0.0, g),
-        );
-        let keep = sqrt(tanh(cascade.y * max(depth, 1.0e-4))) * pw;
-        slope += t.xy * keep;
+        let ddx = vec2<f32>(g, 0.0);
+        let ddy = vec2<f32>(0.0, g);
+        var uv = world.xz * cascade.x;
+        var jac = 1.0;
+        if (chop > 0.001 && keep > 0.01) {
+            let c0 = textureSampleGrad(t_waves, s_waves, uv, c + 3, ddx, ddy);
+            let warp = c0.xy * (chop * keep * inv_per_cell);
+            uv = (world.xz - warp) * cascade.x;
+            let c1 = textureSampleGrad(t_waves, s_waves, uv, c + 3, ddx, ddy);
+            jac = mix(1.0, c1.z, clamp(keep, 0.0, 1.0));
+        }
+        let t = textureSampleGrad(t_waves, s_waves, uv, c, ddx, ddy);
+        let pinch = 1.0 / clamp(jac, 0.38, 1.45);
+        slope += t.xy * (keep * pinch);
         lost += max(t.z - dot(t.xy, t.xy), 0.0) * keep * keep;
-        waves += select(0.0, t.w * pw, pw > 0.02);
+        waves += select(0.0, t.w * keep, pw > 0.02);
     }
     lost += sub_band_variance_at(fetch_r);
     return vec4<f32>(slope, lost, waves);
@@ -117,7 +125,7 @@ fn gust_at(world: vec3<f32>) -> f32 {
 
 fn fetch_sample(cr: vec2<f32>) -> vec2<f32> {
     let dims = vec2<f32>(textureDimensions(t_fetch));
-    return textureSampleLevel(t_fetch, s_diffuse, (cr + vec2<f32>(0.5)) / dims, 0.0).rg;
+    return textureSampleLevel(t_fetch, s_clamp_linear, (cr + vec2<f32>(0.5)) / dims, 0.0).rg;
 }
 
 fn fetch_peak_from_r(r: f32) -> f32 {
@@ -175,9 +183,9 @@ fn ripple_slope(cr: vec2<f32>) -> vec2<f32> {
     let dims = vec2<f32>(textureDimensions(t_ripple));
     let uv = (cr - water.ripple.yz) * water.ripple.w / dims;
     let e = vec2<f32>(1.0) / dims;
-    let hx = textureSampleLevel(t_ripple, s_diffuse, uv + vec2<f32>(e.x, 0.0), 0.0).r
-        - textureSampleLevel(t_ripple, s_diffuse, uv - vec2<f32>(e.x, 0.0), 0.0).r;
-    let hy = textureSampleLevel(t_ripple, s_diffuse, uv + vec2<f32>(0.0, e.y), 0.0).r
-        - textureSampleLevel(t_ripple, s_diffuse, uv - vec2<f32>(0.0, e.y), 0.0).r;
+    let hx = textureSampleLevel(t_ripple, s_clamp_linear, uv + vec2<f32>(e.x, 0.0), 0.0).r
+        - textureSampleLevel(t_ripple, s_clamp_linear, uv - vec2<f32>(e.x, 0.0), 0.0).r;
+    let hy = textureSampleLevel(t_ripple, s_clamp_linear, uv + vec2<f32>(0.0, e.y), 0.0).r
+        - textureSampleLevel(t_ripple, s_clamp_linear, uv - vec2<f32>(0.0, e.y), 0.0).r;
     return vec2<f32>(hx, hy) * 0.5 * water.ripple.w;
 }

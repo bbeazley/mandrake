@@ -362,6 +362,7 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `ripple_wind_scale` | `1.5` | Ripple wind, m/s per m/s of the game's wind |
 | `ripple_calm` | `2.8` | Ripple wind with no game wind, m/s |
 | `ripple_min_wavelength` / `ripple_max_wavelength` | `0.03` / `16.0` | Spectrum's soft cuts, metres |
+| `choppiness` | `1.15` | Horizontal Tessendorf wave pinching: sharpens crests into trochoidal ridges and broadens troughs (0 is symmetric linear waves) |
 | `gusts` | `true` | Drifting gust patches that scale the ripples |
 | `gust_scale` | `12.0` | Patch size, metres |
 | `gust_strength` | `0.7` | 0 is none, 1 goes from glassy to double |
@@ -397,6 +398,8 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `reflection_strength` | `1.0` | Scale of reflections over the Fresnel term |
 | `reflection_distortion` | `1.0` | How far waves shift a reflection |
 | `reflection_blur` | `0.05` | Blur of reflections on rough water |
+| `ssr` | `true` | (`physical = true`) Hybrid screen-space and heightfield terrain reflections (cliffs, rock islands, banks, and off-screen opposite shores) |
+| `ssr_strength` | `1.0` | (`physical = true`) Scale of terrain screen-space and heightfield reflections when `ssr = true` |
 | `reflection_min` | `0.55` | (`physical = false`) Reflection share looking straight down |
 | `fresnel_power` | `2.0` | (`physical = false`) Fresnel exponent |
 | `specular` | `0.25` | Sun glint strength (0 is off) |

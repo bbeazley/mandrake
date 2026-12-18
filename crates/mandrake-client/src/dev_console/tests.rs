@@ -591,6 +591,9 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     assert!(snippet.contains("subsurface_scattering = 0.450"));
     assert!(snippet.contains("caustics = true"));
     assert!(snippet.contains("caustics_strength = 0.500"));
+    assert!(snippet.contains("ssr = true"));
+    assert!(snippet.contains("ssr_strength = 1.000"));
+    assert!(snippet.contains("choppiness = 1.150"));
 
     // Pure TOML patching preserves comments and encodes values accurately.
     console.execute("display.night_brightness 20", &mut host);

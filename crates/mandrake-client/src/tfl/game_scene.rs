@@ -1336,7 +1336,7 @@ impl TflApp {
                         color: frame.color,
                         interface,
                         depth,
-                        color_texture: None,
+                        color_texture: Some(frame.color.texture()),
                     },
                 };
                 scene.encode(

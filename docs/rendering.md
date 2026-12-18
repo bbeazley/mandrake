@@ -106,7 +106,7 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire/magic billboards, velocity-stretched embers and sparks, heat-haze and shockwave distortion, color-preserving Dual-Kawase bloom and filmic composite |
 | `point_shadow_depth.wgsl` | | Depth-only shadow-caster shader shared by `PointLightShadowAtlas` and `SunShadowMap` (terrain, models, and alpha-tested billboards) |
 | `gtao.wgsl`, `gtao_blur.wgsl`, `gtao_apply.wgsl` | `fs_main`, `fs_blur_h`, `fs_blur_v` | Half-resolution horizon-based GTAO using `textureLoad` on scene depth + analytical Interleaved Gradient Noise, separable 5-tap depth-aware blur, and full-resolution bilateral upsample composite |
-| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl` | | Enhanced water |
+| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl`, `water_fft.wgsl`, `water_ssr.wgsl` | | Enhanced water (3D displaced surface, bed optics, 128x128 GPU Stockham choppy FFT cascades, and half-resolution SSR scene packing) |
 | `scene_uniforms.wgsl`, `filter_helpers.wgsl`, `rife46.wgsl` | | Shared uniform/filter includes and RIFE v4.6 sprite interpolation compute shader |
 
 The world is drawn into an **sRGB view** of the surface texture. The terrain shaders convert the
@@ -157,9 +157,11 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
    (`category4_steps`) with no depth test. With `--reflection-soft-edge`, the `ReflectionEdge` mask
    is drawn first. With enhanced water, the reflections go into the water's reflection layer and
    the submerged copies into a second layer.
-3. **Enhanced water only**: the surface seen from below (`render_under`).
-4. **Opaque**: the water's dry, wet and surface-depth draws, the opaque models, and the dry
-   landscape (`render_terrain_dry`).
+3. **Enhanced water only**: when `physical` is active, the dry and wet terrain draws run first and
+   half-resolution `(linear_rgb, ndc_depth)` scene colour/depth is packed (`capture_ssr_scene`),
+   followed by the surface and bed seen from below (`render_under`).
+4. **Opaque**: the water's surface-depth draw (plus dry and wet terrain when `physical` is off),
+   the opaque models, and the dry landscape (`render_terrain_dry`).
 5. **GTAO (optional, `--ao low|high`)**: `GtaoPass` reads opaque scene depth at half resolution,
    applies a separable bilateral depth blur, and darkens terrain crevices and opaque model bases
    (including TFL opaque 3D model surfaces + `category2` bridge depth and M3-in-M2 `"M3-in-M2 Main Pass"`
@@ -338,20 +340,26 @@ when the water is the original's: a textured, wobbling surface with reflections.
   The original maps paint their water into the colour map. At load, the painted water is replaced
   by patches of the map's own dry ground. Only the map's own colour indices are used, so no new art
   is involved. The result is cached on disk.
-- **The surface.** It moves with the original wobble (scaled by `swell`), plus three things:
+- **The surface.** Near-water surface triangles are adaptively subdivided and displaced in 3D by
+  choppy FFT swells, interactive ripples, and the original wobble (scaled by `swell` and tapered
+  cleanly to zero at dry banks):
   - interactive ripples: a wave-equation height field driven by moving units and splashes
     (`water::ripples::RippleField`, `crates/mandrake-client/src/water_ripples_input.rs`);
-  - wind waves: three incommensurate FFT cascades (`43.0`, `9.7`, and `2.1` m) of a Tessendorf
-    spectrum driven by the game's wind (`water::fft::FftWaves`), replacing the un-mipped plane-wave
-    wobble slope when `wind_ripples` is active;
+  - wind waves: three incommensurate `128x128` GPU Stockham 2D IFFT cascades (`43.0`, `9.7`, and
+    `2.1` m) of a Tessendorf spectrum driven by the game's wind (`water::fft::FftWaves`), packing
+    slopes, heights, horizontal choppy displacements (`choppiness`), and crest-folding Jacobians
+    across 8 mip levels without compute shaders;
   - gust patches and fetch-limited shelter.
 
   The wind waves, gusts, shore swash, caustics and glint points are generated, and are the second
   named exception to the art rule.
-- **Lighting the water.** Reflections are drawn into their own layer and distorted by the wave
-  slope, combined with an atmospheric Rayleigh/Mie sky dome via 2-point Gauss-Hermite microfacet
-  Fresnel integration over unresolved wave-slope variance so rough gusts contrast naturally against
-  calm sheltered lees. Sun glint uses Trowbridge-Reitz GGX microfacet specular with fringe sparkles
+- **Lighting the water.** With `physical = true`, reflections combine three tiers over an
+  atmospheric Rayleigh/Mie sky dome via 2-point Gauss-Hermite microfacet Fresnel integration over
+  unresolved wave-slope variance: jittered screen-space terrain raymarching with binary refinement
+  against half-resolution pre-water scene colour/depth (`ssr`, `ssr_strength`), mirrored Category-4
+  unit/scenery billboards and 3D model reflections (`t_reflections`), and a world-space heightfield
+  fallback march over `t_floor` and `t_diffuse` for off-screen opposite shores and cliffs. Sun glint
+  uses Trowbridge-Reitz GGX microfacet specular with Cox-Munk Gaussian fringe sparkles
   (`glint_points`) and filmic highlight rolloff, coupled to the active `DirectionalSun` and gated by
   `SunShadowMap` visibility (or fitted from the map's baked shading via `water::fit_light` when no
   directional sun or explicit `light_direction` is active), alongside shadowed GGX specular and

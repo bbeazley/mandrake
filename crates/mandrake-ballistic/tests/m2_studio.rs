@@ -1515,6 +1515,7 @@ ripple_wind_scale = 1.20
 ripple_calm = 0.15
 ripple_min_wavelength = 0.08
 ripple_max_wavelength = 18.0
+choppiness = 1.32
 gusts = true
 gust_scale = 14.0
 gust_strength = 0.55
@@ -1525,6 +1526,8 @@ bed_blur = 0.30
 reflection_strength = 0.85
 reflection_distortion = 0.40
 reflection_blur = 0.25
+ssr = true
+ssr_strength = 1.25
 glint_sparkle = 0.75
 glint_facet = 0.008
 glint_lifetime = 0.45
@@ -1592,6 +1595,15 @@ wet_distance = 1.80
     assert!(roundtripped.contains("caustics = true"), "{roundtripped}");
     assert!(
         roundtripped.contains("caustics_strength = 0.720"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("choppiness = 1.320"),
+        "{roundtripped}"
+    );
+    assert!(roundtripped.contains("ssr = true"), "{roundtripped}");
+    assert!(
+        roundtripped.contains("ssr_strength = 1.250"),
         "{roundtripped}"
     );
     let rt_rep = validate_preset_toml_strict(&roundtripped, "hand.preset.toml");

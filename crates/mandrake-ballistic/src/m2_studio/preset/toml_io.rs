@@ -696,6 +696,7 @@ const ALL_WATER_KEYS: &[&str] = &[
     "ripple_calm",
     "ripple_min_wavelength",
     "ripple_max_wavelength",
+    "choppiness",
     "gusts",
     "gust_scale",
     "gust_strength",
@@ -706,6 +707,8 @@ const ALL_WATER_KEYS: &[&str] = &[
     "reflection_strength",
     "reflection_distortion",
     "reflection_blur",
+    "ssr",
+    "ssr_strength",
     "glint_sparkle",
     "glint_facet",
     "glint_lifetime",
@@ -769,6 +772,7 @@ fn water_field_repr(w: &WaterSettings, key: &str) -> Option<String> {
         "ripple_calm" => Some(fmt3(w.ripple_calm)),
         "ripple_min_wavelength" => Some(fmt4(w.ripple_min_wavelength)),
         "ripple_max_wavelength" => Some(fmt4(w.ripple_max_wavelength)),
+        "choppiness" => Some(fmt3(w.choppiness.max(0.0))),
         "gusts" => Some(w.gusts.to_string()),
         "gust_scale" => Some(fmt3(w.gust_scale)),
         "gust_strength" => Some(fmt3(w.gust_strength.clamp(0.0, 1.5))),
@@ -779,6 +783,8 @@ fn water_field_repr(w: &WaterSettings, key: &str) -> Option<String> {
         "reflection_strength" => Some(fmt3(w.reflection_strength.max(0.0))),
         "reflection_distortion" => Some(fmt3(w.reflection_distortion)),
         "reflection_blur" => Some(fmt3(w.reflection_blur)),
+        "ssr" => Some(w.ssr.to_string()),
+        "ssr_strength" => Some(fmt3(w.ssr_strength.max(0.0))),
         "glint_sparkle" => Some(fmt3(w.glint_sparkle.max(0.0))),
         "glint_facet" => Some(fmt4(w.glint_facet)),
         "glint_lifetime" => Some(fmt3(w.glint_lifetime)),
@@ -849,6 +855,7 @@ fn water_field_differs_from_default(w: &WaterSettings, d: &WaterSettings, key: &
         "ripple_calm" => fdiff(w.ripple_calm, d.ripple_calm),
         "ripple_min_wavelength" => fdiff(w.ripple_min_wavelength, d.ripple_min_wavelength),
         "ripple_max_wavelength" => fdiff(w.ripple_max_wavelength, d.ripple_max_wavelength),
+        "choppiness" => fdiff(w.choppiness, d.choppiness),
         "gusts" => w.gusts != d.gusts,
         "gust_scale" => fdiff(w.gust_scale, d.gust_scale),
         "gust_strength" => fdiff(w.gust_strength, d.gust_strength),
@@ -859,6 +866,8 @@ fn water_field_differs_from_default(w: &WaterSettings, d: &WaterSettings, key: &
         "reflection_strength" => fdiff(w.reflection_strength, d.reflection_strength),
         "reflection_distortion" => fdiff(w.reflection_distortion, d.reflection_distortion),
         "reflection_blur" => fdiff(w.reflection_blur, d.reflection_blur),
+        "ssr" => w.ssr != d.ssr,
+        "ssr_strength" => fdiff(w.ssr_strength, d.ssr_strength),
         "glint_sparkle" => fdiff(w.glint_sparkle, d.glint_sparkle),
         "glint_facet" => fdiff(w.glint_facet, d.glint_facet),
         "glint_lifetime" => fdiff(w.glint_lifetime, d.glint_lifetime),
@@ -895,8 +904,11 @@ fn is_core_water_field(w: &WaterSettings, key: &str) -> bool {
         | "backscatter_ratio"
         | "scatter_tint"
         | "subsurface_scattering"
-        | "caustics" => w.physical,
+        | "caustics"
+        | "ssr" => w.physical,
         "caustics_strength" => w.physical && w.caustics,
+        "ssr_strength" => w.physical && w.ssr,
+        "choppiness" => w.wind_ripples,
         "absorption" | "shallow_tint" | "deep_max" | "surface_opacity" | "reflection_min"
         | "fresnel_power" => !w.physical,
         "gust_strength" => w.gusts,
@@ -1033,6 +1045,9 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     if let Some(b) = tbl.get("caustics").and_then(|i| i.as_bool()) {
         w.caustics = b;
     }
+    if let Some(b) = tbl.get("ssr").and_then(|i| i.as_bool()) {
+        w.ssr = b;
+    }
     if let Some(c) = tbl.get("water_color").and_then(toml_rgb) {
         w.water_color = c;
     }
@@ -1086,6 +1101,7 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     f32_field!("ripple_calm", ripple_calm);
     f32_field!("ripple_min_wavelength", ripple_min_wavelength);
     f32_field!("ripple_max_wavelength", ripple_max_wavelength);
+    f32_field!("choppiness", choppiness);
     f32_field!("gust_scale", gust_scale);
     f32_field!("gust_strength", gust_strength);
     f32_field!("gust_speed", gust_speed);
@@ -1093,6 +1109,7 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     f32_field!("reflection_strength", reflection_strength);
     f32_field!("reflection_distortion", reflection_distortion);
     f32_field!("reflection_blur", reflection_blur);
+    f32_field!("ssr_strength", ssr_strength);
     f32_field!("glint_facet", glint_facet);
     f32_field!("glint_lifetime", glint_lifetime);
     f32_field!("glint_size", glint_size);

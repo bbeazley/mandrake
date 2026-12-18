@@ -35,6 +35,8 @@ fn water_shaders_translate_to_webgl2_glsl_es_300() {
     for (name, src) in [
         ("water", WaterShading::SHADER_SRC),
         ("water_category4", WaterCategory4::SHADER_SRC),
+        ("water_fft", crate::water::fft::SHADER_SRC),
+        ("water_ssr", crate::water::ssr::SHADER_SRC),
     ] {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
@@ -103,6 +105,9 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!(defaults.caustics);
     assert!((defaults.caustics_strength - 0.5).abs() < 1e-6);
     assert!((defaults.subsurface_scattering - 0.45).abs() < 1e-6);
+    assert!(defaults.ssr);
+    assert!((defaults.ssr_strength - 1.0).abs() < 1e-6);
+    assert!((defaults.choppiness - 1.15).abs() < 1e-6);
 
     let u0 = build_uniforms(
         &mesh,
@@ -115,6 +120,8 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!((u0.optics[1] - 0.45).abs() < 1e-6);
     assert_eq!(u0.optics[2], 0.0);
     assert!((u0.optics[3] - defaults.specular).abs() < 1e-6);
+    assert!((u0.reflection[0] - 1.0).abs() < 1e-6);
+    assert!((u0.fft[2] - 1.15).abs() < 1e-6);
 
     let sun_aligned = WaterSettings {
         light_direction: Some([0.3, 0.8, -0.5]),
@@ -487,15 +494,26 @@ fn water_vertex_shaders_only_use_group3_bindings_0_and_1() {
             if ep_info[handle].is_empty() {
                 continue;
             }
-            if let Some(binding) = &var.binding
-                && binding.group == 3
-            {
+            if let Some(binding) = &var.binding {
                 assert!(
-                    binding.binding <= 1,
-                    "vertex entry {} uses group 3 binding {}",
+                    binding.group == 0 || binding.group == 3,
+                    "vertex entry {} uses group {} binding {}",
                     ep.name,
+                    binding.group,
                     binding.binding
                 );
+                if binding.group == 3 {
+                    let allowed = if ep.name == "vs_surface" {
+                        matches!(binding.binding, 0 | 1 | 4 | 5 | 6 | 7 | 11 | 12)
+                    } else {
+                        binding.binding <= 1
+                    };
+                    assert!(
+                        allowed,
+                        "vertex entry {} uses disallowed group 3 binding {}",
+                        ep.name, binding.binding
+                    );
+                }
             }
         }
     }
@@ -1236,6 +1254,302 @@ fn enhanced_water_init_fits_in_1mb_stack() {
     handle
         .join()
         .expect("enhanced water init overflowed 1 MB stack");
+}
+
+fn f16_to_f32_test(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = i32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let val = (mant as f32) * 2.0f32.powi(-24);
+        return if sign != 0 { -val } else { val };
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+    }
+    let f_exp = ((exp - 15 + 127) as u32) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
+
+#[test]
+fn subdivided_surface_mesh_preserves_area_and_shares_edge_vertices() {
+    let verts = vec![
+        TerrainVertex::new([2.0, 0.0, -2.0], [0.0, 0.0], 0),
+        TerrainVertex::new([1.0, 0.0, -2.0], [1.0, 0.0], 0),
+        TerrainVertex::new([1.0, 0.0, -1.0], [1.0, 1.0], 0),
+        TerrainVertex::new([2.0, 0.0, -1.0], [0.0, 1.0], 0),
+    ];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    let (sub_v, sub_i, k) = build_subdivided_surface_mesh(&verts, &indices, (2, 2));
+    assert_eq!(k, 3);
+    assert_eq!(sub_i.len(), 2 * 9 * 3);
+    assert_eq!(sub_v.len(), 16);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_stockham_128_fft_and_ssr_pack_produce_valid_fields() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let settings = crate::water::fft::FftSettings {
+        min_wavelength: 0.03,
+        max_wavelength: 16.0,
+        choppiness: 1.15,
+    };
+    let mut fft = crate::water::fft::FftWaves::new(&device, settings);
+    fft.update(&queue, 1.25, 4.2, 0.85, 0.6);
+
+    let mut cpu_spec = crate::water::fft::Spectrum::new(settings);
+    cpu_spec.weigh(4.2, 0.85, 0.6);
+    let expected_mss = cpu_spec.mean_square_slope() as f32;
+
+    let side = crate::water::fft::N as u32;
+    let row_bytes = (side * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let read_layer = |layer: u32| -> Vec<[f32; 4]> {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FFT Readback"),
+            size: u64::from(row_bytes * side),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: fft.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(side),
+                },
+            },
+            wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(enc.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = slice.get_mapped_range().expect("mapped");
+        let mut out = Vec::with_capacity((side * side) as usize);
+        for y in 0..side as usize {
+            let row = &mapped[y * row_bytes as usize..y * row_bytes as usize + side as usize * 8];
+            for px in row.as_chunks::<8>().0 {
+                let c0 = f16_to_f32_test(u16::from_le_bytes([px[0], px[1]]));
+                let c1 = f16_to_f32_test(u16::from_le_bytes([px[2], px[3]]));
+                let c2 = f16_to_f32_test(u16::from_le_bytes([px[4], px[5]]));
+                let c3 = f16_to_f32_test(u16::from_le_bytes([px[6], px[7]]));
+                out.push([c0, c1, c2, c3]);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        out
+    };
+
+    let mut total_gpu_mss = 0.0f32;
+    let mut crest_j_sum = 0.0f64;
+    let mut crest_n = 0usize;
+    let mut trough_j_sum = 0.0f64;
+    let mut trough_n = 0usize;
+    for c in 0..crate::water::fft::CASCADES as u32 {
+        let waves = read_layer(c);
+        let choppy = read_layer(c + crate::water::fft::CASCADES as u32);
+        let mss_c: f32 = waves.iter().map(|v| v[2]).sum::<f32>() / (waves.len() as f32);
+        total_gpu_mss += mss_c;
+        let mean_j: f32 = choppy.iter().map(|v| v[2]).sum::<f32>() / (choppy.len() as f32);
+        assert!(
+            (mean_j - 1.0).abs() < 0.05,
+            "cascade {c} mean Jacobian {mean_j} should be near 1.0"
+        );
+        for (w, ch) in waves.iter().zip(&choppy) {
+            assert!(w[0].is_finite() && w[3].is_finite() && ch[2].is_finite());
+            if c == 1 {
+                if w[3] > 0.015 {
+                    crest_j_sum += f64::from(ch[2]);
+                    crest_n += 1;
+                } else if w[3] < -0.015 {
+                    trough_j_sum += f64::from(ch[2]);
+                    trough_n += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        total_gpu_mss > expected_mss * 0.45 && total_gpu_mss < expected_mss * 1.65,
+        "GPU Stockham MSS {total_gpu_mss:.4} out of range for expected {expected_mss:.4}"
+    );
+    if crest_n > 10 && trough_n > 10 {
+        let crest_j = crest_j_sum / (crest_n as f64);
+        let trough_j = trough_j_sum / (trough_n as f64);
+        assert!(
+            crest_j < 1.0 && trough_j > 1.0 && crest_j < trough_j,
+            "crests must pinch (J={crest_j:.3}) while troughs broaden (J={trough_j:.3})"
+        );
+    }
+
+    let mut ssr = WaterSsr::new(&device, &queue);
+    let _ = ssr.ensure_target(&device, (4, 4), true);
+    let src_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SSR Test Color"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut rgba = [0u8; 4 * 4 * 4];
+    for y in 0..2 {
+        for x in 0..4 {
+            let o = (y * 4 + x) * 4;
+            rgba[o..o + 4].copy_from_slice(&[200, 150, 100, 255]);
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &src_color,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    let src_depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SSR Test Depth"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let depth_view = src_depth.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let _p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Clear Depth 0.45"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.45),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    ssr.capture(
+        Some(&device),
+        Some(&queue),
+        &mut enc,
+        Some(&src_color),
+        &depth_view,
+        true,
+    );
+    let half_tex = ssr.half_texture().expect("half tex");
+    let ssr_row = 256u32;
+    let ssr_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("SSR Readback"),
+        size: u64::from(ssr_row * 2),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: half_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &ssr_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ssr_row),
+                rows_per_image: Some(2),
+            },
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+    let slice = ssr_buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mapped = slice.get_mapped_range().expect("mapped");
+    let dry_a = f16_to_f32_test(u16::from_le_bytes([mapped[6], mapped[7]]));
+    let dry_r = f16_to_f32_test(u16::from_le_bytes([mapped[0], mapped[1]]));
+    let wet_a = f16_to_f32_test(u16::from_le_bytes([
+        mapped[ssr_row as usize + 6],
+        mapped[ssr_row as usize + 7],
+    ]));
+    assert!((dry_a - 0.55).abs() < 0.01, "dry inv_depth={dry_a}");
+    assert!(dry_r > 0.4, "dry linear r={dry_r}");
+    assert_eq!(wet_a, -1.0, "underwater pixels must be flagged -1.0");
+    drop(mapped);
+    ssr_buf.unmap();
 }
 
 #[test]

@@ -133,6 +133,9 @@ pub fn format_preset_dump(data: &PresetDumpData) -> String {
             "reflection_strength = {:.3}\n",
             water.reflection_strength
         ));
+        out.push_str(&format!("ssr = {}\n", water.ssr));
+        out.push_str(&format!("ssr_strength = {:.3}\n", water.ssr_strength));
+        out.push_str(&format!("choppiness = {:.3}\n", water.choppiness));
         out.push_str(&format!("specular = {:.3}\n", water.specular));
         out.push_str(&format!("shore_swash = {:.3}\n", water.shore_swash));
     }

@@ -113,31 +113,32 @@ impl WaterShading {
             texture_bind_group,
         };
         let (near_buf, near) = self.near_all_draw(mesh);
+        let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
         if self.physical {
             self.draw(
                 pass,
                 &self.pipelines.surface,
                 &draw,
-                &mesh.vertex_buffer,
-                near_buf,
-                near.clone(),
+                surf_verts,
+                surf_idx,
+                surf_range,
             );
         } else {
             self.draw(
                 pass,
                 &self.pipelines.keep,
                 &draw,
-                &mesh.vertex_buffer,
-                near_buf,
-                near.clone(),
+                surf_verts,
+                surf_idx,
+                surf_range.clone(),
             );
             self.draw(
                 pass,
                 &self.pipelines.surface_under,
                 &draw,
-                &mesh.vertex_buffer,
-                near_buf,
-                near.clone(),
+                surf_verts,
+                surf_idx,
+                surf_range,
             );
         }
         let detail = self.detail_bindings(&draw);
@@ -184,14 +185,14 @@ impl WaterShading {
             mesh,
             texture_bind_group,
         };
-        let (near_buf, near) = self.near_all_draw(mesh);
+        let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
         self.draw(
             pass,
             &self.pipelines.surface_depth,
             &draw,
-            &mesh.vertex_buffer,
-            near_buf,
-            near,
+            surf_verts,
+            surf_idx,
+            surf_range,
         );
     }
 
@@ -275,6 +276,18 @@ impl WaterShading {
             (&water.indices, water.media..water.near)
         } else {
             (&mesh.index_buffer, mesh.num_media_indices..mesh.num_indices)
+        }
+    }
+
+    fn surface_draw<'a>(
+        &'a self,
+        mesh: &'a TerrainMesh,
+    ) -> (&'a wgpu::Buffer, &'a wgpu::Buffer, std::ops::Range<u32>) {
+        if let Some(sm) = &self.surface_mesh {
+            (&sm.vertices, &sm.indices, 0..sm.count)
+        } else {
+            let (buf, range) = self.near_all_draw(mesh);
+            (&mesh.vertex_buffer, buf, range)
         }
     }
 

@@ -70,7 +70,13 @@ fn bed_shade(
     } else {
         color = tuned_bed(scene_encode_srgb(wet_bed_linear), g.surface_point, g.path, g.depth);
     }
-    let lighting = eval_terrain_lighting(in.world_pos, terrain_normal);
+    let shallow_sun_lift = select(
+        vec3<f32>(0.0),
+        (1.0 - smoothstep(0.0, 0.35, g.depth))
+            * (vec3<f32>(0.0, 0.035, 0.0) + sun_shadow.sun_dir_intensity.xyz * 0.05),
+        sun_shadow.shadow_params.x > 0.0,
+    );
+    let lighting = eval_terrain_lighting(in.world_pos + shallow_sun_lift, terrain_normal);
     let under = apply_terrain_lighting_and_fog(
         color,
         in.clip_position,
@@ -276,20 +282,22 @@ fn fft_caustic_slope(
     k_p: f32,
 ) -> vec2<f32> {
     var slope = vec2<f32>(0.0);
+    let chop = water.fft.z;
+    let inv_per_cell = 1.0 / max(water.fetch.z, 1.0e-4);
     for (var c = 1; c < 3; c++) {
         let cascade = water.cascades[c];
         let pw = peak_weight(cascade.z, k_p);
         if (pw > 0.01) {
             let g = blur_fp * cascade.x;
-            let t = textureSampleGrad(
-                t_waves,
-                s_waves,
-                p_xz * cascade.x,
-                c,
-                vec2<f32>(g, 0.0),
-                vec2<f32>(0.0, g),
-            );
+            let ddx = vec2<f32>(g, 0.0);
+            let ddy = vec2<f32>(0.0, g);
             let keep = sqrt(tanh(cascade.y * max(depth, 1.0e-4))) * pw;
+            var uv = p_xz * cascade.x;
+            if (chop > 0.001 && keep > 0.01) {
+                let c0 = textureSampleGrad(t_waves, s_waves, uv, c + 3, ddx, ddy);
+                uv = (p_xz - c0.xy * (chop * keep * inv_per_cell)) * cascade.x;
+            }
+            let t = textureSampleGrad(t_waves, s_waves, uv, c, ddx, ddy);
             slope += t.xy * keep;
         }
     }
@@ -306,11 +314,11 @@ fn ripple_caustic_laplacian(cr: vec2<f32>) -> f32 {
         return 0.0;
     }
     let e = vec2<f32>(1.0) / dims;
-    let h0 = textureSampleLevel(t_ripple, s_diffuse, uv, 0.0).r;
-    let hpx = textureSampleLevel(t_ripple, s_diffuse, uv + vec2<f32>(e.x, 0.0), 0.0).r;
-    let hmx = textureSampleLevel(t_ripple, s_diffuse, uv - vec2<f32>(e.x, 0.0), 0.0).r;
-    let hpy = textureSampleLevel(t_ripple, s_diffuse, uv + vec2<f32>(0.0, e.y), 0.0).r;
-    let hmy = textureSampleLevel(t_ripple, s_diffuse, uv - vec2<f32>(0.0, e.y), 0.0).r;
+    let h0 = textureSampleLevel(t_ripple, s_clamp_linear, uv, 0.0).r;
+    let hpx = textureSampleLevel(t_ripple, s_clamp_linear, uv + vec2<f32>(e.x, 0.0), 0.0).r;
+    let hmx = textureSampleLevel(t_ripple, s_clamp_linear, uv - vec2<f32>(e.x, 0.0), 0.0).r;
+    let hpy = textureSampleLevel(t_ripple, s_clamp_linear, uv + vec2<f32>(0.0, e.y), 0.0).r;
+    let hmy = textureSampleLevel(t_ripple, s_clamp_linear, uv - vec2<f32>(0.0, e.y), 0.0).r;
     let inv_dx = water.ripple.w * water.grid.z;
     return (hpx + hmx + hpy + hmy - 4.0 * h0) * (inv_dx * inv_dx);
 }
