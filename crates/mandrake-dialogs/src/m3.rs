@@ -874,6 +874,16 @@ pub(crate) fn set_preview_snapshot(
     }
 }
 
+pub(crate) const DIFFICULTY_MAX_STOP: i32 = 2;
+
+pub(crate) fn difficulty_to_stop(difficulty: i16) -> i32 {
+    i32::from(difficulty / 2).clamp(0, DIFFICULTY_MAX_STOP)
+}
+
+pub(crate) fn stop_to_difficulty(stop: i32) -> i16 {
+    (stop.clamp(0, DIFFICULTY_MAX_STOP) * 2) as i16
+}
+
 pub(crate) fn format_difficulty(difficulty: i16, res: &mut Resources) -> Vec<u8> {
     let label = res.raw_string_line(FourCC(*b"indl"), difficulty.max(0) as usize);
     label.to_vec()
