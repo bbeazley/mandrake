@@ -42,6 +42,8 @@ pub(super) struct WaterUniforms {
     pub(super) selective_absorption: [f32; 4],
     /// `[caustics_strength_if_on, subsurface_scattering, explicit_light_override, configured_specular]`.
     pub(super) optics: [f32; 4],
+    /// `[flow_speed_render_if_on, flow_speed_m_s_if_on, foam_strength_if_on, 0.0]`.
+    pub(super) flow_foam: [f32; 4],
 }
 
 /// A 16-bit phase step as the alias nearest zero, in 1/65536 turns.
@@ -276,6 +278,24 @@ pub(super) fn build_uniforms(
                 0.0
             },
             settings.specular.max(0.0),
+        ],
+        flow_foam: [
+            if settings.flow {
+                settings.flow_speed.max(0.0) / per_cell.max(1e-6)
+            } else {
+                0.0
+            },
+            if settings.flow {
+                settings.flow_speed.max(0.0)
+            } else {
+                0.0
+            },
+            if settings.foam {
+                settings.foam_strength.max(0.0)
+            } else {
+                0.0
+            },
+            0.0,
         ],
     }
 }

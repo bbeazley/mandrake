@@ -88,8 +88,9 @@ as what they process is the game's art.
 There are three named exceptions:
 
 - the **height fog's noise**, computed in the shader (`fog.wgsl`, `--fog on`);
-- the **enhanced water's generated waves** (`--water enhanced`): the FFT wind-wave cascades, the
-  gusts, the shore swash and the glint points;
+- the **enhanced water's generated waves and surface effects** (`--water enhanced`): the choppy
+  FFT wind-wave cascades, the gusts, the shore swash, the shallow caustics, the channel flow
+  advection, the stochastic surf/wake/whitecap foam, and the glint points;
 - a fixed **dither** of about half an 8-bit step on the water's output, against colour banding.
 
 Anything else generated needs the same explicit decision.

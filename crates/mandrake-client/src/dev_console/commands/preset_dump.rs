@@ -138,6 +138,10 @@ pub fn format_preset_dump(data: &PresetDumpData) -> String {
         out.push_str(&format!("choppiness = {:.3}\n", water.choppiness));
         out.push_str(&format!("specular = {:.3}\n", water.specular));
         out.push_str(&format!("shore_swash = {:.3}\n", water.shore_swash));
+        out.push_str(&format!("foam = {}\n", water.foam));
+        out.push_str(&format!("foam_strength = {:.3}\n", water.foam_strength));
+        out.push_str(&format!("flow = {}\n", water.flow));
+        out.push_str(&format!("flow_speed = {:.3}\n", water.flow_speed));
     }
 
     out

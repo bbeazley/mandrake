@@ -594,6 +594,10 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     assert!(snippet.contains("ssr = true"));
     assert!(snippet.contains("ssr_strength = 1.000"));
     assert!(snippet.contains("choppiness = 1.150"));
+    assert!(snippet.contains("foam = true"));
+    assert!(snippet.contains("foam_strength = 1.000"));
+    assert!(snippet.contains("flow = true"));
+    assert!(snippet.contains("flow_speed = 0.350"));
 
     // Pure TOML patching preserves comments and encodes values accurately.
     console.execute("display.night_brightness 20", &mut host);

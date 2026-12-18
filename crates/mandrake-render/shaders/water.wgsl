@@ -24,6 +24,7 @@ struct WaterUniforms {
     reflection_extra: vec4<f32>,
     selective_absorption: vec4<f32>,
     optics: vec4<f32>,
+    flow_foam: vec4<f32>,
 };
 
 const WATER_G: f32 = 9.81;

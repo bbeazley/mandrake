@@ -1279,6 +1279,11 @@ shore_swash = 1.0
 # wet sand, and the shoreline is the smooth contour where the water is this deep (the swash still
 # moves it). Deep water is unchanged.
 min_depth = 0.03
+# Physical shoreline surf, emergent rock and pier collars, windward crest whitecaps, and unit wake
+# churn dissolved into stochastic bubble clusters (false = off).
+foam = true
+# Strength of surface foam when foam = true (0 = none).
+foam_strength = 1.0
 
 # --- Refraction (default on) ---
 # The bed is seen through the surface: the eye ray is refracted at the surface (Snell, water's
@@ -1337,6 +1342,11 @@ gust_speed = 0.5
 # peaks at about 3 cm, a 30 m pond at 15 cm, a 200 m lake at 0.7 m. Longer waves fade out, and
 # what is shorter than a pixel only roughens the sheen. Off: every point as open water.
 shelter = true
+# Channel and obstacle flow advection: river corridors and island or pier straits advect fine
+# ripples, caustics, and surface foam downstream without UV stretching (false = off).
+flow = true
+# Downstream current speed in river and channel corridors, metres per second.
+flow_speed = 0.35
 
 # --- River bed (default on) ---
 # A stock map paints its water into the colour map, which would show under the clear water as a

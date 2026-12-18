@@ -702,6 +702,8 @@ const ALL_WATER_KEYS: &[&str] = &[
     "gust_strength",
     "gust_speed",
     "shelter",
+    "flow",
+    "flow_speed",
     "river_bed",
     "bed_blur",
     "reflection_strength",
@@ -715,6 +717,8 @@ const ALL_WATER_KEYS: &[&str] = &[
     "glint_size",
     "shore_swash",
     "min_depth",
+    "foam",
+    "foam_strength",
     "wet_sand",
     "wet_height",
     "wet_darken",
@@ -778,6 +782,8 @@ fn water_field_repr(w: &WaterSettings, key: &str) -> Option<String> {
         "gust_strength" => Some(fmt3(w.gust_strength.clamp(0.0, 1.5))),
         "gust_speed" => Some(fmt3(w.gust_speed)),
         "shelter" => Some(w.shelter.to_string()),
+        "flow" => Some(w.flow.to_string()),
+        "flow_speed" => Some(fmt3(w.flow_speed.max(0.0))),
         "river_bed" => Some(w.river_bed.to_string()),
         "bed_blur" => Some(fmt3(w.bed_blur)),
         "reflection_strength" => Some(fmt3(w.reflection_strength.max(0.0))),
@@ -791,6 +797,8 @@ fn water_field_repr(w: &WaterSettings, key: &str) -> Option<String> {
         "glint_size" => Some(fmt3(w.glint_size)),
         "shore_swash" => Some(fmt3(w.shore_swash.max(0.0))),
         "min_depth" => Some(fmt4(w.min_depth)),
+        "foam" => Some(w.foam.to_string()),
+        "foam_strength" => Some(fmt3(w.foam_strength.max(0.0))),
         "wet_sand" => Some(w.wet_sand.to_string()),
         "wet_height" => Some(fmt3(w.wet_height)),
         "wet_darken" => Some(fmt3(w.wet_darken.clamp(0.0, 1.0))),
@@ -861,6 +869,8 @@ fn water_field_differs_from_default(w: &WaterSettings, d: &WaterSettings, key: &
         "gust_strength" => fdiff(w.gust_strength, d.gust_strength),
         "gust_speed" => fdiff(w.gust_speed, d.gust_speed),
         "shelter" => w.shelter != d.shelter,
+        "flow" => w.flow != d.flow,
+        "flow_speed" => fdiff(w.flow_speed, d.flow_speed),
         "river_bed" => w.river_bed != d.river_bed,
         "bed_blur" => fdiff(w.bed_blur, d.bed_blur),
         "reflection_strength" => fdiff(w.reflection_strength, d.reflection_strength),
@@ -874,6 +884,8 @@ fn water_field_differs_from_default(w: &WaterSettings, d: &WaterSettings, key: &
         "glint_size" => fdiff(w.glint_size, d.glint_size),
         "shore_swash" => fdiff(w.shore_swash, d.shore_swash),
         "min_depth" => fdiff(w.min_depth, d.min_depth),
+        "foam" => w.foam != d.foam,
+        "foam_strength" => fdiff(w.foam_strength, d.foam_strength),
         "wet_sand" => w.wet_sand != d.wet_sand,
         "wet_height" => fdiff(w.wet_height, d.wet_height),
         "wet_darken" => fdiff(w.wet_darken, d.wet_darken),
@@ -898,7 +910,11 @@ fn is_core_water_field(w: &WaterSettings, key: &str) -> bool {
         | "shininess"
         | "glint_sparkle"
         | "shore_swash"
+        | "foam"
+        | "flow"
         | "wet_sand" => true,
+        "foam_strength" => w.foam,
+        "flow_speed" => w.flow,
         "water_color" => w.color_mode == WaterColorMode::Color,
         "turbidity"
         | "backscatter_ratio"
@@ -1048,6 +1064,12 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     if let Some(b) = tbl.get("ssr").and_then(|i| i.as_bool()) {
         w.ssr = b;
     }
+    if let Some(b) = tbl.get("foam").and_then(|i| i.as_bool()) {
+        w.foam = b;
+    }
+    if let Some(b) = tbl.get("flow").and_then(|i| i.as_bool()) {
+        w.flow = b;
+    }
     if let Some(c) = tbl.get("water_color").and_then(toml_rgb) {
         w.water_color = c;
     }
@@ -1116,6 +1138,8 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     f32_field!("bed_blur", bed_blur);
     f32_field!("shore_swash", shore_swash);
     f32_field!("min_depth", min_depth);
+    f32_field!("foam_strength", foam_strength);
+    f32_field!("flow_speed", flow_speed);
     f32_field!("wet_darken", wet_darken);
     f32_field!("wet_specular", wet_specular);
     f32_field!("wet_distance", wet_distance);

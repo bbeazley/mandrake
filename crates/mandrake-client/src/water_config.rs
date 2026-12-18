@@ -44,6 +44,8 @@ impl WaterTablePatch {
                     "scatter_tint" => settings.scatter_tint = v,
                     "caustics" => settings.caustics = v,
                     "ssr" => settings.ssr = v,
+                    "foam" => settings.foam = v,
+                    "flow" => settings.flow = v,
                     _ => unreachable!("unknown water bool key {key}"),
                 },
                 WaterEntry::Triple(key, v) => match key {
@@ -103,6 +105,8 @@ impl WaterTablePatch {
                     "bed_blur" => settings.bed_blur = v,
                     "shore_swash" => settings.shore_swash = v,
                     "min_depth" => settings.min_depth = v,
+                    "foam_strength" => settings.foam_strength = v,
+                    "flow_speed" => settings.flow_speed = v,
                     "wet_darken" => settings.wet_darken = v,
                     "wet_specular" => settings.wet_specular = v,
                     "wet_distance" => settings.wet_distance = v,
@@ -183,6 +187,8 @@ fn water_bool_key(key: &str) -> Option<&'static str> {
         "river_bed" => Some("river_bed"),
         "caustics" => Some("caustics"),
         "ssr" => Some("ssr"),
+        "foam" => Some("foam"),
+        "flow" => Some("flow"),
         _ => None,
     }
 }
@@ -245,6 +251,8 @@ fn water_float_key(key: &str) -> Option<&'static str> {
         "bed_blur" => Some("bed_blur"),
         "shore_swash" => Some("shore_swash"),
         "min_depth" => Some("min_depth"),
+        "foam_strength" => Some("foam_strength"),
+        "flow_speed" => Some("flow_speed"),
         "wet_darken" => Some("wet_darken"),
         "wet_specular" => Some("wet_specular"),
         "wet_distance" => Some("wet_distance"),
@@ -618,7 +626,7 @@ mod tests {
         let mut custom = WaterSettings::default();
         merge_in(
             &mut custom,
-            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\n",
+            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\nfoam = false\nfoam_strength = 1.35\nflow = false\nflow_speed = 0.55\n",
             "test.toml",
             Game::Myth2,
             None,
@@ -629,6 +637,10 @@ mod tests {
         assert!(!custom.ssr);
         assert!((custom.ssr_strength - 1.25).abs() < 1e-6);
         assert!((custom.choppiness - 1.40).abs() < 1e-6);
+        assert!(!custom.foam);
+        assert!((custom.foam_strength - 1.35).abs() < 1e-6);
+        assert!(!custom.flow);
+        assert!((custom.flow_speed - 0.55).abs() < 1e-6);
     }
 }
 

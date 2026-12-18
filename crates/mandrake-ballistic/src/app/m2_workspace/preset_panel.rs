@@ -367,6 +367,28 @@ impl BallisticApp {
                                 )
                                 .changed();
                             preset_changed |= ui
+                                .checkbox(&mut p.water.foam, "Surf & Wake Foam")
+                                .changed();
+                            if p.water.foam {
+                                preset_changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.water.foam_strength, 0.0..=2.0)
+                                            .text("Foam Strength"),
+                                    )
+                                    .changed();
+                            }
+                            preset_changed |= ui
+                                .checkbox(&mut p.water.flow, "Channel Flow Advection")
+                                .changed();
+                            if p.water.flow {
+                                preset_changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.water.flow_speed, 0.0..=1.5)
+                                            .text("Flow Speed"),
+                                    )
+                                    .changed();
+                            }
+                            preset_changed |= ui
                                 .checkbox(&mut p.water.wind_ripples, "Wind Waves (FFT)")
                                 .changed();
                             if p.water.wind_ripples {

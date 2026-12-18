@@ -304,6 +304,26 @@ fn fft_caustic_slope(
     return slope;
 }
 
+fn fft_caustic_slope_flow(
+    p_xz: vec2<f32>,
+    flow_vel: vec2<f32>,
+    depth: f32,
+    blur_fp: f32,
+    k_p: f32,
+) -> vec2<f32> {
+    if (dot(flow_vel, flow_vel) <= 1.0e-6) {
+        return fft_caustic_slope(p_xz, depth, blur_fp, k_p);
+    }
+    let period = 3.2;
+    let p0 = fract(water.glint.w / period);
+    let p1 = fract(p0 + 0.5);
+    let w_phase = abs(2.0 * p0 - 1.0);
+    let sa = fft_caustic_slope(p_xz - flow_vel * ((p0 - 0.5) * period), depth, blur_fp, k_p);
+    let sb = fft_caustic_slope(p_xz - flow_vel * ((p1 - 0.5) * period), depth, blur_fp, k_p);
+    let norm_w = inverseSqrt(max((1.0 - w_phase) * (1.0 - w_phase) + w_phase * w_phase, 0.25));
+    return mix(sa, sb, w_phase) * norm_w;
+}
+
 fn ripple_caustic_laplacian(cr: vec2<f32>) -> f32 {
     if (water.ripple.x < 0.5) {
         return 0.0;
@@ -368,18 +388,23 @@ fn caustic_multiplier(
     var div_b = 0.0;
     if (water.fft.x > 0.5) {
         var fetch_r = 1.0;
-        if (water.fetch.x >= 0.5) {
-            fetch_r = fetch_sample(cr_sun).x;
+        var flow_vel = vec2<f32>(0.0);
+        if (water.fetch.x >= 0.5 || water.flow_foam.x > 0.0) {
+            let fetch_tex = fetch_sample(cr_sun);
+            if (water.fetch.x >= 0.5) {
+                fetch_r = fetch_tex.x;
+            }
+            flow_vel = decode_flow_dir(fetch_tex.zw) * water.flow_foam.x;
         }
         let k_p = fetch_peak_from_r(fetch_r);
         let local = gust_at(p_sun);
         let blur_fp = max(footprint, 0.035 * t_sun);
         let eps = max(blur_fp, 0.045 / max(water.fetch.z, 0.2));
-        let s0 = fft_caustic_slope(p_sun.xz, depth, blur_fp, k_p) * local;
-        let spx = fft_caustic_slope(p_sun.xz + vec2<f32>(eps, 0.0), depth, blur_fp, k_p) * local;
-        let smx = fft_caustic_slope(p_sun.xz - vec2<f32>(eps, 0.0), depth, blur_fp, k_p) * local;
-        let spz = fft_caustic_slope(p_sun.xz + vec2<f32>(0.0, eps), depth, blur_fp, k_p) * local;
-        let smz = fft_caustic_slope(p_sun.xz - vec2<f32>(0.0, eps), depth, blur_fp, k_p) * local;
+        let s0 = fft_caustic_slope_flow(p_sun.xz, flow_vel, depth, blur_fp, k_p) * local;
+        let spx = fft_caustic_slope_flow(p_sun.xz + vec2<f32>(eps, 0.0), flow_vel, depth, blur_fp, k_p) * local;
+        let smx = fft_caustic_slope_flow(p_sun.xz - vec2<f32>(eps, 0.0), flow_vel, depth, blur_fp, k_p) * local;
+        let spz = fft_caustic_slope_flow(p_sun.xz + vec2<f32>(0.0, eps), flow_vel, depth, blur_fp, k_p) * local;
+        let smz = fft_caustic_slope_flow(p_sun.xz - vec2<f32>(0.0, eps), flow_vel, depth, blur_fp, k_p) * local;
         let div_mid = ((spx.x - smx.x) + (spz.y - smz.y)) / (2.0 * eps);
         let div_fwd = ((spx.x - s0.x) + (spz.y - s0.y)) / eps;
         let div_bwd = ((s0.x - smx.x) + (s0.y - smz.y)) / eps;

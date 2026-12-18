@@ -72,6 +72,10 @@ pub struct WaterSettings {
     pub bed_blur: f32,
     pub shore_swash: f32,
     pub min_depth: f32,
+    pub foam: bool,
+    pub foam_strength: f32,
+    pub flow: bool,
+    pub flow_speed: f32,
     pub sun_aligned_light: bool,
 }
 
@@ -148,6 +152,10 @@ impl Default for WaterSettings {
             bed_blur: 0.25,
             shore_swash: 1.0,
             min_depth: 0.03,
+            foam: true,
+            foam_strength: 1.0,
+            flow: true,
+            flow_speed: 0.35,
             sun_aligned_light: false,
         }
     }

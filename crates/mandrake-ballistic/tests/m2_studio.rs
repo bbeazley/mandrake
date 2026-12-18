@@ -789,6 +789,10 @@ fn preset_toml_export_sidecar_preservation_strict_validation_and_launch_args() {
     water_preset.water.water_color = [0.06, 0.34, 0.42];
     water_preset.water.refraction = true;
     water_preset.water.ripples = true;
+    water_preset.water.foam = true;
+    water_preset.water.foam_strength = 1.25;
+    water_preset.water.flow = true;
+    water_preset.water.flow_speed = 0.45;
 
     let mut night = M2PresetState::night_preset(FourCC(*b"00tm"), "Test Plugin");
     night.checksums = vec![0x1234_abcd];
@@ -815,6 +819,10 @@ fn preset_toml_export_sidecar_preservation_strict_validation_and_launch_args() {
         assert_eq!(parsed.mesh_id, preset.mesh_id);
         assert_eq!(parsed.fog_mode, preset.fog_mode);
         assert_eq!(parsed.water_enabled, preset.water_enabled);
+        assert_eq!(parsed.water.foam, preset.water.foam);
+        assert!((parsed.water.foam_strength - preset.water.foam_strength).abs() < 1e-3);
+        assert_eq!(parsed.water.flow, preset.water.flow);
+        assert!((parsed.water.flow_speed - preset.water.flow_speed).abs() < 1e-3);
         assert!((parsed.sun_elevation - preset.sun_elevation).abs() < 1e-3);
     }
 

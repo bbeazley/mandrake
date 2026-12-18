@@ -345,6 +345,8 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `bed_blur` | `0.25` | Blur of the bed seen through the water, cells per cell of path |
 | `shore_swash` | `1.0` | How much waves move the waterline (0 is a still line) |
 | `min_depth` | `0.03` | Water thinner than this (metres) counts as dry |
+| `foam` | `true` | Physical shoreline surf, emergent rock/pier collars, windward crest whitecaps, and unit wake churn dissolved into stochastic bubble clusters |
+| `foam_strength` | `1.0` | Overall strength of surface foam when `foam = true` (0 is none) |
 
 **Refraction and ripples**
 | Key | Default | Meaning |
@@ -368,6 +370,8 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `gust_strength` | `0.7` | 0 is none, 1 goes from glassy to double |
 | `gust_speed` | `0.5` | Drift, m/s per m/s of ripple wind |
 | `shelter` | `true` | Fetch-limited waves: small water has short waves |
+| `flow` | `true` | Downstream two-phase UV advection of fine ripples, shallow caustics, and foam along river and channel corridors (parting around islands and piers) |
+| `flow_speed` | `0.35` | Downstream current speed in river and channel corridors, m/s |
 
 **Bed and shore**
 | Key | Default | Meaning |

@@ -188,7 +188,7 @@ impl WaterShading {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg16Float,
+            format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -275,7 +275,16 @@ impl WaterShading {
         let shelter = (settings.shelter && settings.wind_ripples)
             .then(|| ShelterMap::new(&info, (w, h), settings.meters_per_cell));
         let coverage = coverage(&info, (w as usize, h as usize), mesh);
-        let initial: Vec<u8> = coverage.iter().flat_map(|&g| [255, g, 0, 255]).collect();
+        let flow = flow_field(&info, (w as usize, h as usize), mesh);
+        let static_gba: Vec<[u8; 3]> = coverage
+            .iter()
+            .zip(&flow)
+            .map(|(&g, &[b, a])| [g, b, a])
+            .collect();
+        let initial: Vec<u8> = static_gba
+            .iter()
+            .flat_map(|&[g, b, a]| [255, g, b, a])
+            .collect();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &fetch,
@@ -382,7 +391,7 @@ impl WaterShading {
             display_format,
             ripples,
             fft,
-            shelter: shelter.map(|map| Box::new(Shelter::new(fetch, map, coverage))),
+            shelter: shelter.map(|map| Box::new(Shelter::new(fetch, map, static_gba))),
             sub_band_lut,
             sub_band_key: None,
             min_wavelength: settings.ripple_min_wavelength,
@@ -836,6 +845,9 @@ impl WaterShading {
         if let Some(fft) = self.fft.as_mut() {
             fft.set_choppiness(settings.choppiness);
         }
+        if let Some(ripples) = self.ripples.as_mut() {
+            ripples.set_params(queue, settings.ripple_strength, settings.ripple_damping);
+        }
 
         self.gust_drift.1 = f64::from(settings.gust_speed);
         self.gust_drift.2 = f64::from(settings.gust_scale.max(1e-3));
@@ -1021,6 +1033,12 @@ impl WaterShading {
             self.uniforms.gust[2] = offset[0] as f32;
             self.uniforms.gust[3] = offset[1] as f32;
             queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
+        } else {
+            let clock = (seconds % 3600.0) as f32;
+            if (self.uniforms.glint[3] - clock).abs() > 1.0e-5 {
+                self.uniforms.glint[3] = clock;
+                queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
+            }
         }
     }
 

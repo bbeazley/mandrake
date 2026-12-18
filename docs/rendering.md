@@ -4,8 +4,8 @@ The client draws the world with wgpu: Vulkan, Metal or DX12 natively, and WebGPU
 The default look reproduces the original 1.8.5 engine's **software renderer**. `--sampling linear`
 gives its **OpenGL renderer** instead. Every picture comes from the game's own tags: `.256`
 collections, `mesh`, `geom`/`mode`, `scen`, `unit`. Generated art is not allowed, with three named
-exceptions: the height fog's shader noise, the enhanced water's generated waves and a fixed
-dither on the water's output against colour banding.
+exceptions: the height fog's shader noise, the enhanced water's generated waves and surface
+effects, and a fixed dither on the water's output against colour banding.
 
 **Frame budget (a project goal):** 240 fps, which is **4 ms for a whole frame** (simulation, CPU
 build, GPU, present). Give new rendering work its frame time as a share of that, and measure it with
@@ -106,7 +106,7 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire/magic billboards, velocity-stretched embers and sparks, heat-haze and shockwave distortion, color-preserving Dual-Kawase bloom and filmic composite |
 | `point_shadow_depth.wgsl` | | Depth-only shadow-caster shader shared by `PointLightShadowAtlas` and `SunShadowMap` (terrain, models, and alpha-tested billboards) |
 | `gtao.wgsl`, `gtao_blur.wgsl`, `gtao_apply.wgsl` | `fs_main`, `fs_blur_h`, `fs_blur_v` | Half-resolution horizon-based GTAO using `textureLoad` on scene depth + analytical Interleaved Gradient Noise, separable 5-tap depth-aware blur, and full-resolution bilateral upsample composite |
-| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl`, `water_fft.wgsl`, `water_ssr.wgsl` | | Enhanced water (3D displaced surface, bed optics, 128x128 GPU Stockham choppy FFT cascades, and half-resolution SSR scene packing) |
+| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl`, `water_fft.wgsl`, `water_ssr.wgsl` | | Enhanced water (3D displaced surface, bed optics & flow-advected caustics, 128x128 GPU Stockham choppy FFT cascades, velocity-dipole Kelvin wakes & churn, stochastic surf/wake/whitecap foam, and half-resolution SSR scene packing) |
 | `scene_uniforms.wgsl`, `filter_helpers.wgsl`, `rife46.wgsl` | | Shared uniform/filter includes and RIFE v4.6 sprite interpolation compute shader |
 
 The world is drawn into an **sRGB view** of the surface texture. The terrain shaders convert the
@@ -343,16 +343,28 @@ when the water is the original's: a textured, wobbling surface with reflections.
 - **The surface.** Near-water surface triangles are adaptively subdivided and displaced in 3D by
   choppy FFT swells, interactive ripples, and the original wobble (scaled by `swell` and tapered
   cleanly to zero at dry banks):
-  - interactive ripples: a wave-equation height field driven by moving units and splashes
-    (`water::ripples::RippleField`, `crates/mandrake-client/src/water_ripples_input.rs`);
+  - interactive ripples and Kelvin wakes: an `Rgba16Float` wave-equation height and turbulent-churn
+    field driven by velocity-dipole impulses from moving units and radial ring impulses from
+    splashes and explosions (`water::ripples::RippleField`,
+    `crates/mandrake-client/src/water_ripples_input.rs`), shedding V-shaped propagating wakes and
+    diffused, decaying churn trails;
   - wind waves: three incommensurate `128x128` GPU Stockham 2D IFFT cascades (`43.0`, `9.7`, and
     `2.1` m) of a Tessendorf spectrum driven by the game's wind (`water::fft::FftWaves`), packing
     slopes, heights, horizontal choppy displacements (`choppiness`), and crest-folding Jacobians
     across 8 mip levels without compute shaders;
+  - channel flow advection: a smooth, downstream-oriented 2D flow vector packed into the `.ba`
+    channels of `t_fetch` (`water::grid::flow_field`, parting around islands and in-water
+    `model_index` piers while passing unobstructed beneath overhead bridge spans), driving
+    two-phase half-cycle crossfaded UV advection (`flow`, `flow_speed`) on fine ripples, shallow
+    caustics, and surface foam without UV stretching;
+  - physical foam and stochastic bubble dissipation (`foam`, `foam_strength`): fetch-scaled
+    shoaling shoreline surf, steep emergent-rock and pier collars, high-fetch gust-gated Jacobian
+    crest whitecaps, and `RippleField` wake/splash churn, dissolved against a footprint-filtered
+    2-octave analytical Voronoi bubble-cluster web;
   - gust patches and fetch-limited shelter.
 
-  The wind waves, gusts, shore swash, caustics and glint points are generated, and are the second
-  named exception to the art rule.
+  The wind waves, gusts, shore swash, caustics, channel flow advection, stochastic foam and glint
+  points are generated, and are the second named exception to the art rule.
 - **Lighting the water.** With `physical = true`, reflections combine three tiers over an
   atmospheric Rayleigh/Mie sky dome via 2-point Gauss-Hermite microfacet Fresnel integration over
   unresolved wave-slope variance: jittered screen-space terrain raymarching with binary refinement
@@ -363,7 +375,9 @@ when the water is the original's: a textured, wobbling surface with reflections.
   (`glint_points`) and filmic highlight rolloff, coupled to the active `DirectionalSun` and gated by
   `SunShadowMap` visibility (or fitted from the map's baked shading via `water::fit_light` when no
   directional sun or explicit `light_direction` is active), alongside shadowed GGX specular and
-  local volume scatter from dynamic point lights (`scene.lights`).
+  local volume scatter from dynamic point lights (`scene.lights`). Surface foam attenuates mirror
+  Fresnel reflections and sharp sun glint underneath it and is shaded as diffuse micro-bubbles by
+  `DirectionalSun` + `SunShadowMap`, `scene.ambient_tint`, shadowed `scene.lights`, and height fog.
 - **Live preset preview.** `mandrake-ballistic`'s Myth II viewport (`m2_studio::M2ViewportScene`) reuses
   `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `SunShadowMap`, `WaterShading`,
   `GtaoPass`, and `SceneUniforms` directly inside its `wgpu` viewport (`WaterShading::update_settings`

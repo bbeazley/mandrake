@@ -37,6 +37,7 @@ fn water_shaders_translate_to_webgl2_glsl_es_300() {
         ("water_category4", WaterCategory4::SHADER_SRC),
         ("water_fft", crate::water::fft::SHADER_SRC),
         ("water_ssr", crate::water::ssr::SHADER_SRC),
+        ("water_ripples", crate::water::ripples::SHADER_SRC),
     ] {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
@@ -108,6 +109,10 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!(defaults.ssr);
     assert!((defaults.ssr_strength - 1.0).abs() < 1e-6);
     assert!((defaults.choppiness - 1.15).abs() < 1e-6);
+    assert!(defaults.foam);
+    assert!((defaults.foam_strength - 1.0).abs() < 1e-6);
+    assert!(defaults.flow);
+    assert!((defaults.flow_speed - 0.35).abs() < 1e-6);
 
     let u0 = build_uniforms(
         &mesh,
@@ -122,6 +127,9 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!((u0.optics[3] - defaults.specular).abs() < 1e-6);
     assert!((u0.reflection[0] - 1.0).abs() < 1e-6);
     assert!((u0.fft[2] - 1.15).abs() < 1e-6);
+    assert!((u0.flow_foam[0] - 0.35 / defaults.meters_per_cell).abs() < 1e-6);
+    assert!((u0.flow_foam[1] - 0.35).abs() < 1e-6);
+    assert!((u0.flow_foam[2] - 1.0).abs() < 1e-6);
 
     let sun_aligned = WaterSettings {
         light_direction: Some([0.3, 0.8, -0.5]),
@@ -1133,12 +1141,19 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
         caustics: false,
         caustics_strength: 0.9,
         subsurface_scattering: 0.8,
+        foam: true,
+        foam_strength: 1.35,
+        flow: false,
+        flow_speed: 0.65,
         ..shelter_off
     };
     assert!(!water_off.requires_rebuild_for(&live_next, 1.0));
     assert!(water_off.update_settings(&queue, &mesh, 1.0, &live_next));
     assert_eq!(water_off.uniforms.optics[0], 0.0);
     assert!((water_off.uniforms.optics[1] - 0.8).abs() < 1e-6);
+    assert_eq!(water_off.uniforms.flow_foam[0], 0.0);
+    assert_eq!(water_off.uniforms.flow_foam[1], 0.0);
+    assert!((water_off.uniforms.flow_foam[2] - 1.35).abs() < 1e-6);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1550,6 +1565,236 @@ fn gpu_stockham_128_fft_and_ssr_pack_produce_valid_fields() {
     assert_eq!(wet_a, -1.0, "underwater pixels must be flagged -1.0");
     drop(mapped);
     ssr_buf.unmap();
+}
+
+#[test]
+fn shelter_texels_preserves_coverage_and_flow_channels() {
+    let (w, h) = (12u32, 8u32);
+    let info: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            let r = i / w;
+            if (2..=5).contains(&r) {
+                [-1.0, 0.0, 1.0, 1.0]
+            } else {
+                [1.0, 1.0, 0.0, 0.0]
+            }
+        })
+        .collect();
+    let mut mesh = synthetic_mesh(w as u16 - 1, h as u16 - 1, |_, r| {
+        if (2..=5).contains(&r) { -512 } else { 512 }
+    });
+    for r in 2..=5usize {
+        for c in 0..(w as usize - 1) {
+            mesh.cells[r * (w as usize - 1) + c].flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+        }
+    }
+    let cov = coverage(&info, (w as usize, h as usize), &mesh);
+    let flow = flow_field(&info, (w as usize, h as usize), &mesh);
+    let gba: Vec<[u8; 3]> = cov
+        .iter()
+        .zip(&flow)
+        .map(|(&g, &[b, a])| [g, b, a])
+        .collect();
+    let map = ShelterMap::new(&info, (w, h), 1.589);
+    let texels = shelter_texels(&map, &gba, (1, 0.4, 0.8));
+    for (i, px) in texels.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(px[1], gba[i][0]);
+        assert_eq!(px[2], gba[i][1]);
+        assert_eq!(px[3], gba[i][2]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ripple_field_rgba16_velocity_dipole_wake_and_churn_decay() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let (cw, ch) = (16u16, 16u16);
+    let mut mesh = synthetic_mesh(cw, ch, |c, r| {
+        if (2..=13).contains(&c) && (2..=13).contains(&r) {
+            -512
+        } else {
+            512
+        }
+    });
+    for r in 2..=13usize {
+        for c in 2..=13usize {
+            let cell = &mut mesh.cells[r * usize::from(cw) + c];
+            cell.flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+            cell.media_height = 0;
+        }
+    }
+    let (w, h, info) = grid_info(&mesh, 0);
+    let floor_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Ripple Test Floor"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &floor_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&info),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 16),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let floor_view = floor_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let grid = [f32::from(cw) * 0.5, f32::from(ch) * 0.5, 1.0];
+    let mut field = crate::water::ripples::RippleField::new(
+        &device,
+        &queue,
+        &floor_view,
+        (w, h),
+        &info,
+        grid,
+        1.589,
+        1.0,
+        0.8,
+    )
+    .expect("ripple field");
+
+    let read_state = |field: &crate::water::ripples::RippleField| -> (u32, u32, Vec<[f32; 4]>) {
+        let tex = field.current_texture();
+        let (tw, th) = (tex.width(), tex.height());
+        let row_bytes = (tw * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Ripple Readback"),
+            size: u64::from(row_bytes * th),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(th),
+                },
+            },
+            wgpu::Extent3d {
+                width: tw,
+                height: th,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(enc.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = slice.get_mapped_range().expect("mapped");
+        let mut out = Vec::with_capacity((tw * th) as usize);
+        for y in 0..th as usize {
+            let row = &mapped[y * row_bytes as usize..y * row_bytes as usize + tw as usize * 8];
+            for px in row.as_chunks::<8>().0 {
+                out.push([
+                    f16_to_f32_test(u16::from_le_bytes([px[0], px[1]])),
+                    f16_to_f32_test(u16::from_le_bytes([px[2], px[3]])),
+                    f16_to_f32_test(u16::from_le_bytes([px[4], px[5]])),
+                    f16_to_f32_test(u16::from_le_bytes([px[6], px[7]])),
+                ]);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        (tw, th, out)
+    };
+
+    // Unit at map center (x=0, z=0 -> c=8, r=8) moving toward +x (bow at x>0 -> c<8, stern at x<0 -> c>8).
+    let dist = crate::water::ripples::Disturbance {
+        position: [0.0, 0.0, 0.0],
+        velocity: [0.25, 0.0],
+        amount: 0.20,
+        radius: 0.80,
+        churn: 0.90,
+    };
+    let dt = 1.0 / crate::water::ripples::STEP_HZ;
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    field.step(&queue, &mut enc, dt + 1.0e-4, &[dist]);
+    queue.submit(std::iter::once(enc.finish()));
+
+    let (tw, _th, step1) = read_state(&field);
+    let [c0, r0, tpc] = field.region();
+    let sample_at_cr = |state: &[[f32; 4]], c: f32, r: f32| -> [f32; 4] {
+        let px = ((c - c0) * tpc).floor() as usize;
+        let py = ((r - r0) * tpc).floor() as usize;
+        state[py * tw as usize + px]
+    };
+    let bow = sample_at_cr(&step1, 7.6, 8.0);
+    let stern = sample_at_cr(&step1, 8.4, 8.0);
+    let dry_corner = step1[0];
+    assert!(
+        bow[0] > 0.01 && stern[0] < -0.01,
+        "velocity dipole must raise bow crest ({bow:?}) and depress stern trough ({stern:?})"
+    );
+    assert!(
+        stern[2] > bow[2] && stern[2] > 0.1,
+        "churn (.b) must deposit strongly behind the moving unit: bow={bow:?}, stern={stern:?}"
+    );
+    assert_eq!(
+        dry_corner,
+        [0.0, 0.0, 0.0, 0.0],
+        "dry texels must stay zero"
+    );
+
+    let peak_churn_1 = step1.iter().map(|v| v[2]).fold(0.0f32, f32::max);
+    for _ in 0..8 {
+        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        field.step(&queue, &mut enc2, 4.0 * dt, &[]);
+        queue.submit(std::iter::once(enc2.finish()));
+    }
+    let (_, _, later) = read_state(&field);
+    let peak_churn_later = later.iter().map(|v| v[2]).fold(0.0f32, f32::max);
+    assert!(
+        peak_churn_later > 0.01 && peak_churn_later < peak_churn_1,
+        "churn must persist and decay smoothly over time: {peak_churn_1} -> {peak_churn_later}"
+    );
 }
 
 #[test]

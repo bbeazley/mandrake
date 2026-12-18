@@ -1,7 +1,3 @@
-// `--water enhanced`: the surface's slope (the engine's wobble, the interactive ripples, the
-// FFT wind waves under the gusts and the fetch limit). Part of `water.wgsl`'s module
-// (`WaterShading::SHADER_SRC`).
-
 @group(3) @binding(13)
 var t_sub_band: texture_2d<f32>;
 
@@ -10,19 +6,30 @@ struct WaterSample {
     cover: f32,
     wave_height: f32,
     turns: f32,
+    fetch_r: f32,
+    flow_dir: vec2<f32>,
+    fold_foam: f32,
 };
 
 struct WaterWaves {
     normal: vec4<f32>,
     wave_height: f32,
     turns: f32,
+    fold_foam: f32,
 };
+
+fn decode_flow_dir(ba: vec2<f32>) -> vec2<f32> {
+    let raw = (ba * 255.0 - vec2<f32>(128.0)) / 127.0;
+    let d = clamp(raw, vec2<f32>(-1.0), vec2<f32>(1.0));
+    return select(d, vec2<f32>(0.0), dot(d, d) < 1.0e-4);
+}
 
 fn water_waves_at(
     world: vec3<f32>,
     cr: vec2<f32>,
     footprint: f32,
     fetch_r: f32,
+    flow_dir: vec2<f32>,
 ) -> WaterWaves {
     let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
     let info = grid_info(cr);
@@ -32,12 +39,14 @@ fn water_waves_at(
     var dh_drow = 0.0;
     var wind = vec3<f32>(0.0);
     var wave_height = 0.0;
+    var fold_foam = 0.0;
     if (water.fft.x > 0.5) {
         let k_p = fetch_peak_from_r(fetch_r);
-        let fft = fft_slope(world, depth, footprint, k_p, fetch_r);
+        let fft = fft_slope(world, depth, footprint, k_p, fetch_r, flow_dir);
         let local = gust_at(world);
-        wind = vec3<f32>(fft.xy * local, fft.z * local * local);
-        wave_height = fft.w;
+        wind = vec3<f32>(fft.normal_xy * local, fft.lost * local * local);
+        wave_height = fft.waves;
+        fold_foam = fft.fold;
     } else {
         let wave = cos(WATER_TAU * fract(turns));
         let mip_fade = 1.0 / (1.0 + 2.5 * footprint * water.grid.z);
@@ -52,28 +61,45 @@ fn water_waves_at(
         vec4<f32>(normalize(vec3<f32>(-dh_dx, 1.0, -dh_dz)), wind.z),
         wave_height,
         turns,
+        fold_foam,
     );
 }
 
 fn water_sample(world: vec3<f32>, cr: vec2<f32>, footprint: f32) -> WaterSample {
     let fetch_tex = fetch_sample(cr);
-    let waves = water_waves_at(world, cr, footprint, fetch_tex.x);
+    let flow_dir = decode_flow_dir(fetch_tex.zw);
+    let waves = water_waves_at(world, cr, footprint, fetch_tex.x, flow_dir);
     return WaterSample(
         waves.normal,
         coverage_from_g(fetch_tex.y),
         waves.wave_height,
         waves.turns,
+        fetch_tex.x,
+        flow_dir,
+        waves.fold_foam,
     );
 }
 
 fn water_normal(world: vec3<f32>, footprint: f32) -> vec4<f32> {
     let cr = water_grid(world);
     var fetch_r = 1.0;
-    if (water.fft.x > 0.5 && water.fetch.x >= 0.5) {
-        fetch_r = fetch_sample(cr).x;
+    var flow_dir = vec2<f32>(0.0);
+    if (water.fft.x > 0.5 && (water.fetch.x >= 0.5 || water.flow_foam.x > 0.0)) {
+        let fetch_tex = fetch_sample(cr);
+        if (water.fetch.x >= 0.5) {
+            fetch_r = fetch_tex.x;
+        }
+        flow_dir = decode_flow_dir(fetch_tex.zw);
     }
-    return water_waves_at(world, cr, footprint, fetch_r).normal;
+    return water_waves_at(world, cr, footprint, fetch_r, flow_dir).normal;
 }
+
+struct FftSlopeOut {
+    normal_xy: vec2<f32>,
+    lost: f32,
+    waves: f32,
+    fold: f32,
+};
 
 fn fft_slope(
     world: vec3<f32>,
@@ -81,12 +107,16 @@ fn fft_slope(
     footprint: f32,
     k_p: f32,
     fetch_r: f32,
-) -> vec4<f32> {
+    flow_dir: vec2<f32>,
+) -> FftSlopeOut {
     var slope = vec2<f32>(0.0);
     var lost = 0.0;
     var waves = 0.0;
+    var fold = 0.0;
     let chop = water.fft.z;
     let inv_per_cell = 1.0 / max(water.fetch.z, 1.0e-4);
+    let flow_vel = flow_dir * water.flow_foam.x;
+    let has_flow = dot(flow_vel, flow_vel) > 1.0e-6;
     for (var c = 0; c < 3; c++) {
         let cascade = water.cascades[c];
         let pw = peak_weight(cascade.z, k_p);
@@ -95,23 +125,40 @@ fn fft_slope(
         let g = footprint * cascade.x;
         let ddx = vec2<f32>(g, 0.0);
         let ddy = vec2<f32>(0.0, g);
-        var uv = world.xz * cascade.x;
+        var base_xz = world.xz;
         var jac = 1.0;
         if (chop > 0.001 && keep > 0.01) {
-            let c0 = textureSampleGrad(t_waves, s_waves, uv, c + 3, ddx, ddy);
+            let c0 = textureSampleGrad(t_waves, s_waves, base_xz * cascade.x, c + 3, ddx, ddy);
             let warp = c0.xy * (chop * keep * inv_per_cell);
-            uv = (world.xz - warp) * cascade.x;
-            let c1 = textureSampleGrad(t_waves, s_waves, uv, c + 3, ddx, ddy);
+            base_xz = world.xz - warp;
+            let c1 = textureSampleGrad(t_waves, s_waves, base_xz * cascade.x, c + 3, ddx, ddy);
             jac = mix(1.0, c1.z, clamp(keep, 0.0, 1.0));
+            if (c < 2) {
+                fold += c1.w * keep * select(0.55, 1.0, c == 0);
+            }
         }
-        let t = textureSampleGrad(t_waves, s_waves, uv, c, ddx, ddy);
+        var t: vec4<f32>;
+        if (c == 2 && has_flow && keep > 0.01) {
+            let period = 2.8;
+            let p0 = fract(water.glint.w / period);
+            let p1 = fract(p0 + 0.5);
+            let w_phase = abs(2.0 * p0 - 1.0);
+            let uv_a = (base_xz - flow_vel * ((p0 - 0.5) * period)) * cascade.x;
+            let uv_b = (base_xz - flow_vel * ((p1 - 0.5) * period)) * cascade.x;
+            let ta = textureSampleGrad(t_waves, s_waves, uv_a, c, ddx, ddy);
+            let tb = textureSampleGrad(t_waves, s_waves, uv_b, c, ddx, ddy);
+            let norm_w = inverseSqrt(max((1.0 - w_phase) * (1.0 - w_phase) + w_phase * w_phase, 0.25));
+            t = vec4<f32>(mix(ta.xy, tb.xy, w_phase) * norm_w, mix(ta.zw, tb.zw, w_phase));
+        } else {
+            t = textureSampleGrad(t_waves, s_waves, base_xz * cascade.x, c, ddx, ddy);
+        }
         let pinch = 1.0 / clamp(jac, 0.38, 1.45);
         slope += t.xy * (keep * pinch);
         lost += max(t.z - dot(t.xy, t.xy), 0.0) * keep * keep;
         waves += select(0.0, t.w * keep, pw > 0.02);
     }
     lost += sub_band_variance_at(fetch_r);
-    return vec4<f32>(slope, lost, waves);
+    return FftSlopeOut(slope, lost, waves, fold);
 }
 
 fn gust_at(world: vec3<f32>) -> f32 {
@@ -123,9 +170,9 @@ fn gust_at(world: vec3<f32>) -> f32 {
     return max(1.0 + water.gust.x * (2.0 * n - 1.0), 0.0);
 }
 
-fn fetch_sample(cr: vec2<f32>) -> vec2<f32> {
+fn fetch_sample(cr: vec2<f32>) -> vec4<f32> {
     let dims = vec2<f32>(textureDimensions(t_fetch));
-    return textureSampleLevel(t_fetch, s_clamp_linear, (cr + vec2<f32>(0.5)) / dims, 0.0).rg;
+    return textureSampleLevel(t_fetch, s_clamp_linear, (cr + vec2<f32>(0.5)) / dims, 0.0);
 }
 
 fn fetch_peak_from_r(r: f32) -> f32 {
@@ -169,13 +216,10 @@ fn coverage_at(cr: vec2<f32>) -> f32 {
     return coverage_from_g(fetch_sample(cr).y);
 }
 
-// The world size of a pixel at a point (render units); take it before any `discard`.
 fn water_footprint(world: vec3<f32>) -> f32 {
     return max(length(dpdx(world)), length(dpdy(world)));
 }
 
-// `ripples`: the wave field's slope at grid point `cr` (render units per cell, along the column
-// and the row), central differences of the bilinear field one texel each way.
 fn ripple_slope(cr: vec2<f32>) -> vec2<f32> {
     if (water.ripple.x < 0.5) {
         return vec2<f32>(0.0);

@@ -224,8 +224,10 @@ sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth
   `UploadPriority`, `UploadBudgetConfig`, `StreamingStats`) for budgeted per-frame streaming uploads.
 - Shared data: the uniform block `SceneUniforms` (up to `MAX_LIGHTS = 16` point lights, including
   subtractive negative-intensity lights), the WGSL shaders in `shaders/`, and the enhanced water
-  (`water::WaterShading`, with `update_settings` and `requires_rebuild_for` for live parameter editing
-  without reallocating FFT textures).
+  (`water::WaterShading`: choppy `128x128` GPU Stockham FFT cascades, hybrid SSR + heightfield
+  reflections, dual-path volume scattering + analytic caustics, channel flow advection,
+  velocity-dipole Kelvin wakes, and stochastic surf/wake/whitecap foam, with `update_settings` and
+  `requires_rebuild_for` for live parameter editing without reallocating FFT textures).
 
 It re-exports `mandrake-view`'s modules. See [rendering.md](rendering.md).
 
