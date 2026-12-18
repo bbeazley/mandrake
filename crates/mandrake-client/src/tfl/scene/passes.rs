@@ -276,6 +276,12 @@ impl TflScene {
         {
             water.set_light_direction(queue, dir);
         }
+        if self.look.water_settings_dirty {
+            self.look.water_settings_dirty = false;
+            if let (Some(water), Some(settings)) = (self.water.as_mut(), self.look.water.as_ref()) {
+                let _ = water.update_settings(queue, settings);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

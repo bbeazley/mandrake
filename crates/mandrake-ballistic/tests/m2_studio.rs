@@ -793,6 +793,9 @@ fn preset_toml_export_sidecar_preservation_strict_validation_and_launch_args() {
     water_preset.water.foam_strength = 1.25;
     water_preset.water.flow = true;
     water_preset.water.flow_speed = 0.45;
+    water_preset.water.swell_height = 0.28;
+    water_preset.water.swell_wavelength = 14.5;
+    water_preset.water.swell_steepness = 0.58;
 
     let mut night = M2PresetState::night_preset(FourCC(*b"00tm"), "Test Plugin");
     night.checksums = vec![0x1234_abcd];
@@ -823,6 +826,9 @@ fn preset_toml_export_sidecar_preservation_strict_validation_and_launch_args() {
         assert!((parsed.water.foam_strength - preset.water.foam_strength).abs() < 1e-3);
         assert_eq!(parsed.water.flow, preset.water.flow);
         assert!((parsed.water.flow_speed - preset.water.flow_speed).abs() < 1e-3);
+        assert!((parsed.water.swell_height - preset.water.swell_height).abs() < 1e-3);
+        assert!((parsed.water.swell_wavelength - preset.water.swell_wavelength).abs() < 1e-3);
+        assert!((parsed.water.swell_steepness - preset.water.swell_steepness).abs() < 1e-3);
         assert!((parsed.sun_elevation - preset.sun_elevation).abs() < 1e-3);
     }
 
@@ -1524,6 +1530,9 @@ ripple_calm = 0.15
 ripple_min_wavelength = 0.08
 ripple_max_wavelength = 18.0
 choppiness = 1.32
+swell_height = 0.24
+swell_wavelength = 14.0
+swell_steepness = 0.55
 gusts = true
 gust_scale = 14.0
 gust_strength = 0.55
@@ -1607,6 +1616,18 @@ wet_distance = 1.80
     );
     assert!(
         roundtripped.contains("choppiness = 1.320"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("swell_height = 0.240"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("swell_wavelength = 14.000"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("swell_steepness = 0.550"),
         "{roundtripped}"
     );
     assert!(roundtripped.contains("ssr = true"), "{roundtripped}");
@@ -2071,7 +2092,19 @@ intensity = 0.9
         ),
         (
             "nan_light_fallback",
-            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.default]\nlight_fallback = [nan, 0.0]\n",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nlight_fallback = [nan, 0.0]\n",
+        ),
+        (
+            "neg_swell_height",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nswell_height = -0.05\n",
+        ),
+        (
+            "short_swell_wavelength",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nswell_wavelength = 1.5\n",
+        ),
+        (
+            "high_swell_steepness",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nswell_steepness = 1.2\n",
         ),
     ] {
         let rep = validate_preset_toml_strict(bad_src, label);

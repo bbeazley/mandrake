@@ -168,6 +168,20 @@ pub(crate) fn sync_stream_cvars(r: &mut CvarRegistry, enabled: bool, budget_mb: 
     );
 }
 
+pub(crate) fn sync_water_swell_cvars(
+    r: &mut CvarRegistry,
+    settings: Option<&mandrake_view::water::WaterSettings>,
+) {
+    let defaults = mandrake_view::water::WaterSettings::default();
+    let w = settings.unwrap_or(&defaults);
+    r.sync_initial("water.swell_height", CvarValue::Float(w.swell_height));
+    r.sync_initial(
+        "water.swell_wavelength",
+        CvarValue::Float(w.swell_wavelength),
+    );
+    r.sync_initial("water.swell_steepness", CvarValue::Float(w.swell_steepness));
+}
+
 pub(crate) fn sync_audio_cvars(
     r: &mut CvarRegistry,
     audio: Option<&AudioLink>,

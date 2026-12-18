@@ -398,6 +398,27 @@ impl BallisticApp {
                                             .text("Choppiness"),
                                     )
                                     .changed();
+                                preset_changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.water.swell_height, 0.0..=0.8)
+                                            .text("Swell Height (m)"),
+                                    )
+                                    .changed();
+                                preset_changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut p.water.swell_wavelength,
+                                            3.0..=30.0,
+                                        )
+                                        .text("Swell Wavelength (m)"),
+                                    )
+                                    .changed();
+                                preset_changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.water.swell_steepness, 0.0..=1.0)
+                                            .text("Swell Steepness"),
+                                    )
+                                    .changed();
                             }
                             preset_changed |= ui
                                 .checkbox(&mut p.water.ripples, "Surface Ripples")

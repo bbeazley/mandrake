@@ -91,6 +91,9 @@ impl WaterTablePatch {
                     "ripple_min_wavelength" => settings.ripple_min_wavelength = v,
                     "ripple_max_wavelength" => settings.ripple_max_wavelength = v,
                     "choppiness" => settings.choppiness = v,
+                    "swell_height" => settings.swell_height = v,
+                    "swell_wavelength" => settings.swell_wavelength = v,
+                    "swell_steepness" => settings.swell_steepness = v,
                     "gust_scale" => settings.gust_scale = v,
                     "gust_strength" => settings.gust_strength = v,
                     "gust_speed" => settings.gust_speed = v,
@@ -237,6 +240,9 @@ fn water_float_key(key: &str) -> Option<&'static str> {
         "ripple_min_wavelength" => Some("ripple_min_wavelength"),
         "ripple_max_wavelength" => Some("ripple_max_wavelength"),
         "choppiness" => Some("choppiness"),
+        "swell_height" => Some("swell_height"),
+        "swell_wavelength" => Some("swell_wavelength"),
+        "swell_steepness" => Some("swell_steepness"),
         "gust_scale" => Some("gust_scale"),
         "gust_strength" => Some("gust_strength"),
         "gust_speed" => Some("gust_speed"),
@@ -344,8 +350,18 @@ fn parse_water_entry(
             } else if let Some(k) = water_float_key(key) {
                 match number(item) {
                     Some(v) => {
-                        patch.entries.push(WaterEntry::Float(k, v));
-                        true
+                        let valid = match k {
+                            "swell_height" => v >= 0.0,
+                            "swell_wavelength" => v >= 2.0,
+                            "swell_steepness" => (0.0..=1.0).contains(&v),
+                            _ => true,
+                        };
+                        if valid {
+                            patch.entries.push(WaterEntry::Float(k, v));
+                            true
+                        } else {
+                            false
+                        }
                     }
                     None => false,
                 }
@@ -626,7 +642,7 @@ mod tests {
         let mut custom = WaterSettings::default();
         merge_in(
             &mut custom,
-            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\nfoam = false\nfoam_strength = 1.35\nflow = false\nflow_speed = 0.55\n",
+            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\nswell_height = 0.32\nswell_wavelength = 15.5\nswell_steepness = 0.62\nfoam = false\nfoam_strength = 1.35\nflow = false\nflow_speed = 0.55\n",
             "test.toml",
             Game::Myth2,
             None,
@@ -637,10 +653,32 @@ mod tests {
         assert!(!custom.ssr);
         assert!((custom.ssr_strength - 1.25).abs() < 1e-6);
         assert!((custom.choppiness - 1.40).abs() < 1e-6);
+        assert!((custom.swell_height - 0.32).abs() < 1e-6);
+        assert!((custom.swell_wavelength - 15.5).abs() < 1e-6);
+        assert!((custom.swell_steepness - 0.62).abs() < 1e-6);
         assert!(!custom.foam);
         assert!((custom.foam_strength - 1.35).abs() < 1e-6);
         assert!(!custom.flow);
         assert!((custom.flow_speed - 0.55).abs() < 1e-6);
+
+        let bad_doc = toml_edit::Document::parse(
+            "swell_height = -0.1\nswell_wavelength = 1.2\nswell_steepness = 1.4\n".to_owned(),
+        )
+        .expect("valid toml");
+        let mut bad_diags = Vec::new();
+        let bad_layer = parse_water_section(
+            bad_doc.as_table(),
+            "water",
+            Game::Myth2,
+            &line,
+            &mut |_, m| {
+                bad_diags.push(m);
+            },
+        );
+        assert_eq!(bad_diags.len(), 3, "{bad_diags:?}");
+        let mut unchanged = WaterSettings::default();
+        bad_layer.apply_for(&mut unchanged, Game::Myth2, None);
+        assert_eq!(unchanged, WaterSettings::default());
     }
 }
 

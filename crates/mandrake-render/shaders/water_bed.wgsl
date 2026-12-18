@@ -304,6 +304,7 @@ fn water_refraction_normal(
             }
         }
         wind_xy *= gust_at(world);
+        wind_xy += eval_gerstner_swell(world.xz, depth, fetch_r).slope_xz * 0.20;
     } else {
         let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
         let wave = cos(WATER_TAU * fract(turns));

@@ -365,6 +365,9 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `ripple_calm` | `2.8` | Ripple wind with no game wind, m/s |
 | `ripple_min_wavelength` / `ripple_max_wavelength` | `0.03` / `16.0` | Spectrum's soft cuts, metres |
 | `choppiness` | `1.15` | Horizontal Tessendorf wave pinching: sharpens crests into trochoidal ridges and broadens troughs (0 is symmetric linear waves) |
+| `swell_height` | `0.16` | Open-water 3D Gerstner swell amplitude in deep, high-fetch lakes, metres (`0` disables open-water 3D swell; streams and sheltered coves stay calm via fetch and depth shoaling). Live console cvar: `water.swell_height` |
+| `swell_wavelength` | `11.5` | Primary open-water 3D Gerstner swell wavelength, metres (`>= 2.0`). Live console cvar: `water.swell_wavelength` |
+| `swell_steepness` | `0.45` | Trochoidal 3D swell crest pinching and horizontal orbital sway (`0` to `1`). Live console cvar: `water.swell_steepness` |
 | `gusts` | `true` | Drifting gust patches that scale the ripples |
 | `gust_scale` | `12.0` | Patch size, metres |
 | `gust_strength` | `0.7` | 0 is none, 1 goes from glassy to double |

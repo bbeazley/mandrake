@@ -128,6 +128,9 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!(defaults.ssr);
     assert!((defaults.ssr_strength - 1.0).abs() < 1e-6);
     assert!((defaults.choppiness - 1.15).abs() < 1e-6);
+    assert!((defaults.swell_height - 0.16).abs() < 1e-6);
+    assert!((defaults.swell_wavelength - 11.5).abs() < 1e-6);
+    assert!((defaults.swell_steepness - 0.45).abs() < 1e-6);
     assert!(defaults.foam);
     assert!((defaults.foam_strength - 1.0).abs() < 1e-6);
     assert!(defaults.flow);
@@ -149,6 +152,28 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!((u0.flow_foam[0] - 0.35 / defaults.meters_per_cell).abs() < 1e-6);
     assert!((u0.flow_foam[1] - 0.35).abs() < 1e-6);
     assert!((u0.flow_foam[2] - 1.0).abs() < 1e-6);
+    assert!((u0.swell_wave[0] - 0.16).abs() < 1e-6);
+    assert!((u0.swell_wave[1] - 11.5).abs() < 1e-6);
+    assert!((u0.swell_wave[2] - 0.45).abs() < 1e-6);
+    assert!((u0.swell_wave[3] - 32.0_f32.to_radians()).abs() < 1e-6);
+
+    let ripples_off = WaterSettings {
+        wind_ripples: false,
+        swell_height: 0.4,
+        swell_wavelength: 0.5,
+        swell_steepness: 2.0,
+        ..defaults
+    };
+    let u_off = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &ripples_off,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert_eq!(u_off.swell_wave[0], 0.0);
+    assert_eq!(u_off.swell_wave[1], 2.0);
+    assert_eq!(u_off.swell_wave[2], 1.0);
 
     let sun_aligned = WaterSettings {
         light_direction: Some([0.3, 0.8, -0.5]),
@@ -1145,7 +1170,11 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
         wgpu::TextureFormat::Rgba8Unorm,
         &billboards,
     );
+    water_off.set_wind(&queue, 0.0, None);
+    assert!((water_off.uniforms.swell_wave[3] - 32.0_f32.to_radians()).abs() < 1e-5);
     water_off.set_wind(&queue, 0.0, Some([10 * 65536, 0, 0]));
+    assert!((water_off.uniforms.swell_wave[3].abs() - std::f32::consts::PI).abs() < 1e-5);
+    let wind_dir_before = water_off.uniforms.swell_wave[3];
     let expected_scalar = sub_band_variance(
         water_off.uniforms.spectrum[0],
         water_off.uniforms.spectrum[2],
@@ -1164,6 +1193,9 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
         foam_strength: 1.35,
         flow: false,
         flow_speed: 0.65,
+        swell_height: 0.34,
+        swell_wavelength: 18.0,
+        swell_steepness: 0.62,
         ..shelter_off
     };
     assert!(!water_off.requires_rebuild_for(&live_next, 1.0));
@@ -1173,6 +1205,10 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
     assert_eq!(water_off.uniforms.flow_foam[0], 0.0);
     assert_eq!(water_off.uniforms.flow_foam[1], 0.0);
     assert!((water_off.uniforms.flow_foam[2] - 1.35).abs() < 1e-6);
+    assert!((water_off.uniforms.swell_wave[0] - 0.34).abs() < 1e-6);
+    assert!((water_off.uniforms.swell_wave[1] - 18.0).abs() < 1e-6);
+    assert!((water_off.uniforms.swell_wave[2] - 0.62).abs() < 1e-6);
+    assert_eq!(water_off.uniforms.swell_wave[3], wind_dir_before);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

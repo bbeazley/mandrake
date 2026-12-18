@@ -65,6 +65,7 @@ fn swash_with_fetch(world: vec3<f32>, cr: vec2<f32>, footprint: f32, fetch_r: f3
                 waves += t.w * keep;
             }
         }
+        waves += eval_gerstner_swell(world.xz, 0.35, fetch_r).disp_m.y;
     }
     return swash_with_waves(cr, turns, waves);
 }
@@ -82,18 +83,22 @@ fn swash(world: vec3<f32>, footprint: f32) -> f32 {
     return swash_with_fetch(world, cr, footprint, fetch_r);
 }
 
+fn shore_band_fade(still: f32) -> f32 {
+    return 1.0 - smoothstep(0.55 * SHORE_BAND, SHORE_BAND, abs(still));
+}
+
 fn shore_depth_with_waves(still: f32, turns: f32, waves: f32, ripple_h: f32) -> f32 {
     if (abs(still) > SHORE_BAND) {
         return still;
     }
-    return still + swash_from_ripple(turns, waves, ripple_h);
+    return still + swash_from_ripple(turns, waves, ripple_h) * shore_band_fade(still);
 }
 
 fn shore_depth_from_still(world: vec3<f32>, still: f32, footprint: f32) -> f32 {
     if (abs(still) > SHORE_BAND) {
         return still;
     }
-    return still + swash(world, footprint);
+    return still + swash(world, footprint) * shore_band_fade(still);
 }
 
 fn shore_depth(world: vec3<f32>, level: f32, footprint: f32) -> f32 {
@@ -810,7 +815,12 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let env_keep = clamp(rts_env_fresnel * water.reflection.y, 0.0, 1.0);
     let layer = reflected(in, normal);
     let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), still_pos);
-    let depth = shore_depth_with_waves(still, sample.turns, sample.wave_height, sample.ripple.r);
+    var swash_waves = sample.wave_height;
+    if (abs(still) <= SHORE_BAND && water.fft.x > 0.5 && water.reflection_extra.z > 0.0) {
+        swash_waves += eval_gerstner_swell(in.world_pos.xz, 0.35, sample.fetch_r).disp_m.y
+            - eval_gerstner_swell(in.world_pos.xz, still_pos, sample.fetch_r).disp_m.y;
+    }
+    let depth = shore_depth_with_waves(still, sample.turns, swash_waves, sample.ripple.r);
     let crest_sss = wave_crest_sss(
         in.world_pos,
         normal.xyz,
@@ -923,7 +933,8 @@ fn fs_wet(in: WaterVertexOutput) -> @location(0) vec4<f32> {
             fetch_tex = fetch_sample(cr).xy;
             has_fetch = true;
         }
-        depth = still + swash_with_fetch(in.world_pos, cr, footprint, fetch_tex.x);
+        depth = still
+            + swash_with_fetch(in.world_pos, cr, footprint, fetch_tex.x) * shore_band_fade(still);
     }
     let terms = wet_sand_terms(in, n, shore_wetness(in, depth));
     var add = terms.rgb;

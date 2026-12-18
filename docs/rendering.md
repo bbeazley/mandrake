@@ -106,7 +106,7 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire/magic billboards, velocity-stretched embers and sparks, heat-haze and shockwave distortion, color-preserving Dual-Kawase bloom and filmic composite |
 | `point_shadow_depth.wgsl` | | Depth-only shadow-caster shader shared by `PointLightShadowAtlas` and `SunShadowMap` (terrain, models, and alpha-tested billboards) |
 | `gtao.wgsl`, `gtao_blur.wgsl`, `gtao_apply.wgsl` | `fs_main`, `fs_blur_h`, `fs_blur_v` | Half-resolution horizon-based GTAO using `textureLoad` on scene depth + analytical Interleaved Gradient Noise, separable 5-tap depth-aware blur, and full-resolution bilateral upsample composite |
-| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl`, `water_fft.wgsl`, `water_ssr.wgsl` | | Enhanced water (3D displaced surface, bed optics & flow-advected caustics, 128x128 GPU Stockham choppy FFT cascades, velocity-dipole Kelvin wakes & churn, stochastic surf/wake/whitecap foam, and half-resolution SSR scene packing) |
+| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_refl_half.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl`, `water_fft.wgsl`, `water_ssr.wgsl` | | Enhanced water (3D FFT + Gerstner displaced surface, bed optics & flow-advected precomputed-divergence caustics, 128x128 GPU Stockham choppy FFT cascades, half-resolution SSR + fast heightfield reflection trace, velocity-dipole Kelvin wakes & churn, and stochastic surf/wake/whitecap foam) |
 | `scene_uniforms.wgsl`, `filter_helpers.wgsl`, `rife46.wgsl` | | Shared uniform/filter includes and RIFE v4.6 sprite interpolation compute shader |
 
 The world is drawn into an **sRGB view** of the surface texture. The terrain shaders convert the
@@ -334,24 +334,28 @@ when the water is the original's: a textured, wobbling surface with reflections.
   surface. Eye rays and submerged wading/media sprites (`t_submerged`) are refracted (Snell's law,
   with alpha-safe fallback at dry/clip edges), sunlit shallow beds are filtered by dual-path
   downward spectral absorption plus upward column extinction and Henyey-Greenberg forward/subsurface
-  in-scattering (`subsurface_scattering`), focused analytic ray-divergence caustics (`caustics`,
-  `caustics_strength`) dance across sunlit shallows, and the bed blurs smoothly with path length.
+  in-scattering (`subsurface_scattering`), focused ray-divergence caustics (`caustics`,
+  `caustics_strength`) sampled from precomputed mip-filtered FFT slope divergence dance across
+  sunlit shallows, and the bed blurs smoothly with path length.
 - **The river bed repaint** (`water::bed::repaint_water_paint`, `crates/mandrake-client/src/water_bed.rs`).
   The original maps paint their water into the colour map. At load, the painted water is replaced
   by patches of the map's own dry ground. Only the map's own colour indices are used, so no new art
   is involved. The result is cached on disk.
-- **The surface.** Near-water surface triangles are adaptively subdivided and displaced in 3D by
-  choppy FFT swells, interactive ripples, and the original wobble (scaled by `swell` and tapered
-  cleanly to zero at dry banks):
+- **The surface.** Wet water surface triangles are adaptively subdivided and displaced in 3D by
+  choppy FFT wind waves, fetch- and depth-gated 3-wave 3D Gerstner open-water swells, interactive
+  ripples, and the original wobble (scaled by `swell` and tapered cleanly to zero at dry banks):
   - interactive ripples and Kelvin wakes: an `Rgba16Float` wave-equation height and turbulent-churn
     field driven by velocity-dipole impulses from moving units and radial ring impulses from
     splashes and explosions (`water::ripples::RippleField`,
     `crates/mandrake-client/src/water_ripples_input.rs`), shedding V-shaped propagating wakes and
     diffused, decaying churn trails;
-  - wind waves: three incommensurate `128x128` GPU Stockham 2D IFFT cascades (`43.0`, `9.7`, and
-    `2.1` m) of a Tessendorf spectrum driven by the game's wind (`water::fft::FftWaves`), packing
-    slopes, heights, horizontal choppy displacements (`choppiness`), and crest-folding Jacobians
-    across 8 mip levels without compute shaders;
+  - wind waves and 3D open-water swell: three incommensurate `128x128` GPU Stockham 2D IFFT cascades
+    (`43.0`, `9.7`, and `2.1` m) of a Tessendorf spectrum driven by the game's wind and a prevailing
+    calm-breeze travel direction (`water::fft::FftWaves`, `RippleWind::with_calm_breeze`), packing
+    slopes, heights, horizontal choppy displacements (`choppiness`), crest-folding Jacobians, and
+    physical slope divergence across 8 mip levels without compute shaders, paired with a 3-component
+    trochoidal 3D Gerstner swell (`swell_height`, `swell_wavelength`, `swell_steepness`) that rolls
+    across deep, high-fetch lakes while shoaling to zero in streams, sheltered coves, and shorelines;
   - channel flow advection: a smooth, downstream-oriented 2D flow vector packed into the `.ba`
     channels of `t_fetch` (`water::grid::flow_field`, parting around islands and in-water
     `model_index` piers while passing unobstructed beneath overhead bridge spans), driving
@@ -360,17 +364,19 @@ when the water is the original's: a textured, wobbling surface with reflections.
   - physical foam and stochastic bubble dissipation (`foam`, `foam_strength`): fetch-scaled
     shoaling shoreline surf, steep emergent-rock and pier collars, high-fetch gust-gated Jacobian
     crest whitecaps, and `RippleField` wake/splash churn, dissolved against a footprint-filtered
-    2-octave analytical Voronoi bubble-cluster web;
+    2-octave analytical cellular bubble-cluster web;
   - gust patches and fetch-limited shelter.
 
   The wind waves, gusts, shore swash, caustics, channel flow advection, stochastic foam and glint
   points are generated, and are the second named exception to the art rule.
 - **Lighting the water.** With `physical = true`, reflections combine three tiers over an
   atmospheric Rayleigh/Mie sky dome via 2-point Gauss-Hermite microfacet Fresnel integration over
-  unresolved wave-slope variance: jittered screen-space terrain raymarching with binary refinement
-  against half-resolution pre-water scene colour/depth (`ssr`, `ssr_strength`), mirrored Category-4
-  unit/scenery billboards and 3D model reflections (`t_reflections`), and a world-space heightfield
-  fallback march over `t_floor` and `t_diffuse` for off-screen opposite shores and cliffs. Sun glint
+  unresolved wave-slope variance: a dedicated half-resolution reflection trace (`water_refl_half.wgsl`,
+  `t_refl_half`) combining jittered screen-space terrain raymarching with binary refinement against
+  half-resolution pre-water scene colour/depth (`ssr`, `ssr_strength`) and a hardware-bilinear
+  `t_floor_fast` heightfield fallback march (with 42-cell Chebyshev `local_max_dry_y` early-out) for
+  off-screen opposite shores and cliffs, plus mirrored Category-4 unit/scenery billboards and 3D
+  model reflections (`t_reflections`). Sun glint
   uses Trowbridge-Reitz GGX microfacet specular with Cox-Munk Gaussian fringe sparkles
   (`glint_points`) and filmic highlight rolloff, coupled to the active `DirectionalSun` and gated by
   `SunShadowMap` visibility (or fitted from the map's baked shading via `water::fit_light` when no

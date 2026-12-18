@@ -14,6 +14,7 @@ fn refl_half_normal(
     var dh_dcol = 0.0;
     var dh_drow = 0.0;
     var wind = vec3<f32>(0.0);
+    var swell_slope = vec2<f32>(0.0);
     if (water.fft.x > 0.5) {
         var fetch_r = 1.0;
         if (water.fetch.x >= 0.5) {
@@ -23,6 +24,7 @@ fn refl_half_normal(
         let fft = fft_slope(world, depth, footprint, k_p, fetch_r, vec2<f32>(0.0));
         let local = gust_at(world);
         wind = vec3<f32>(fft.normal_xy * local, fft.lost * local * local);
+        swell_slope = eval_gerstner_swell(world.xz, depth, fetch_r).slope_xz * 0.20;
     } else {
         let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
         let wave = cos(WATER_TAU * fract(turns));
@@ -32,8 +34,8 @@ fn refl_half_normal(
         dh_dcol = k * water.phase.y;
         dh_drow = k * water.phase.z;
     }
-    let dh_dx = -(dh_dcol + ripple.x) * water.grid.z + wind.x;
-    let dh_dz = (dh_drow + ripple.y) * water.grid.z + wind.y;
+    let dh_dx = -(dh_dcol + ripple.x) * water.grid.z + wind.x + swell_slope.x;
+    let dh_dz = (dh_drow + ripple.y) * water.grid.z + wind.y + swell_slope.y;
     return vec4<f32>(normalize(vec3<f32>(-dh_dx, 1.0, -dh_dz)), wind.z);
 }
 
@@ -354,12 +356,13 @@ fn fs_surface_refl_half(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         var t_max = 42.0 * cell;
         var skip_hf = false;
         if (r_dir.y > 0.0) {
-            if (in.world_pos.y >= local_max_dry) {
+            let base_y = min(in.world_pos.y, in.level.x);
+            if (base_y >= local_max_dry) {
                 skip_hf = true;
             } else {
                 t_max = min(
                     t_max,
-                    (local_max_dry - in.world_pos.y) / max(r_dir.y, 1.0e-4) + 1.5 * cell,
+                    (local_max_dry - base_y) / max(r_dir.y, 1.0e-4) + 1.5 * cell,
                 );
                 if (t_max <= t_min) {
                     skip_hf = true;

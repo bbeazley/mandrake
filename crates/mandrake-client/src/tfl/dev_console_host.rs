@@ -8,7 +8,8 @@ use crate::dev_console::host_common::{
     gameplay_console_key_action, parse_reverb_cvar, parse_sampling_cvar, parse_sprite_filter_cvar,
     parse_water_mode_cvar, plugin_peer_uploads_file_command, plugin_registry_file_command,
     sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
-    sync_stream_cvars, sync_sun_cvars_initial, sync_sun_cvars_live, water_mode_to_cvar,
+    sync_stream_cvars, sync_sun_cvars_initial, sync_sun_cvars_live, sync_water_swell_cvars,
+    water_mode_to_cvar,
 };
 use crate::dev_console::{
     ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
@@ -95,7 +96,9 @@ impl TflApp {
             .tfl_look()
             .and_then(|l| l.lighting.as_ref())
             .and_then(|l| l.sun);
+        let tfl_water = self.tfl_look().and_then(|l| l.water);
         sync_sun_cvars_initial(&mut self.dev_console.registry, tfl_sun);
+        sync_water_swell_cvars(&mut self.dev_console.registry, tfl_water.as_ref());
     }
 
     pub(super) fn sync_tfl_sun_live(&mut self) {
@@ -575,6 +578,26 @@ impl DevConsoleHost for TflApp {
                     fog.set_height_base(height);
                 }
                 return Ok(None);
+            }
+            "water.swell_height" | "water.swell_wavelength" | "water.swell_steepness" => {
+                let v = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?;
+                if let Some(look) = self.tfl_look_mut()
+                    && let Some(settings) = look.water.as_mut()
+                {
+                    match name {
+                        "water.swell_height" => settings.swell_height = v.max(0.0),
+                        "water.swell_wavelength" => settings.swell_wavelength = v.max(2.0),
+                        "water.swell_steepness" => settings.swell_steepness = v.clamp(0.0, 1.0),
+                        _ => {}
+                    }
+                    look.water_settings_dirty = true;
+                    return Ok(None);
+                }
+                return Ok(Some(
+                    "takes effect when enhanced water is active".to_owned(),
+                ));
             }
             "audio.sound_3d" => {
                 let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;

@@ -11,7 +11,8 @@ pub(crate) use crate::dev_console::host_common::{
     gameplay_console_key_action, parse_reverb_cvar, parse_sampling_cvar, parse_sprite_filter_cvar,
     parse_water_mode_cvar, plugin_peer_uploads_file_command, plugin_registry_file_command,
     sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
-    sync_stream_cvars, sync_sun_cvars_initial, sync_sun_cvars_live, water_mode_to_cvar,
+    sync_stream_cvars, sync_sun_cvars_initial, sync_sun_cvars_live, sync_water_swell_cvars,
+    water_mode_to_cvar,
 };
 use crate::dev_console::{
     ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
@@ -83,6 +84,7 @@ impl ClientApp {
         sync_sun_cvars_initial(r, self.lighting.sun);
         r.sync_initial("fog.density", CvarValue::Float(self.fog.density()));
         r.sync_initial("fog.height", CvarValue::Float(self.fog.height_base()));
+        sync_water_swell_cvars(r, self.water.as_ref());
 
         let sound_3d = self.map_sound.as_ref().is_none_or(|ms| ms.sound_3d());
         let reverb = self
@@ -343,6 +345,29 @@ impl DevConsoleHost for ClientApp {
                     .ok_or_else(|| "expected number".to_owned())?;
                 self.fog.set_height_base(height);
                 return Ok(None);
+            }
+            "water.swell_height" | "water.swell_wavelength" | "water.swell_steepness" => {
+                let v = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?;
+                if let Some(settings) = self.water.as_mut() {
+                    match name {
+                        "water.swell_height" => settings.swell_height = v.max(0.0),
+                        "water.swell_wavelength" => settings.swell_wavelength = v.max(2.0),
+                        "water.swell_steepness" => settings.swell_steepness = v.clamp(0.0, 1.0),
+                        _ => {}
+                    }
+                    if let Some(gpu) = self.gpu_state.as_mut()
+                        && let Some(water) = gpu.rig.water.as_mut()
+                    {
+                        let _ =
+                            water.update_settings(&gpu.rig.queue, &self.mesh_tag, 1.0, settings);
+                    }
+                    return Ok(None);
+                }
+                return Ok(Some(
+                    "takes effect when enhanced water is active".to_owned(),
+                ));
             }
             "audio.sound_3d" => {
                 let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;

@@ -44,6 +44,7 @@ pub(super) struct WaterUniforms {
     pub(super) optics: [f32; 4],
     /// `[flow_speed_render_if_on, flow_speed_m_s_if_on, foam_strength_if_on, 0.0]`.
     pub(super) flow_foam: [f32; 4],
+    pub(super) swell_wave: [f32; 4],
 }
 
 /// A 16-bit phase step as the alias nearest zero, in 1/65536 turns.
@@ -296,6 +297,24 @@ pub(super) fn build_uniforms(
                 0.0
             },
             0.0,
+        ],
+        swell_wave: [
+            if settings.wind_ripples && settings.swell_height.is_finite() {
+                settings.swell_height.max(0.0)
+            } else {
+                0.0
+            },
+            if settings.swell_wavelength.is_finite() {
+                settings.swell_wavelength.max(2.0)
+            } else {
+                11.5
+            },
+            if settings.swell_steepness.is_finite() {
+                settings.swell_steepness.clamp(0.0, 1.0)
+            } else {
+                0.45
+            },
+            32.0_f32.to_radians(),
         ],
     }
 }

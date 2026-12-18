@@ -158,6 +158,15 @@ impl TflWater {
         self.shading.set_light_direction(queue, direction);
     }
 
+    pub(crate) fn update_settings(
+        &mut self,
+        queue: &wgpu::Queue,
+        settings: &WaterSettings,
+    ) -> bool {
+        self.shading
+            .update_settings(queue, &self.mesh, TFL_CELL_SIZE, settings)
+    }
+
     pub(crate) fn follow_ground(
         &mut self,
         device: &wgpu::Device,

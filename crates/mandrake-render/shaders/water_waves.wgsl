@@ -44,14 +44,17 @@ fn water_waves_at(
     var dh_dcol = 0.0;
     var dh_drow = 0.0;
     var wind = vec3<f32>(0.0);
+    var swell_slope = vec2<f32>(0.0);
     var wave_height = 0.0;
     var fold_foam = 0.0;
     if (water.fft.x > 0.5) {
         let k_p = fetch_peak_from_r(fetch_r);
         let fft = fft_slope(world, depth, footprint, k_p, fetch_r, flow_dir);
         let local = gust_at(world);
+        let swell = eval_gerstner_swell(world.xz, depth, fetch_r);
         wind = vec3<f32>(fft.normal_xy * local, fft.lost * local * local);
-        wave_height = fft.waves;
+        swell_slope = swell.slope_xz;
+        wave_height = fft.waves + swell.disp_m.y;
         fold_foam = fft.fold;
     } else {
         let wave = cos(WATER_TAU * fract(turns));
@@ -61,8 +64,8 @@ fn water_waves_at(
         dh_dcol = k * water.phase.y;
         dh_drow = k * water.phase.z;
     }
-    let dh_dx = -(dh_dcol + ripple.slope.x) * water.grid.z + wind.x;
-    let dh_dz = (dh_drow + ripple.slope.y) * water.grid.z + wind.y;
+    let dh_dx = -(dh_dcol + ripple.slope.x) * water.grid.z + wind.x + swell_slope.x;
+    let dh_dz = (dh_drow + ripple.slope.y) * water.grid.z + wind.y + swell_slope.y;
     return WaterWaves(
         vec4<f32>(normalize(vec3<f32>(-dh_dx, 1.0, -dh_dz)), wind.z),
         wave_height,

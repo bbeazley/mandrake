@@ -594,6 +594,9 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     assert!(snippet.contains("ssr = true"));
     assert!(snippet.contains("ssr_strength = 1.000"));
     assert!(snippet.contains("choppiness = 1.150"));
+    assert!(snippet.contains("swell_height = 0.160"));
+    assert!(snippet.contains("swell_wavelength = 11.500"));
+    assert!(snippet.contains("swell_steepness = 0.450"));
     assert!(snippet.contains("foam = true"));
     assert!(snippet.contains("foam_strength = 1.000"));
     assert!(snippet.contains("flow = true"));
@@ -1570,4 +1573,58 @@ fn modern_mouse_cvar_live_apply_sync_and_myth2_tfl_toml_persistence() {
         .nth(1)
         .expect("tfl.controls.options table in mandrake.default.toml");
     assert!(tfl_section.contains("\nconfine_cursor = true"));
+}
+
+#[test]
+fn water_swell_cvars_validate_bounds_and_patch_toml() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    assert_eq!(
+        console.registry.value("water.swell_height"),
+        Some(&CvarValue::Float(0.16))
+    );
+    assert_eq!(
+        console.registry.value("water.swell_wavelength"),
+        Some(&CvarValue::Float(11.5))
+    );
+    assert_eq!(
+        console.registry.value("water.swell_steepness"),
+        Some(&CvarValue::Float(0.45))
+    );
+
+    console.execute("water.swell_height 0.35", &mut host);
+    console.execute("water.swell_wavelength 16.5", &mut host);
+    console.execute("water.swell_steepness 0.65", &mut host);
+    assert_eq!(
+        console.registry.value("water.swell_height"),
+        Some(&CvarValue::Float(0.35))
+    );
+    assert_eq!(
+        console.registry.value("water.swell_wavelength"),
+        Some(&CvarValue::Float(16.5))
+    );
+    assert_eq!(
+        console.registry.value("water.swell_steepness"),
+        Some(&CvarValue::Float(0.65))
+    );
+
+    console.execute("water.swell_wavelength 1.0", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+    assert_eq!(
+        console.registry.value("water.swell_wavelength"),
+        Some(&CvarValue::Float(16.5))
+    );
+
+    let (patched, keys) = console
+        .registry
+        .patch_toml_text("[water]\nchoppiness = 1.15\n")
+        .expect("patch water swell");
+    assert_eq!(keys.len(), 3);
+    assert!(patched.contains("swell_height = 0.35"), "{patched}");
+    assert!(patched.contains("swell_wavelength = 16.50"), "{patched}");
+    assert!(patched.contains("swell_steepness = 0.65"), "{patched}");
 }

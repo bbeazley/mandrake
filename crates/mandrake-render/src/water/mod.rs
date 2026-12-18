@@ -446,10 +446,12 @@ impl WaterShading {
                 [0.0; 2],
             ),
             wind: settings.wind_ripples.then(|| {
-                mandrake_view::water::wind::RippleWind::new(
+                mandrake_view::water::wind::RippleWind::with_calm_breeze(
                     settings.meters_per_cell,
                     settings.ripple_calm,
                     settings.ripple_wind_scale,
+                    0.68,
+                    32.0_f64.to_radians(),
                 )
             }),
             floor_texture,
@@ -894,10 +896,18 @@ impl WaterShading {
         next.glint[3] = self.uniforms.glint[3];
         next.gust[2] = self.uniforms.gust[2];
         next.gust[3] = self.uniforms.gust[3];
+        next.swell_wave[3] = self.uniforms.swell_wave[3];
 
         self.ssr_enabled = settings.physical && settings.ssr && settings.ssr_strength > 0.0;
         if let Some(fft) = self.fft.as_mut() {
             fft.set_choppiness(settings.choppiness);
+        }
+        if let Some(wind) = self.wind.as_mut() {
+            wind.set_params(
+                settings.meters_per_cell,
+                settings.ripple_calm,
+                settings.ripple_wind_scale,
+            );
         }
         if let Some(ripples) = self.ripples.as_mut() {
             ripples.set_params(queue, settings.ripple_strength, settings.ripple_damping);
@@ -1081,6 +1091,7 @@ impl WaterShading {
             let u_f32 = u as f32;
             self.uniforms.spectrum = [developed, saturation, lowest, k_hi_f32];
             self.uniforms.fetch[1] = u_f32;
+            self.uniforms.swell_wave[3] = direction as f32;
             let lut_key = [u_f32.to_bits(), developed.to_bits(), saturation.to_bits()];
             if self.sub_band_key != Some(lut_key) {
                 self.sub_band_key = Some(lut_key);

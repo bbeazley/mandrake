@@ -697,6 +697,9 @@ const ALL_WATER_KEYS: &[&str] = &[
     "ripple_min_wavelength",
     "ripple_max_wavelength",
     "choppiness",
+    "swell_height",
+    "swell_wavelength",
+    "swell_steepness",
     "gusts",
     "gust_scale",
     "gust_strength",
@@ -777,6 +780,9 @@ fn water_field_repr(w: &WaterSettings, key: &str) -> Option<String> {
         "ripple_min_wavelength" => Some(fmt4(w.ripple_min_wavelength)),
         "ripple_max_wavelength" => Some(fmt4(w.ripple_max_wavelength)),
         "choppiness" => Some(fmt3(w.choppiness.max(0.0))),
+        "swell_height" => Some(fmt3(w.swell_height.max(0.0))),
+        "swell_wavelength" => Some(fmt3(w.swell_wavelength.max(2.0))),
+        "swell_steepness" => Some(fmt3(w.swell_steepness.clamp(0.0, 1.0))),
         "gusts" => Some(w.gusts.to_string()),
         "gust_scale" => Some(fmt3(w.gust_scale)),
         "gust_strength" => Some(fmt3(w.gust_strength.clamp(0.0, 1.5))),
@@ -864,6 +870,9 @@ fn water_field_differs_from_default(w: &WaterSettings, d: &WaterSettings, key: &
         "ripple_min_wavelength" => fdiff(w.ripple_min_wavelength, d.ripple_min_wavelength),
         "ripple_max_wavelength" => fdiff(w.ripple_max_wavelength, d.ripple_max_wavelength),
         "choppiness" => fdiff(w.choppiness, d.choppiness),
+        "swell_height" => fdiff(w.swell_height, d.swell_height),
+        "swell_wavelength" => fdiff(w.swell_wavelength, d.swell_wavelength),
+        "swell_steepness" => fdiff(w.swell_steepness, d.swell_steepness),
         "gusts" => w.gusts != d.gusts,
         "gust_scale" => fdiff(w.gust_scale, d.gust_scale),
         "gust_strength" => fdiff(w.gust_strength, d.gust_strength),
@@ -924,7 +933,7 @@ fn is_core_water_field(w: &WaterSettings, key: &str) -> bool {
         | "ssr" => w.physical,
         "caustics_strength" => w.physical && w.caustics,
         "ssr_strength" => w.physical && w.ssr,
-        "choppiness" => w.wind_ripples,
+        "choppiness" | "swell_height" | "swell_wavelength" | "swell_steepness" => w.wind_ripples,
         "absorption" | "shallow_tint" | "deep_max" | "surface_opacity" | "reflection_min"
         | "fresnel_power" => !w.physical,
         "gust_strength" => w.gusts,
@@ -1124,6 +1133,21 @@ fn apply_water_table_into(w: &mut WaterSettings, tbl: &dyn toml_edit::TableLike)
     f32_field!("ripple_min_wavelength", ripple_min_wavelength);
     f32_field!("ripple_max_wavelength", ripple_max_wavelength);
     f32_field!("choppiness", choppiness);
+    if let Some(v) = tbl.get("swell_height").and_then(finite_toml_number)
+        && v >= 0.0
+    {
+        w.swell_height = v as f32;
+    }
+    if let Some(v) = tbl.get("swell_wavelength").and_then(finite_toml_number)
+        && v >= 2.0
+    {
+        w.swell_wavelength = v as f32;
+    }
+    if let Some(v) = tbl.get("swell_steepness").and_then(finite_toml_number)
+        && (0.0..=1.0).contains(&v)
+    {
+        w.swell_steepness = v as f32;
+    }
     f32_field!("gust_scale", gust_scale);
     f32_field!("gust_strength", gust_strength);
     f32_field!("gust_speed", gust_speed);

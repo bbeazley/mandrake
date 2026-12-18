@@ -467,6 +467,31 @@ impl CvarRegistry {
         });
 
         r.register(CvarMeta {
+            name: "water.swell_height",
+            description: "Open-water 3D Gerstner swell amplitude in metres (0 disables)",
+            default: CvarValue::Float(0.16),
+            bounds: CvarBounds::FloatRange { min: 0.0, max: 2.0 },
+            toml_key: Some(CvarTomlKey::direct(&["water"], "swell_height")),
+        });
+        r.register(CvarMeta {
+            name: "water.swell_wavelength",
+            description: "Primary open-water 3D Gerstner swell wavelength in metres",
+            default: CvarValue::Float(11.5),
+            bounds: CvarBounds::FloatRange {
+                min: 2.0,
+                max: 60.0,
+            },
+            toml_key: Some(CvarTomlKey::direct(&["water"], "swell_wavelength")),
+        });
+        r.register(CvarMeta {
+            name: "water.swell_steepness",
+            description: "Trochoidal 3D swell crest pinching and horizontal orbital sway",
+            default: CvarValue::Float(0.45),
+            bounds: CvarBounds::FloatRange { min: 0.0, max: 1.0 },
+            toml_key: Some(CvarTomlKey::direct(&["water"], "swell_steepness")),
+        });
+
+        r.register(CvarMeta {
             name: "audio.volume",
             description: "Master audio output volume multiplier (0.0..=1.5)",
             default: CvarValue::Float(1.0),
