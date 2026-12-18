@@ -1,18 +1,14 @@
-fn surface_missing(in: WaterVertexOutput) -> bool {
-    return in.level.y < 0.999;
-}
+@group(3) @binding(8)
+var t_reflections: texture_2d<f32>;
+
+@group(3) @binding(14)
+var t_refl_half: texture_2d<f32>;
 
 fn surface_depth(in: WaterVertexOutput) -> f32 {
     return max(in.level.x - min_depth() - smooth_floor(water_grid(in.world_pos)), 0.0);
 }
 
-fn smooth_floor(cr_in: vec2<f32>) -> f32 {
-    let dims = vec2<f32>(textureDimensions(t_smooth_floor));
-    let uv = (clamp(cr_in * 4.0, vec2<f32>(0.0), dims - vec2<f32>(1.0)) + vec2<f32>(0.5)) / dims;
-    return textureSampleLevel(t_smooth_floor, s_clamp_linear, uv, 0.0).x;
-}
-
-fn swash_with_waves(cr: vec2<f32>, turns: f32, waves: f32) -> f32 {
+fn swash_from_ripple(turns: f32, waves: f32, ripple_h: f32) -> f32 {
     let amount = water.reflection_extra.z;
     if (amount <= 0.0) {
         return 0.0;
@@ -20,14 +16,28 @@ fn swash_with_waves(cr: vec2<f32>, turns: f32, waves: f32) -> f32 {
     let wobble_scale = select(1.0, 0.2, water.fft.x > 0.5);
     var h = water.wobble.x * sin(WATER_TAU * fract(turns)) * water.falloff.z * wobble_scale;
     if (water.ripple.x > 0.5) {
-        let dims = vec2<f32>(textureDimensions(t_ripple));
-        let uv = (cr - water.ripple.yz) * water.ripple.w / dims;
-        h += textureSampleLevel(t_ripple, s_clamp_linear, uv, 0.0).r;
+        h += ripple_h;
     }
     if (water.fft.x > 0.5) {
         h += waves / max(water.fetch.z, 1.0e-6);
     }
     return h * amount;
+}
+
+fn swash_with_waves(cr: vec2<f32>, turns: f32, waves: f32) -> f32 {
+    let amount = water.reflection_extra.z;
+    if (amount <= 0.0) {
+        return 0.0;
+    }
+    var ripple_h = 0.0;
+    if (water.ripple.x > 0.5) {
+        let dims = vec2<f32>(textureDimensions(t_ripple));
+        let uv = (cr - water.ripple.yz) * water.ripple.w / dims;
+        if (all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
+            ripple_h = textureSampleLevel(t_ripple, s_clamp_linear, uv, 0.0).r;
+        }
+    }
+    return swash_from_ripple(turns, waves, ripple_h);
 }
 
 fn swash_with_fetch(world: vec3<f32>, cr: vec2<f32>, footprint: f32, fetch_r: f32) -> f32 {
@@ -72,11 +82,11 @@ fn swash(world: vec3<f32>, footprint: f32) -> f32 {
     return swash_with_fetch(world, cr, footprint, fetch_r);
 }
 
-fn shore_depth_with_waves(cr: vec2<f32>, still: f32, turns: f32, waves: f32) -> f32 {
+fn shore_depth_with_waves(still: f32, turns: f32, waves: f32, ripple_h: f32) -> f32 {
     if (abs(still) > SHORE_BAND) {
         return still;
     }
-    return still + swash_with_waves(cr, turns, waves);
+    return still + swash_from_ripple(turns, waves, ripple_h);
 }
 
 fn shore_depth_from_still(world: vec3<f32>, still: f32, footprint: f32) -> f32 {
@@ -91,19 +101,9 @@ fn shore_depth(world: vec3<f32>, level: f32, footprint: f32) -> f32 {
     return shore_depth_from_still(world, still, footprint);
 }
 
-const SHORE_BAND: f32 = 0.15;
-
-fn min_depth() -> f32 {
-    return water.reflection_extra.w;
-}
-
-fn shore_ramp(in: WaterVertexOutput, width: f32) -> f32 {
-    return smoothstep(0.0, max(width, 1.0e-4), surface_depth(in));
-}
-
-fn reflection_keep(in: WaterVertexOutput, n: vec3<f32>, v: vec3<f32>) -> f32 {
+fn reflection_keep_depth(depth: f32, n: vec3<f32>, v: vec3<f32>) -> f32 {
     let grazing = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), water.surface.z);
-    return mix(water.surface.y, 1.0, grazing) * shore_ramp(in, water.wobble.z);
+    return mix(water.surface.y, 1.0, grazing) * smoothstep(0.0, max(water.wobble.z, 1.0e-4), depth);
 }
 
 @fragment
@@ -113,9 +113,10 @@ fn fs_reflection_keep(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     let cr = water_grid(in.world_pos);
-    let sample = water_sample(in.world_pos, cr, footprint);
+    let depth = max(in.level.x - min_depth() - smooth_floor(cr), 0.0);
+    let sample = water_sample_with_depth(in.world_pos, cr, depth, footprint);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
-    return vec4<f32>(reflection_keep(in, sample.normal.xyz, v) * sample.cover);
+    return vec4<f32>(reflection_keep_depth(depth, sample.normal.xyz, v) * sample.cover);
 }
 
 @fragment
@@ -126,9 +127,10 @@ fn fs_surface_under(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     let cr = water_grid(in.world_pos);
-    let sample = water_sample(in.world_pos, cr, footprint);
+    let depth = max(in.level.x - min_depth() - smooth_floor(cr), 0.0);
+    let sample = water_sample_with_depth(in.world_pos, cr, depth, footprint);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
-    let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), surface_depth(in));
+    let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), depth);
     let alpha = select(water.surface.x, 0.0, water.extinction.w > 0.5) * shore * sample.cover;
     let sheen = surface_sheen(in, sample.normal, v, shore, footprint) * sample.cover;
     return vec4<f32>(water_out(body) * alpha + water_out(sheen), alpha);
@@ -416,14 +418,14 @@ fn bubble_hash2(p: vec2<f32>) -> vec2<f32> {
 }
 
 fn bubble_voronoi_web(p: vec2<f32>) -> f32 {
-    let ip = floor(p);
-    let fp = p - ip;
+    let base = floor(p + vec2<f32>(0.5));
+    let fp = p - base;
     var d1 = 8.0;
     var d2 = 8.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
+    for (var dy = -1; dy <= 0; dy++) {
+        for (var dx = -1; dx <= 0; dx++) {
             let g = vec2<f32>(f32(dx), f32(dy));
-            let o = 0.14 + 0.72 * bubble_hash2(ip + g);
+            let o = 0.14 + 0.72 * bubble_hash2(base + g);
             let r = g + o - fp;
             let d = dot(r, r);
             if (d < d1) {
@@ -464,13 +466,18 @@ fn bubble_octaves_at(pos_m: vec2<f32>, vis1: f32, vis2: f32) -> f32 {
     return mix(0.54, clamp(webbed, 0.0, 1.0), vis1);
 }
 
-fn eval_bubble_structure(pos_m: vec2<f32>, flow_m_s: vec2<f32>, fp_m: f32) -> vec2<f32> {
+fn eval_bubble_structure(
+    pos_m: vec2<f32>,
+    flow_m_s: vec2<f32>,
+    flow_speed: f32,
+    fp_m: f32,
+) -> vec2<f32> {
     let vis1 = 1.0 / (1.0 + 1.55 * fp_m / 0.24);
-    let vis2 = 1.0 / (1.0 + 1.95 * fp_m / 0.105);
     if (vis1 < 0.07) {
         return vec2<f32>(0.54, vis1);
     }
-    if (dot(flow_m_s, flow_m_s) <= 1.0e-5) {
+    let vis2 = 1.0 / (1.0 + 1.95 * fp_m / 0.105);
+    if (flow_speed <= 0.035 || vis1 <= 0.18) {
         return vec2<f32>(bubble_octaves_at(pos_m, vis1, vis2), vis1);
     }
     let period = 3.4;
@@ -493,6 +500,8 @@ fn shoaling_breaker_profile(phase_rad: f32) -> f32 {
 fn water_foam_alpha(
     world_pos: vec3<f32>,
     cr: vec2<f32>,
+    level_x: f32,
+    floor_h: f32,
     depth: f32,
     footprint: f32,
     sample: WaterSample,
@@ -518,32 +527,22 @@ fn water_foam_alpha(
     var e_collar = 0.0;
     var soft_meniscus = 0.0;
     if (depth_m < 0.56) {
-        let df_dc = smooth_floor(cr + vec2<f32>(0.25, 0.0)) - smooth_floor(cr - vec2<f32>(0.25, 0.0));
-        let df_dr = smooth_floor(cr + vec2<f32>(0.0, 0.25)) - smooth_floor(cr - vec2<f32>(0.0, 0.25));
+        let df_dc = smooth_floor(cr + vec2<f32>(0.25, 0.0)) - floor_h;
+        let df_dr = smooth_floor(cr + vec2<f32>(0.0, 0.25)) - floor_h;
         let grad_cr = vec2<f32>(df_dc, df_dr);
         let grad_len = length(grad_cr);
-        let bed_slope = grad_len * (2.0 * water.grid.z);
+        let bed_slope = grad_len * (4.0 * water.grid.z);
 
         var surf_fetch_m = local_fetch_m;
         if (water.fetch.x >= 0.5 && water.fft.x > 0.5 && grad_len > 1.0e-5) {
             let offshore_dir = -grad_cr / grad_len;
-            let p8 = cr + offshore_dir * 8.0;
-            let p16 = cr + offshore_dir * 16.0;
-            let p26 = cr + offshore_dir * 26.0;
-            let i8 = grid_info(p8);
-            let i16 = grid_info(p16);
-            let i26 = grid_info(p26);
-            let md = min_depth();
-            let d8 = select(0.0, (i8.y - md - smooth_floor(p8)) * per_cell, i8.z > 0.5);
-            let d16 = select(0.0, (i16.y - md - smooth_floor(p16)) * per_cell, i16.z > 0.5);
-            let d26 = select(0.0, (i26.y - md - smooth_floor(p26)) * per_cell, i26.z > 0.5);
-            let f8 = max(exp2(fetch_sample(p8).x * FETCH_LOG2_MAX) - 1.0, 0.0)
-                * smoothstep(0.08, 0.45, d8);
-            let f16 = max(exp2(fetch_sample(p16).x * FETCH_LOG2_MAX) - 1.0, 0.0)
-                * smoothstep(0.14, 0.70, d16);
-            let f26 = max(exp2(fetch_sample(p26).x * FETCH_LOG2_MAX) - 1.0, 0.0)
-                * smoothstep(0.20, 0.95, d26);
-            surf_fetch_m = max(sample.fetch_r * 6.0, 0.24 * f8 + 0.40 * f16 + 0.36 * f26);
+            let p15 = cr + offshore_dir * 15.0;
+            let f15_tex = fetch_sample(p15);
+            let cov15 = coverage_from_g(f15_tex.y);
+            let d15 = max((level_x - min_depth() - smooth_floor(p15)) * per_cell, 0.0) * cov15;
+            let f15 = max(exp2(f15_tex.x * FETCH_LOG2_MAX) - 1.0, 0.0)
+                * smoothstep(0.12, 0.68, d15);
+            surf_fetch_m = max(sample.fetch_r * 6.0, f15);
         }
 
         let open_exposure = smoothstep(8.5, 25.0, surf_fetch_m);
@@ -609,7 +608,11 @@ fn water_foam_alpha(
     }
 
     var e_whitecap = 0.0;
-    if (water.fft.x > 0.5 && sample.fold_foam > 0.005 && depth_m > 0.20) {
+    if (water.fft.x > 0.5
+        && sample.fold_foam > 0.015
+        && depth_m > 0.20
+        && water.fetch.y * (1.0 + max(water.gust.x, 0.0)) > 3.05)
+    {
         let fetch_gate = smoothstep(30.0, 100.0, local_fetch_m);
         if (fetch_gate > 0.001) {
             let wind_eff = water.fetch.y * gust_at(world_pos);
@@ -622,14 +625,10 @@ fn water_foam_alpha(
 
     var e_wake = 0.0;
     if (water.ripple.x > 0.5) {
-        let r_dims = vec2<f32>(textureDimensions(t_ripple));
-        let r_uv = (cr - water.ripple.yz) * water.ripple.w / r_dims;
-        if (all(r_uv > vec2<f32>(0.0)) && all(r_uv < vec2<f32>(1.0))) {
-            let rip = textureSampleLevel(t_ripple, s_clamp_linear, r_uv, 0.0);
-            let v_crest = clamp(abs(rip.r) * per_cell * 8.5, 0.0, 0.42)
-                * smoothstep(0.010, 0.14, rip.b);
-            e_wake = clamp(rip.b * 1.05 + rip.a * 1.15 + v_crest, 0.0, 1.35);
-        }
+        let rip = sample.ripple;
+        let v_crest = clamp(abs(rip.r) * per_cell * 8.5, 0.0, 0.42)
+            * smoothstep(0.010, 0.14, rip.b);
+        e_wake = clamp(rip.b * 1.05 + rip.a * 1.15 + v_crest, 0.0, 1.35);
     }
 
     let energy = max(max(e_surf, e_collar), max(e_whitecap, e_wake))
@@ -643,7 +642,7 @@ fn water_foam_alpha(
 
     var web_a = 0.0;
     if (scaled_e > 0.05) {
-        let bub = eval_bubble_structure(pos_m, flow_m_s, fp_m);
+        let bub = eval_bubble_structure(pos_m, flow_m_s, flow_speed, fp_m);
         let e_clamped = clamp(scaled_e, 0.0, 1.25);
         let veil_a = 0.28 * smoothstep(0.10, 0.82, e_clamped) * (0.68 + 0.32 * bub.x);
         let thresh = 1.0 - clamp(e_clamped * 0.84, 0.0, 0.90);
@@ -769,8 +768,7 @@ fn reflected(in: WaterVertexOutput, normal: vec4<f32>) -> vec4<f32> {
     let here = in.clip_position.xy / dims;
     let shift = vec3<f32>(normal.x, 0.0, normal.z) / max(normal.y, 0.2) * water.reflection.z;
     let moved = in.world_pos + shift;
-    let info = grid_info(water_grid(moved));
-    let over_water = info.z > 0.999 && info.y > info.x;
+    let over_water = in.level.x > smooth_floor(water_grid(moved));
     let uv = select(here, here + screen_uv(moved) - screen_uv(in.world_pos), over_water);
     let radius = water.reflection.w * sqrt(max(normal.w, 0.0));
     let r = vec2<f32>(radius * dims.y / dims.x, radius);
@@ -785,285 +783,6 @@ fn reflected(in: WaterVertexOutput, normal: vec4<f32>) -> vec4<f32> {
     return sum;
 }
 
-fn ssr_sample_valid(uv: vec2<f32>, half_dims: vec2<i32>) -> vec4<f32> {
-    let dims_f = vec2<f32>(half_dims);
-    let last = max(half_dims - vec2<i32>(1), vec2<i32>(0));
-    let tc = uv * dims_f - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(tc));
-    let f = tc - floor(tc);
-
-    let p00 = clamp(base, vec2<i32>(0), last);
-    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last);
-    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last);
-    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last);
-
-    let s00 = textureLoad(t_ssr_half, p00, 0);
-    let s10 = textureLoad(t_ssr_half, p10, 0);
-    let s01 = textureLoad(t_ssr_half, p01, 0);
-    let s11 = textureLoad(t_ssr_half, p11, 0);
-
-    let w00 = select(0.0, (1.0 - f.x) * (1.0 - f.y), s00.a > 0.0);
-    let w10 = select(0.0, f.x * (1.0 - f.y), s10.a > 0.0);
-    let w01 = select(0.0, (1.0 - f.x) * f.y, s01.a > 0.0);
-    let w11 = select(0.0, f.x * f.y, s11.a > 0.0);
-    let w_sum = w00 + w10 + w01 + w11;
-    if (w_sum <= 1.0e-4) {
-        return vec4<f32>(0.0);
-    }
-    let rgb = (s00.rgb * w00 + s10.rgb * w10 + s01.rgb * w01 + s11.rgb * w11) / w_sum;
-    return vec4<f32>(rgb, clamp(w_sum, 0.0, 1.0));
-}
-
-fn trace_ssr(
-    world_pos: vec3<f32>,
-    r: vec3<f32>,
-    normal_var: f32,
-    frag_xy: vec2<f32>,
-) -> vec4<f32> {
-    let half_dims = vec2<i32>(textureDimensions(t_ssr_half));
-    if (half_dims.x <= 1 && half_dims.y <= 1) {
-        return vec4<f32>(0.0);
-    }
-    let cell = 1.0 / max(water.grid.z, 1.0e-4);
-    let max_dist = 42.0 * cell;
-    let clip0 = scene.view_proj * vec4<f32>(world_pos, 1.0);
-    if (clip0.w <= 0.1) {
-        return vec4<f32>(0.0);
-    }
-    var clip1 = scene.view_proj * vec4<f32>(world_pos + r * max_dist, 1.0);
-    if (clip1.w < 0.2) {
-        let tc = clamp((clip0.w - 0.2) / max(clip0.w - clip1.w, 1.0e-4), 0.0, 1.0);
-        clip1 = mix(clip0, clip1, tc);
-    }
-    let ndc0 = clip0.xyz / clip0.w;
-    let ndc1 = clip1.xyz / max(clip1.w, 1.0e-4);
-    let uv0 = vec2<f32>(ndc0.x * 0.5 + 0.5, 0.5 - ndc0.y * 0.5);
-    let uv1_raw = vec2<f32>(ndc1.x * 0.5 + 0.5, 0.5 - ndc1.y * 0.5);
-    let duv = uv1_raw - uv0;
-
-    var t_box = 1.0;
-    if (duv.x > 1.0e-5) {
-        t_box = min(t_box, (0.998 - uv0.x) / duv.x);
-    } else if (duv.x < -1.0e-5) {
-        t_box = min(t_box, (0.002 - uv0.x) / duv.x);
-    }
-    if (duv.y > 1.0e-5) {
-        t_box = min(t_box, (0.998 - uv0.y) / duv.y);
-    } else if (duv.y < -1.0e-5) {
-        t_box = min(t_box, (0.002 - uv0.y) / duv.y);
-    }
-    t_box = clamp(t_box, 0.0, 1.0);
-
-    let uv_end = uv0 + duv * t_box;
-    let z_end = mix(ndc0.z, ndc1.z, t_box);
-    let inv_z0 = max(1.0 - ndc0.z, 1.0e-6);
-    let inv_z_end = max(1.0 - z_end, 1.0e-6);
-    let dims_f = vec2<f32>(half_dims);
-    let len_px = length((uv_end - uv0) * dims_f);
-    if (len_px < 1.25) {
-        return vec4<f32>(0.0);
-    }
-
-    let s_min = min(1.25 / len_px, 0.08);
-    let p_frag = floor(frag_xy);
-    let jitter = fract(52.9829189 * fract(dot(p_frag, vec2<f32>(0.06711056, 0.00583715))));
-    let last = half_dims - vec2<i32>(1);
-    let max_thick_base = 14.0 * cell;
-
-    var hit = false;
-    var s_prev = s_min;
-    var s_hit = 1.0;
-    for (var i = 0; i < 14; i++) {
-        if (!hit) {
-            let u_step = (f32(i) + 0.2 + 0.8 * jitter) / 14.0;
-            let s = mix(s_min, 1.0, pow(u_step, 1.5));
-            let uv = mix(uv0, uv_end, s);
-            let ray_inv_z = mix(inv_z0, inv_z_end, s);
-            let hpx = clamp(vec2<i32>(floor(uv * dims_f)), vec2<i32>(0), last);
-            let scene_inv_z = textureLoad(t_ssr_half, hpx, 0).a;
-            if (scene_inv_z > 0.0 && ray_inv_z <= scene_inv_z * 0.9985) {
-                let z_scene = 0.5 / max(scene_inv_z, 1.0e-5);
-                let z_ray = 0.5 / max(ray_inv_z, 1.0e-5);
-                if (z_ray - z_scene <= max(max_thick_base, 0.45 * z_scene)) {
-                    hit = true;
-                    s_hit = s;
-                } else {
-                    s_prev = s;
-                }
-            } else {
-                s_prev = s;
-            }
-        }
-    }
-    if (!hit) {
-        return vec4<f32>(0.0);
-    }
-
-    var lo = s_prev;
-    var hi = s_hit;
-    for (var b = 0; b < 3; b++) {
-        let mid = 0.5 * (lo + hi);
-        let uv_m = mix(uv0, uv_end, mid);
-        let inv_zm = mix(inv_z0, inv_z_end, mid);
-        let hpx_m = clamp(vec2<i32>(floor(uv_m * dims_f)), vec2<i32>(0), last);
-        let sz_m = textureLoad(t_ssr_half, hpx_m, 0).a;
-        if (sz_m > 0.0) {
-            let zs = 0.5 / max(sz_m, 1.0e-5);
-            let zr = 0.5 / max(inv_zm, 1.0e-5);
-            if (inv_zm <= sz_m * 0.999 && zr - zs <= max(max_thick_base, 0.48 * zs)) {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        } else {
-            lo = mid;
-        }
-    }
-    let s_final = hi;
-    let uv_hit = mix(uv0, uv_end, s_final);
-
-    var sample = ssr_sample_valid(uv_hit, half_dims);
-    if (sample.a <= 0.001) {
-        return vec4<f32>(0.0);
-    }
-    let blur_r = water.reflection.w * sqrt(max(normal_var, 0.0));
-    if (blur_r * dims_f.y > 0.75) {
-        let dir_2d = uv_end - uv0;
-        let dir_len = length(dir_2d);
-        let perp = select(
-            vec2<f32>(1.0, 0.0),
-            vec2<f32>(-dir_2d.y, dir_2d.x) / max(dir_len, 1.0e-5),
-            dir_len > 1.0e-4,
-        );
-        let off = vec2<f32>(perp.x * blur_r * dims_f.y / max(dims_f.x, 1.0), perp.y * blur_r);
-        let s_l = ssr_sample_valid(
-            clamp(uv_hit + off, vec2<f32>(0.001), vec2<f32>(0.999)),
-            half_dims,
-        );
-        let s_r = ssr_sample_valid(
-            clamp(uv_hit - off, vec2<f32>(0.001), vec2<f32>(0.999)),
-            half_dims,
-        );
-        let w_tot = sample.a + 0.65 * (s_l.a + s_r.a);
-        sample = vec4<f32>(
-            (sample.rgb * sample.a + 0.65 * (s_l.rgb * s_l.a + s_r.rgb * s_r.a))
-                / max(w_tot, 1.0e-5),
-            sample.a,
-        );
-    }
-    let edge_x = smoothstep(0.0, 0.05, uv_hit.x) * smoothstep(1.0, 0.95, uv_hit.x);
-    let edge_y = smoothstep(0.0, 0.07, uv_hit.y) * smoothstep(1.0, 0.95, uv_hit.y);
-    let ray_fade = 1.0 - smoothstep(0.88, 1.0, s_final);
-    return vec4<f32>(sample.rgb, sample.a * edge_x * edge_y * ray_fade);
-}
-
-fn trace_heightfield_reflection(
-    world_pos: vec3<f32>,
-    r: vec3<f32>,
-    frag_xy: vec2<f32>,
-) -> vec4<f32> {
-    if (r.y > 0.88) {
-        return vec4<f32>(0.0);
-    }
-    let cell = 1.0 / max(water.grid.z, 1.0e-4);
-    let map_cells = vec2<f32>(textureDimensions(t_floor)) - vec2<f32>(1.0);
-    if (map_cells.x <= 1.0 || map_cells.y <= 1.0) {
-        return vec4<f32>(0.0);
-    }
-    let p_frag = floor(frag_xy);
-    let jitter = fract(52.9829189 * fract(dot(p_frag + vec2<f32>(17.0, 31.0), vec2<f32>(0.06711056, 0.00583715))));
-    let t_min = 0.75 * cell;
-    let t_max = 42.0 * cell;
-    var prev_t = t_min;
-    var hit = false;
-    var hi_t = t_max;
-    for (var step = 0; step < 8; step++) {
-        if (!hit) {
-            let u_step = (f32(step) + 0.2 + 0.8 * jitter) / 8.0;
-            let t = mix(t_min, t_max, pow(u_step, 1.45));
-            let p = world_pos + r * t;
-            let cr = water_grid(p);
-            if (all(cr >= vec2<f32>(0.5)) && all(cr <= map_cells - vec2<f32>(0.5))) {
-                let info = grid_info(cr);
-                let ground_y = info.x;
-                let level_y = select(-1.0e5, info.y, info.z > 0.5);
-                if (p.y <= ground_y && ground_y > level_y + 0.015) {
-                    hi_t = t;
-                    hit = true;
-                } else {
-                    prev_t = t;
-                }
-            }
-        }
-    }
-    if (!hit) {
-        return vec4<f32>(0.0);
-    }
-    var lo_t = prev_t;
-    for (var b = 0; b < 3; b++) {
-        let mid_t = 0.5 * (lo_t + hi_t);
-        let p_m = world_pos + r * mid_t;
-        let cr_m = clamp(water_grid(p_m), vec2<f32>(0.5), map_cells - vec2<f32>(0.5));
-        let info_m = grid_info(cr_m);
-        let level_m = select(-1.0e5, info_m.y, info_m.z > 0.5);
-        if (p_m.y <= info_m.x && info_m.x > level_m + 0.01) {
-            hi_t = mid_t;
-        } else {
-            lo_t = mid_t;
-        }
-    }
-    let p_lo = world_pos + r * lo_t;
-    let p_hi = world_pos + r * hi_t;
-    let c_lo = max(p_lo.y - grid_info(clamp(water_grid(p_lo), vec2<f32>(0.5), map_cells - vec2<f32>(0.5))).x, 0.0);
-    let c_hi = p_hi.y - grid_info(clamp(water_grid(p_hi), vec2<f32>(0.5), map_cells - vec2<f32>(0.5))).x;
-    let hit_t = mix(lo_t, hi_t, clamp(c_lo / max(c_lo - c_hi, 1.0e-4), 0.0, 1.0));
-    let p_hit = world_pos + r * hit_t;
-    let cr_hit = clamp(water_grid(p_hit), vec2<f32>(0.5), map_cells - vec2<f32>(0.5));
-    let info_hit = grid_info(cr_hit);
-    let level_hit = select(-1.0e5, info_hit.y, info_hit.z > 0.5);
-    if (info_hit.x <= level_hit + 0.01) {
-        return vec4<f32>(0.0);
-    }
-    let uv_hit = cr_hit / map_cells;
-    var terr_srgb = textureSampleLevel(t_diffuse, s_diffuse, uv_hit, 0.0).rgb;
-    let amb_blend = clamp(scene.ambient_tint.a, 0.0, 1.0);
-    if (amb_blend > 0.0) {
-        terr_srgb *= mix(vec3<f32>(1.0), scene.ambient_tint.rgb, amb_blend);
-    }
-    if (sun_shadow.shadow_params.x > 0.0) {
-        let hx = grid_info(cr_hit + vec2<f32>(1.0, 0.0)).x
-            - grid_info(cr_hit - vec2<f32>(1.0, 0.0)).x;
-        let hz = grid_info(cr_hit + vec2<f32>(0.0, 1.0)).x
-            - grid_info(cr_hit - vec2<f32>(0.0, 1.0)).x;
-        let n_terr = normalize(
-            vec3<f32>(hx * 0.5 * water.grid.z, 1.0, -hz * 0.5 * water.grid.z),
-        );
-        let s_len = length(sun_shadow.sun_dir_intensity.xyz);
-        let s_dir = select(
-            vec3<f32>(0.0, 1.0, 0.0),
-            sun_shadow.sun_dir_intensity.xyz / max(s_len, 1.0e-5),
-            s_len > 1.0e-4,
-        );
-        let ndotl = clamp(0.35 + 0.65 * max(dot(n_terr, s_dir), 0.0), 0.0, 1.0);
-        let sun_boost = sun_shadow.sun_color_shadow.rgb
-            * (sun_shadow.sun_dir_intensity.w * 0.28 * ndotl);
-        terr_srgb = terr_srgb * (vec3<f32>(1.0) + sun_boost)
-            / (vec3<f32>(1.0) + terr_srgb * sun_boost * 0.35);
-    }
-    if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
-        let clip_hit = scene.view_proj * vec4<f32>(p_hit, 1.0);
-        let inv_w = 1.0 / max(clip_hit.w, 1.0e-4);
-        let frag_hit = vec4<f32>(0.0, 0.0, clip_hit.z * inv_w, inv_w);
-        let fog_f = height_fog_factor(frag_hit, p_hit);
-        terr_srgb = mix(scene.fog.rgb, terr_srgb, fog_f);
-    }
-    let dist_fade = 1.0 - smoothstep(26.0 * cell, 42.0 * cell, hit_t);
-    return vec4<f32>(
-        srgb_to_linear(clamp(terr_srgb, vec3<f32>(0.0), vec3<f32>(1.0))),
-        dist_fade,
-    );
-}
-
 @fragment
 fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let footprint = water_footprint(in.world_pos);
@@ -1071,7 +790,10 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     let cr = water_grid(in.world_pos);
-    let sample = water_sample(in.world_pos, cr, footprint);
+    let floor_h = smooth_floor(cr);
+    let still = in.level.x - min_depth() - floor_h;
+    let still_pos = max(still, 0.0);
+    let sample = water_sample_with_depth(in.world_pos, cr, still_pos, footprint);
     let normal = sample.normal;
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     var fog = 1.0;
@@ -1087,9 +809,8 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let rts_env_fresnel = max(fresnel, mix(0.22, 1.0, pow(1.0 - ndotv, 2.5)));
     let env_keep = clamp(rts_env_fresnel * water.reflection.y, 0.0, 1.0);
     let layer = reflected(in, normal);
-    let still = in.level.x - min_depth() - smooth_floor(cr);
-    let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), max(still, 0.0));
-    let depth = shore_depth_with_waves(cr, still, sample.turns, sample.wave_height);
+    let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), still_pos);
+    let depth = shore_depth_with_waves(still, sample.turns, sample.wave_height, sample.ripple.r);
     let crest_sss = wave_crest_sss(
         in.world_pos,
         normal.xyz,
@@ -1116,33 +837,59 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     var env_a = c4_a;
     let ssr_strength = water.reflection.x;
     if (ssr_strength > 0.0 && c4_a < 0.995) {
-        let dist_scale = clamp(water.reflection.z * water.grid.z, 0.0, 2.5);
-        let n_refl = normalize(
-            vec3<f32>(normal.x * dist_scale, max(normal.y, 0.15), normal.z * dist_scale),
-        );
-        let r_raw = reflect(-v, n_refl);
-        let r_dir = normalize(vec3<f32>(r_raw.x, max(r_raw.y, 0.01), r_raw.z));
-        let ssr_hit = trace_ssr(in.world_pos, r_dir, normal.w, in.clip_position.xy);
-        var hf_hit = vec4<f32>(0.0);
-        if (ssr_hit.a < 0.98) {
-            hf_hit = trace_heightfield_reflection(in.world_pos, r_dir, in.clip_position.xy);
-        }
-        let raw_a = clamp(ssr_hit.a + (1.0 - ssr_hit.a) * hf_hit.a, 0.0, 1.0);
-        if (raw_a > 0.001) {
-            let w_hf = (1.0 - ssr_hit.a) * hf_hit.a;
-            let terr_lin = (ssr_hit.rgb * ssr_hit.a + hf_hit.rgb * w_hf)
-                / max(ssr_hit.a + w_hf, 1.0e-5);
-            let shore_refl = smoothstep(0.0, 0.035, max(still, 0.0));
-            let terr_a = clamp(raw_a * min(ssr_strength, 1.0) * shore_refl, 0.0, 1.0);
-            let terr_out = water_out(water_filmic(terr_lin * max(ssr_strength, 1.0)));
-            env_rgb = layer.rgb + terr_out * terr_a * (1.0 - c4_a);
-            env_a = clamp(c4_a + terr_a * (1.0 - c4_a), 0.0, 1.0);
+        let half_dims = vec2<f32>(textureDimensions(t_refl_half));
+        if (half_dims.x > 1.0 || half_dims.y > 1.0) {
+            let full_dims = max(vec2<f32>(textureDimensions(t_reflections)), vec2<f32>(1.0));
+            let uv_pad = vec2<f32>(0.5) / half_dims;
+            let shore_refl = smoothstep(0.0, 0.035, still_pos);
+            let micro_scale = clamp(water.reflection.z * water.grid.z, 0.0, 2.0)
+                * (0.65 / max(half_dims.y, 1.0))
+                * shore_refl;
+            let refl_uv = clamp(
+                in.clip_position.xy / full_dims + vec2<f32>(normal.x, -normal.z) * micro_scale,
+                uv_pad,
+                vec2<f32>(1.0) - uv_pad,
+            );
+            var refl_premul = textureSampleLevel(t_refl_half, s_clamp_linear, refl_uv, 0.0);
+            let blur_r = water.reflection.w * sqrt(max(normal.w, 0.0));
+            if (blur_r * half_dims.y > 0.9) {
+                let off_x = blur_r * half_dims.y / max(half_dims.x, 1.0);
+                let s_l = textureSampleLevel(
+                    t_refl_half,
+                    s_clamp_linear,
+                    clamp(refl_uv + vec2<f32>(off_x, 0.0), uv_pad, vec2<f32>(1.0) - uv_pad),
+                    0.0,
+                );
+                let s_r = textureSampleLevel(
+                    t_refl_half,
+                    s_clamp_linear,
+                    clamp(refl_uv - vec2<f32>(off_x, 0.0), uv_pad, vec2<f32>(1.0) - uv_pad),
+                    0.0,
+                );
+                refl_premul = (refl_premul + 0.65 * (s_l + s_r)) * (1.0 / 2.3);
+            }
+            let raw_a = clamp(refl_premul.a, 0.0, 1.0);
+            if (raw_a > 0.001) {
+                let terr_lin = refl_premul.rgb / max(raw_a, 1.0e-4);
+                let terr_a = clamp(raw_a * min(ssr_strength, 1.0) * shore_refl, 0.0, 1.0);
+                let terr_out = water_out(water_filmic(terr_lin * max(ssr_strength, 1.0)));
+                env_rgb = layer.rgb + terr_out * terr_a * (1.0 - c4_a);
+                env_a = clamp(c4_a + terr_a * (1.0 - c4_a), 0.0, 1.0);
+            }
         }
     }
     let sky_share = (1.0 - env_a) * shore;
     let refl_rgb = env_rgb * env_keep + sky_out * (sky_share * sky_keep);
     let refl_a = clamp(env_a * env_keep + sky_share * sky_keep, 0.0, 1.0);
-    let foam_a = water_foam_alpha(in.world_pos, cr, depth, footprint, sample);
+    let foam_a = water_foam_alpha(
+        in.world_pos,
+        cr,
+        in.level.x,
+        floor_h,
+        depth,
+        footprint,
+        sample,
+    );
     var surf_rgb = refl_rgb + sheen;
     var surf_a = refl_a;
     if (foam_a > 0.001) {

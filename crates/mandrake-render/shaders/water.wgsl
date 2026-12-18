@@ -36,12 +36,6 @@ var<uniform> water: WaterUniforms;
 @group(3) @binding(1)
 var t_floor: texture_2d<f32>;
 
-@group(3) @binding(2)
-var t_water_color: texture_2d<f32>;
-
-@group(3) @binding(3)
-var t_cell_light: texture_2d<f32>;
-
 @group(3) @binding(4)
 var t_ripple: texture_2d<f32>;
 
@@ -54,23 +48,11 @@ var s_waves: sampler;
 @group(3) @binding(7)
 var t_fetch: texture_2d<f32>;
 
-@group(3) @binding(8)
-var t_reflections: texture_2d<f32>;
-
-@group(3) @binding(9)
-var t_submerged: texture_2d<f32>;
-
-@group(3) @binding(10)
-var t_submerged_height: texture_2d<f32>;
-
 @group(3) @binding(11)
 var t_smooth_floor: texture_2d<f32>;
 
 @group(3) @binding(12)
 var s_clamp_linear: sampler;
-
-@group(3) @binding(14)
-var t_ssr_half: texture_2d<f32>;
 
 struct WaterVertexOutput {
     @invariant @builtin(position) clip_position: vec4<f32>,
@@ -270,4 +252,20 @@ fn water_filmic(x_in: vec3<f32>) -> vec3<f32> {
     let hue_preserved = x / (1.0 + peak * 0.35);
     let channel_rolled = x / (vec3<f32>(1.0) + x * 0.35);
     return mix(hue_preserved, channel_rolled, clamp((peak - 1.0) * 0.4, 0.0, 0.65));
+}
+
+const SHORE_BAND: f32 = 0.15;
+
+fn surface_missing(in: WaterVertexOutput) -> bool {
+    return in.level.y < 0.999;
+}
+
+fn min_depth() -> f32 {
+    return water.reflection_extra.w;
+}
+
+fn smooth_floor(cr_in: vec2<f32>) -> f32 {
+    let dims = vec2<f32>(textureDimensions(t_smooth_floor));
+    let uv = (clamp(cr_in * 4.0, vec2<f32>(0.0), dims - vec2<f32>(1.0)) + vec2<f32>(0.5)) / dims;
+    return textureSampleLevel(t_smooth_floor, s_clamp_linear, uv, 0.0).x;
 }

@@ -139,16 +139,16 @@ fn fs_fft_pack(@builtin(position) frag: vec4<f32>) -> FftOut {
     let im = (i + 127) & 127;
     let jp = (j + 1) & 127;
     let jm = (j + 127) & 127;
-    let d_xp = textureLoad(t_in_a, vec2<i32>(base_x + ip, j), 0).zw;
-    let d_xm = textureLoad(t_in_a, vec2<i32>(base_x + im, j), 0).zw;
-    let d_zp = textureLoad(t_in_a, vec2<i32>(base_x + i, jp), 0).zw;
-    let d_zm = textureLoad(t_in_a, vec2<i32>(base_x + i, jm), 0).zw;
+    let n_xp = textureLoad(t_in_a, vec2<i32>(base_x + ip, j), 0);
+    let n_xm = textureLoad(t_in_a, vec2<i32>(base_x + im, j), 0);
+    let n_zp = textureLoad(t_in_a, vec2<i32>(base_x + i, jp), 0);
+    let n_zm = textureLoad(t_in_a, vec2<i32>(base_x + i, jm), 0);
 
     let inv_2dx = 64.0 / max(cascade_tile(c), 1.0e-4);
-    let ddx_dx = (d_xp.x - d_xm.x) * inv_2dx;
-    let ddz_dx = (d_xp.y - d_xm.y) * inv_2dx;
-    let ddx_dz = (d_zp.x - d_zm.x) * inv_2dx;
-    let ddz_dz = (d_zp.y - d_zm.y) * inv_2dx;
+    let ddx_dx = (n_xp.z - n_xm.z) * inv_2dx;
+    let ddz_dx = (n_xp.w - n_xm.w) * inv_2dx;
+    let ddx_dz = (n_zp.z - n_zm.z) * inv_2dx;
+    let ddz_dz = (n_zp.w - n_zm.w) * inv_2dx;
 
     let lam = fft_u.time.z;
     let jxx = 1.0 + lam * ddx_dx;
@@ -156,12 +156,12 @@ fn fs_fft_pack(@builtin(position) frag: vec4<f32>) -> FftOut {
     let jxz = lam * ddx_dz;
     let jzx = lam * ddz_dx;
     let jacobian = jxx * jzz - jxz * jzx;
-    let fold_foam = max(0.0, 0.85 - jacobian);
+    let slope_div = ((n_xp.x - n_xm.x) + (n_zp.y - n_zm.y)) * inv_2dx;
 
     let sx = a.x;
     let sz = a.y;
     let out_waves = vec4<f32>(sx, sz, sx * sx + sz * sz, b.x);
-    let out_choppy = vec4<f32>(a.z, a.w, jacobian, fold_foam);
+    let out_choppy = vec4<f32>(a.z, a.w, jacobian, slope_div);
     return FftOut(out_waves, out_choppy);
 }
 

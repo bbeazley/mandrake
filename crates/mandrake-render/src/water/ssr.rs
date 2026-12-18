@@ -12,11 +12,21 @@ struct SsrPackUniforms {
     flags: [u32; 4],
 }
 
+enum SsrColorSource {
+    Direct {
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+    },
+    Copy {
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+    },
+}
+
 struct SsrSourceCache {
     src_size: (u32, u32),
     src_format: wgpu::TextureFormat,
-    color_copy: wgpu::Texture,
-    color_copy_view: wgpu::TextureView,
+    color: SsrColorSource,
     depth_view: wgpu::TextureView,
     uniforms: SsrPackUniforms,
     bind_group: wgpu::BindGroup,
@@ -29,7 +39,10 @@ pub(super) struct WaterSsr {
     depth_sampler: wgpu::Sampler,
     _dummy_texture: wgpu::Texture,
     dummy_view: wgpu::TextureView,
+    _refl_dummy_texture: wgpu::Texture,
+    refl_dummy_view: wgpu::TextureView,
     half_target: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
+    refl_target: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
     bound_dummy: bool,
     cache: Mutex<Option<SsrSourceCache>>,
 }
@@ -73,6 +86,43 @@ impl WaterSsr {
             },
         );
         let dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let refl_dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Water Reflection Half Dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SSR_HALF_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let zero_rgba16: [u16; 4] = [0, 0, 0, 0];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &refl_dummy_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&zero_rgba16),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let refl_dummy_view =
+            refl_dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Water SSR Pack Uniforms"),
@@ -174,7 +224,10 @@ impl WaterSsr {
             depth_sampler,
             _dummy_texture: dummy_texture,
             dummy_view,
+            _refl_dummy_texture: refl_dummy_texture,
+            refl_dummy_view,
             half_target: None,
+            refl_target: None,
             bound_dummy: true,
             cache: Mutex::new(None),
         }
@@ -184,30 +237,43 @@ impl WaterSsr {
         self.dummy_view.clone()
     }
 
-    pub(super) fn ensure_target(
+    pub(super) fn refl_dummy_view(&self) -> wgpu::TextureView {
+        self.refl_dummy_view.clone()
+    }
+
+    pub(super) fn refl_half_target(&self) -> Option<(&wgpu::TextureView, (u32, u32))> {
+        self.refl_target
+            .as_ref()
+            .map(|(_, view, size)| (view, *size))
+    }
+
+    pub(super) fn ensure_targets(
         &mut self,
         device: &wgpu::Device,
         (full_w, full_h): (u32, u32),
         active: bool,
-    ) -> Option<wgpu::TextureView> {
+    ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
         if !active {
             self.half_target = None;
+            self.refl_target = None;
             if let Ok(mut guard) = self.cache.lock() {
                 *guard = None;
             }
             if !self.bound_dummy {
                 self.bound_dummy = true;
-                return Some(self.dummy_view.clone());
+                return Some((self.dummy_view.clone(), self.refl_dummy_view.clone()));
             }
             return None;
         }
         let half = ((full_w.max(1) / 2).max(1), (full_h.max(1) / 2).max(1));
-        if let Some((_, view, cur)) = &self.half_target
-            && *cur == half
+        if let (Some((_, ssr_view, cur_ssr)), Some((_, refl_view, cur_refl))) =
+            (&self.half_target, &self.refl_target)
+            && *cur_ssr == half
+            && *cur_refl == half
         {
             if self.bound_dummy {
                 self.bound_dummy = false;
-                return Some(view.clone());
+                return Some((ssr_view.clone(), refl_view.clone()));
             }
             return None;
         }
@@ -216,24 +282,71 @@ impl WaterSsr {
         if cfg!(test) {
             usage |= wgpu::TextureUsages::COPY_SRC;
         }
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Water SSR Half-Res Scene"),
-            size: wgpu::Extent3d {
-                width: half.0,
-                height: half.1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SSR_HALF_FORMAT,
-            usage,
-            view_formats: &[],
-        });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        self.half_target = Some((tex, view.clone(), half));
+        let make_half = |label: &str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: half.0,
+                    height: half.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SSR_HALF_FORMAT,
+                usage,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (ssr_tex, ssr_view) = make_half("Water SSR Half-Res Scene");
+        let (refl_tex, refl_view) = make_half("Water SSR Half-Res Reflection Trace");
+        self.half_target = Some((ssr_tex, ssr_view.clone(), half));
+        self.refl_target = Some((refl_tex, refl_view.clone(), half));
         self.bound_dummy = false;
-        Some(view)
+        Some((ssr_view, refl_view))
+    }
+
+    #[cfg(test)]
+    pub(super) fn ensure_target(
+        &mut self,
+        device: &wgpu::Device,
+        full_size: (u32, u32),
+        active: bool,
+    ) -> Option<wgpu::TextureView> {
+        self.ensure_targets(device, full_size, active)
+            .map(|(ssr_view, _)| ssr_view)
+    }
+
+    fn make_pack_bind_group(
+        &self,
+        device: &wgpu::Device,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Water SSR Pack Bind Group"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
+                },
+            ],
+        })
     }
 
     pub(super) fn capture(
@@ -252,7 +365,11 @@ impl WaterSsr {
             return;
         };
         let valid_src = color_texture.filter(|t| {
-            t.usage().contains(wgpu::TextureUsages::COPY_SRC) && t.width() > 0 && t.height() > 0
+            let u = t.usage();
+            (u.contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                || u.contains(wgpu::TextureUsages::COPY_SRC))
+                && t.width() > 0
+                && t.height() > 0
         });
         let (Some(device), Some(queue), Some(src_tex)) = (device, queue, valid_src) else {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -281,6 +398,9 @@ impl WaterSsr {
 
         let src_size = (src_tex.width(), src_tex.height());
         let src_format = src_tex.format();
+        let can_bind_direct = src_tex
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING);
         let wanted_uniforms = SsrPackUniforms {
             dims: [
                 src_size.0 as i32,
@@ -292,57 +412,56 @@ impl WaterSsr {
         };
 
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let need_new_copy = guard
-            .as_ref()
-            .is_none_or(|c| c.src_size != src_size || c.src_format != src_format);
-        if need_new_copy {
-            let color_copy = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Water SSR Color Copy"),
-                size: wgpu::Extent3d {
-                    width: src_size.0,
-                    height: src_size.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: src_format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let color_copy_view = color_copy.create_view(&wgpu::TextureViewDescriptor::default());
+        let need_rebuild = guard.as_ref().is_none_or(|c| {
+            c.src_size != src_size
+                || c.src_format != src_format
+                || match (&c.color, can_bind_direct) {
+                    (SsrColorSource::Direct { texture, .. }, true) => texture != src_tex,
+                    (SsrColorSource::Copy { .. }, false) => false,
+                    _ => true,
+                }
+        });
+        if need_rebuild {
+            let color = if can_bind_direct {
+                let view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                SsrColorSource::Direct {
+                    texture: src_tex.clone(),
+                    view,
+                }
+            } else {
+                let color_copy = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Water SSR Color Copy"),
+                    size: wgpu::Extent3d {
+                        width: src_size.0,
+                        height: src_size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: src_format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = color_copy.create_view(&wgpu::TextureViewDescriptor::default());
+                SsrColorSource::Copy {
+                    texture: color_copy,
+                    view,
+                }
+            };
+            let color_view = match &color {
+                SsrColorSource::Direct { view, .. } | SsrColorSource::Copy { view, .. } => view,
+            };
             queue.write_buffer(
                 &self.uniform_buffer,
                 0,
                 bytemuck::bytes_of(&wanted_uniforms),
             );
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Water SSR Pack Bind Group"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&color_copy_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
-                    },
-                ],
-            });
+            let bind_group = self.make_pack_bind_group(device, color_view, depth_view);
             *guard = Some(SsrSourceCache {
                 src_size,
                 src_format,
-                color_copy,
-                color_copy_view,
+                color,
                 depth_view: depth_view.clone(),
                 uniforms: wanted_uniforms,
                 bind_group,
@@ -358,47 +477,35 @@ impl WaterSsr {
             }
             if cached.depth_view != *depth_view {
                 cached.depth_view = depth_view.clone();
-                cached.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Water SSR Pack Bind Group"),
-                    layout: &self.bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&cached.color_copy_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(depth_view),
-                        },
-                    ],
-                });
+                let color_view = match &cached.color {
+                    SsrColorSource::Direct { view, .. } | SsrColorSource::Copy { view, .. } => view,
+                };
+                cached.bind_group = self.make_pack_bind_group(device, color_view, depth_view);
             }
         }
 
         let cached = guard.as_ref().expect("populated");
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: src_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &cached.color_copy,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: src_size.0,
-                height: src_size.1,
-                depth_or_array_layers: 1,
-            },
-        );
+        if let SsrColorSource::Copy { texture, .. } = &cached.color {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: src_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: src_size.0,
+                    height: src_size.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Water SSR Half-Res Pack Pass"),
@@ -429,5 +536,22 @@ impl WaterSsr {
     #[cfg(test)]
     pub(super) fn half_texture(&self) -> Option<&wgpu::Texture> {
         self.half_target.as_ref().map(|(t, _, _)| t)
+    }
+
+    #[cfg(test)]
+    pub(super) fn refl_half_texture(&self) -> Option<&wgpu::Texture> {
+        self.refl_target.as_ref().map(|(t, _, _)| t)
+    }
+
+    #[cfg(test)]
+    pub(super) fn used_direct_source(&self) -> bool {
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|c| matches!(c.color, SsrColorSource::Direct { .. }))
+            })
+            .unwrap_or(false)
     }
 }

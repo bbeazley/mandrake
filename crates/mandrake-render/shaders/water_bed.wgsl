@@ -1,3 +1,15 @@
+@group(3) @binding(2)
+var t_water_color: texture_2d<f32>;
+
+@group(3) @binding(3)
+var t_cell_light: texture_2d<f32>;
+
+@group(3) @binding(9)
+var t_submerged: texture_2d<f32>;
+
+@group(3) @binding(10)
+var t_submerged_height: texture_2d<f32>;
+
 fn water_color_at(surface_point: vec3<f32>) -> vec3<f32> {
     if (water.absorb.w < 0.5) {
         return water.water_color.rgb;
@@ -16,6 +28,7 @@ const WATER_EPSILON: f32 = 0.0078125;
 struct BedGeometry {
     shore: f32,
     depth: f32,
+    cover: f32,
     mu: f32,
     path: f32,
     surface_point: vec3<f32>,
@@ -33,13 +46,14 @@ fn bed_geometry(in: WaterVertexOutput, footprint: f32) -> BedGeometry {
         );
     }
     let smooth_depth = select(0.0, max(shore, 0.0), in.level.y > 0.999);
-    let depth = smooth_depth * coverage_at(water_grid(in.world_pos));
+    let cover = coverage_at(water_grid(in.world_pos));
+    let depth = smooth_depth * cover;
     let ray = normalize(in.world_pos - scene.camera_pos.xyz);
     let mu = max(-ray.y, 0.05);
     let path = depth / mu;
     let surface_point = in.world_pos - ray * path;
     let shift = refraction_shift(in, ray, surface_point, depth, footprint);
-    return BedGeometry(shore, depth, mu, path, surface_point, shift);
+    return BedGeometry(shore, depth, cover, mu, path, surface_point, shift);
 }
 
 fn bed_shade(
@@ -56,9 +70,13 @@ fn bed_shade(
         wet = shore_wetness(in, select(-1.0, g.shore, in.level.y > 0.999));
     }
     let wet_bed_linear = srgb_to_linear(bed) * (1.0 - water.wet.y * wet);
+    let water_share = smoothstep(0.0, 0.01, g.depth);
+    let wlight = active_water_light();
+    let need_sun_vis = water.extinction.w > 0.5 || water_share < 1.0;
+    let sun_vis = select(1.0, water_sun_visibility(g.surface_point), need_sun_vis);
     var color: vec3<f32>;
     if (water.extinction.w > 0.5) {
-        color = physical_bed_with_caustics(
+        color = physical_bed_with_caustics_sun(
             wet_bed_linear,
             in.world_pos,
             g.surface_point,
@@ -66,6 +84,8 @@ fn bed_shade(
             g.path,
             g.mu,
             footprint,
+            wlight,
+            sun_vis,
         );
     } else {
         color = tuned_bed(scene_encode_srgb(wet_bed_linear), g.surface_point, g.path, g.depth);
@@ -83,15 +103,16 @@ fn bed_shade(
         g.surface_point,
         lighting,
     ).rgb;
-    let water_share = smoothstep(0.0, 0.01, g.depth);
     if (water_share >= 1.0) {
         return under;
     }
-    let flats = wet_sand_on(
+    let flats = wet_sand_on_with_sun(
         in,
         terrain_normal,
         apply_terrain_lighting_and_fog(bed, in.clip_position, in.world_pos, lighting).rgb,
         wet,
+        wlight,
+        sun_vis,
     );
     return mix(flats, under, water_share);
 }
@@ -184,13 +205,17 @@ fn shore_wetness(in: WaterVertexOutput, depth: f32) -> f32 {
     return (1.0 - smoothstep(0.0, max(water.wet.x, 1.0e-4), -depth)) * in.level.y * side;
 }
 
-fn wet_sand_terms(in: WaterVertexOutput, n: vec3<f32>, wet: f32) -> vec4<f32> {
+fn wet_sand_terms_with_sun(
+    in: WaterVertexOutput,
+    n: vec3<f32>,
+    wet: f32,
+    wlight: WaterLight,
+    sun_vis: f32,
+) -> vec4<f32> {
     var fog = 1.0;
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
         fog = height_fog_factor(in.clip_position, in.world_pos);
     }
-    let wlight = active_water_light();
-    let sun_vis = water_sun_visibility(in.world_pos);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     let h = normalize(wlight.dir + v);
     let up = select(-n, n, n.y >= 0.0);
@@ -211,8 +236,21 @@ fn wet_sand_terms(in: WaterVertexOutput, n: vec3<f32>, wet: f32) -> vec4<f32> {
     );
 }
 
-fn wet_sand_on(in: WaterVertexOutput, n: vec3<f32>, lit: vec3<f32>, wet: f32) -> vec3<f32> {
-    let terms = wet_sand_terms(in, n, wet);
+fn wet_sand_terms(in: WaterVertexOutput, n: vec3<f32>, wet: f32) -> vec4<f32> {
+    let wlight = active_water_light();
+    let sun_vis = water_sun_visibility(in.world_pos);
+    return wet_sand_terms_with_sun(in, n, wet, wlight, sun_vis);
+}
+
+fn wet_sand_on_with_sun(
+    in: WaterVertexOutput,
+    n: vec3<f32>,
+    lit: vec3<f32>,
+    wet: f32,
+    wlight: WaterLight,
+    sun_vis: f32,
+) -> vec3<f32> {
+    let terms = wet_sand_terms_with_sun(in, n, wet, wlight, sun_vis);
     return lit * terms.a + terms.rgb;
 }
 
@@ -232,6 +270,54 @@ fn blurred_bed(uv: vec2<f32>, radius: f32) -> vec4<f32> {
     return vec4<f32>(sum * 0.2, smoothstep(0.5, 2.0, size));
 }
 
+fn water_refraction_normal(
+    world: vec3<f32>,
+    cr: vec2<f32>,
+    depth: f32,
+    footprint: f32,
+) -> vec3<f32> {
+    let ripple = ripple_slope(cr);
+    var dh_dcol = 0.0;
+    var dh_drow = 0.0;
+    var wind_xy = vec2<f32>(0.0);
+    if (water.fft.x > 0.5) {
+        var fetch_r = 1.0;
+        if (water.fetch.x >= 0.5) {
+            fetch_r = fetch_sample(cr).x;
+        }
+        let k_p = fetch_peak_from_r(fetch_r);
+        for (var c = 1; c < 3; c++) {
+            let cascade = water.cascades[c];
+            let pw = peak_weight(cascade.z, k_p);
+            if (pw > 0.01) {
+                let keep = sqrt(tanh(cascade.y * max(depth, 1.0e-4))) * pw;
+                let g = footprint * cascade.x;
+                let t = textureSampleGrad(
+                    t_waves,
+                    s_waves,
+                    world.xz * cascade.x,
+                    c,
+                    vec2<f32>(g, 0.0),
+                    vec2<f32>(0.0, g),
+                );
+                wind_xy += t.xy * keep;
+            }
+        }
+        wind_xy *= gust_at(world);
+    } else {
+        let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
+        let wave = cos(WATER_TAU * fract(turns));
+        let mip_fade = 1.0 / (1.0 + 2.5 * footprint * water.grid.z);
+        let k = water.wobble.x * wave * WATER_TAU / 65536.0 * water.wobble.y
+            * wave_scale(depth) * water.falloff.z * mip_fade;
+        dh_dcol = k * water.phase.y;
+        dh_drow = k * water.phase.z;
+    }
+    let dh_dx = -(dh_dcol + ripple.x) * water.grid.z + wind_xy.x;
+    let dh_dz = (dh_drow + ripple.y) * water.grid.z + wind_xy.y;
+    return normalize(vec3<f32>(-dh_dx, 1.0, -dh_dz));
+}
+
 fn refraction_shift(
     in: WaterVertexOutput,
     ray: vec3<f32>,
@@ -242,18 +328,17 @@ fn refraction_shift(
     if (water.refraction.x < 0.5 || depth <= 0.0) {
         return vec2<f32>(0.0);
     }
-    let n = water_normal(surface_point, footprint).xyz;
+    let cr_surf = water_grid(surface_point);
+    let n = water_refraction_normal(surface_point, cr_surf, depth, footprint);
     var r = refract(ray, n, water.refraction.z);
     if (dot(r, r) < 1.0e-6) {
         r = ray;
     }
     let down = max(-r.y, 0.05);
     var t = depth / down;
-    for (var i = 0; i < 2; i++) {
-        let p = surface_point + r * t;
-        let floor_height = grid_info(water_grid(p)).x;
-        t = max(surface_point.y - floor_height, 0.0) / down;
-    }
+    let p = surface_point + r * t;
+    let floor_height = smooth_floor(water_grid(p));
+    t = max(surface_point.y - floor_height, 0.0) / down;
     let hit = surface_point + r * t;
     let dims = vec2<f32>(textureDimensions(t_floor)) - vec2<f32>(1.0);
     var cells = water_grid(hit) - water_grid(in.world_pos);
@@ -273,55 +358,6 @@ fn cell_light_at(surface_point: vec3<f32>) -> vec3<f32> {
     let dims = vec2<f32>(textureDimensions(t_cell_light));
     let uv = water_grid(surface_point) / dims;
     return textureSampleLevel(t_cell_light, s_diffuse, uv, 0.0).rgb * 2.0;
-}
-
-fn fft_caustic_slope(
-    p_xz: vec2<f32>,
-    depth: f32,
-    blur_fp: f32,
-    k_p: f32,
-) -> vec2<f32> {
-    var slope = vec2<f32>(0.0);
-    let chop = water.fft.z;
-    let inv_per_cell = 1.0 / max(water.fetch.z, 1.0e-4);
-    for (var c = 1; c < 3; c++) {
-        let cascade = water.cascades[c];
-        let pw = peak_weight(cascade.z, k_p);
-        if (pw > 0.01) {
-            let g = blur_fp * cascade.x;
-            let ddx = vec2<f32>(g, 0.0);
-            let ddy = vec2<f32>(0.0, g);
-            let keep = sqrt(tanh(cascade.y * max(depth, 1.0e-4))) * pw;
-            var uv = p_xz * cascade.x;
-            if (chop > 0.001 && keep > 0.01) {
-                let c0 = textureSampleGrad(t_waves, s_waves, uv, c + 3, ddx, ddy);
-                uv = (p_xz - c0.xy * (chop * keep * inv_per_cell)) * cascade.x;
-            }
-            let t = textureSampleGrad(t_waves, s_waves, uv, c, ddx, ddy);
-            slope += t.xy * keep;
-        }
-    }
-    return slope;
-}
-
-fn fft_caustic_slope_flow(
-    p_xz: vec2<f32>,
-    flow_vel: vec2<f32>,
-    depth: f32,
-    blur_fp: f32,
-    k_p: f32,
-) -> vec2<f32> {
-    if (dot(flow_vel, flow_vel) <= 1.0e-6) {
-        return fft_caustic_slope(p_xz, depth, blur_fp, k_p);
-    }
-    let period = 3.2;
-    let p0 = fract(water.glint.w / period);
-    let p1 = fract(p0 + 0.5);
-    let w_phase = abs(2.0 * p0 - 1.0);
-    let sa = fft_caustic_slope(p_xz - flow_vel * ((p0 - 0.5) * period), depth, blur_fp, k_p);
-    let sb = fft_caustic_slope(p_xz - flow_vel * ((p1 - 0.5) * period), depth, blur_fp, k_p);
-    let norm_w = inverseSqrt(max((1.0 - w_phase) * (1.0 - w_phase) + w_phase * w_phase, 0.25));
-    return mix(sa, sb, w_phase) * norm_w;
 }
 
 fn ripple_caustic_laplacian(cr: vec2<f32>) -> f32 {
@@ -371,7 +407,7 @@ fn caustic_multiplier(
     let turbidity_factor = water.selective_absorption.w;
     let depth_atten = exp(-path * (0.55 + 0.45 * turbidity_factor));
     let envelope = strength * sun_vis * day_weight * shallow_ramp * aa_fade * depth_atten;
-    if (envelope <= 0.002) {
+    if (envelope <= 0.012) {
         return vec3<f32>(1.0);
     }
 
@@ -396,21 +432,98 @@ fn caustic_multiplier(
             }
             flow_vel = decode_flow_dir(fetch_tex.zw) * water.flow_foam.x;
         }
+        let per_cell = max(water.fetch.z, 0.2);
         let k_p = fetch_peak_from_r(fetch_r);
-        let local = gust_at(p_sun);
+        let local_scale = gust_at(p_sun) * per_cell;
         let blur_fp = max(footprint, 0.035 * t_sun);
-        let eps = max(blur_fp, 0.045 / max(water.fetch.z, 0.2));
-        let s0 = fft_caustic_slope_flow(p_sun.xz, flow_vel, depth, blur_fp, k_p) * local;
-        let spx = fft_caustic_slope_flow(p_sun.xz + vec2<f32>(eps, 0.0), flow_vel, depth, blur_fp, k_p) * local;
-        let smx = fft_caustic_slope_flow(p_sun.xz - vec2<f32>(eps, 0.0), flow_vel, depth, blur_fp, k_p) * local;
-        let spz = fft_caustic_slope_flow(p_sun.xz + vec2<f32>(0.0, eps), flow_vel, depth, blur_fp, k_p) * local;
-        let smz = fft_caustic_slope_flow(p_sun.xz - vec2<f32>(0.0, eps), flow_vel, depth, blur_fp, k_p) * local;
-        let div_mid = ((spx.x - smx.x) + (spz.y - smz.y)) / (2.0 * eps);
-        let div_fwd = ((spx.x - s0.x) + (spz.y - s0.y)) / eps;
-        let div_bwd = ((s0.x - smx.x) + (s0.y - smz.y)) / eps;
-        div_r = mix(div_mid, div_bwd, 0.32);
-        div_g = div_mid;
-        div_b = mix(div_mid, div_fwd, 0.32);
+
+        var div1 = 0.0;
+        let c1 = water.cascades[1];
+        let pw1 = peak_weight(c1.z, k_p);
+        if (pw1 > 0.01) {
+            let g1 = blur_fp * c1.x;
+            let keep1 = sqrt(tanh(c1.y * max(depth, 1.0e-4))) * pw1;
+            div1 = textureSampleGrad(
+                t_waves,
+                s_waves,
+                p_sun.xz * c1.x,
+                4,
+                vec2<f32>(g1, 0.0),
+                vec2<f32>(0.0, g1),
+            ).w * keep1;
+        }
+
+        var d2_r = 0.0;
+        var d2_g = 0.0;
+        var d2_b = 0.0;
+        let c2 = water.cascades[2];
+        let pw2 = peak_weight(c2.z, k_p);
+        if (pw2 > 0.01) {
+            let g2 = blur_fp * c2.x;
+            let ddx2 = vec2<f32>(g2, 0.0);
+            let ddy2 = vec2<f32>(0.0, g2);
+            let keep2 = sqrt(tanh(c2.y * max(depth, 1.0e-4))) * pw2;
+            let horiz_sun = l_refr.xz;
+            let h_len = length(horiz_sun);
+            let disp_dir = select(
+                vec2<f32>(0.70710678, 0.70710678),
+                horiz_sun / max(h_len, 1.0e-5),
+                h_len > 1.0e-4,
+            );
+            let disp_step = disp_dir
+                * clamp(0.018 * t_sun + 0.012 / per_cell, 0.008 / per_cell, 0.09 / per_cell);
+            if (dot(flow_vel, flow_vel) > 1.0e-6) {
+                let period = 3.2;
+                let p0 = fract(water.glint.w / period);
+                let p1 = fract(p0 + 0.5);
+                let w_phase = abs(2.0 * p0 - 1.0);
+                let norm_w = inverseSqrt(max((1.0 - w_phase) * (1.0 - w_phase) + w_phase * w_phase, 0.25));
+                let pos_a = p_sun.xz - flow_vel * ((p0 - 0.5) * period);
+                let pos_b = p_sun.xz - flow_vel * ((p1 - 0.5) * period);
+                let da = textureSampleGrad(t_waves, s_waves, pos_a * c2.x, 5, ddx2, ddy2).w;
+                let db = textureSampleGrad(t_waves, s_waves, pos_b * c2.x, 5, ddx2, ddy2).w;
+                let mid = mix(da, db, w_phase) * norm_w;
+                let pos_dom = select(pos_a, pos_b, w_phase > 0.5);
+                let d_dom = select(da, db, w_phase > 0.5);
+                let d_off = textureSampleGrad(
+                    t_waves,
+                    s_waves,
+                    (pos_dom + disp_step) * c2.x,
+                    5,
+                    ddx2,
+                    ddy2,
+                ).w;
+                let chroma = (d_off - d_dom) * 0.42;
+                d2_r = (mid - chroma) * keep2;
+                d2_g = mid * keep2;
+                d2_b = (mid + chroma) * keep2;
+            } else {
+                let s_neg = textureSampleGrad(
+                    t_waves,
+                    s_waves,
+                    (p_sun.xz - disp_step) * c2.x,
+                    5,
+                    ddx2,
+                    ddy2,
+                ).w;
+                let s_pos = textureSampleGrad(
+                    t_waves,
+                    s_waves,
+                    (p_sun.xz + disp_step) * c2.x,
+                    5,
+                    ddx2,
+                    ddy2,
+                ).w;
+                let s_mid = 0.5 * (s_neg + s_pos);
+                d2_r = mix(s_mid, s_neg, 0.52) * keep2;
+                d2_g = s_mid * keep2;
+                d2_b = mix(s_mid, s_pos, 0.52) * keep2;
+            }
+        }
+
+        div_r = (div1 + d2_r) * local_scale;
+        div_g = (div1 + d2_g) * local_scale;
+        div_b = (div1 + d2_b) * local_scale;
     }
     let lap_rip = ripple_caustic_laplacian(cr_sun);
     let div_rgb = vec3<f32>(div_r + lap_rip, div_g + lap_rip, div_b + lap_rip);
@@ -520,6 +633,23 @@ fn water_column(surface_point: vec3<f32>, path: f32, mu: f32) -> array<vec3<f32>
     return water_column_full(surface_point, ray, path * mu, path, mu, sun_vis, wlight);
 }
 
+fn physical_bed_with_caustics_sun(
+    linear_bed: vec3<f32>,
+    bed_pos: vec3<f32>,
+    surface_point: vec3<f32>,
+    depth: f32,
+    path: f32,
+    mu: f32,
+    footprint: f32,
+    wlight: WaterLight,
+    sun_vis: f32,
+) -> vec3<f32> {
+    let ray = normalize(bed_pos - scene.camera_pos.xyz);
+    let water_part = water_column_full(surface_point, ray, depth, path, mu, sun_vis, wlight);
+    let caustics = caustic_multiplier(bed_pos, depth, path, footprint, sun_vis, wlight);
+    return scene_encode_srgb(linear_bed * caustics * water_part[0] + water_part[1]);
+}
+
 fn physical_bed_with_caustics(
     linear_bed: vec3<f32>,
     bed_pos: vec3<f32>,
@@ -529,12 +659,19 @@ fn physical_bed_with_caustics(
     mu: f32,
     footprint: f32,
 ) -> vec3<f32> {
-    let ray = normalize(bed_pos - scene.camera_pos.xyz);
     let sun_vis = water_sun_visibility(surface_point);
     let wlight = active_water_light();
-    let water_part = water_column_full(surface_point, ray, depth, path, mu, sun_vis, wlight);
-    let caustics = caustic_multiplier(bed_pos, depth, path, footprint, sun_vis, wlight);
-    return scene_encode_srgb(linear_bed * caustics * water_part[0] + water_part[1]);
+    return physical_bed_with_caustics_sun(
+        linear_bed,
+        bed_pos,
+        surface_point,
+        depth,
+        path,
+        mu,
+        footprint,
+        wlight,
+        sun_vis,
+    );
 }
 
 fn physical_bed_linear(
@@ -752,7 +889,7 @@ fn over_submerged(
     let px = clamp(vec2<i32>(in.clip_position.xy), vec2<i32>(0), max_px);
     var s = textureLoad(t_submerged, px, 0);
     var hy = vec4<f32>(0.0);
-    let cover = coverage_at(water_grid(in.world_pos));
+    let cover = g.cover;
     if (water.refraction.x >= 0.5 && g.depth > 0.0) {
         let bed_px_shift = clamp(
             uv_to_screen_shift(g.shift, uv_dx, uv_dy),

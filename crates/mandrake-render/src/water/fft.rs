@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bytemuck::{Pod, Zeroable};
 
 pub const CASCADES: usize = 3;
@@ -238,6 +240,7 @@ pub struct FftWaves {
     downsample_pipeline: wgpu::RenderPipeline,
     choppiness: f32,
     last_update: Option<f64>,
+    pending_encode: AtomicBool,
 }
 
 impl FftWaves {
@@ -472,6 +475,7 @@ impl FftWaves {
             downsample_pipeline,
             choppiness,
             last_update: None,
+            pending_encode: AtomicBool::new(false),
         }
     }
 
@@ -487,14 +491,14 @@ impl FftWaves {
         }
     }
 
-    pub fn update(
+    fn prepare_update(
         &mut self,
         queue: &wgpu::Queue,
         seconds: f64,
         u: f64,
         windiness: f64,
         direction: f64,
-    ) {
+    ) -> bool {
         let key = (
             (u * 1000.0) as i64,
             ((windiness * 100.0) as i64) << 16 | (direction.to_degrees() as i64 & 0xffff),
@@ -505,7 +509,7 @@ impl FftWaves {
                 .last_update
                 .is_some_and(|t| (seconds - t).abs() < 1.0 / UPDATE_HZ)
         {
-            return;
+            return false;
         }
 
         if wind_changed {
@@ -554,15 +558,12 @@ impl FftWaves {
             stage: [0; 4],
         };
         queue.write_buffer(&self.init_uniform, 0, bytemuck::bytes_of(&uniforms));
+        true
+    }
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Water FFT Encoder"),
-            });
-
+    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder) {
         self.run_pass(
-            &mut encoder,
+            encoder,
             "Water FFT Init",
             &self.init_pipeline,
             &self.bg_read[1],
@@ -573,7 +574,7 @@ impl FftWaves {
         for p in 0..BUTTERFLY_PASSES {
             let dst = (p + 1) & 1;
             self.run_pass(
-                &mut encoder,
+                encoder,
                 "Water FFT Butterfly",
                 &self.butterfly_pipeline,
                 &self.stage_bgs[p],
@@ -583,35 +584,104 @@ impl FftWaves {
         }
 
         self.run_pass(
-            &mut encoder,
+            encoder,
             "Water FFT Pack",
             &self.pack_pipeline,
             &self.bg_read[0],
             1,
             (ATLAS_W, ATLAS_H),
         );
-        self.copy_mip_layers(&mut encoder, 1, 0, N as u32);
+        self.copy_mip_layers(encoder, 1, 0, N as u32);
 
         let mut side = (N as u32) / 2;
         for mip in 1..MIPS {
             let src = (mip as usize) & 1;
             let dst = 1 - src;
             self.run_pass(
-                &mut encoder,
+                encoder,
                 "Water FFT Mip Downsample",
                 &self.downsample_pipeline,
                 &self.bg_read[src],
                 dst,
                 (side * CASCADES as u32, side),
             );
-            self.copy_mip_layers(&mut encoder, dst, mip, side);
+            self.copy_mip_layers(encoder, dst, mip, side);
             side = (side / 2).max(1);
         }
-
-        queue.submit(std::iter::once(encoder.finish()));
     }
 
-    pub fn flush(&mut self, _queue: &wgpu::Queue) {}
+    pub fn encode_update(
+        &mut self,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+        queue: &wgpu::Queue,
+        seconds: f64,
+        u: f64,
+        windiness: f64,
+        direction: f64,
+    ) {
+        if !self.prepare_update(queue, seconds, u, windiness, direction) {
+            return;
+        }
+        self.pending_encode.store(false, Ordering::Release);
+        match encoder {
+            Some(enc) => self.encode_passes(enc),
+            None => {
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("Water FFT Encoder"),
+                    });
+                self.encode_passes(&mut enc);
+                queue.submit(std::iter::once(enc.finish()));
+            }
+        }
+    }
+
+    pub(super) fn schedule_update(
+        &mut self,
+        queue: &wgpu::Queue,
+        seconds: f64,
+        u: f64,
+        windiness: f64,
+        direction: f64,
+    ) {
+        if self.last_update.is_none() {
+            self.encode_update(None, queue, seconds, u, windiness, direction);
+            return;
+        }
+        if self.prepare_update(queue, seconds, u, windiness, direction) {
+            self.pending_encode.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn encode_pending(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.pending_encode.swap(false, Ordering::AcqRel) {
+            self.encode_passes(encoder);
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        queue: &wgpu::Queue,
+        seconds: f64,
+        u: f64,
+        windiness: f64,
+        direction: f64,
+    ) {
+        self.encode_update(None, queue, seconds, u, windiness, direction);
+    }
+
+    pub fn flush(&mut self, queue: &wgpu::Queue) {
+        if self.pending_encode.swap(false, Ordering::AcqRel) {
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Water FFT Flush Encoder"),
+                });
+            self.encode_passes(&mut enc);
+            queue.submit(std::iter::once(enc.finish()));
+        }
+    }
 
     fn run_pass(
         &self,

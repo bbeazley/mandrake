@@ -14,6 +14,7 @@ mod uniforms;
 use bindings::*;
 use category4::*;
 use cells::*;
+use draw::CachedSurfaceDraw;
 use mandrake_view::water::grid::*;
 use mandrake_view::water::light::*;
 use mandrake_view::water::settings::*;
@@ -37,7 +38,9 @@ pub struct WaterShading {
     ssr: Box<WaterSsr>,
     uniform_buffer: wgpu::Buffer,
     bind_groups: [wgpu::BindGroup; 2],
+    refl_half_bind_groups: [wgpu::BindGroup; 2],
     bindings: Box<WaterBindings>,
+    cached_surface_draw: Box<std::sync::Mutex<Option<CachedSurfaceDraw>>>,
     layer: Option<wgpu::Texture>,
     category4: Option<WaterCategory4>,
     display_format: wgpu::TextureFormat,
@@ -50,6 +53,7 @@ pub struct WaterShading {
     sub_band_key: Option<[u32; 3]>,
     min_wavelength: f32,
     floor_texture: wgpu::Texture,
+    floor_fast_texture: wgpu::Texture,
     smooth_floor_texture: wgpu::Texture,
     map_colors: wgpu::Texture,
     cell_light: wgpu::Texture,
@@ -81,6 +85,16 @@ impl WaterShading {
         include_str!("../../shaders/water_waves.wgsl"),
         include_str!("../../shaders/water_bed.wgsl"),
         include_str!("../../shaders/water_surface.wgsl")
+    );
+
+    pub const REFL_HALF_SHADER_SRC: &'static str = concat!(
+        include_str!("../../shaders/scene_uniforms.wgsl"),
+        include_str!("../../shaders/filter_helpers.wgsl"),
+        include_str!("../../shaders/terrain.wgsl"),
+        include_str!("../../shaders/fog.wgsl"),
+        include_str!("../../shaders/water.wgsl"),
+        include_str!("../../shaders/water_waves.wgsl"),
+        include_str!("../../shaders/water_refl_half.wgsl")
     );
 
     #[allow(clippy::too_many_arguments)]
@@ -129,6 +143,22 @@ impl WaterShading {
         } else {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
         };
+        let floor_fast_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Water Fast Bilinear Floor Heights"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: smooth_floor_usage,
+            view_formats: &[],
+        });
+        let floor_fast_view =
+            floor_fast_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let smooth_floor_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Water Smooth Floor Heights"),
             size: wgpu::Extent3d {
@@ -202,6 +232,7 @@ impl WaterShading {
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
         let layout = layout(device);
+        let refl_half_bgl = refl_half_layout(device);
         let map_colors = cell_texture(device, mesh, "Water Map Colours");
         let cell_light = cell_texture(device, mesh, "Water Cell Light");
         write_cell_texture(
@@ -372,10 +403,21 @@ impl WaterShading {
             smooth_floor: smooth_floor_view,
             clamp_linear_sampler,
             sub_band_lut: sub_band_lut_view,
+            refl_half: ssr.refl_dummy_view(),
+            refl_half_layout: refl_half_bgl.clone(),
             ssr_half: ssr.dummy_view(),
+            floor_fast: floor_fast_view,
         });
         let bind_groups = bindings.groups(device);
-        let pipelines = WaterPipelines::new(device, terrain, &layout, settings, display_format);
+        let refl_half_bind_groups = bindings.refl_half_groups(device);
+        let pipelines = WaterPipelines::new(
+            device,
+            terrain,
+            &layout,
+            &refl_half_bgl,
+            settings,
+            display_format,
+        );
         let water = Self {
             pipelines,
             physical: settings.physical,
@@ -383,7 +425,9 @@ impl WaterShading {
             ssr,
             uniform_buffer,
             bind_groups,
+            refl_half_bind_groups,
             bindings,
+            cached_surface_draw: Box::new(std::sync::Mutex::new(None)),
             layer: settings.physical.then_some(layer),
             category4: settings
                 .physical
@@ -409,6 +453,7 @@ impl WaterShading {
                 )
             }),
             floor_texture,
+            floor_fast_texture,
             smooth_floor_texture,
             map_colors,
             cell_light,
@@ -454,6 +499,9 @@ impl WaterShading {
             return;
         }
         self.full_media_hash = None;
+        if let Ok(mut guard) = self.cached_surface_draw.lock() {
+            *guard = None;
+        }
         let (w, h, info) = self.update_floor_returning(queue, mesh);
         self.full = None;
         self.upload_lowered_vertices(device, queue, &vertices);
@@ -471,6 +519,9 @@ impl WaterShading {
         let (w, h, info) = self.update_floor_returning(queue, mesh);
         self.water_indices = None;
         self.full_media_hash = None;
+        if let Ok(mut guard) = self.cached_surface_draw.lock() {
+            *guard = None;
+        }
         match full {
             Some(tris) => {
                 let mut indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
@@ -527,6 +578,7 @@ impl WaterShading {
                     vertices,
                     &indices[..near as usize],
                     (w, h),
+                    &info,
                 );
             }
             None => {
@@ -619,6 +671,7 @@ impl WaterShading {
             vertices,
             &indices[..near as usize],
             grid_size,
+            info,
         );
     }
 
@@ -637,9 +690,10 @@ impl WaterShading {
         base_vertices: &[TerrainVertex],
         near_indices: &[u32],
         grid_size: (u32, u32),
+        info: &[[f32; 4]],
     ) {
         let (verts, indices, subdiv) =
-            build_subdivided_surface_mesh(base_vertices, near_indices, grid_size);
+            build_subdivided_surface_mesh(base_vertices, near_indices, grid_size, info);
         self.set_surface_subdiv(queue, subdiv);
         if subdiv <= 1 || verts.is_empty() || indices.is_empty() {
             self.surface_mesh = None;
@@ -940,6 +994,26 @@ impl WaterShading {
                 depth_or_array_layers: 1,
             },
         );
+        let fast_floor = build_floor_fast(w, h, floor);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.floor_fast_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&fast_floor),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 8),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
         let (sw, sh) = smooth_floor_dims(w, h);
         let smooth = upsample_smooth_floor(w, h, floor);
         queue.write_texture(
@@ -973,6 +1047,16 @@ impl WaterShading {
     }
 
     pub fn set_wind(&mut self, queue: &wgpu::Queue, seconds: f64, wind: Option<[i32; 3]>) {
+        self.set_wind_encoded(None, queue, seconds, wind);
+    }
+
+    pub fn set_wind_encoded(
+        &mut self,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+        queue: &wgpu::Queue,
+        seconds: f64,
+        wind: Option<[i32; 3]>,
+    ) {
         if let Some(ripple_wind) = self.wind.as_mut() {
             let (u, windiness, direction) = ripple_wind.update(wind);
             match ripple_wind.take_log() {
@@ -981,7 +1065,12 @@ impl WaterShading {
                 None => {}
             }
             if let Some(fft) = self.fft.as_mut() {
-                fft.update(queue, seconds, u, windiness, direction);
+                match encoder {
+                    Some(enc) => {
+                        fft.encode_update(Some(enc), queue, seconds, u, windiness, direction)
+                    }
+                    None => fft.schedule_update(queue, seconds, u, windiness, direction),
+                }
             }
             let k_lo = f64::from(self.uniforms.fetch[3]);
             let k_hi = std::f64::consts::TAU / f64::from(self.min_wavelength.max(1e-3));
@@ -1063,11 +1152,13 @@ impl WaterShading {
             self.layer = Some(next_layer);
             dirty = true;
         }
-        if let Some(ssr_view) = self
-            .ssr
-            .ensure_target(device, (width, height), self.ssr_enabled)
+        if let Some((ssr_view, refl_view)) =
+            self.ssr
+                .ensure_targets(device, (width, height), self.ssr_enabled)
         {
             self.bindings.ssr_half = ssr_view;
+            self.bindings.refl_half = refl_view;
+            self.refl_half_bind_groups = self.bindings.refl_half_groups(device);
             dirty = true;
         }
         if dirty {
@@ -1083,6 +1174,9 @@ impl WaterShading {
         color_texture: Option<&wgpu::Texture>,
         depth_view: &wgpu::TextureView,
     ) {
+        if let Some(fft) = &self.fft {
+            fft.encode_pending(encoder);
+        }
         if !self.physical {
             return;
         }
@@ -1094,6 +1188,7 @@ impl WaterShading {
             depth_view,
             self.ssr_enabled,
         );
+        self.encode_refl_half_pass(encoder);
     }
 
     pub fn reflection_layer(&self) -> Option<&wgpu::TextureView> {
@@ -1122,6 +1217,9 @@ impl WaterShading {
         dt: f32,
         disturbances: &[crate::water::ripples::Disturbance],
     ) {
+        if let Some(fft) = &self.fft {
+            fft.encode_pending(encoder);
+        }
         if let Some(field) = self.ripples.as_mut() {
             field.step(queue, encoder, dt, disturbances);
         }
@@ -1206,18 +1304,62 @@ pub(super) struct SurfaceMesh {
     pub(super) subdiv: u32,
 }
 
+fn vertex_surface_flags(v: &TerrainVertex, (w, h): (u32, u32), info: &[[f32; 4]]) -> (bool, bool) {
+    if w == 0 || h == 0 {
+        return (false, false);
+    }
+    let last_c = (w - 1) as i32;
+    let last_r = (h - 1) as i32;
+    let gx = (v.uv[0] * last_c as f32 * 2.0).round() * 0.5;
+    let gy = (v.uv[1] * last_r as f32 * 2.0).round() * 0.5;
+    let c0 = (gx.floor() as i32).clamp(0, last_c) as usize;
+    let c1 = (gx.ceil() as i32).clamp(0, last_c) as usize;
+    let r0 = (gy.floor() as i32).clamp(0, last_r) as usize;
+    let r1 = (gy.ceil() as i32).clamp(0, last_r) as usize;
+    let wu = w as usize;
+    let corners = [r0 * wu + c0, r0 * wu + c1, r1 * wu + c0, r1 * wu + c1];
+    let has_level = corners
+        .iter()
+        .all(|&idx| info.get(idx).is_some_and(|p| p[2] > 0.5));
+    let is_wet = corners.iter().any(|&idx| {
+        info.get(idx)
+            .is_some_and(|p| p[2] > 0.5 && (p[3] > 0.5 || p[1] + 0.35 >= p[0]))
+    });
+    (has_level, is_wet)
+}
+
 fn build_subdivided_surface_mesh(
     base_vertices: &[TerrainVertex],
     near_indices: &[u32],
     (w, h): (u32, u32),
+    info: &[[f32; 4]],
 ) -> (Vec<TerrainVertex>, Vec<u32>, u32) {
-    let num_tris = near_indices.len() / 3;
-    if num_tris == 0 || w < 2 || h < 2 {
+    if near_indices.len() < 3 || w < 2 || h < 2 {
         return (Vec::new(), Vec::new(), 1);
     }
-    let k: u32 = if num_tris <= 12_000 {
+    let mut wet_tris: Vec<[u32; 3]> = Vec::with_capacity(near_indices.len() / 3);
+    for &tri in near_indices.as_chunks::<3>().0 {
+        let (Some(va), Some(vb), Some(vc)) = (
+            base_vertices.get(tri[0] as usize),
+            base_vertices.get(tri[1] as usize),
+            base_vertices.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
+        let (la, wa) = vertex_surface_flags(va, (w, h), info);
+        let (lb, wb) = vertex_surface_flags(vb, (w, h), info);
+        let (lc, wc) = vertex_surface_flags(vc, (w, h), info);
+        if la && lb && lc && (wa || wb || wc) {
+            wet_tris.push(tri);
+        }
+    }
+    let num_tris = wet_tris.len();
+    if num_tris == 0 {
+        return (Vec::new(), Vec::new(), 1);
+    }
+    let k: u32 = if num_tris <= 18_000 {
         3
-    } else if num_tris <= 40_000 {
+    } else if num_tris <= 65_000 {
         2
     } else {
         return (Vec::new(), Vec::new(), 1);
@@ -1229,17 +1371,14 @@ fn build_subdivided_surface_mesh(
     let mut vert_map: std::collections::HashMap<(i32, i32), u32> =
         std::collections::HashMap::with_capacity(est_verts);
     let mut out_verts: Vec<TerrainVertex> = Vec::with_capacity(est_verts);
-    let mut out_indices: Vec<u32> =
-        Vec::with_capacity(near_indices.len() * (k as usize) * (k as usize));
+    let mut out_indices: Vec<u32> = Vec::with_capacity(num_tris * 3 * (k as usize) * (k as usize));
 
-    for &[ia, ib, ic] in near_indices.as_chunks::<3>().0 {
-        let (Some(&va), Some(&vb), Some(&vc)) = (
-            base_vertices.get(ia as usize),
-            base_vertices.get(ib as usize),
-            base_vertices.get(ic as usize),
-        ) else {
-            continue;
-        };
+    for [ia, ib, ic] in wet_tris {
+        let (va, vb, vc) = (
+            base_vertices[ia as usize],
+            base_vertices[ib as usize],
+            base_vertices[ic as usize],
+        );
         let mut local = [0u32; 16];
         for r in 0..=k {
             for c in 0..=(k - r) {
@@ -1399,4 +1538,112 @@ pub(super) fn upsample_smooth_floor(w: u32, h: u32, floor: &[[f32; 4]]) -> Vec<u
         }
     }
     out
+}
+
+pub(super) const FLOOR_FAST_NEG_INF: f32 = -1.0e4;
+pub(super) const FLOOR_FAST_DRY_RADIUS: usize = 42;
+
+fn sliding_window_max_1d(
+    src: &[f32],
+    dst: &mut [f32],
+    radius: usize,
+    prefix: &mut [f32],
+    suffix: &mut [f32],
+) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    let block = 2 * radius + 1;
+    for i in 0..n {
+        prefix[i] = if i % block == 0 {
+            src[i]
+        } else {
+            prefix[i - 1].max(src[i])
+        };
+    }
+    for i in (0..n).rev() {
+        suffix[i] = if i + 1 == n || (i + 1) % block == 0 {
+            src[i]
+        } else {
+            suffix[i + 1].max(src[i])
+        };
+    }
+    for (i, out) in dst.iter_mut().enumerate() {
+        let lo = i.saturating_sub(radius);
+        let hi = (i + radius).min(n - 1);
+        *out = if lo / block < hi / block {
+            suffix[lo].max(prefix[hi])
+        } else if lo % block == 0 {
+            prefix[hi]
+        } else {
+            suffix[lo]
+        };
+    }
+}
+
+pub(super) fn build_floor_fast(w: u32, h: u32, floor: &[[f32; 4]]) -> Vec<[u16; 4]> {
+    let (wu, hu) = (w as usize, h as usize);
+    let total = wu * hu;
+    if wu == 0 || hu == 0 || floor.len() < total {
+        return vec![[0; 4]; total.max(1)];
+    }
+    let dry_y: Vec<f32> = floor[..total]
+        .iter()
+        .map(|info| {
+            if info[2] <= 0.5 || info[0] > info[1] + 0.01 {
+                info[0]
+            } else {
+                FLOOR_FAST_NEG_INF
+            }
+        })
+        .collect();
+    let max_dim = wu.max(hu);
+    let mut prefix = vec![0.0f32; max_dim];
+    let mut suffix = vec![0.0f32; max_dim];
+    let mut horiz = vec![FLOOR_FAST_NEG_INF; total];
+    for r in 0..hu {
+        sliding_window_max_1d(
+            &dry_y[r * wu..(r + 1) * wu],
+            &mut horiz[r * wu..(r + 1) * wu],
+            FLOOR_FAST_DRY_RADIUS,
+            &mut prefix[..wu],
+            &mut suffix[..wu],
+        );
+    }
+    let mut col_in = vec![0.0f32; hu];
+    let mut col_out = vec![0.0f32; hu];
+    let mut local_max_dry = vec![FLOOR_FAST_NEG_INF; total];
+    for c in 0..wu {
+        for r in 0..hu {
+            col_in[r] = horiz[r * wu + c];
+        }
+        sliding_window_max_1d(
+            &col_in,
+            &mut col_out,
+            FLOOR_FAST_DRY_RADIUS,
+            &mut prefix[..hu],
+            &mut suffix[..hu],
+        );
+        for r in 0..hu {
+            local_max_dry[r * wu + c] = col_out[r];
+        }
+    }
+    floor[..total]
+        .iter()
+        .zip(&local_max_dry)
+        .map(|(info, &max_dry)| {
+            let wet_level = if info[2] > 0.5 {
+                info[1]
+            } else {
+                FLOOR_FAST_NEG_INF
+            };
+            [
+                crate::rife46::f32_to_f16(info[0]),
+                crate::rife46::f32_to_f16(wet_level),
+                crate::rife46::f32_to_f16(max_dry),
+                0,
+            ]
+        })
+        .collect()
 }

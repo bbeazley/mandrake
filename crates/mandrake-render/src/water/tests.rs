@@ -12,8 +12,18 @@ fn water_shader_parses_and_validates() {
     .validate(&module)
     .expect("water.wgsl validates");
 
+    let refl_module = naga::front::wgsl::parse_str(WaterShading::REFL_HALF_SHADER_SRC)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::REFL_HALF_SHADER_SRC)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&refl_module)
+    .expect("water_refl_half.wgsl validates");
+
     let bed_src = include_str!("../../shaders/water_bed.wgsl");
     let surface_src = include_str!("../../shaders/water_surface.wgsl");
+    let refl_half_src = include_str!("../../shaders/water_refl_half.wgsl");
     assert!(
         !bed_src.contains("normalize(cross("),
         "water_bed.wgsl must use guarded terrain_surface_normal"
@@ -21,6 +31,14 @@ fn water_shader_parses_and_validates() {
     assert!(
         !surface_src.contains("normalize(cross("),
         "water_surface.wgsl must use guarded terrain_surface_normal"
+    );
+    assert!(
+        !surface_src.contains("grid_info("),
+        "water_surface.wgsl must not perform Rgba32Float grid_info loads"
+    );
+    assert!(
+        !refl_half_src.contains("grid_info("),
+        "water_refl_half.wgsl must sample Rgba16Float t_floor_fast instead of grid_info"
     );
     assert_eq!(
         bed_src.matches("eval_terrain_lighting(").count(),
@@ -34,6 +52,7 @@ fn water_shaders_translate_to_webgl2_glsl_es_300() {
     use naga::back::glsl;
     for (name, src) in [
         ("water", WaterShading::SHADER_SRC),
+        ("water_refl_half", WaterShading::REFL_HALF_SHADER_SRC),
         ("water_category4", WaterCategory4::SHADER_SRC),
         ("water_fft", crate::water::fft::SHADER_SRC),
         ("water_ssr", crate::water::ssr::SHADER_SRC),
@@ -1297,11 +1316,184 @@ fn subdivided_surface_mesh_preserves_area_and_shares_edge_vertices() {
         TerrainVertex::new([1.0, 0.0, -1.0], [1.0, 1.0], 0),
         TerrainVertex::new([2.0, 0.0, -1.0], [0.0, 1.0], 0),
     ];
+    let info = vec![[-1.0, 0.0, 1.0, 1.0]; 4];
     let indices = vec![0, 1, 2, 0, 2, 3];
-    let (sub_v, sub_i, k) = build_subdivided_surface_mesh(&verts, &indices, (2, 2));
+    let (sub_v, sub_i, k) = build_subdivided_surface_mesh(&verts, &indices, (2, 2), &info);
     assert_eq!(k, 3);
     assert_eq!(sub_i.len(), 2 * 9 * 3);
     assert_eq!(sub_v.len(), 16);
+}
+
+#[test]
+fn subdivided_surface_mesh_excludes_dry_triangles_and_subdivides_wet() {
+    let (w, h) = (5u32, 2u32);
+    let mut verts = Vec::with_capacity((w * h) as usize);
+    let mut info = Vec::with_capacity((w * h) as usize);
+    for r in 0..h {
+        for c in 0..w {
+            verts.push(TerrainVertex::new(
+                [-(c as f32), 0.0, r as f32],
+                [c as f32 / (w - 1) as f32, r as f32 / (h - 1) as f32],
+                0,
+            ));
+            if c <= 1 {
+                info.push([-1.0, 0.0, 1.0, 1.0]);
+            } else if c == 2 {
+                info.push([1.0, 0.0, 1.0, 0.45]);
+            } else {
+                info.push([2.0, 2.0, 0.0, 0.0]);
+            }
+        }
+    }
+    let mut all_indices = Vec::new();
+    for cell_c in 0..(w - 1) {
+        let i00 = cell_c;
+        let i10 = cell_c + 1;
+        let i01 = w + cell_c;
+        let i11 = w + cell_c + 1;
+        all_indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+    }
+    assert_eq!(all_indices.len(), 4 * 2 * 3);
+
+    let (sub_v, sub_i, k) = build_subdivided_surface_mesh(&verts, &all_indices, (w, h), &info);
+    assert_eq!(k, 3);
+    assert_eq!(sub_i.len(), 4 * 9 * 3);
+    assert!(!sub_v.is_empty());
+    for v in &sub_v {
+        assert!(
+            v.uv[0] <= 0.5 + 1.0e-5,
+            "dry cells at c >= 2..4 must be excluded: uv={:?}",
+            v.uv
+        );
+    }
+
+    let dry_only = &all_indices[4 * 3..];
+    let (dry_v, dry_i, dry_k) = build_subdivided_surface_mesh(&verts, dry_only, (w, h), &info);
+    assert_eq!(dry_k, 1);
+    assert!(dry_v.is_empty() && dry_i.is_empty());
+
+    let wet_tri = [0u32, 1, w + 1];
+    let mut medium_wet = Vec::with_capacity(20_000 * 3);
+    for _ in 0..20_000 {
+        medium_wet.extend_from_slice(&wet_tri);
+    }
+    let (_, _, k_med) = build_subdivided_surface_mesh(&verts, &medium_wet, (w, h), &info);
+    assert_eq!(k_med, 2);
+}
+
+#[test]
+fn water_and_refl_half_shaders_respect_16_sampled_textures_per_stage() {
+    for (name, src, max_frag) in [
+        ("water", WaterShading::SHADER_SRC, 16usize),
+        (
+            "water_refl_half",
+            WaterShading::REFL_HALF_SHADER_SRC,
+            11usize,
+        ),
+    ] {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+
+        let total_declared_textures = module
+            .global_variables
+            .iter()
+            .filter(|(_, var)| matches!(module.types[var.ty].inner, naga::TypeInner::Image { .. }))
+            .count();
+        if name == "water_refl_half" {
+            assert!(
+                total_declared_textures <= 12,
+                "REFL_HALF_SHADER_SRC declared {total_declared_textures} total images"
+            );
+        }
+
+        for (ep_idx, ep) in module.entry_points.iter().enumerate() {
+            let ep_info = info.get_entry_point(ep_idx);
+            let used_textures = module
+                .global_variables
+                .iter()
+                .filter(|&(handle, var)| {
+                    !ep_info[handle].is_empty()
+                        && matches!(module.types[var.ty].inner, naga::TypeInner::Image { .. })
+                })
+                .count();
+            let limit = if ep.stage == naga::ShaderStage::Fragment {
+                max_frag
+            } else {
+                16
+            };
+            assert!(
+                used_textures <= limit,
+                "{name} entry point {} ({:?}) uses {used_textures} textures > {limit}",
+                ep.name,
+                ep.stage
+            );
+        }
+    }
+}
+
+#[test]
+fn floor_fast_sliding_window_max_matches_42_cell_chebyshev_reference() {
+    for (w, h) in [(9u32, 7u32), (85, 85), (108, 94)] {
+        let (wu, hu) = (w as usize, h as usize);
+        let floor: Vec<[f32; 4]> = (0..wu * hu)
+            .map(|i| {
+                let (c, r) = (i % wu, i / wu);
+                let in_lake = c >= 8 && c + 8 < wu && r >= 6 && r + 6 < hu;
+                if in_lake {
+                    [-1.5, 0.0, 1.0, 1.0]
+                } else {
+                    let hill = ((c as f32 * 0.23).sin() + (r as f32 * 0.31).cos()) * 1.75 + 0.5;
+                    [hill, hill, 0.0, 0.0]
+                }
+            })
+            .collect();
+        let fast = build_floor_fast(w, h, &floor);
+        assert_eq!(fast.len(), wu * hu);
+        for r in 0..hu {
+            for c in 0..wu {
+                let idx = r * wu + c;
+                let got_r = f16_to_f32_test(fast[idx][0]);
+                let got_g = f16_to_f32_test(fast[idx][1]);
+                let got_b = f16_to_f32_test(fast[idx][2]);
+                assert!((got_r - floor[idx][0]).abs() < 5.0e-3);
+                let want_g = if floor[idx][2] > 0.5 {
+                    floor[idx][1]
+                } else {
+                    FLOOR_FAST_NEG_INF
+                };
+                assert!((got_g - want_g).abs() < 1.0);
+
+                let r0 = r.saturating_sub(FLOOR_FAST_DRY_RADIUS);
+                let r1 = (r + FLOOR_FAST_DRY_RADIUS).min(hu - 1);
+                let c0 = c.saturating_sub(FLOOR_FAST_DRY_RADIUS);
+                let c1 = (c + FLOOR_FAST_DRY_RADIUS).min(wu - 1);
+                let mut ref_max = FLOOR_FAST_NEG_INF;
+                for rr in r0..=r1 {
+                    for cc in c0..=c1 {
+                        let inf = floor[rr * wu + cc];
+                        let dy = if inf[2] <= 0.5 || inf[0] > inf[1] + 0.01 {
+                            inf[0]
+                        } else {
+                            FLOOR_FAST_NEG_INF
+                        };
+                        ref_max = ref_max.max(dy);
+                    }
+                }
+                let want_b = f16_to_f32_test(crate::rife46::f32_to_f16(ref_max));
+                assert_eq!(
+                    got_b.to_bits(),
+                    want_b.to_bits(),
+                    "mismatch at ({c}, {r}) on {w}x{h}: got {got_b} vs {want_b}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1398,8 +1590,10 @@ fn gpu_stockham_128_fft_and_ssr_pack_produce_valid_fields() {
 
     let mut total_gpu_mss = 0.0f32;
     let mut crest_j_sum = 0.0f64;
+    let mut crest_div_sum = 0.0f64;
     let mut crest_n = 0usize;
     let mut trough_j_sum = 0.0f64;
+    let mut trough_div_sum = 0.0f64;
     let mut trough_n = 0usize;
     for c in 0..crate::water::fft::CASCADES as u32 {
         let waves = read_layer(c);
@@ -1407,18 +1601,26 @@ fn gpu_stockham_128_fft_and_ssr_pack_produce_valid_fields() {
         let mss_c: f32 = waves.iter().map(|v| v[2]).sum::<f32>() / (waves.len() as f32);
         total_gpu_mss += mss_c;
         let mean_j: f32 = choppy.iter().map(|v| v[2]).sum::<f32>() / (choppy.len() as f32);
+        let mean_div: f32 = choppy.iter().map(|v| v[3]).sum::<f32>() / (choppy.len() as f32);
+        let max_abs_div: f32 = choppy.iter().map(|v| v[3].abs()).fold(0.0f32, f32::max);
         assert!(
             (mean_j - 1.0).abs() < 0.05,
             "cascade {c} mean Jacobian {mean_j} should be near 1.0"
         );
+        assert!(
+            max_abs_div > 0.01 && mean_div.abs() < 0.25,
+            "cascade {c} slope divergence must be non-zero (max={max_abs_div}) and zero-mean (mean={mean_div})"
+        );
         for (w, ch) in waves.iter().zip(&choppy) {
-            assert!(w[0].is_finite() && w[3].is_finite() && ch[2].is_finite());
+            assert!(w[0].is_finite() && w[3].is_finite() && ch[2].is_finite() && ch[3].is_finite());
             if c == 1 {
                 if w[3] > 0.015 {
                     crest_j_sum += f64::from(ch[2]);
+                    crest_div_sum += f64::from(ch[3]);
                     crest_n += 1;
                 } else if w[3] < -0.015 {
                     trough_j_sum += f64::from(ch[2]);
+                    trough_div_sum += f64::from(ch[3]);
                     trough_n += 1;
                 }
             }
@@ -1431,9 +1633,15 @@ fn gpu_stockham_128_fft_and_ssr_pack_produce_valid_fields() {
     if crest_n > 10 && trough_n > 10 {
         let crest_j = crest_j_sum / (crest_n as f64);
         let trough_j = trough_j_sum / (trough_n as f64);
+        let crest_div = crest_div_sum / (crest_n as f64);
+        let trough_div = trough_div_sum / (trough_n as f64);
         assert!(
             crest_j < 1.0 && trough_j > 1.0 && crest_j < trough_j,
             "crests must pinch (J={crest_j:.3}) while troughs broaden (J={trough_j:.3})"
+        );
+        assert!(
+            crest_div < 0.0 && trough_div > 0.0,
+            "crests must converge caustics (div={crest_div:.3}) while troughs diverge (div={trough_div:.3})"
         );
     }
 
@@ -1560,11 +1768,303 @@ fn gpu_stockham_128_fft_and_ssr_pack_produce_valid_fields() {
         mapped[ssr_row as usize + 6],
         mapped[ssr_row as usize + 7],
     ]));
+    assert!(!ssr.used_direct_source());
     assert!((dry_a - 0.55).abs() < 0.01, "dry inv_depth={dry_a}");
     assert!(dry_r > 0.4, "dry linear r={dry_r}");
     assert_eq!(wet_a, -1.0, "underwater pixels must be flagged -1.0");
     drop(mapped);
     ssr_buf.unmap();
+
+    let direct_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SSR Direct Texture"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &direct_color,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    let mut enc_direct = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    ssr.capture(
+        Some(&device),
+        Some(&queue),
+        &mut enc_direct,
+        Some(&direct_color),
+        &depth_view,
+        true,
+    );
+    assert!(
+        ssr.used_direct_source(),
+        "TEXTURE_BINDING color source must bind directly without color_copy"
+    );
+    assert!(ssr.refl_half_texture().is_some());
+    queue.submit(std::iter::once(enc_direct.finish()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn half_res_reflection_trace_and_deferred_fft_execute_without_attachment_hazards() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let (cw, ch) = (24u16, 24u16);
+    let mut mesh = synthetic_mesh(cw, ch, |c, r| {
+        if (4..20).contains(&c) && (4..20).contains(&r) {
+            -512
+        } else {
+            2048
+        }
+    });
+    for r in 4..20usize {
+        for c in 4..20usize {
+            let cell = &mut mesh.cells[r * usize::from(cw) + c];
+            cell.flags = 0x1900;
+            cell.media_height = 0;
+        }
+    }
+
+    let size = (64u32, 64u32);
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: size.0,
+        height: size.1,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let camera = crate::camera::Camera {
+        target: [0.0, 0.0, 0.0],
+        distance: 9.0,
+        pitch: 0.45,
+        ..Default::default()
+    };
+    let scene_u =
+        crate::uniforms::SceneUniforms::from_camera(&camera, 1.0).with_viewport(size.0, size.1);
+    terrain.update_uniforms(&queue, &scene_u);
+
+    let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+    let terrain_mesh =
+        crate::mesh::TerrainMesh::from_mesh_tag(&device, &mesh, 1.0, Some(surface), None);
+    let settings = WaterSettings::default();
+    let mut water = WaterShading::new(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &settings,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+    );
+    water.update_terrain(&device, &queue, &mesh, &terrain_mesh);
+    water.ensure_reflection_layer(&device, size);
+    water.set_wind(&queue, 0.0, Some([6 * 65536, 0, 0]));
+    water.set_wind(&queue, 0.1, Some([6 * 65536, 0, 0]));
+
+    let scene_color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Refl Test Scene Color"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: config.target_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let scene_color_view = scene_color.create_view(&Default::default());
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Refl Test Depth"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let depth_view = depth.create_view(&Default::default());
+    let under_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Refl Test Under Color"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let under_view = under_tex.create_view(&Default::default());
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Refl Test Scene Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &scene_color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        water.render_bed(&mut pass, &terrain, &terrain_mesh, None);
+        water.render_dry(&mut pass, &terrain, &terrain_mesh, None);
+    }
+    water.capture_ssr_scene(
+        Some(&device),
+        Some(&queue),
+        &mut encoder,
+        Some(&scene_color),
+        &depth_view,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Refl Test Under Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &under_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        water.render_under(&mut pass, &terrain, &terrain_mesh, None);
+    }
+
+    let refl_tex = water.ssr.refl_half_texture().expect("refl half tex");
+    let row_bytes = 256u32;
+    let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Refl Half Readback"),
+        size: u64::from(row_bytes * 32),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: refl_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &read_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(32),
+            },
+        },
+        wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+
+    let slice = read_buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mapped = slice.get_mapped_range().expect("mapped");
+    let mut max_alpha = 0.0f32;
+    for y in 0..32usize {
+        let row = &mapped[y * row_bytes as usize..y * row_bytes as usize + 32 * 8];
+        for px in row.as_chunks::<8>().0 {
+            let a = f16_to_f32_test(u16::from_le_bytes([px[6], px[7]]));
+            assert!(a.is_finite());
+            max_alpha = max_alpha.max(a);
+        }
+    }
+    drop(mapped);
+    read_buf.unmap();
+    assert!(
+        max_alpha > 0.05,
+        "half-res reflection trace must hit the raised shoreline bank: max_alpha={max_alpha}"
+    );
 }
 
 #[test]

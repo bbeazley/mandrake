@@ -7,6 +7,15 @@ pub(super) struct Draw<'a> {
     pub(super) texture_bind_group: Option<&'a wgpu::BindGroup>,
 }
 
+pub(super) struct CachedSurfaceDraw {
+    pub(super) uniform_bind_group: wgpu::BindGroup,
+    pub(super) texture_bind_group: wgpu::BindGroup,
+    pub(super) vertices: wgpu::Buffer,
+    pub(super) indices: wgpu::Buffer,
+    pub(super) range: std::ops::Range<u32>,
+    pub(super) has_media: bool,
+}
+
 impl WaterShading {
     /// `physical`: draw the category-4 billboards `instances` of `instance_buffer` as
     /// [`crate::billboard::BillboardRenderer::render_reflections`] does, but split: with
@@ -62,6 +71,7 @@ impl WaterShading {
         let Some(lowered) = &self.lowered else {
             return;
         };
+        self.cache_surface_draw(terrain, mesh, texture_bind_group);
         let draw = Draw {
             terrain,
             mesh,
@@ -107,6 +117,7 @@ impl WaterShading {
         let Some(lowered) = &self.lowered else {
             return;
         };
+        self.cache_surface_draw(terrain, mesh, texture_bind_group);
         let draw = Draw {
             terrain,
             mesh,
@@ -194,6 +205,71 @@ impl WaterShading {
             surf_idx,
             surf_range,
         );
+    }
+
+    pub(super) fn cache_surface_draw(
+        &self,
+        terrain: &TerrainRenderer,
+        mesh: &TerrainMesh,
+        texture_bind_group: Option<&wgpu::BindGroup>,
+    ) {
+        let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
+        if let Ok(mut guard) = self.cached_surface_draw.lock() {
+            *guard = Some(CachedSurfaceDraw {
+                uniform_bind_group: terrain.uniform_bind_group.clone(),
+                texture_bind_group: texture_bind_group
+                    .unwrap_or(&terrain.default_texture_bind_group)
+                    .clone(),
+                vertices: surf_verts.clone(),
+                indices: surf_idx.clone(),
+                range: surf_range,
+                has_media: mesh.num_media_indices > 0,
+            });
+        }
+    }
+
+    pub(super) fn encode_refl_half_pass(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.ssr_enabled {
+            return;
+        }
+        let Some((refl_view, (half_w, half_h))) = self.ssr.refl_half_target() else {
+            return;
+        };
+        let guard = self
+            .cached_surface_draw
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Water SSR Half-Res Trace Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: refl_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, half_w as f32, half_h as f32, 0.0, 1.0);
+        if let Some(draw) = guard.as_ref()
+            && draw.has_media
+            && !draw.range.is_empty()
+        {
+            let state = self.ripples.as_ref().map_or(0, |r| r.current());
+            pass.set_pipeline(&self.pipelines.refl_half);
+            pass.set_bind_group(0, &draw.uniform_bind_group, &[]);
+            pass.set_bind_group(1, &draw.texture_bind_group, &[]);
+            pass.set_bind_group(2, &self.pipelines.empty_group, &[]);
+            pass.set_bind_group(3, &self.refl_half_bind_groups[state], &[]);
+            pass.set_vertex_buffer(0, draw.vertices.slice(..));
+            pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(draw.range.clone(), 0, 0..1);
+        }
     }
 
     fn detail_bindings<'a>(

@@ -14,6 +14,7 @@ pub(super) struct WaterPipelines {
     pub(super) bed_under: wgpu::RenderPipeline,
     pub(super) bed_under_detail: wgpu::RenderPipeline,
     pub(super) surface_depth: wgpu::RenderPipeline,
+    pub(super) refl_half: wgpu::RenderPipeline,
     pub(super) wet: Option<wgpu::RenderPipeline>,
     pub(super) empty_group: wgpu::BindGroup,
 }
@@ -24,6 +25,7 @@ impl WaterPipelines {
         device: &wgpu::Device,
         terrain: &TerrainRenderer,
         layout: &wgpu::BindGroupLayout,
+        refl_half_bgl: &wgpu::BindGroupLayout,
         settings: &WaterSettings,
         display_format: wgpu::TextureFormat,
     ) -> Self {
@@ -290,6 +292,51 @@ impl WaterPipelines {
             layout: &empty,
             entries: &[],
         });
+        let refl_half_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Water Half-Res Reflection Trace Pipeline Layout"),
+                bind_group_layouts: &[
+                    Some(&terrain.uniform_bind_group_layout),
+                    Some(&terrain.texture_bind_group_layout),
+                    Some(&empty),
+                    Some(refl_half_bgl),
+                ],
+                immediate_size: 0,
+            });
+        let refl_half_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Water Half-Res Reflection Trace WGSL Shader"),
+            source: wgpu::ShaderSource::Wgsl(WaterShading::REFL_HALF_SHADER_SRC.into()),
+        });
+        let refl_half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Water Half-Res Reflection Trace Pipeline"),
+            layout: Some(&refl_half_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &refl_half_shader,
+                entry_point: Some("vs_surface"),
+                buffers: &plain_buffers,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &refl_half_shader,
+                entry_point: Some("fs_surface_refl_half"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SSR_HALF_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         Self {
             bed_media: bed_media_pipeline,
             bed_media_detail: bed_media_detail_pipeline,
@@ -300,6 +347,7 @@ impl WaterPipelines {
             bed_under: bed_under_pipeline,
             bed_under_detail: bed_under_detail_pipeline,
             surface_depth: surface_depth_pipeline,
+            refl_half: refl_half_pipeline,
             wet: wet_pipeline,
             empty_group,
         }
