@@ -120,11 +120,30 @@ const PRESETS = {
   original: 'mandrake.original.toml',
   'retro-modern': 'mandrake.modernretro.toml',
 };
+function overrideDisplayAo(text, value) {
+  let inDisplay = false;
+  return text.split(/(\r?\n)/).map((part) => {
+    const section = part.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+    if (section) {
+      inDisplay = section[1].trim() === 'display';
+      return part;
+    }
+    if (inDisplay) {
+      return part.replace(/^(\s*ao\s*=\s*)"[^"]*"/, `$1"${value}"`);
+    }
+    return part;
+  }).join('');
+}
 async function installPreset(preset) {
   const name = PRESETS[preset];
   const r = await fetch(codeUrl('./' + name), { cache: 'no-store' });
   if (!r.ok) throw new Error(`${name}: ${r.status} ${r.statusText}`);
-  install_conf(name, await r.text());
+  let text = await r.text();
+  // GTAO triggers WebGPU encoder errors on mobile Safari; keep desktop mandrake.modernretro.toml untouched.
+  if (preset === 'retro-modern') {
+    text = overrideDisplayAo(text, 'off');
+  }
+  install_conf(name, text);
   return ['--conf', name];
 }
 
