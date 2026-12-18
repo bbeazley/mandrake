@@ -159,7 +159,6 @@ struct GerstnerWaveAcc {
 fn add_gerstner_component(
     acc_in: GerstnerWaveAcc,
     pos_m: vec2<f32>,
-    eff_depth_m: f32,
     t: f32,
     amp_m: f32,
     steepness: f32,
@@ -169,10 +168,11 @@ fn add_gerstner_component(
 ) -> GerstnerWaveAcc {
     let d = vec2<f32>(cos(ang), sin(ang));
     let k = WATER_TAU / wavelength_m;
-    let omega = sqrt(WATER_G * k * tanh(k * eff_depth_m));
+    let omega = sqrt(WATER_G * k);
     let a = amp_m * weight;
     let q_h = min(steepness * a, 0.26 / k);
-    let phi = k * dot(d, pos_m) - omega * t;
+    let phase_t = fract(t * (omega / WATER_TAU)) * WATER_TAU;
+    let phi = k * dot(d, pos_m) - phase_t;
     let s = sin(phi);
     let c = cos(phi);
     var acc = acc_in;
@@ -206,13 +206,11 @@ fn eval_gerstner_swell(world_xz: vec2<f32>, depth_render: f32, fetch_r: f32) -> 
     let steepness = clamp(water.swell_wave.z, 0.0, 1.0);
     let theta_base = water.swell_wave.w;
     let t = water.glint.w;
-    let eff_depth_m = max(depth_m, 0.65);
     var acc = GerstnerWaveAcc(0.0, vec2<f32>(0.0), vec2<f32>(0.0), 1.0);
-    acc = add_gerstner_component(acc, pos_m, eff_depth_m, t, amp_m, steepness, l0, theta_base, 0.55);
+    acc = add_gerstner_component(acc, pos_m, t, amp_m, steepness, l0, theta_base, 0.55);
     acc = add_gerstner_component(
         acc,
         pos_m,
-        eff_depth_m,
         t,
         amp_m,
         steepness,
@@ -223,7 +221,6 @@ fn eval_gerstner_swell(world_xz: vec2<f32>, depth_render: f32, fetch_r: f32) -> 
     acc = add_gerstner_component(
         acc,
         pos_m,
-        eff_depth_m,
         t,
         amp_m,
         steepness,

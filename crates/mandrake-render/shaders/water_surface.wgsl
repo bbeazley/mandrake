@@ -243,14 +243,19 @@ fn wave_crest_sss(
     if (sss_strength <= 0.0 || water.extinction.w < 0.5 || wave_height <= 0.0 || !has_dir || sun_vis <= 0.001) {
         return vec3<f32>(0.0);
     }
-    let crest = smoothstep(0.0, 0.045, wave_height);
+    let crest_ref = 0.055 + 1.35 * max(water.swell_wave.x, 0.0);
+    let h_norm = clamp(wave_height / crest_ref, 0.0, 1.35);
+    let crest = h_norm * h_norm * smoothstep(0.08, 1.05, h_norm);
     if (crest <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let back_cos = clamp(dot(v, -wlight.dir) + 0.35, 0.0, 1.0);
-    let grazing = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 1.5);
-    let slope_thin = clamp((1.0 - clamp(n.y, 0.0, 1.0)) * 4.0, 0.0, 1.0);
-    let phase = (0.25 + 0.75 * back_cos * back_cos) * (0.35 + 0.65 * max(grazing, slope_thin));
+    let back_cos = clamp(dot(v, -wlight.dir) + 0.18, 0.0, 1.0);
+    let grazing = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.0);
+    let slope_thin = smoothstep(0.015, 0.18, 1.0 - clamp(n.y, 0.0, 1.0));
+    let phase = (back_cos * back_cos) * (0.18 * grazing + 0.82 * slope_thin);
+    if (phase <= 0.0) {
+        return vec3<f32>(0.0);
+    }
 
     let crest_path = 0.55 / max(water.fetch.z, 0.2);
     var sss_hue = exp(-water.selective_absorption.rgb * crest_path);
@@ -560,7 +565,7 @@ fn water_foam_alpha(
                 + 0.85 * (fog_value_noise(pos_m * 0.31 - vec2<f32>(clock * 0.04, 0.0)) - 0.5);
             let surf_phase = pow(max(depth_m, 0.0), 0.56) * 24.5
                 + clock * 1.40
-                + sample.wave_height * per_cell * 4.5
+                + clamp(sample.wave_height, -0.06, 0.06) * per_cell * 4.5
                 + along_warp;
             let breaker = shoaling_breaker_profile(surf_phase);
             let arc_mask = smoothstep(
@@ -591,7 +596,7 @@ fn water_foam_alpha(
         if (steep > 0.01 && depth_m < 0.28) {
             let pulse = 0.55 + 0.45 * sin(clock * 1.7 + pos_m.x * 0.95 + pos_m.y * 0.85);
             let wave_hit = clamp(
-                0.38 + 3.0 * abs(sample.wave_height) * per_cell + 0.80 * flow_speed + 0.25 * pulse,
+                0.38 + 3.0 * min(abs(sample.wave_height), 0.08) * per_cell + 0.80 * flow_speed + 0.25 * pulse,
                 0.32,
                 1.15,
             );
@@ -622,7 +627,8 @@ fn water_foam_alpha(
         if (fetch_gate > 0.001) {
             let wind_eff = water.fetch.y * gust_at(world_pos);
             let wind_gate = smoothstep(3.0, 7.2, wind_eff);
-            let crest_gate = smoothstep(0.008, 0.045, sample.wave_height * per_cell)
+            let crest_top = 0.045 + 0.85 * max(water.swell_wave.x, 0.0);
+            let crest_gate = smoothstep(0.008, crest_top, sample.wave_height)
                 * smoothstep(0.20, 0.58, depth_m);
             e_whitecap = clamp(sample.fold_foam * 3.4, 0.0, 1.15) * fetch_gate * wind_gate * crest_gate;
         }

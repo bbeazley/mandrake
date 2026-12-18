@@ -2334,6 +2334,170 @@ fn ripple_field_rgba16_velocity_dipole_wake_and_churn_decay() {
 }
 
 #[test]
+fn gerstner_swell_frequency_is_depth_invariant_and_crest_sss_has_no_plateau() {
+    let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::SHADER_SRC)));
+    let (_, gerstner_fn) = module
+        .functions
+        .iter()
+        .find(|(_, f)| f.name.as_deref() == Some("add_gerstner_component"))
+        .expect("add_gerstner_component in water.wgsl");
+    assert_eq!(gerstner_fn.arguments.len(), 8);
+    assert!(
+        !gerstner_fn
+            .arguments
+            .iter()
+            .any(|a| a.name.as_deref().is_some_and(|n| n.contains("depth"))),
+        "add_gerstner_component must not accept local depth"
+    );
+    assert!(
+        !gerstner_fn.expressions.iter().any(|(_, expr)| matches!(
+            expr,
+            naga::Expression::Math {
+                fun: naga::MathFunction::Tanh,
+                ..
+            }
+        )),
+        "add_gerstner_component must use spatially constant deep-water omega without tanh(k * depth)"
+    );
+    assert!(
+        gerstner_fn.expressions.iter().any(|(_, expr)| matches!(
+            expr,
+            naga::Expression::Math {
+                fun: naga::MathFunction::Fract,
+                ..
+            }
+        )),
+        "add_gerstner_component must wrap temporal phase with fract"
+    );
+
+    let surface_src = include_str!("../../shaders/water_surface.wgsl");
+    assert!(
+        surface_src.contains("clamp(sample.wave_height, -0.06, 0.06) * per_cell * 4.5"),
+        "surf_phase must clamp wave_height phase modulation"
+    );
+    assert!(
+        surface_src.contains("min(abs(sample.wave_height), 0.08) * per_cell"),
+        "rock_collar wave_hit must clamp wave_height"
+    );
+    assert!(
+        surface_src.contains("let crest_top = 0.045 + 0.85 * max(water.swell_wave.x, 0.0);"),
+        "whitecap crest_top must scale with swell_wave.x"
+    );
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let u = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    };
+    let eval_swell_mirror = |pos_m: [f32; 2], depth_m: f32, t: f32| -> ([f32; 3], [f32; 2], f32) {
+        let tau = std::f32::consts::TAU;
+        let g = 9.81_f32;
+        let swell_h = 0.16_f32;
+        let l0 = 11.5_f32;
+        let steepness = 0.45_f32;
+        let theta = 32.0_f32.to_radians();
+        let depth_env = smoothstep(0.04, 0.55, depth_m);
+        let amp_m = swell_h * depth_env;
+        let mut dy_m = 0.0_f32;
+        let mut dxz_m = [0.0_f32; 2];
+        let mut slope_num = [0.0_f32; 2];
+        let mut jac_h = 1.0_f32;
+        for (wavelength_m, ang, weight) in [
+            (l0, theta, 0.55_f32),
+            (l0 * 0.63, theta + 0.34, 0.30),
+            (l0 * 0.41, theta - 0.42, 0.22),
+        ] {
+            let d = [ang.cos(), ang.sin()];
+            let k = tau / wavelength_m;
+            let omega = (g * k).sqrt();
+            let a = amp_m * weight;
+            let q_h = (steepness * a).min(0.26 / k);
+            let phase_t = (t * (omega / tau)).fract() * tau;
+            let phi = k * (d[0] * pos_m[0] + d[1] * pos_m[1]) - phase_t;
+            let (s, c) = phi.sin_cos();
+            dy_m += a * s;
+            dxz_m[0] += d[0] * (q_h * c);
+            dxz_m[1] += d[1] * (q_h * c);
+            slope_num[0] += d[0] * (k * a * c);
+            slope_num[1] += d[1] * (k * a * c);
+            jac_h -= k * q_h * s;
+        }
+        let denom = jac_h.max(0.35);
+        (
+            [dxz_m[0], dy_m, dxz_m[1]],
+            [slope_num[0] / denom, slope_num[1] / denom],
+            depth_env,
+        )
+    };
+
+    for t in [0.0_f32, 60.0, 120.0, 1800.0, 86_400.0] {
+        for pos_m in [[14.3_f32, -8.7], [42.1, 19.6], [-23.5, 31.2]] {
+            let (ref_disp, ref_slope, _) = eval_swell_mirror(pos_m, 0.65, t);
+            for depth_m in [0.95_f32, 1.80, 3.40, 6.00] {
+                let (disp, slope, _) = eval_swell_mirror(pos_m, depth_m, t);
+                assert_eq!(
+                    disp, ref_disp,
+                    "open-water swell displacement must not vary across bathymetry at t={t}"
+                );
+                assert_eq!(
+                    slope, ref_slope,
+                    "open-water swell slope must not vary across bathymetry at t={t}"
+                );
+            }
+            for shoal_depth_m in [0.18_f32, 0.36] {
+                let (disp, _, env) = eval_swell_mirror(pos_m, shoal_depth_m, t);
+                assert!(
+                    (disp[1] / env - ref_disp[1]).abs() < 1.0e-6,
+                    "shoaling envelope must scale amplitude without shifting phase at t={t}"
+                );
+            }
+        }
+    }
+
+    let crest_curve = |wave_height: f32, swell_x: f32| -> f32 {
+        let crest_ref = 0.055 + 1.35 * swell_x.max(0.0);
+        let h_norm = (wave_height / crest_ref).clamp(0.0, 1.35);
+        h_norm * h_norm * smoothstep(0.08, 1.05, h_norm)
+    };
+    let c045 = crest_curve(0.045, 0.16);
+    let c090 = crest_curve(0.090, 0.16);
+    let c160 = crest_curve(0.160, 0.16);
+    let c240 = crest_curve(0.240, 0.16);
+    assert!(c045 < 0.01, "4.5 cm must not saturate 16 cm swell: {c045}");
+    assert!(
+        c045 < c090 && c090 < c160 && c160 < c240,
+        "crest SSS curve must increase smoothly without a step plateau: {c045} {c090} {c160} {c240}"
+    );
+
+    let phase_curve = |v: [f32; 3], n: [f32; 3], light_dir: [f32; 3]| -> f32 {
+        let v_dot_neg_l = -(v[0] * light_dir[0] + v[1] * light_dir[1] + v[2] * light_dir[2]);
+        let n_dot_v = (n[0] * v[0] + n[1] * v[1] + n[2] * v[2]).clamp(0.0, 1.0);
+        let back_cos = (v_dot_neg_l + 0.18).clamp(0.0, 1.0);
+        let grazing = (1.0 - n_dot_v).powi(2);
+        let slope_thin = smoothstep(0.015, 0.18, 1.0 - n[1].clamp(0.0, 1.0));
+        (back_cos * back_cos) * (0.18 * grazing + 0.82 * slope_thin)
+    };
+    let sun_dir = normalized([0.6, 0.5, -0.6245]);
+    let v_with_sun = normalized([0.6, 0.4, -0.6928]);
+    let v_against_sun = normalized([-0.6, 0.35, 0.7194]);
+    let n_sloped = normalized([0.28, 0.92, -0.275]);
+    assert_eq!(
+        phase_curve(v_with_sun, n_sloped, sun_dir),
+        0.0,
+        "front-lit waves must have zero backlit SSS glow"
+    );
+    assert_eq!(
+        phase_curve([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]),
+        0.0,
+        "flat overhead water must have zero constant SSS floor"
+    );
+    assert!(
+        phase_curve(v_against_sun, n_sloped, sun_dir) > 0.15,
+        "genuinely backlit sloped wave crests must transmit subsurface light"
+    );
+}
+
+#[test]
 #[ignore = "needs the game data; run with --ignored --nocapture"]
 fn stock_maps_report() {
     let ids: Vec<[u8; 4]> = match std::env::var("M2_WATER_BED_IDS") {
