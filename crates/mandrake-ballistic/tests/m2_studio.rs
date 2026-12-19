@@ -80,6 +80,12 @@ fn headless_device_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         }))
     })
     .ok()?;
+    // Microsoft WARP's ARM64 JIT compiler thread overflows its fixed stack when compiling the full water shader.
+    if cfg!(all(target_os = "windows", target_arch = "aarch64"))
+        && adapter.get_info().device_type == wgpu::DeviceType::Cpu
+    {
+        return None;
+    }
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("M2 Studio Test Device"),
         required_features: wgpu::Features::empty(),

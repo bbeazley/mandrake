@@ -1,6 +1,12 @@
 use super::*;
 use mandrake_view::water::synthetic_mesh;
 
+// Microsoft WARP's ARM64 JIT compiler thread overflows its fixed stack when compiling the full water shader.
+fn is_windows_arm64_warp(adapter: &wgpu::Adapter) -> bool {
+    cfg!(all(target_os = "windows", target_arch = "aarch64"))
+        && adapter.get_info().device_type == wgpu::DeviceType::Cpu
+}
+
 #[test]
 fn water_shader_parses_and_validates() {
     let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
@@ -827,6 +833,9 @@ fn update_floor_updates_smooth_floor_texture() {
     else {
         return;
     };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
     let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
@@ -1042,6 +1051,9 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
     else {
         return;
     };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
     let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
@@ -1286,6 +1298,9 @@ fn enhanced_water_init_fits_in_1mb_stack() {
             else {
                 return;
             };
+            if is_windows_arm64_warp(&adapter) {
+                return;
+            }
             let Ok((device, queue)) =
                 block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             else {
@@ -1880,6 +1895,9 @@ fn half_res_reflection_trace_and_deferred_fft_execute_without_attachment_hazards
     else {
         return;
     };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
     let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
@@ -2051,6 +2069,8 @@ fn half_res_reflection_trace_and_deferred_fft_execute_without_attachment_hazards
         water.render_under(&mut pass, &terrain, &terrain_mesh, None);
     }
 
+    queue.submit([encoder.finish()]);
+
     let refl_tex = water.ssr.refl_half_texture().expect("refl half tex");
     let row_bytes = 256u32;
     let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2059,7 +2079,8 @@ fn half_res_reflection_trace_and_deferred_fft_execute_without_attachment_hazards
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    encoder.copy_texture_to_buffer(
+    let mut read_encoder = device.create_command_encoder(&Default::default());
+    read_encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: refl_tex,
             mip_level: 0,
@@ -2080,7 +2101,7 @@ fn half_res_reflection_trace_and_deferred_fft_execute_without_attachment_hazards
             depth_or_array_layers: 1,
         },
     );
-    queue.submit([encoder.finish()]);
+    queue.submit([read_encoder.finish()]);
 
     let slice = read_buf.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -2097,9 +2118,10 @@ fn half_res_reflection_trace_and_deferred_fft_execute_without_attachment_hazards
     }
     drop(mapped);
     read_buf.unmap();
+    let adapter_name = adapter.get_info().name;
     assert!(
         max_alpha > 0.05,
-        "half-res reflection trace must hit the raised shoreline bank: max_alpha={max_alpha}"
+        "half-res reflection trace must hit the raised shoreline bank on {adapter_name}: max_alpha={max_alpha}"
     );
 }
 
@@ -2574,6 +2596,9 @@ fn set_wind_locks_swell_direction_and_slew_limits_ripple_reversals() {
     else {
         return;
     };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
     let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     else {
         return;
