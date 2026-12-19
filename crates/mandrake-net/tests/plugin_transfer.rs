@@ -380,11 +380,11 @@ fn disabled_host_rejects_partial_magic_only_peer_immediately_without_blocking() 
 
     let started = Instant::now();
     let mut client = TcpStream::connect(addr).unwrap();
-    client.write_all(&M2PT_MAGIC).unwrap();
-    client.flush().unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
+    client.write_all(&M2PT_MAGIC).unwrap();
+    client.flush().unwrap();
     let resp = read_response_header(&mut client).unwrap();
     assert!(
         started.elapsed() < Duration::from_millis(500),
@@ -554,6 +554,7 @@ fn endpoint_accept_outbound_stream_demuxes_m2pt_and_myth2_over_reverse_connect()
         while !stop_proxy.load(Ordering::Acquire) {
             match proxy_listener.accept() {
                 Ok((joiner_stream, _)) => {
+                    joiner_stream.set_nonblocking(false).unwrap();
                     let back_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
                     let back_addr = back_listener.local_addr().unwrap();
                     let host_outbound = TcpStream::connect(back_addr).unwrap();

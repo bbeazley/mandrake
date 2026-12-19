@@ -1026,11 +1026,23 @@ fn plugins_settings_fall_back_to_mandrake_toml_for_shipped_and_custom_presets() 
 #[test]
 fn game_data_dirs_fall_back_to_sibling_mandrake_toml_without_inheriting_game() {
     let dir = scratch("game-dirs-preset-fallback");
+    let abs_tfl = dir.join("abs-tfl");
+    let custom_myth2 = dir.join("custom-myth2");
+    let toml_str = |p: &Path| {
+        p.to_str()
+            .unwrap()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
+    let abs_tfl_toml = toml_str(&abs_tfl);
+    let custom_myth2_toml = toml_str(&custom_myth2);
     let main_conf = dir.join("mandrake.toml");
     std::fs::write(
         &main_conf,
-        "[game]\ngame = \"myth3\"\nmyth2_data = \"rel-myth2\"\n\
-         tfl_data = \"/opt/games/tfl\"\nmyth3_data = \"rel-myth3\"\n",
+        format!(
+            "[game]\ngame = \"myth3\"\nmyth2_data = \"rel-myth2\"\n\
+             tfl_data = \"{abs_tfl_toml}\"\nmyth3_data = \"rel-myth3\"\n"
+        ),
     )
     .unwrap();
 
@@ -1042,7 +1054,9 @@ fn game_data_dirs_fall_back_to_sibling_mandrake_toml_without_inheriting_game() {
     let custom_conf = dir.join("mandrake.custom.toml");
     std::fs::write(
         &custom_conf,
-        "[game]\nmyth2_data = \"/custom/myth2\"\n\n[display]\nsampling = \"sharp\"\n",
+        format!(
+            "[game]\nmyth2_data = \"{custom_myth2_toml}\"\n\n[display]\nsampling = \"sharp\"\n"
+        ),
     )
     .unwrap();
 
@@ -1051,15 +1065,15 @@ fn game_data_dirs_fall_back_to_sibling_mandrake_toml_without_inheriting_game() {
     assert!(shipped_problems.is_empty(), "{shipped_problems:?}");
     assert_eq!(shipped_game.game, None);
     assert_eq!(shipped_game.myth2_data, Some(dir.join("rel-myth2")));
-    assert_eq!(shipped_game.tfl_data, Some(PathBuf::from("/opt/games/tfl")));
+    assert_eq!(shipped_game.tfl_data, Some(abs_tfl.clone()));
     assert_eq!(shipped_game.myth3_data, Some(dir.join("rel-myth3")));
 
     let custom_text = std::fs::read_to_string(&custom_conf).unwrap();
     let (custom_game, custom_problems) = parse_game_with_fallback(&custom_conf, &custom_text);
     assert!(custom_problems.is_empty(), "{custom_problems:?}");
     assert_eq!(custom_game.game, None);
-    assert_eq!(custom_game.myth2_data, Some(PathBuf::from("/custom/myth2")));
-    assert_eq!(custom_game.tfl_data, Some(PathBuf::from("/opt/games/tfl")));
+    assert_eq!(custom_game.myth2_data, Some(custom_myth2));
+    assert_eq!(custom_game.tfl_data, Some(abs_tfl));
     assert_eq!(custom_game.myth3_data, Some(dir.join("rel-myth3")));
 
     let parsed = parse_args(words(&[
