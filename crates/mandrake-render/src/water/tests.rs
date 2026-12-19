@@ -2498,6 +2498,222 @@ fn gerstner_swell_frequency_is_depth_invariant_and_crest_sss_has_no_plateau() {
 }
 
 #[test]
+fn ripple_direction_slew_limits_reversals_and_swell_omits_gust_pumping() {
+    let water_src = include_str!("../../shaders/water.wgsl");
+    assert!(
+        !water_src.contains("wind_scale"),
+        "eval_gerstner_swell must not scale swell amplitude by transient gust speed"
+    );
+
+    let ang_diff = |a: f64, b: f64| -> f64 {
+        (a - b + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+    };
+
+    let mut state = None;
+    let d0 = step_ripple_direction(&mut state, 0.0, std::f64::consts::PI);
+    assert!((ang_diff(d0, std::f64::consts::PI)).abs() < 1.0e-12);
+
+    let d1 = step_ripple_direction(&mut state, 0.1, 0.0);
+    let step_180 = ang_diff(d1, d0).abs();
+    assert!(
+        step_180 <= 0.14 * 0.1 + 1.0e-12 && step_180 > 0.01,
+        "180 deg reversal over 0.1 s must be slew-limited to <= 0.014 rad, got {step_180}"
+    );
+
+    let mut prev_err = ang_diff(0.0, d1).abs();
+    let mut t = 0.1;
+    for _ in 0..600 {
+        t += 0.1;
+        let d = step_ripple_direction(&mut state, t, 0.0);
+        let err = ang_diff(0.0, d).abs();
+        assert!(
+            err <= prev_err + 1.0e-12,
+            "sustained wind relaxation must converge monotonically: {err} > {prev_err}"
+        );
+        prev_err = err;
+    }
+    assert!(
+        prev_err < 0.03,
+        "sustained wind must converge near target direction, remaining err={prev_err}"
+    );
+
+    let mut wrap_state = Some((1.0, 3.10));
+    let wrapped = step_ripple_direction(&mut wrap_state, 1.5, -3.10);
+    let wrap_delta = ang_diff(wrapped, 3.10);
+    assert!(
+        wrap_delta > 0.0 && wrap_delta <= 0.14 * 0.5 + 1.0e-12,
+        "must turn across +/-PI branch cut along shortest positive arc, got delta={wrap_delta}"
+    );
+
+    let snapped_same_t = step_ripple_direction(&mut state, t, 1.25);
+    assert!((ang_diff(snapped_same_t, 1.25)).abs() < 1.0e-12);
+
+    let snapped_jump = step_ripple_direction(&mut state, t + 5.1, -1.75);
+    assert!((ang_diff(snapped_jump, -1.75)).abs() < 1.0e-12);
+
+    let snapped_seek = step_ripple_direction(&mut state, t + 2.0, 0.5);
+    assert!((ang_diff(snapped_seek, 0.5)).abs() < 1.0e-12);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn set_wind_locks_swell_direction_and_slew_limits_ripple_reversals() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let mut mesh = synthetic_mesh(8, 8, |_, _| -512);
+    mesh.cells[8 + 2].flags = 0x0800;
+    mesh.cells[8 + 2].media_height = 0;
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: 64,
+        height: 64,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+    let settings = WaterSettings {
+        wind_ripples: true,
+        shelter: false,
+        ripples: false,
+        ..Default::default()
+    };
+    let mut water = WaterShading::new(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &settings,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+    );
+
+    let ang_diff = |a: f64, b: f64| -> f64 {
+        (a - b + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+    };
+
+    water.set_wind(&queue, 0.0, None);
+    assert!(!water.swell_direction_locked);
+    assert!((water.uniforms.swell_wave[3] - 32.0_f32.to_radians()).abs() < 1.0e-5);
+
+    water.set_wind(&queue, 0.0, Some([10 * 65536, 0, 0]));
+    assert!(water.swell_direction_locked);
+    let locked_theta = water.uniforms.swell_wave[3];
+    assert!((locked_theta.abs() - std::f32::consts::PI).abs() < 1.0e-5);
+    let (_, dir_t0) = water
+        .ripple_dir_state
+        .expect("ripple_dir_state initialized");
+    assert!((ang_diff(dir_t0, std::f64::consts::PI)).abs() < 1.0e-9);
+
+    water.set_wind(&queue, 0.1, Some([-10 * 65536, 0, 0]));
+    assert_eq!(
+        water.uniforms.swell_wave[3].to_bits(),
+        locked_theta.to_bits()
+    );
+    let (_, dir_t01) = water
+        .ripple_dir_state
+        .expect("ripple_dir_state after reversal");
+    let first_reversal_step = ang_diff(dir_t01, dir_t0).abs();
+    assert!(
+        first_reversal_step <= 0.14 * 0.1 + 1.0e-12,
+        "180 deg wind reversal in 0.1 s must be slew-limited to <= 0.014 rad, got {first_reversal_step}"
+    );
+
+    let k = std::f32::consts::TAU / water.uniforms.swell_wave[1];
+    let omega = (9.81_f32 * k).sqrt();
+    let far_pos_m = [120.0_f32, 90.0_f32];
+    assert!((far_pos_m[0].hypot(far_pos_m[1]) - 150.0).abs() < 1.0e-4);
+    let spatial_phase =
+        |theta: f32| -> f32 { k * (theta.cos() * far_pos_m[0] + theta.sin() * far_pos_m[1]) };
+    let locked_spatial_phase = spatial_phase(locked_theta);
+
+    let mut prev_dir = dir_t01;
+    for step in 2..=100 {
+        let t = f64::from(step) * 0.1;
+        let wind_sample = if step <= 35 {
+            Some([-10 * 65536, 0, 0])
+        } else if step <= 70 {
+            Some([0, 12 * 65536, 0])
+        } else {
+            Some([-18 * 65536, 0, 0])
+        };
+        water.set_wind(&queue, t, wind_sample);
+        assert_eq!(
+            water.uniforms.swell_wave[3].to_bits(),
+            locked_theta.to_bits(),
+            "swell_wave[3] must remain strictly unchanged at t={t}"
+        );
+        let cur_spatial = spatial_phase(water.uniforms.swell_wave[3]);
+        assert_eq!(
+            cur_spatial.to_bits(),
+            locked_spatial_phase.to_bits(),
+            "zero spatial lever-arm phase shift at |pos_m|=150 m (omega={omega})"
+        );
+        let (_, cur_dir) = water.ripple_dir_state.expect("ripple_dir_state");
+        let turn = ang_diff(cur_dir, prev_dir).abs();
+        assert!(
+            turn <= 0.14 * 0.1 + 1.0e-12,
+            "ripple turn at t={t} exceeded slew limit: {turn}"
+        );
+        prev_dir = cur_dir;
+    }
+
+    for extra in 1..=240 {
+        let t = 10.0 + f64::from(extra) * 0.25;
+        water.set_wind(&queue, t, Some([-18 * 65536, 0, 0]));
+    }
+    let (_, converged_dir) = water.ripple_dir_state.expect("converged state");
+    assert!(
+        ang_diff(converged_dir, 0.0).abs() < 0.05,
+        "sustained wind must converge smoothly toward 0.0 rad, got {converged_dir}"
+    );
+    assert_eq!(
+        water.uniforms.swell_wave[3].to_bits(),
+        locked_theta.to_bits()
+    );
+
+    water.set_wind(&queue, 70.0, Some([0, 10 * 65536, 0]));
+    let (_, snap_same_dt) = water.ripple_dir_state.expect("dt == 0 snap");
+    assert!((ang_diff(snap_same_dt, std::f64::consts::FRAC_PI_2)).abs() < 1.0e-9);
+    assert_eq!(
+        water.uniforms.swell_wave[3].to_bits(),
+        locked_theta.to_bits()
+    );
+
+    water.set_wind(&queue, 76.0, Some([0, -10 * 65536, 0]));
+    let (_, snap_reset_dt) = water.ripple_dir_state.expect("dt > 5.0 snap");
+    assert!((ang_diff(snap_reset_dt, -std::f64::consts::FRAC_PI_2)).abs() < 1.0e-9);
+    assert_eq!(
+        water.uniforms.swell_wave[3].to_bits(),
+        locked_theta.to_bits()
+    );
+}
+
+#[test]
 #[ignore = "needs the game data; run with --ignored --nocapture"]
 fn stock_maps_report() {
     let ids: Vec<[u8; 4]> = match std::env::var("M2_WATER_BED_IDS") {

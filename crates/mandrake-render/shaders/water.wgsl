@@ -197,8 +197,7 @@ fn eval_gerstner_swell(world_xz: vec2<f32>, depth_render: f32, fetch_r: f32) -> 
     );
     let fetch_env = smoothstep(10.0, 58.0, fetch_m);
     let depth_env = smoothstep(0.04, 0.55, depth_m);
-    let wind_scale = 1.0 + 0.10 * clamp(water.fetch.y - 2.8, 0.0, 6.0);
-    let amp_m = water.swell_wave.x * fetch_env * depth_env * wind_scale;
+    let amp_m = water.swell_wave.x * fetch_env * depth_env;
     if (amp_m <= 1.0e-4) {
         return GerstnerSwell(vec3<f32>(0.0), vec2<f32>(0.0));
     }

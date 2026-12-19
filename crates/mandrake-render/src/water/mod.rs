@@ -46,6 +46,8 @@ pub struct WaterShading {
     display_format: wgpu::TextureFormat,
     ripples: Option<Box<crate::water::ripples::RippleField>>,
     wind: Option<mandrake_view::water::wind::RippleWind>,
+    swell_direction_locked: bool,
+    ripple_dir_state: Option<(f64, f64)>,
     fft: Option<Box<crate::water::fft::FftWaves>>,
     gust_drift: (Option<f64>, f64, f64, [f64; 2]),
     shelter: Option<Box<Shelter>>,
@@ -454,6 +456,8 @@ impl WaterShading {
                     32.0_f64.to_radians(),
                 )
             }),
+            swell_direction_locked: false,
+            ripple_dir_state: None,
             floor_texture,
             floor_fast_texture,
             smooth_floor_texture,
@@ -1074,12 +1078,14 @@ impl WaterShading {
                 Some((false, line)) => tracing::debug!("{line}"),
                 None => {}
             }
+            let eff_direction =
+                step_ripple_direction(&mut self.ripple_dir_state, seconds, direction);
             if let Some(fft) = self.fft.as_mut() {
                 match encoder {
                     Some(enc) => {
-                        fft.encode_update(Some(enc), queue, seconds, u, windiness, direction)
+                        fft.encode_update(Some(enc), queue, seconds, u, windiness, eff_direction)
                     }
-                    None => fft.schedule_update(queue, seconds, u, windiness, direction),
+                    None => fft.schedule_update(queue, seconds, u, windiness, eff_direction),
                 }
             }
             let k_lo = f64::from(self.uniforms.fetch[3]);
@@ -1091,7 +1097,12 @@ impl WaterShading {
             let u_f32 = u as f32;
             self.uniforms.spectrum = [developed, saturation, lowest, k_hi_f32];
             self.uniforms.fetch[1] = u_f32;
-            self.uniforms.swell_wave[3] = direction as f32;
+            if !self.swell_direction_locked {
+                self.uniforms.swell_wave[3] = direction as f32;
+                if wind.is_some() {
+                    self.swell_direction_locked = true;
+                }
+            }
             let lut_key = [u_f32.to_bits(), developed.to_bits(), saturation.to_bits()];
             if self.sub_band_key != Some(lut_key) {
                 self.sub_band_key = Some(lut_key);
@@ -1121,13 +1132,16 @@ impl WaterShading {
             }
             self.uniforms.glint[3] = (seconds % 3600.0) as f32;
             if let Some(shelter) = self.shelter.as_mut() {
-                shelter.update(queue, direction, windiness);
+                shelter.update(queue, eff_direction, windiness);
             }
             let (last, speed, scale, offset) = &mut self.gust_drift;
             let dt = last.map_or(0.0, |t| (seconds - t).clamp(0.0, 0.5));
             *last = Some(seconds);
             let step = u * *speed * dt / *scale;
-            for (o, d) in offset.iter_mut().zip([direction.cos(), direction.sin()]) {
+            for (o, d) in offset
+                .iter_mut()
+                .zip([eff_direction.cos(), eff_direction.sin()])
+            {
                 *o = (*o - d * step).rem_euclid(4096.0);
             }
             self.uniforms.gust[2] = offset[0] as f32;
@@ -1657,4 +1671,31 @@ pub(super) fn build_floor_fast(w: u32, h: u32, floor: &[[f32; 4]]) -> Vec<[u16; 
             ]
         })
         .collect()
+}
+
+pub(super) fn step_ripple_direction(
+    state: &mut Option<(f64, f64)>,
+    seconds: f64,
+    direction: f64,
+) -> f64 {
+    match *state {
+        Some((last_s, cur_dir)) if seconds - last_s > 0.0 && seconds - last_s <= 5.0 => {
+            let dt = (seconds - last_s).clamp(0.0, 0.5);
+            let delta = (direction - cur_dir + std::f64::consts::PI)
+                .rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI;
+            let alpha = 1.0 - (-dt / 12.0).exp();
+            let max_step = 0.14 * dt;
+            let next_dir =
+                (cur_dir + (delta * alpha).clamp(-max_step, max_step) + std::f64::consts::PI)
+                    .rem_euclid(std::f64::consts::TAU)
+                    - std::f64::consts::PI;
+            *state = Some((seconds, next_dir));
+            next_dir
+        }
+        _ => {
+            *state = Some((seconds, direction));
+            direction
+        }
+    }
 }
