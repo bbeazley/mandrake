@@ -20,7 +20,9 @@ const {
   report_context_json, last_recording_bytes, redact_report_text,
   compute_report_signature, detect_recording_game,
 } = await import(codeUrl('./pkg/mandrake_web.js'));
-const { M2WebAudio } = await import(codeUrl('./js/mandrake-web-audio.js'));
+const { M2WebAudio, unlockAudioContext, preferPlaybackAudioSession } = await import(
+  codeUrl('./js/mandrake-web-audio.js')
+);
 const { installNet, ROOM_CODE_RE: ROOM_RE, sanitizeExtraArgs, sanitizeMetaserverParam } = await import(
   codeUrl('./js/mandrake-net-ws.js')
 );
@@ -709,8 +711,45 @@ async function run(files, picked, words0) {
 const traceAudio = devGame || params.has('post-log');
 let audioPeak = 0;
 let audioMixed = 0;
+let pendingAudioContext = null;
+
+function primePendingAudio() {
+  if (params.has('mute')) return null;
+  if (pendingAudioContext && pendingAudioContext.state === 'closed') {
+    pendingAudioContext = null;
+  }
+  if (!pendingAudioContext) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    try {
+      preferPlaybackAudioSession();
+      pendingAudioContext = new Ctx({ latencyHint: 'interactive' });
+    } catch {
+      return null;
+    }
+  }
+  unlockAudioContext(pendingAudioContext);
+  return pendingAudioContext;
+}
+
+function closePendingAudio() {
+  if (!pendingAudioContext) return;
+  const ctx = pendingAudioContext;
+  pendingAudioContext = null;
+  if (ctx.state !== 'closed') {
+    try {
+      const res = ctx.close();
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+    } catch {
+    }
+  }
+}
+
 async function startAudio() {
-  if (params.has('mute')) return;
+  if (params.has('mute')) {
+    closePendingAudio();
+    return;
+  }
   const game = {
     set_audio_sample_rate: (rate) => set_audio_rate(rate),
     mix_audio: (block) => {
@@ -720,10 +759,26 @@ async function startAudio() {
       }
     },
   };
+  const precreated = pendingAudioContext && pendingAudioContext.state !== 'closed'
+    ? pendingAudioContext
+    : null;
+  pendingAudioContext = null;
   try {
-    const audio = await M2WebAudio.attach(game, { workletUrl: codeUrl('./js/mandrake-audio-worklet.js') });
-    status(`audio: ${audio.mode}, ${audio.context.sampleRate} Hz, ${audio.context.state}`);
+    const audio = await M2WebAudio.attach(game, {
+      workletUrl: codeUrl('./js/mandrake-audio-worklet.js'),
+      context: precreated ?? undefined,
+    });
+    const sessionType = navigator.audioSession?.type;
+    const sessionInfo = sessionType ? `, session=${sessionType}` : '';
+    status(`audio: ${audio.mode}, ${audio.context.sampleRate} Hz, ${audio.context.state}${sessionInfo}`);
   } catch (e) {
+    if (precreated && precreated.state !== 'closed') {
+      try {
+        const res = precreated.close();
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch {
+      }
+    }
     status('audio: none (' + e.message + ')');
   }
 }
@@ -816,6 +871,7 @@ const clientCaps = () => ({
 });
 
 function showError(e) {
+  closePendingAudio();
   const msg = e && e.message ? e.message : String(e);
   status('error: ' + msg);
   console.error(e);
@@ -970,6 +1026,7 @@ try {
     const input = $('pick-input');
     let busy = false;
     const go = async (getFiles, picked) => {
+      primePendingAudio();
       busy = true;
       playButton.disabled = true;
       playButton.textContent = 'Loading…';
@@ -1007,10 +1064,15 @@ try {
       if (source) {
         go(source, false);
       } else if (window.showDirectoryPicker) {
+        primePendingAudio();
         window.showDirectoryPicker({ mode: 'read' })
           .then((root) => go(() => fromHandle(root), true))
-          .catch((err) => { if (err.name !== 'AbortError') showError(err); });
+          .catch((err) => {
+            if (err.name === 'AbortError') closePendingAudio();
+            else showError(err);
+          });
       } else {
+        primePendingAudio();
         input.click();
       }
     };
