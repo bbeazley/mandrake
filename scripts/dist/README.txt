@@ -54,8 +54,8 @@ Portable Settings & Cache
 Mandrake is fully portable:
 - Settings (mandrake.toml, launcher.toml, custom presets) live beside the
   executables (or beside Mandrake.app on macOS).
-- On first run, Modern-Retro defaults are used (smooth visuals, Lanczos-2 UI,
-  TFL smoothing).
+- On first run, Modern-Retro defaults are used (smooth visuals, enhanced 3D
+  water, Lanczos-2 UI, TFL smoothing).
 - Press ~ (Shift+Backquote) in-game to open the floating settings console for
   live visual, audio, control, and preset tuning (and to save changes).
 - Caches (such as TFL sprite interpolation) are stored in cache/ beside
