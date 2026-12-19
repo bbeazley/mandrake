@@ -887,6 +887,7 @@ fn c6_rugby_goal_crossing_scores_fades_and_queues_sounds() {
             shape_flags: 0,
             flag_8000: false,
             flag_1000: false,
+            flag_2000: false,
             ignore_object: -1,
             radius: 64,
             bottom: 0,

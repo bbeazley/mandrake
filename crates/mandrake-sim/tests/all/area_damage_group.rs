@@ -220,6 +220,7 @@ fn run_area_detonation(monsters: Vec<EngineMonster>) -> Option<FourCC> {
             shape_flags: 0,
             flag_8000: false,
             flag_1000: false,
+            flag_2000: false,
             ignore_object: -1,
             radius: 0,
             bottom: 0,

@@ -1172,6 +1172,7 @@ pub fn new_projectile(
         shape_flags,
         flag_8000: obj.flags & 0x8000 != 0,
         flag_1000: obj.flags & 0x1000 != 0,
+        flag_2000: obj.flags & 0x2000 != 0,
         ignore_object: ignore,
         radius,
         bottom,

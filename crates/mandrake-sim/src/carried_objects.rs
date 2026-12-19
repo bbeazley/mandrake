@@ -571,6 +571,7 @@ impl EngineWorld {
         } else {
             self.monsters[m].object.collection
         };
+        self.apply_pending_orders()?;
         let existing = self.movers.get_mut(m).and_then(Option::take);
         let has_mover = existing.is_some();
         let mode = self.monsters[m].mode;
@@ -3166,5 +3167,31 @@ mod tests {
         assert_eq!(w.combat(0).carried, -1);
         assert!(w.combat(0).inventory.is_empty());
         assert!(!w.scenery[0].deleted);
+    }
+
+    #[test]
+    fn change_monster_definition_flushes_pending_orders_before_entering_idle() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let alt_idx = push_alt_monster_definition(&mut w, FourCC(*b"altm"), 30);
+        w.monsters[0].mode = 1;
+        w.pending_orders.push(crate::map_actions::MovementOrder {
+            monster: 0,
+            waypoints: vec![(10_000, 10_000)],
+            flags: 0,
+            facing: 0x1000,
+            action: -2,
+        });
+
+        let (mut rng, mut sites) = (BungieRng::new(7), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        w.change_monster_definition(0, alt_idx, &mut r).unwrap();
+
+        assert!(w.pending_orders.is_empty());
+        assert!(w.movers[0].as_ref().unwrap().waypoints.is_empty());
+        assert_eq!(w.monsters[0].flags & 0x22, 0);
     }
 }

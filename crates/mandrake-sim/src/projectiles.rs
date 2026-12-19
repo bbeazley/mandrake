@@ -353,6 +353,8 @@ pub struct FlightObject {
     pub flag_8000: bool,
     #[serde(default)]
     pub flag_1000: bool,
+    #[serde(default)]
+    pub flag_2000: bool,
     pub ignore_object: i32,
     pub radius: i16,
     pub bottom: i16,
@@ -759,8 +761,15 @@ pub fn move_object(
             model_hit = true;
             stop = model_hit_response(m, &mut pos, &mut normal, &mut flags, &mut collided, terrain);
         }
-        let (c, s, h_obj) =
-            collide_objects(obj, &mut pos, copy, &mut normal, &mut flags, objects, false);
+        let (c, s, h_obj) = collide_objects(
+            obj,
+            &mut pos,
+            copy,
+            &mut normal,
+            &mut flags,
+            objects,
+            obj.flag_2000,
+        );
         hit = h_obj;
         collided |= c;
         stop |= s;
@@ -1076,6 +1085,7 @@ impl FlightProjectile {
                 shape_flags: 0,
                 flag_8000: def.flags & 0x4000 != 0,
                 flag_1000: def.flags & 0x10_0000 != 0,
+                flag_2000: def.flags & 0x4_0000 != 0,
                 ignore_object: desc.owner_object,
                 radius,
                 bottom,
@@ -2175,6 +2185,64 @@ mod tests {
         .unwrap();
         assert_eq!(r.flags & moved::CEILING, 0);
         assert!(q.object.z > 520);
+    }
+
+    #[test]
+    fn projectile_with_flag_2000_passes_through_objects_without_push_or_rebound() {
+        let mut def = arrow_def();
+        def.flags = 0x4_0000;
+        def.physics.gravity = 2;
+        def.physics.elasticity = 128;
+        let terrain = FlightTerrain::flat(64, 64, 0);
+        let blocker = CollisionObject {
+            object: 5,
+            kind: kind::MONSTER,
+            x: 10_000,
+            y: 10_040,
+            z: 0,
+            radius: 160,
+            bottom: 0,
+            top: 500,
+            unit: None,
+            monster_index: Some(0),
+            flag_2000: false,
+        };
+        let mut p = launch(&def, [10_004, 10_000, 200], [0, 0, 0]);
+        assert!(p.object.flag_2000);
+        let r = move_object(
+            &mut p.object,
+            &def.physics,
+            def.flags,
+            &terrain,
+            CollisionObjects {
+                list: std::slice::from_ref(&blocker),
+                cells: None,
+            },
+        )
+        .unwrap();
+        assert_ne!(r.flags & moved::OBJECT, 0);
+        assert_ne!(r.flags & moved::PASS_THROUGH, 0);
+        assert_eq!((p.object.x, p.object.y, p.object.z), (10_004, 10_000, 202));
+        assert_eq!(p.object.vz, 2);
+
+        def.flags = 0;
+        let mut q = launch(&def, [10_004, 10_000, 200], [0, 0, 0]);
+        assert!(!q.object.flag_2000);
+        let r = move_object(
+            &mut q.object,
+            &def.physics,
+            def.flags,
+            &terrain,
+            CollisionObjects {
+                list: std::slice::from_ref(&blocker),
+                cells: None,
+            },
+        )
+        .unwrap();
+        assert_ne!(r.flags & moved::OBJECT, 0);
+        assert_eq!(r.flags & moved::PASS_THROUGH, 0);
+        assert_ne!((q.object.x, q.object.y), (10_004, 10_000));
+        assert_eq!(q.object.vz, 1);
     }
 
     #[test]
