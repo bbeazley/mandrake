@@ -38,8 +38,7 @@ fn films_of_1_8_3_to_1_8_5_load() {
         };
         // There is no mesh, so a version that is accepted fails later, at its header.
         scenery_load(&mut mandrake_math::BungieRng::new(1), &[], &no_tags, params)
-            .err()
-            .expect("an empty mesh does not load")
+            .expect_err("an empty mesh does not load")
             .to_string()
     };
     for version in [
