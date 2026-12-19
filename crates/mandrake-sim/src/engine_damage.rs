@@ -2886,6 +2886,7 @@ impl WorldHooks<'_, '_> {
         m.identifier = 0;
         m.object.no_shape = true;
         let object = m.object.index;
+        m.object.index = -1;
         self.world.free_objects.insert(object);
         if let Some(slot) = self.world.movers.get_mut(v) {
             *slot = None;
