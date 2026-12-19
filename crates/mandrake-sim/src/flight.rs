@@ -1350,17 +1350,10 @@ impl Simulation {
                                 }
                             }
                             Ok(FlightStep::Detonated { keep, hit }) => {
-                                let hit_other = hit
-                                    .map(|i| &list.sorted[i])
-                                    .filter(|o| o.unit.is_none())
-                                    .map(|o| (o.kind, o.object));
+                                let (hit_any, hit_unit, hit_other) =
+                                    self.resolve_detonation_hit(&list, hit);
                                 match self.detonate_record_hit(
-                                    &mut p,
-                                    keep,
-                                    hit.is_some(),
-                                    hit.and_then(|i| list.sorted[i].unit),
-                                    hit_other,
-                                    tick,
+                                    &mut p, keep, hit_any, hit_unit, hit_other, tick,
                                 ) {
                                     Ok(true) => self.combat.flight.flights.insert(at, p),
                                     Ok(false) => {}
@@ -1526,18 +1519,9 @@ impl Simulation {
                     }
                 }
                 Ok(FlightStep::Detonated { keep, hit }) => {
-                    let hit_other = hit
-                        .map(|i| &list.sorted[i])
-                        .filter(|o| o.unit.is_none())
-                        .map(|o| (o.kind, o.object));
-                    match self.detonate_record_hit(
-                        &mut p,
-                        keep,
-                        hit.is_some(),
-                        hit.and_then(|i| list.sorted[i].unit),
-                        hit_other,
-                        tick,
-                    ) {
+                    let (hit_any, hit_unit, hit_other) = self.resolve_detonation_hit(&list, hit);
+                    match self.detonate_record_hit(&mut p, keep, hit_any, hit_unit, hit_other, tick)
+                    {
                         Ok(true) => self.combat.flight.flights.insert(at, p),
                         Ok(false) => {}
                         Err(e) => {
@@ -1589,6 +1573,68 @@ impl Simulation {
             self.combat.flight.terrain = Some(terrain.0);
         } else {
             self.combat.flight.ground = Some(terrain.0);
+        }
+    }
+
+    fn resolve_detonation_hit(
+        &self,
+        list: &CollisionList,
+        hit: Option<crate::projectiles::DetonationHit>,
+    ) -> (bool, Option<u32>, Option<(u8, i32)>) {
+        match hit {
+            None => (false, None, None),
+            Some(crate::projectiles::DetonationHit::Collision(i)) => {
+                let o = &list.sorted[i];
+                let other = o.unit.is_none().then_some((o.kind, o.object));
+                (true, o.unit, other)
+            }
+            Some(crate::projectiles::DetonationHit::Object(index)) => {
+                let idx = i32::from(index);
+                if let Some(m) = self
+                    .engine
+                    .monster_index_by_object(idx)
+                    .filter(|&i| self.engine.monsters[i].identifier != 0)
+                    .or_else(|| {
+                        self.engine
+                            .monsters
+                            .iter()
+                            .position(|m| m.identifier != 0 && m.object.index == idx)
+                    })
+                    .map(|i| &self.engine.monsters[i])
+                {
+                    (true, m.unit_key(), None)
+                } else if let Some(s) = self
+                    .engine
+                    .scenery
+                    .iter()
+                    .find(|s| !s.deleted && s.object.index == idx)
+                {
+                    (true, None, Some((s.object.kind, idx)))
+                } else if let Some(o) = self
+                    .combat
+                    .flight
+                    .flights
+                    .iter()
+                    .find_map(|q| q.shape.as_ref().filter(|o| o.index == idx))
+                    .or_else(|| {
+                        self.combat
+                            .flight
+                            .dormant
+                            .iter()
+                            .find_map(|d| (d.object.index == idx).then_some(&d.object))
+                    })
+                    .or_else(|| {
+                        self.engine
+                            .projectiles
+                            .iter()
+                            .find_map(|pr| (pr.object.index == idx).then_some(&pr.object))
+                    })
+                {
+                    (true, None, Some((o.kind, idx)))
+                } else {
+                    (false, None, None)
+                }
+            }
         }
     }
 
@@ -3868,5 +3914,73 @@ mod history_map_tests {
         assert_eq!(sim.combat.flight.flights.len(), 1);
         assert_eq!(sim.combat.flight.flights[0].definition, child_tag);
         assert_ne!(sim.combat.flight.flights[0].index, replaced.index);
+    }
+
+    #[test]
+    fn resolve_detonation_hit_finds_non_collidable_monster_and_scenery() {
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::engine_rng::EngineWorld::default();
+        let coll = FourCC::new(*b"coll");
+
+        let mut monster_obj = crate::engine_rng::EngineObject::new(50, coll);
+        monster_obj.kind = crate::projectiles::kind::MONSTER;
+        monster_obj.flags = 0;
+        w.monsters.push(crate::engine_rng::EngineMonster {
+            index: 0,
+            identifier: 7,
+            first_draw: 0,
+            definition: 0,
+            object: monster_obj,
+            mode: 0,
+            anim_state: 0,
+            speed: 0,
+            position: (10_000, 10_000),
+            flags: 0,
+            flags_8: 0,
+            neighbours: 0,
+            impassable: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 0,
+            owner: 0,
+            facing: 0,
+            formation: Default::default(),
+            cell_link: 0,
+            flying_height: 0,
+        });
+
+        let mut scenery_obj = crate::engine_rng::EngineObject::new(60, coll);
+        scenery_obj.kind = crate::projectiles::kind::SCENERY;
+        w.scenery.push(crate::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 1,
+            first_draw: 0,
+            object: scenery_obj,
+            position: (11_000, 11_000),
+            facing: 0,
+            scenery_flags: 0,
+            projectile: None,
+            cell_link: 1,
+            deleted: false,
+        });
+        sim.engine = w;
+
+        let empty = super::CollisionList::default();
+        assert_eq!(
+            sim.resolve_detonation_hit(&empty, Some(crate::projectiles::DetonationHit::Object(50))),
+            (true, Some(7), None)
+        );
+        assert_eq!(
+            sim.resolve_detonation_hit(&empty, Some(crate::projectiles::DetonationHit::Object(60))),
+            (true, None, Some((crate::projectiles::kind::SCENERY, 60)))
+        );
+        assert_eq!(
+            sim.resolve_detonation_hit(
+                &empty,
+                Some(crate::projectiles::DetonationHit::Object(999)),
+            ),
+            (false, None, None)
+        );
     }
 }
