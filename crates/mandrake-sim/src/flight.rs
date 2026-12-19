@@ -2680,6 +2680,19 @@ struct SimUpdate<'a> {
 }
 
 impl SimUpdate<'_> {
+    /// The updating record is out of the list, but its index is still taken, also for what a
+    /// projectile that detonates at its creation spawns.
+    fn with_reserved_record<R>(
+        &mut self,
+        index: i32,
+        spawn: impl FnOnce(&mut Simulation) -> R,
+    ) -> R {
+        self.sim.engine.reserved_records.push(index);
+        let r = spawn(self.sim);
+        self.sim.engine.reserved_records.pop();
+        r
+    }
+
     fn force(&mut self) {
         if let Some(list) = self.pending.take() {
             list.pending = false;
@@ -2710,8 +2723,11 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         desc: &crate::projectile_groups::ProjectileDescriptor,
     ) -> Result<(), Unmodelled> {
         self.force();
-        let mut w = crate::projectile_groups::SimSpawn::of_record(self.sim, p, self.tick);
-        crate::projectile_groups::new_projectile(&mut w, desc).map(|_| ())
+        let tick = self.tick;
+        self.with_reserved_record(p.index, |sim| {
+            let mut w = crate::projectile_groups::SimSpawn::of_record(sim, p, tick);
+            crate::projectile_groups::new_projectile(&mut w, desc).map(|_| ())
+        })
     }
     fn game_options_high(&self) -> u16 {
         self.sim.game_options_high
@@ -2722,7 +2738,10 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
         t: usize,
     ) -> Result<(), Unmodelled> {
         self.force();
-        crate::projectile_groups::new_media_group(self.sim, self.tick, p, t)
+        let tick = self.tick;
+        self.with_reserved_record(p.index, |sim| {
+            crate::projectile_groups::new_media_group(sim, tick, p, t)
+        })
     }
     fn target_monster_position(&self, target: u32) -> Option<(i32, i32)> {
         let engine = &self.sim.engine;
@@ -3180,6 +3199,72 @@ mod history_map_tests {
         sim.combat.flight.flights.push(Box::new(p));
         sim.update_projectile_flight(0);
         assert!(sim.engine.free_objects.contains(&77));
+    }
+
+    #[test]
+    fn a_trail_that_detonates_at_creation_keeps_the_updating_records_index_taken() {
+        use crate::projectiles::{FlightProjectile, FlightTerrain, LaunchDescriptor};
+
+        const ALWAYS: [u8; 2] = [0xff; 2];
+        let proj = |flags: u32, detonation: [u8; 4], trail: [u8; 4]| {
+            let mut d = vec![0u8; 256];
+            d[..4].copy_from_slice(&flags.to_be_bytes());
+            for at in [0x04, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80] {
+                d[at..at + 4].copy_from_slice(&[0xff; 4]);
+            }
+            d[0x10..0x14].copy_from_slice(&detonation);
+            d[0x14..0x18].copy_from_slice(&trail);
+            d[0x1a..0x1c].copy_from_slice(&9i16.to_be_bytes());
+            d[0x1c..0x20].copy_from_slice(b"obj ");
+            d[0x50..0x52].copy_from_slice(&100i16.to_be_bytes());
+            d[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+            d
+        };
+        let none = [0xff; 4];
+        let mut group = vec![0u8; mandrake_tag::projectile::PROJECTILE_GROUP_DEFINITION_SIZE];
+        group[0x04..0x06].copy_from_slice(&1i16.to_be_bytes());
+        group[0x08..0x14].copy_from_slice(&[0xff; 12]);
+        group[0x20..0x24].copy_from_slice(b"flam");
+        group[0x28..0x2a].copy_from_slice(&1i16.to_be_bytes());
+        group[0x34..0x36].copy_from_slice(&ALWAYS);
+        group[0x38..0x3c].copy_from_slice(&none);
+        let tags = |g: [u8; 4], id: FourCC| match (&g, &id.0) {
+            (b"proj", b"pill") => Some(proj(0, none, *b"burs")),
+            (b"proj", b"burs") => Some(proj(0x8000_0000, *b"burs", none)),
+            (b"proj", b"flam") => Some(proj(0, none, none)),
+            (b"prgr", b"burs") => Some(group.clone()),
+            (b"obje", _) => Some(vec![0u8; 0x80]),
+            _ => None,
+        };
+
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::collide::tests::world((2_000, 2_000), (4_000, 4_000));
+        let pill = FourCC::new(*b"pill");
+        w.catalog.add_projectile(&tags, &mut |_| None, pill);
+        sim.set_engine_world(w);
+        sim.combat.flight.terrain = Some(FlightTerrain::flat(160, 160, -1000));
+        let def = std::sync::Arc::clone(&sim.engine.catalog.flights[&pill]);
+        let desc = LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 500],
+            velocity: [0; 3],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p = FlightProjectile::launch(1, &def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+        p.shape = Some(crate::engine_rng::EngineObject::new(77, pill));
+        p.trail_counter = 1;
+        p.trail_threshold = u16::MAX;
+        sim.combat.flight.flights.push(Box::new(p));
+        sim.update_projectile_flight(1);
+
+        let mut records: Vec<_> = (sim.combat.flight.flights.iter())
+            .map(|p| (p.index, p.definition.to_string()))
+            .collect();
+        records.sort();
+        // 1 is the burst's, which is deleted after its group.
+        assert_eq!(records, [(0, "pill".into()), (2, "flam".into())]);
     }
 
     #[test]
