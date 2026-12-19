@@ -786,7 +786,7 @@ impl EngineWorld {
         }
         crate::pathfinding::ObjectView {
             index: o.index as i16,
-            identifier: 0,
+            identifier: o.identifier as u16,
             flags,
             position: sc.position,
             facing: sc.facing,
@@ -1240,7 +1240,7 @@ impl EngineWorld {
                     }
                     crate::pathfinding::ObjectView {
                         index: o.index as i16,
-                        identifier: 0,
+                        identifier: o.identifier as u16,
                         flags,
                         position: sc.position,
                         facing: sc.facing,
