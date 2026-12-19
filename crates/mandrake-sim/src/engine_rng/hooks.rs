@@ -585,6 +585,11 @@ impl ModeHooks for WorldHooks<'_, '_> {
             },
         )
     }
+
+    fn skip_self_facing(&self) -> bool {
+        self.world.formation_globals.gameplay_version > game_options::GAMEPLAY_1_6
+            && i32::from(self.world.combat(self.monster).target) == self.monster as i32
+    }
 }
 
 impl EngineWorld {
@@ -1066,5 +1071,44 @@ mod tests {
             host: &mut host,
         };
         hooks.engaged_leg_start(&mut mv).unwrap();
+    }
+
+    #[test]
+    fn self_target_holding_skips_turn_above_gameplay_1_6() {
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        w.monsters[0].mode = MoveMode::Holding.byte();
+        w.combat_mut(0).target = 0;
+
+        let mut mv = crate::collide::tests::mover((10_000, 10_000), (0, 0));
+        mv.target = (10_000, 10_000);
+        mv.mode = MoveMode::Holding;
+        mv.facing = 0x1000;
+        mv.desired_facing = 0x9000;
+        mv.definition.turn_rate = 0x0400;
+        mv.definition.turning_sequence = 0;
+        mv.frame_advanced = true;
+        mv.frame_tick = 1;
+
+        let (mut rng_state, mut sites) = (mandrake_math::BungieRng::new(1), Default::default());
+        let mut rng = EngineRng {
+            rng: &mut rng_state,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut host = crate::engine_attack::NoHost;
+        let mut hooks = WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut rng,
+            monster: 0,
+            time: 0,
+            host: &mut host,
+        };
+
+        mv.handler(None, &mut hooks).unwrap();
+        assert_eq!(mv.desired_facing, 0x1000);
+        assert_eq!(mv.facing, 0x1000);
+        assert_eq!(mv.mode, MoveMode::Holding);
     }
 }

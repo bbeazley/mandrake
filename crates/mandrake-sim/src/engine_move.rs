@@ -407,6 +407,10 @@ pub trait ModeHooks {
     fn react(&mut self, _mover: &mut EngineMover, _r: u32) -> Result<(), Unmodelled> {
         Ok(())
     }
+
+    fn skip_self_facing(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -865,6 +869,9 @@ impl EngineMover {
                 self.desired_facing = arctangent(dx, dy);
             }
             self.aim_countdown = 15;
+        }
+        if (dx | dy) == 0 && hooks.skip_self_facing() {
+            self.desired_facing = self.facing;
         }
         let diff = signed_angular_difference(self.facing, self.desired_facing);
         let turn = i32::from(self.definition.turn_rate);

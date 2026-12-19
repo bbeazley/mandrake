@@ -2028,6 +2028,65 @@ fn resting_object(w: &crate::engine_rng::EngineWorld, index: i32) -> Option<Obje
     })
 }
 
+fn scenery_object(w: &crate::engine_rng::EngineWorld, index: i32) -> Option<ObjectSnapshot> {
+    let s = w
+        .scenery
+        .iter()
+        .find(|s| !s.deleted && s.object.index == index)?;
+    let o = &s.object;
+    let headers = w.collections.get(&o.collection).map_or(&[][..], |v| v);
+    let (radius, bottom, top) = o.bounds(headers).unwrap_or((0, 0, 0));
+    Some(ObjectSnapshot {
+        index,
+        position: [s.position.0, s.position.1, o.z],
+        velocity: [0; 3],
+        facing: s.facing,
+        elevation: 0,
+        radius,
+        bottom,
+        top,
+        kind: o.kind,
+        owner: o.owner,
+        collection: o.collection,
+        sequence: o.sequence,
+        frame: o.frame,
+        view: o.view,
+        shading: o.permutation,
+        shading_slot: o.shading_slot,
+        core: o.core,
+    })
+}
+
+fn dormant_object(
+    w: &crate::engine_rng::EngineWorld,
+    dormant: &[crate::flight::DormantObject],
+    index: i32,
+) -> Option<ObjectSnapshot> {
+    let d = dormant.iter().find(|d| d.object.index == index)?;
+    let o = &d.object;
+    let headers = w.collections.get(&o.collection).map_or(&[][..], |v| v);
+    let (radius, bottom, top) = o.bounds(headers).unwrap_or((0, 0, 0));
+    Some(ObjectSnapshot {
+        index,
+        position: d.position,
+        velocity: o.velocity,
+        facing: d.facing,
+        elevation: d.elevation,
+        radius,
+        bottom,
+        top,
+        kind: o.kind,
+        owner: o.owner,
+        collection: o.collection,
+        sequence: o.sequence,
+        frame: o.frame,
+        view: o.view,
+        shading: o.permutation,
+        shading_slot: o.shading_slot,
+        core: o.core,
+    })
+}
+
 fn resting_identifier(w: &crate::engine_rng::EngineWorld, index: i32) -> Option<i16> {
     w.projectiles
         .iter()
@@ -2104,6 +2163,8 @@ impl ProjectileWorld for SimSpawn<'_> {
             .iter()
             .find(|p| p.shape.as_ref().is_some_and(|s| s.index == index))
             .and_then(|p| record_object(p))
+            .or_else(|| scenery_object(w, index))
+            .or_else(|| dormant_object(w, &self.sim.combat.flight.dormant, index))
             .or_else(|| resting_object(w, index))
     }
     fn monster(&self, index: i16) -> Option<MonsterSnapshot> {
