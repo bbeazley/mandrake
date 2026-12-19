@@ -408,6 +408,10 @@ pub trait ModeHooks {
         Ok(())
     }
 
+    fn afterimage_if_needed(&mut self, _mover: &EngineMover) -> Result<(), Unmodelled> {
+        Ok(())
+    }
+
     fn skip_self_facing(&self) -> bool {
         false
     }
@@ -923,6 +927,7 @@ impl EngineMover {
             && (!hooks.running() || self.animation_state == 0x13)
         {
             self.velocity = [0; 3];
+            hooks.afterimage_if_needed(self)?;
             return Ok(());
         }
         let t = terrain.map(|t| t.terrain_type(self.x, self.y)).unwrap_or(4);

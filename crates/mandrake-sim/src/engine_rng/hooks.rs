@@ -536,6 +536,17 @@ impl ModeHooks for WorldHooks<'_, '_> {
         Ok(())
     }
 
+    fn afterimage_if_needed(&mut self, mover: &EngineMover) -> Result<(), Unmodelled> {
+        let i = self.monster;
+        let def_flags = self.world.monster_definitions[self.world.monsters[i].definition].flags;
+        if def_flags & 0x8000 != 0 && self.world.monsters[i].object.anim_flags & 1 != 0 {
+            self.world.monsters[i].facing = mover.facing;
+            self.world.monsters[i].object.velocity = [0; 3];
+            self.world.spawn_afterimage(i)?;
+        }
+        Ok(())
+    }
+
     fn plan_leg(&mut self, mover: &mut EngineMover) -> Result<(), Unmodelled> {
         let i = self.monster;
         self.world.monsters[i].flags &= 0xfffb_ffff;
@@ -1110,5 +1121,50 @@ mod tests {
         assert_eq!(mv.desired_facing, 0x1000);
         assert_eq!(mv.facing, 0x1000);
         assert_eq!(mv.mode, MoveMode::Holding);
+    }
+
+    #[test]
+    fn turn_in_place_spawns_afterimage() {
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let def_idx = w.monsters[0].definition;
+        w.monster_definitions[def_idx].flags |= 0x8000;
+        w.monsters[0].object.anim_flags |= 1;
+        w.monsters[0].object.no_shape = false;
+        w.monsters[0].mode = MoveMode::Walking.byte();
+
+        let mut mv = crate::collide::tests::mover((10_000, 10_000), (0, 0));
+        mv.mode = MoveMode::Walking;
+        mv.target = (20_000, 10_000);
+        mv.facing = 0x1000;
+        mv.desired_facing = 0x3000;
+        mv.definition.turn_rate = 0x0400;
+        mv.frame_advanced = true;
+        mv.frame_tick = 1;
+        mv.leg_budget = 0;
+        mv.velocity = [100, 200, 0];
+
+        let fades_before = w.fade_records.len();
+        let (mut rng_state, mut sites) = (mandrake_math::BungieRng::new(1), Default::default());
+        let mut rng = EngineRng {
+            rng: &mut rng_state,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut host = crate::engine_attack::NoHost;
+        let mut hooks = WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut rng,
+            monster: 0,
+            time: 0,
+            host: &mut host,
+        };
+
+        mv.handler(None, &mut hooks).unwrap();
+        assert_eq!(mv.velocity, [0; 3]);
+        assert_eq!(w.monsters[0].object.velocity, [0; 3]);
+        assert_eq!(w.monsters[0].facing, mv.facing);
+        assert_eq!(w.fade_records.len(), fades_before + 1);
     }
 }
