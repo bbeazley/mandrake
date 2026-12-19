@@ -1781,11 +1781,34 @@ impl WorldHooks<'_, '_> {
             } else {
                 self.internal_group(mv, GROUP_HELD_END)?;
                 if mv.pose_timer < 0 {
+                    let f8 = self.world.monsters[v].flags_8;
                     let att = self.world.combat(v).attacker;
                     let att_alive = att >= 0
                         && usize::try_from(att).ok().is_some_and(|a| {
                             a < self.world.monsters.len() && self.world.monsters[a].identifier != 0
                         });
+                    let attacker_monster = usize::try_from(att)
+                        .ok()
+                        .filter(|_| att_alive)
+                        .map(|a| &self.world.monsters[a]);
+                    let victim_flags = if gameplay <= game_options::GAMEPLAY_1_5_1 {
+                        u32::from(f8 & 0x800 != 0)
+                    } else if self.world.game_type == 12
+                        && attacker_monster.is_some_and(|a| a.flags_8 & 0x2000 != 0)
+                    {
+                        0
+                    } else {
+                        u32::from(f8 & 0x2800 != 0)
+                    };
+                    self.world.adjust_damage_statistics(
+                        crate::statistics::UnitRef(held_unit),
+                        v,
+                        0,
+                        true,
+                        victim_flags,
+                        f8 & 0x1000,
+                        true,
+                    );
                     if let Some(a) = usize::try_from(att)
                         .ok()
                         .filter(|_| att_alive)
@@ -3838,5 +3861,77 @@ mod tests {
         assert!(i.killed.is_some());
         assert_eq!(mv.mode, MoveMode::Taunting);
         assert_eq!(w.monsters[0].mode, MoveMode::Taunting.byte());
+    }
+
+    #[test]
+    fn held_drain_death_updates_unit_statistics() {
+        let (mut w, mut mv) = hit_world();
+        w.players.players = vec![
+            crate::players::Player {
+                flags: 0,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 0,
+            },
+            crate::players::Player {
+                flags: 0,
+                field_09: 0,
+                team: 1,
+                field_0b: 1,
+                id: 1,
+            },
+        ];
+        w.monsters[0].owner = 0;
+        w.monsters[0].team = 0;
+        w.monsters[0].object.vitality = -1;
+        w.monsters[0].object.max_vitality = 0x100;
+        w.monsters[1].owner = 1;
+        w.monsters[1].team = 1;
+        w.monster_definitions[0].held_vitality_multiplier = 0;
+        w.combat_mut(0).held_unit = 1;
+        w.combat_mut(0).attacker = 1;
+        mv.pose_timer = -1;
+
+        let costs = crate::statistics::UnitCosts {
+            cost: 10,
+            class: 0,
+            max_hit_points: 0x100,
+            flags: 0,
+        };
+        w.statistics.units.push(crate::statistics::UnitRow {
+            tag: u32::from_be_bytes(*b"unit"),
+            owner: 0,
+            custom: false,
+            mons: 0,
+            mons_tag: u32::from_be_bytes(*b"mons"),
+            costs: Some(costs),
+            totals: Default::default(),
+            deleted: false,
+        });
+        w.statistics.units.push(crate::statistics::UnitRow {
+            tag: u32::from_be_bytes(*b"unit"),
+            owner: 1,
+            custom: false,
+            mons: 0,
+            mons_tag: u32::from_be_bytes(*b"mons"),
+            costs: Some(costs),
+            totals: Default::default(),
+            deleted: false,
+        });
+        w.statistics.monster_created(0, 0, costs, 0x100, 0);
+        w.statistics.monster_created(1, 1, costs, 0x100, 0);
+        assert_eq!(w.statistics.units[0].totals.total, 1);
+        assert_eq!(w.statistics.units[0].totals.alive, 1);
+
+        with_hooks(&mut w, |h| h.held_handler(&mut mv)).0.unwrap();
+
+        assert_eq!(w.monsters[0].identifier, 0);
+        assert_eq!(w.statistics.units[0].totals.alive, 0);
+        assert_eq!(
+            w.statistics.units[0].totals.total - w.statistics.units[0].totals.alive,
+            1
+        );
+        assert_eq!(w.statistics.units[1].totals.kills, 1);
     }
 }

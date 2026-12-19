@@ -751,6 +751,7 @@ pub fn set_monster_movement_animation(
     state: u8,
     ctx: &mut MapActionContext,
 ) -> Result<(), Unmodelled> {
+    ctx.world.apply_pending_orders()?;
     let w = &mut *ctx.world;
     let mon = &w.monsters[m];
     if (mon.flags as i32) < 0 {
@@ -784,6 +785,7 @@ pub fn set_monster_movement_animation(
     let crate::engine_rng::EngineWorld {
         monsters,
         collections,
+        movers,
         ..
     } = &mut *w;
     let mon = &mut monsters[m];
@@ -792,11 +794,13 @@ pub fn set_monster_movement_animation(
     mon.anim_state = state;
     mon.mode = 4;
     mon.object.velocity = [0; 3];
+    let mut clock = None;
     if sequence != -1 {
         let headers = collections
             .get(&collection)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let changed = i32::from(sequence) != i32::from(mon.object.sequence);
         set_object_shape(
             &mut mon.object,
             headers,
@@ -805,6 +809,89 @@ pub fn set_monster_movement_animation(
             3,
             ctx.rng,
         )?;
+        clock = changed.then_some((mon.object.tick, mon.object.ticks_per_frame));
+    }
+    if let Some(Some(mv)) = movers.get_mut(m) {
+        mv.mode = crate::engine_move::MoveMode::Walking;
+        mv.animation_state = state;
+        mv.velocity = [0; 3];
+        if let Some((tick, tpf)) = clock {
+            mv.frame_tick = tick;
+            mv.walk_phase = tick;
+            mv.ticks_per_frame = tpf;
+            mv.frame_advanced = false;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_monster_movement_animation_flushes_pending_retreat_and_clears_pose() {
+        let mut w = crate::collide::tests::world((4000, 4000), (6000, 6000));
+        w.mesh_cells = (32, 32);
+        let col = FourCC::new(*b"deer");
+        w.collections.insert(
+            col,
+            vec![
+                mandrake_tag::SequenceHeader {
+                    flags: 0,
+                    ticks_per_frame: 2,
+                    frames_per_view: 4,
+                    ..Default::default()
+                },
+                mandrake_tag::SequenceHeader {
+                    flags: 0,
+                    ticks_per_frame: 2,
+                    frames_per_view: 4,
+                    ..Default::default()
+                },
+                mandrake_tag::SequenceHeader {
+                    flags: 0,
+                    ticks_per_frame: 3,
+                    frames_per_view: 6,
+                    ..Default::default()
+                },
+            ],
+        );
+        w.monster_definitions[0].walk_sequence = 1;
+        w.monster_definitions[0].sequence_22 = 2;
+        w.monsters[0].object.collection = col;
+        w.monsters[0].object.sequence = 0;
+        w.monsters[0].object.flags |= crate::collide::OBJECT_POSED;
+        w.monsters[0].mode = 1;
+        w.movers = vec![
+            Some(crate::collide::tests::mover((4000, 4000), (0, 0))),
+            Some(crate::collide::tests::mover((6000, 6000), (0, 0))),
+        ];
+        w.movers[0].as_mut().unwrap().mode = crate::engine_move::MoveMode::Idle;
+
+        w.retreat_command(&[0], -2).unwrap();
+        assert_ne!(w.monsters[0].object.flags & crate::collide::OBJECT_POSED, 0);
+
+        let mut rng = mandrake_math::BungieRng::new(1);
+        let mut sites = Default::default();
+        let mut erng = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut ctx = MapActionContext {
+            world: &mut w,
+            rng: &mut erng,
+            time: 0,
+        };
+        set_monster_movement_animation(0, 0x13, &mut ctx).unwrap();
+
+        assert_eq!(w.monsters[0].object.flags & crate::collide::OBJECT_POSED, 0);
+        assert_eq!(w.monsters[0].object.sequence, 2);
+        assert_eq!(w.monsters[0].mode, 4);
+        assert_eq!(w.monsters[0].anim_state, 0x13);
+        let mv = w.movers[0].as_ref().unwrap();
+        assert_eq!(mv.mode, crate::engine_move::MoveMode::Walking);
+        assert_eq!(mv.animation_state, 0x13);
+        assert_eq!(mv.velocity, [0; 3]);
+    }
 }
