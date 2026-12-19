@@ -453,3 +453,27 @@ fn units_are_put_on_hold_for_trading_after_the_orders_of_the_map_load() {
         assert_eq!(m.flags & 0x40_0040, 0x40_0040, "{} on hold", m.identifier);
     }
 }
+
+#[test]
+fn a_marker_of_a_netgame_target_makes_a_netgame_target() {
+    let no_actions = MeshMapActions {
+        actions: Vec::new(),
+        param_buffer_le: Vec::new(),
+    };
+    let mut mesh_bytes = mesh_with_units_and_actions(&[100, 101], &no_actions);
+    // The markers' offset in the header, from the end of the header.
+    let offset = u32::from_be_bytes(mesh_bytes[56..60].try_into().unwrap());
+    let first_marker = 1024 + offset as usize;
+    mesh_bytes[first_marker..first_marker + 4].copy_from_slice(&0x10u32.to_be_bytes());
+
+    let mut sim = Simulation::solo_game(SoloGame {
+        seed: 7,
+        difficulty: 2,
+        options: SOLO_GAME_OPTIONS,
+    });
+    sim.load_engine_map(&mesh_bytes, &minimal_unit_tag, GameParameters::solo(2))
+        .expect("synthetic map load succeeds");
+    let target = |i: usize| sim.engine.monsters[i].flags_8 & 0x800 != 0;
+    assert!(target(0));
+    assert!(!target(1));
+}

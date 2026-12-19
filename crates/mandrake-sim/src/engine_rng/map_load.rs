@@ -1802,6 +1802,11 @@ impl MarkerContext<'_> {
                 flags |= 0x1000_0000;
             }
         }
+        // The marker of a netgame target: a Stampede herd's animal or an Assassin target. The
+        // palette's game type mask keeps them out of other games.
+        if marker_flags & 0x10 != 0 {
+            flags_8 |= 0x800;
+        }
         if def.flags & 0x800 != 0 {
             flags_8 |= 0x10;
         }
