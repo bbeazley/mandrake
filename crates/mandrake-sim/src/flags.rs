@@ -262,6 +262,7 @@ impl EngineWorld {
                     flag.time = 0;
                 }
             };
+            let mut remade = false;
             if flag.number == -1 {
                 let holder =
                     self.unnumbered_holder(&mut out, &flag, candidate, count, present, mode);
@@ -285,13 +286,28 @@ impl EngineWorld {
                             }
                         }
                     } else if flag.kind == 1 && holder != -1 {
-                        return Err(Unmodelled::new(
-                            draw_site::FLAG_REMADE,
-                            format!("flag {slot}: taken, deleted and made again (marker flag 2)"),
-                        ));
+                        self.fade_flag_object(flag.object);
+                        self.flag_data.records[slot] = None;
+                        if self.marker_creation.is_some() {
+                            let Some(rng) = rng.as_deref_mut() else {
+                                return Err(Unmodelled::new(
+                                    draw_site::FLAG_REMADE,
+                                    format!("flag {slot}: remade without RNG"),
+                                ));
+                            };
+                            self.new_scenery_from_marker(flag.marker, rng)?;
+                        }
+                        remade = true;
                     }
                 }
-                if mode & 8 != 0 && flag.time <= 0xb3 {
+                let time = if remade {
+                    self.flag_data.records[slot]
+                        .as_ref()
+                        .map_or(flag.time, |f| f.time)
+                } else {
+                    flag.time
+                };
+                if mode & 8 != 0 && time <= 0xb3 {
                     out.settled = false;
                 }
             } else {
@@ -321,8 +337,7 @@ impl EngineWorld {
                     }
                 }
             }
-            let mut remade = false;
-            if flag.kind == 1 && flag.team != -1 && mode & 1 != 0 {
+            if !remade && flag.kind == 1 && flag.team != -1 && mode & 1 != 0 {
                 let (px, py) = flag.position;
                 let crossed = (0..teams).any(|goal_team| {
                     if goal_team as i16 == flag.team {
@@ -595,5 +610,55 @@ mod tests {
         assert_eq!(d.flag_of_object(7), Some(2));
         d.records[0] = None;
         assert_eq!(d.new_flag(8, None, -1, -1, 3, 0, (0, 0)), 0);
+    }
+
+    #[test]
+    fn ball_flag_with_marker_flag_2_fades_and_clears_on_take() {
+        let mut w = EngineWorld::default();
+        w.cells.width = 64;
+        w.cells.height = 64;
+        w.game_type = 9;
+        w.monster_definitions = vec![
+            crate::engine_rng::MonsterDefinition::from_bytes(
+                FourCC::new(*b"wam1"),
+                &vec![0u8; 0x224],
+            )
+            .unwrap(),
+        ];
+        w.players.teams = vec![Default::default(); 2];
+        let pos = (10 * 512 + 256, 10 * 512 + 256);
+        w.monsters = vec![scorer(0, 1, pos, 1)];
+        let mut flag_obj = crate::engine_rng::EngineObject::new(60, FourCC::new(*b"ball"));
+        flag_obj.kind = OBJECT_KIND_FLAG;
+        flag_obj.flags = 0x50_0000;
+        w.scenery.push(crate::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 60,
+            first_draw: 0,
+            object: flag_obj,
+            position: pos,
+            facing: 0,
+            projectile: Some(FourCC::new(*b"bprj")),
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 10,
+        });
+        w.flag_data
+            .new_flag(60, Some(FourCC::new(*b"bprj")), -1, -1, 0, 2, pos);
+
+        let mut scores = vec![TeamScore::default(); 2];
+        let out = w
+            .count_team_flags(&mut scores, flag_count_mode(9), 0xf, 100, None)
+            .unwrap();
+        assert_eq!(out.held, vec![0, 1]);
+        assert!(w.flag_data.records[0].is_none());
+        assert!(w.scenery[0].deleted);
+        assert_eq!(w.fade_records.len(), 1);
+        assert_eq!(w.fade_records[0].object.index, 60);
+        assert_eq!(w.fade_records[0].object.kind, 5);
+        assert_eq!(w.fade_records[0].object.sub_kind, 1);
+        assert_eq!(w.fade_records[0].object.sub_limit, 30);
+        assert_eq!(scores[1].score, 0);
+        assert!(w.game.game_sound_requests.is_empty());
     }
 }

@@ -1004,7 +1004,7 @@ impl EngineWorld {
             return Ok(0);
         };
         let result = self.could_pick_up_found(m, &found)?;
-        if result == 0 {
+        if matches!(result, 0 | 3) {
             return Ok(0);
         }
         let mut projectile = found.projectile;
@@ -3133,5 +3133,38 @@ mod tests {
             .calculate_monster_speed(0)
             .expect_err("out-of-range raw +0x30 should halt");
         assert_eq!(err.site, draw_site::SPEED_ARTIFACT_WITHOUT_UNIT);
+    }
+
+    #[test]
+    fn give_object_at_ignores_ball_object() {
+        let mut w = setup_inventory_world();
+        let mut ball = crate::engine_rng::EngineObject::new(140, FourCC::new(*b"ball"));
+        ball.identifier = 19;
+        ball.kind = crate::flags::OBJECT_KIND_FLAG;
+        ball.flags = 0x10_0000;
+        w.scenery.push(crate::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 19,
+            first_draw: 0,
+            object: ball,
+            position: (0, 0),
+            facing: 0,
+            projectile: None,
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 1,
+        });
+
+        assert_eq!(w.monster_could_pick_up_object(0, 140, 19).unwrap(), 3);
+
+        let (mut rng, mut sites) = (BungieRng::new(1), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        assert_eq!(w.give_object_at(0, 140, 19, &mut r).unwrap(), 0);
+        assert_eq!(w.combat(0).carried, -1);
+        assert!(w.combat(0).inventory.is_empty());
+        assert!(!w.scenery[0].deleted);
     }
 }

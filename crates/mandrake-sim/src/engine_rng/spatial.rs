@@ -820,7 +820,7 @@ impl EngineWorld {
         }
         crate::pathfinding::ObjectView {
             index: o.index as i16,
-            identifier: 0,
+            identifier: o.identifier as u16,
             flags,
             position: m.position,
             facing: m.facing,
@@ -1274,7 +1274,7 @@ impl EngineWorld {
                     }
                     crate::pathfinding::ObjectView {
                         index: o.index as i16,
-                        identifier: 0,
+                        identifier: o.identifier as u16,
                         flags,
                         position: m.position,
                         facing: m.facing,
@@ -1387,5 +1387,54 @@ impl EngineWorld {
         }
         v.sort_by_key(|&(link, _)| std::cmp::Reverse(link));
         v.into_iter().map(|(_, o)| o).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mandrake_common::FourCC;
+
+    use crate::engine_rng::{EngineMonster, EngineObject, EngineWorld, MonsterDefinition};
+
+    #[test]
+    fn monster_object_views_preserve_object_identifier() {
+        let mut w = EngineWorld::default();
+        w.cells.width = 16;
+        w.cells.height = 16;
+        w.monster_definitions
+            .push(MonsterDefinition::from_bytes(FourCC::new(*b"mon0"), &vec![0u8; 0x224]).unwrap());
+        let mut obj = EngineObject::new(12, FourCC::new(*b"col0"));
+        obj.identifier = 0x1234;
+        w.monsters.push(EngineMonster {
+            index: 0,
+            identifier: 7,
+            first_draw: 0,
+            definition: 0,
+            object: obj,
+            mode: 1,
+            anim_state: 0,
+            speed: 0,
+            position: (2 * 512 + 100, 3 * 512 + 100),
+            flags: 0,
+            flags_8: 0,
+            neighbours: 0,
+            impassable: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 0,
+            owner: 0,
+            facing: 0,
+            formation: Default::default(),
+            cell_link: 1,
+            flying_height: 0,
+        });
+
+        assert_eq!(w.monster_object_view(0).identifier, 0x1234);
+
+        let cells = w.objects_in_box(2, 3, 1, 1);
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].len(), 1);
+        assert_eq!(cells[0][0].identifier, 0x1234);
     }
 }
