@@ -830,7 +830,7 @@ impl WorldHooks<'_, '_> {
         self.call_monster_died_procs(2)
     }
 
-    pub(super) fn pick_up_leg_start(&mut self, mv: &mut EngineMover) -> Result<(), Unmodelled> {
+    pub(crate) fn pick_up_leg_start(&mut self, mv: &mut EngineMover) -> Result<(), Unmodelled> {
         let i = self.monster;
         let id = self.world.monsters[i].identifier;
         self.world.monsters[i].flags_8 &= !0x4_0000;
@@ -869,17 +869,21 @@ impl WorldHooks<'_, '_> {
         mv: &mut EngineMover,
         point: (i32, i32),
     ) -> Result<(), Unmodelled> {
-        let i = self.monster;
-        self.world.monsters[i].flags &= 0xfffd_bfff;
-        let object = self.world.combat(i).pick_up;
-        let could = self
-            .world
-            .monster_could_pick_up_object(i, object.0, object.1)?;
-        let near = crate::engine_move::distance2d(point.0 - mv.x, point.1 - mv.y) < 0x101;
-        if could != 0 && near {
+        self.world.monsters[self.monster].flags &= 0xfffd_bfff;
+        if self.pick_up_in_reach(mv, point)? {
             return mv.set_mode(MoveMode::PickingUp, ModeState::Zero, self);
         }
         self.finish_action(mv)
+    }
+
+    fn pick_up_in_reach(&self, mv: &EngineMover, point: (i32, i32)) -> Result<bool, Unmodelled> {
+        let (index, identifier) = self.world.combat(self.monster).pick_up;
+        // A ball (3) can be ordered like a pick-up, but it is only walked into.
+        let could = self
+            .world
+            .monster_could_pick_up_object(self.monster, index, identifier)?;
+        Ok(!matches!(could, 0 | 3)
+            && crate::engine_move::distance2d(point.0 - mv.x, point.1 - mv.y) < 0x101)
     }
 
     pub(crate) fn pick_up_handler(&mut self, mv: &mut EngineMover) -> Result<(), Unmodelled> {
@@ -887,7 +891,7 @@ impl WorldHooks<'_, '_> {
         if self.world.monsters[i].object.anim_flags & 2 != 0 {
             let object = self.world.combat(i).pick_up;
             if let Some(point) = self.world.pick_up_point(object.0, object.1)
-                && crate::engine_move::distance2d(point.0 - mv.x, point.1 - mv.y) < 0x101
+                && self.pick_up_in_reach(mv, point)?
                 && self.with_mover_in_world(mv, |w, rng| {
                     w.give_object_at(i, object.0, object.1, rng)
                 })? != 0

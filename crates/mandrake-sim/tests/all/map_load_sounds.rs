@@ -1,5 +1,5 @@
 use crate::support::param;
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, game_options};
 use mandrake_math::BungieRng;
 use mandrake_rec::{CommandPacket, CommandType};
 use mandrake_sim::Simulation;
@@ -12,12 +12,13 @@ use mandrake_sim::game_state::{
     GAME_SOUND_CASUALTY, GAME_SOUND_PREGAME_OVER, GAME_SOUND_UNIT_LOST, GameState,
 };
 use mandrake_sim::map_actions::{
-    FLAG_ACTIVE, FLAG_INITIALLY_ACTIVE, FLAG_NO_ACTIVATION_DELAY, TYPE_ACTIONS, TYPE_INTEGER,
-    TYPE_MONSTERS,
+    FLAG_ACTIVE, FLAG_INITIALLY_ACTIVE, FLAG_NO_ACTIVATION_DELAY, MovementOrder, TYPE_ACTIONS,
+    TYPE_INTEGER, TYPE_MONSTERS,
 };
 use mandrake_sim::players::{GameSetup, Player, SOLO_GAME_OPTIONS, SoloGame, Team};
 use mandrake_sim::statistics::Statistics;
-use mandrake_tag::{MapActionRecord, MeshMapActions};
+use mandrake_sim::{MapSource, SetupRole};
+use mandrake_tag::{MapActionRecord, MeshMapActions, MeshTag};
 
 const UNIT: FourCC = FourCC::new(*b"unit");
 const MONS: FourCC = FourCC::new(*b"mons");
@@ -371,4 +372,108 @@ fn first_body_clears_pre_start_game_sounds_and_preserves_subsequent_sounds() {
         replay.local_commands.is_empty(),
         "replay first_body must not broadcast formation definition"
     );
+}
+
+fn minimal_unit_tag(group: [u8; 4], id: FourCC) -> Option<Vec<u8>> {
+    match (group, id) {
+        (g, i) if g == *b"unit" && i == UNIT => Some([MONS.0, CORE.0].concat()),
+        (g, i) if g == *b"core" && i == CORE => {
+            let mut core = vec![0u8; 16];
+            core[0..4].copy_from_slice(&COLL.0);
+            core[4..6].copy_from_slice(&1i16.to_be_bytes());
+            Some(core)
+        }
+        (g, i) if g == *b"mons" && i == MONS => Some(minimal_monster_bytes()),
+        (g, i) if g == *b"obje" && i == OBJE => Some(minimal_object_bytes(100)),
+        (g, i) if g == *b".256" && i == COLL => Some(minimal_collection_bytes()),
+        _ => None,
+    }
+}
+
+#[test]
+fn units_are_put_on_hold_for_trading_after_the_orders_of_the_map_load() {
+    let no_actions = MeshMapActions {
+        actions: Vec::new(),
+        param_buffer_le: Vec::new(),
+    };
+    let mesh_bytes = mesh_with_units_and_actions(&[100, 101], &no_actions);
+    let mesh = MeshTag::from_bytes(&mesh_bytes).expect("synthetic mesh");
+    let map = MapSource {
+        mesh_data: &mesh_bytes,
+        mesh: &mesh,
+        tags: &minimal_unit_tag,
+        params: GameParameters::solo(2),
+    };
+    let header = mandrake_rec::RecordingHeader {
+        name: String::new(),
+        tag_type: mandrake_rec::RecordingHeader::TAG_TYPE,
+        version: 0,
+        sub_version: 0,
+        mode: 2,
+        game_type: 13,
+        game_options_flags: game_options::UNIT_TRADING,
+        time_limit: 600,
+        end_tick: 0,
+        planning_time: 60,
+        mesh_tag_id: FourCC::new(*b"test"),
+        map_name: String::new(),
+        version_id: 0,
+        initial_seed: 0,
+        seed: 0,
+        active_plugins: Vec::new(),
+        players: vec![mandrake_rec::PlayerInfo {
+            team: 0,
+            field_02: 0,
+            name: "player".to_string(),
+        }],
+        teams: Vec::new(),
+        monster_initializers: Vec::new(),
+    };
+    let mut sim = Simulation::from_recording(&mandrake_rec::Recording {
+        header,
+        tick_commands: Vec::new(),
+    });
+    sim.load_map(&map, SetupRole::Headless)
+        .expect("synthetic map load succeeds");
+
+    // What an ambient unit's map action does in the load's update of the map actions.
+    let (x, y) = sim.engine.monsters[0].position;
+    sim.engine.pending_orders.push(MovementOrder {
+        monster: 0,
+        waypoints: vec![(x + 512, y)],
+        flags: 0,
+        facing: 0,
+        action: -2,
+    });
+    sim.populate_map(&map, SetupRole::Headless, None);
+
+    assert!(sim.engine.pending_orders.is_empty());
+    assert_eq!(sim.engine.monsters[0].flags & 0x1022, 0x1022, "ordered");
+    for m in &sim.engine.monsters {
+        assert_eq!(m.flags & 0x40_0040, 0x40_0040, "{} on hold", m.identifier);
+    }
+}
+
+#[test]
+fn a_marker_of_a_netgame_target_makes_a_netgame_target() {
+    let no_actions = MeshMapActions {
+        actions: Vec::new(),
+        param_buffer_le: Vec::new(),
+    };
+    let mut mesh_bytes = mesh_with_units_and_actions(&[100, 101], &no_actions);
+    // The markers' offset in the header, from the end of the header.
+    let offset = u32::from_be_bytes(mesh_bytes[56..60].try_into().unwrap());
+    let first_marker = 1024 + offset as usize;
+    mesh_bytes[first_marker..first_marker + 4].copy_from_slice(&0x10u32.to_be_bytes());
+
+    let mut sim = Simulation::solo_game(SoloGame {
+        seed: 7,
+        difficulty: 2,
+        options: SOLO_GAME_OPTIONS,
+    });
+    sim.load_engine_map(&mesh_bytes, &minimal_unit_tag, GameParameters::solo(2))
+        .expect("synthetic map load succeeds");
+    let target = |i: usize| sim.engine.monsters[i].flags_8 & 0x800 != 0;
+    assert!(target(0));
+    assert!(!target(1));
 }

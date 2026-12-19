@@ -268,7 +268,6 @@ impl Simulation {
         }
         let mut world = load.world;
         world.game_options = options.option_flags;
-        world.initialize_monster_placements();
         for mut p in std::mem::take(&mut world.projectile_records) {
             self.combat.next_projectile_id += 1;
             p.id = self.combat.next_projectile_id;
@@ -424,6 +423,8 @@ impl Simulation {
             }
         }
         self.apply_engine_orders();
+        // After the orders of the map actions run at load: an order takes the hold flag away.
+        self.engine.initialize_monster_placements();
         out
     }
 
