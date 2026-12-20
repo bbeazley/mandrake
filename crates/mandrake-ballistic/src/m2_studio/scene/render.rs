@@ -479,7 +479,7 @@ impl M2ViewportScene {
                 queue,
                 depth,
                 (width, height),
-                Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
                 &camera,
                 ao_cfg,
             );

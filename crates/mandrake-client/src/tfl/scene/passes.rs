@@ -1370,7 +1370,6 @@ impl TflScene {
             targets.depth,
             size,
             self.terrain_renderer.config.target_format,
-            targets.color_texture.map(wgpu::Texture::format),
             camera,
             self.look.view.ao_config,
         );

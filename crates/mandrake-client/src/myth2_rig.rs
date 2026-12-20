@@ -2140,7 +2140,6 @@ impl Myth2RenderRig {
             world_targets.depth,
             scene_size,
             default_target_format,
-            world_targets.color_texture.map(wgpu::Texture::format),
             camera,
             ao_config,
         );

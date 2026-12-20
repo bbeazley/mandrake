@@ -1518,7 +1518,6 @@ mod team_cache_tests {
                 &depth_view,
                 (w, h),
                 wgpu::TextureFormat::Rgba8UnormSrgb,
-                Some(wgpu::TextureFormat::Rgba8UnormSrgb),
                 &camera,
                 mandrake_render::GtaoConfig {
                     quality,

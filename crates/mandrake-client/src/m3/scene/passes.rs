@@ -1967,9 +1967,6 @@ impl M3GpuScene {
             scene_depth,
             (scene_w, scene_h),
             self.scene_format,
-            scene_scale
-                .map(|s| s.color_texture().format())
-                .or(Some(self.scene_format)),
             camera,
             self.ao_config,
         );

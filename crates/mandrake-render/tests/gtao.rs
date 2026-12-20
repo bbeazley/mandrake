@@ -3,7 +3,7 @@ mod support;
 use bytemuck::{Pod, Zeroable};
 use mandrake_render::{AoQuality, GtaoConfig, GtaoPass};
 use mandrake_view::camera::Camera;
-use support::gpu;
+use support::{block_on, gpu};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -106,7 +106,25 @@ fn render_corner_scene(
     size: (u32, u32),
     quality: AoQuality,
 ) -> (RenderedScene, Option<(u32, u32)>, bool) {
+    render_corner_scene_with_view(device, queue, format, format, size, quality, false)
+}
+
+fn render_corner_scene_with_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture_format: wgpu::TextureFormat,
+    view_format: wgpu::TextureFormat,
+    size: (u32, u32),
+    quality: AoQuality,
+    use_slot: bool,
+) -> (RenderedScene, Option<(u32, u32)>, bool) {
     let (w, h) = size;
+    let view_formats_storage = [view_format];
+    let view_formats: &[wgpu::TextureFormat] = if view_format != texture_format {
+        &view_formats_storage
+    } else {
+        &[]
+    };
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("GTAO Test Color"),
         size: wgpu::Extent3d {
@@ -117,11 +135,14 @@ fn render_corner_scene(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: texture_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
+        view_formats,
     });
-    let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(view_format),
+        ..Default::default()
+    });
 
     let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("GTAO Test Depth"),
@@ -208,12 +229,12 @@ fn render_corner_scene(
             module: &shader,
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
-                format,
+                format: view_format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: mandrake_render::scene_constants(format),
+                constants: mandrake_render::scene_constants(view_format),
                 ..Default::default()
             },
         }),
@@ -289,21 +310,38 @@ fn render_corner_scene(
         usage: wgpu::BufferUsages::VERTEX,
     });
 
-    let mut gtao = GtaoPass::new(device, format);
-    let config = GtaoConfig::with_quality(quality);
-    gtao.prepare(
-        device,
-        queue,
-        &depth_view,
-        size,
-        Some(format),
-        &camera,
-        config,
-    );
-    let half_res = gtao.half_res_size();
-    let active = gtao.is_active();
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
-    let bpp = match format {
+    let config = GtaoConfig::with_quality(quality);
+    let mut gtao_slot: Option<GtaoPass> = None;
+    if use_slot {
+        GtaoPass::prepare_slot(
+            &mut gtao_slot,
+            device,
+            queue,
+            &depth_view,
+            size,
+            view_format,
+            &camera,
+            config,
+        );
+    } else {
+        let mut gtao = GtaoPass::new(device, view_format);
+        gtao.prepare(
+            device,
+            queue,
+            &depth_view,
+            size,
+            view_format,
+            &camera,
+            config,
+        );
+        gtao_slot = Some(gtao);
+    }
+    let half_res = gtao_slot.as_ref().and_then(GtaoPass::half_res_size);
+    let active = gtao_slot.as_ref().is_some_and(GtaoPass::is_active);
+
+    let bpp = match texture_format {
         wgpu::TextureFormat::Rgba16Float => 8,
         _ => 4,
     };
@@ -350,7 +388,9 @@ fn render_corner_scene(
         pass.set_vertex_buffer(0, vbuf.slice(..));
         pass.draw(0..verts.len() as u32, 0..1);
     }
-    gtao.encode(&mut encoder, &color_view);
+    if let Some(gtao) = gtao_slot.as_ref() {
+        gtao.encode(&mut encoder, &color_view);
+    }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &color_tex,
@@ -373,6 +413,11 @@ fn render_corner_scene(
         },
     );
     queue.submit([encoder.finish()]);
+    let validation_err = block_on(scope.pop());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error for tex={texture_format:?} view={view_format:?}: {validation_err:?}"
+    );
 
     let slice = read_buf.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -384,6 +429,10 @@ fn render_corner_scene(
     let raw = slice.get_mapped_range().unwrap().to_vec();
     read_buf.unmap();
 
+    let is_bgra = matches!(
+        texture_format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    );
     let mut luma_linear = Vec::with_capacity((w * h) as usize);
     let mut alpha = Vec::with_capacity((w * h) as usize);
     for y in 0..h {
@@ -397,6 +446,13 @@ fn render_corner_scene(
                     srgb_to_linear(f(2)),
                     srgb_to_linear(f(4)),
                     f(6),
+                )
+            } else if is_bgra {
+                (
+                    srgb_to_linear(f32::from(row[off + 2]) / 255.0),
+                    srgb_to_linear(f32::from(row[off + 1]) / 255.0),
+                    srgb_to_linear(f32::from(row[off]) / 255.0),
+                    f32::from(row[off + 3]) / 255.0,
                 )
             } else {
                 (
@@ -466,4 +522,64 @@ fn gtao_gpu_darkens_concave_corners_preserves_sky_and_handles_off_zero_cost() {
             );
         }
     }
+}
+
+#[test]
+fn gtao_apply_accepts_srgb_view_on_linear_bgra_texture() {
+    let Some((device, queue)) = gpu("gtao bgra srgb view test", wgpu::Features::empty()) else {
+        eprintln!("Notice: no GPU adapter, skipping");
+        return;
+    };
+    let size = (128, 128);
+    let idx = |x: u32, y: u32| (y * size.0 + x) as usize;
+
+    let (off, off_half, off_active) = render_corner_scene_with_view(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        size,
+        AoQuality::Off,
+        true,
+    );
+    assert!(!off_active);
+    assert_eq!(off_half, None);
+
+    let (scene, half, active) = render_corner_scene_with_view(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        size,
+        AoQuality::High,
+        true,
+    );
+    assert!(active);
+    assert_eq!(half, Some((64, 64)));
+
+    for x in 56..72 {
+        let sky_diff = (scene.luma_linear[idx(x, 2)] - off.luma_linear[idx(x, 2)]).abs();
+        assert!(
+            sky_diff < 1e-3,
+            "sky modified on Bgra8UnormSrgb view: {sky_diff}"
+        );
+    }
+
+    let corner_min = (64..76)
+        .map(|y| scene.luma_linear[idx(64, y)])
+        .fold(f32::INFINITY, f32::min);
+    let baseline_corner = off.luma_linear[idx(64, 70)];
+    let flat_ground = scene.luma_linear[idx(64, 118)];
+    assert!(
+        corner_min < baseline_corner - 0.04,
+        "expected clear corner darkening on Bgra8UnormSrgb view: corner_min={corner_min:.4}, baseline={baseline_corner:.4}"
+    );
+    assert!(
+        corner_min < flat_ground - 0.03,
+        "expected corner darker than flat floor on Bgra8UnormSrgb view: corner_min={corner_min:.4}, flat={flat_ground:.4}"
+    );
+    assert!(
+        (scene.alpha[idx(64, 70)] - 1.0).abs() < 1e-2,
+        "alpha modified on Bgra8UnormSrgb view"
+    );
 }

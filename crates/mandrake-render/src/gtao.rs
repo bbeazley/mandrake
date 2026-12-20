@@ -493,7 +493,7 @@ impl GtaoPass {
         queue: &wgpu::Queue,
         depth_view: &wgpu::TextureView,
         full_size: (u32, u32),
-        target_format: Option<wgpu::TextureFormat>,
+        target_format: wgpu::TextureFormat,
         camera: &Camera,
         config: GtaoConfig,
     ) {
@@ -501,16 +501,14 @@ impl GtaoPass {
             self.release_targets();
             return;
         }
-        if let Some(fmt) = target_format
-            && fmt != self.target_format
-        {
+        if target_format != self.target_format {
             self.apply_pipeline = Self::create_apply_pipeline(
                 device,
                 &self.apply_pipeline_layout,
                 &self.apply_shader,
-                fmt,
+                target_format,
             );
-            self.target_format = fmt;
+            self.target_format = target_format;
         }
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let clamped_size = (
@@ -544,20 +542,18 @@ impl GtaoPass {
         queue: &wgpu::Queue,
         depth_view: &wgpu::TextureView,
         full_size: (u32, u32),
-        default_target_format: wgpu::TextureFormat,
-        actual_target_format: Option<wgpu::TextureFormat>,
+        target_format: wgpu::TextureFormat,
         camera: &Camera,
         config: GtaoConfig,
     ) {
         if config.is_enabled() {
-            let init_format = actual_target_format.unwrap_or(default_target_format);
-            slot.get_or_insert_with(|| Self::new(device, init_format))
+            slot.get_or_insert_with(|| Self::new(device, target_format))
                 .prepare(
                     device,
                     queue,
                     depth_view,
                     full_size,
-                    actual_target_format,
+                    target_format,
                     camera,
                     config,
                 );
@@ -827,7 +823,6 @@ mod tests {
             &depth_view,
             (64, 64),
             wgpu::TextureFormat::Rgba8UnormSrgb,
-            None,
             &camera,
             GtaoConfig::default(),
         );
@@ -839,8 +834,7 @@ mod tests {
             &queue,
             &depth_view,
             (64, 64),
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            Some(wgpu::TextureFormat::Rgba8Unorm),
+            wgpu::TextureFormat::Rgba8Unorm,
             &camera,
             GtaoConfig {
                 quality: AoQuality::High,
@@ -848,6 +842,10 @@ mod tests {
             },
         );
         assert!(slot.as_ref().is_some_and(GtaoPass::is_active));
+        assert_eq!(
+            slot.as_ref().map(|g| g.target_format),
+            Some(wgpu::TextureFormat::Rgba8Unorm)
+        );
         assert_eq!(
             slot.as_ref().and_then(GtaoPass::half_res_size),
             Some((32, 32))
@@ -859,8 +857,26 @@ mod tests {
             &queue,
             &depth_view,
             (64, 64),
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            &camera,
+            GtaoConfig {
+                quality: AoQuality::High,
+                ..GtaoConfig::default()
+            },
+        );
+        assert!(slot.as_ref().is_some_and(GtaoPass::is_active));
+        assert_eq!(
+            slot.as_ref().map(|g| g.target_format),
+            Some(wgpu::TextureFormat::Bgra8UnormSrgb)
+        );
+
+        GtaoPass::prepare_slot(
+            &mut slot,
+            &device,
+            &queue,
+            &depth_view,
+            (64, 64),
             wgpu::TextureFormat::Rgba8UnormSrgb,
-            None,
             &camera,
             GtaoConfig::default(),
         );
