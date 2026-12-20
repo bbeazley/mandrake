@@ -41,7 +41,7 @@ mod tests {
         assert!(!base.hrtf);
         assert_eq!(base.reverb, ReverbPref::Auto);
         assert_eq!(base.fire, FirePref::Off);
-        assert_eq!(base.ao, AoPref::Low);
+        assert_eq!(base.ao, AoPref::Off);
         assert_eq!(base.resolution_scale_pct, 100);
 
         let initial = "\

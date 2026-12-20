@@ -290,7 +290,7 @@ mod tests {
         assert!(mr.preferences.sound_3d);
         assert!(!mr.preferences.hrtf);
         assert_eq!(mr.preferences.reverb, ReverbPref::Auto);
-        assert_eq!(mr.preferences.ao, AoPref::Low);
+        assert_eq!(mr.preferences.ao, AoPref::Off);
         assert_eq!(mr.preferences.fire, FirePref::Enhanced);
         assert_eq!(mr.preferences.resolution_scale_pct, 100);
 

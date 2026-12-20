@@ -104,7 +104,7 @@ The presets fetch the shipped `mandrake.original.toml` and `mandrake.modernretro
 register them via `install_conf(name, text)`, and pass `['--conf', name]` to `start_game`:
 
 - **Original** (`mandrake.original.toml`): original OpenGL/software parity settings (`sampling = "linear"`, `ao = "off"`, etc.).
-- **Retro-modern** (`mandrake.modernretro.toml`): modernized filters, real-time lighting, height fog, and scaled UI. The web demo overrides `ao = "off"` (desktop `mandrake.modernretro.toml` remains `ao = "low"`; pass `?args=--ao low` to re-enable GTAO).
+- **Retro-modern** (`mandrake.modernretro.toml`): modernized filters, real-time lighting, height fog, and scaled UI (`ao = "off"` by default; pass `?args=--ao low` to opt in to GTAO).
 
 The query string can override the defaults:
 `?play=MESH`, `?film=NAME`, `?menu`, `?room=CODE` (Myth II only: passes `--room CODE`, routing the

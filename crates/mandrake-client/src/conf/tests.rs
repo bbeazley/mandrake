@@ -144,8 +144,8 @@ fn the_shipped_presets_parse() {
             assert!(args.m3_ragdolls_enabled());
             assert_eq!(args.fire, Some(crate::args::Fire::Enhanced));
             assert!(args.fire_enhanced_enabled());
-            assert_eq!(args.ao, Some(crate::args::Ao::Low));
-            assert_eq!(args.ao_quality(), mandrake_render::AoQuality::Low);
+            assert_eq!(args.ao, Some(crate::args::Ao::Off));
+            assert_eq!(args.ao_quality(), mandrake_render::AoQuality::Off);
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
@@ -782,11 +782,11 @@ fn ao_toml_preset_key_parses_and_cli_wins() {
         read("[display]\nao = \"off\"\n", &["--ao", "high"]).ao,
         Some(crate::args::Ao::High)
     );
-    assert!(DEFAULT_CONF_TOML.contains("# ao = \"low\""));
+    assert!(DEFAULT_CONF_TOML.contains("# ao = \"off\""));
     assert_eq!(read(DEFAULT_CONF_TOML, &[]).ao, None);
     assert_eq!(
         read(DEFAULT_CONF_TOML, &[]).ao_quality(),
-        mandrake_render::AoQuality::Low
+        mandrake_render::AoQuality::Off
     );
 
     std::fs::remove_dir_all(&dir).unwrap();

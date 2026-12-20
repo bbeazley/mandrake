@@ -171,7 +171,7 @@ impl M2PresetState {
             water_enabled: false,
             water: WaterSettings::default(),
 
-            ao_quality: AoQuality::Low,
+            ao_quality: AoQuality::Off,
             ao_radius: DEFAULT_AO_RADIUS,
             ao_strength: DEFAULT_AO_STRENGTH,
 

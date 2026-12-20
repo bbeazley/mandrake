@@ -1128,8 +1128,8 @@ pub struct Args {
         long,
         value_enum,
         help = "Not parity: half-resolution horizon-based ambient occlusion (GTAO) on terrain \
-                and opaque 3D models (Myth II, TFL, and Myth III). off: disabled; low (default \
-                except with --sampling linear): 2 directions x 2 steps; high: 4 directions x 3 steps"
+                and opaque 3D models (Myth II, TFL, and Myth III). off (the default): disabled; \
+                low: 2 directions x 2 steps; high: 4 directions x 3 steps"
     )]
     pub(crate) ao: Option<Ao>,
 
@@ -2284,10 +2284,7 @@ impl Args {
     pub(crate) fn ao_quality(&self) -> mandrake_render::AoQuality {
         match self.ao {
             Some(ao) => ao.into_quality(),
-            None if self.sampling == crate::ui_scale::Sampling::Linear => {
-                mandrake_render::AoQuality::Off
-            }
-            None => mandrake_render::AoQuality::Low,
+            None => mandrake_render::AoQuality::Off,
         }
     }
 
@@ -3000,15 +2997,19 @@ mod sound_flag_tests {
     }
 
     #[test]
-    fn ao_mode_defaults_low_follows_linear_sampling_and_parses_values() {
+    fn ao_mode_defaults_off_and_parses_values() {
         use mandrake_render::AoQuality;
         let def = parse(&[]).unwrap();
         assert_eq!(def.ao, None);
-        assert_eq!(def.ao_quality(), AoQuality::Low);
+        assert_eq!(def.ao_quality(), AoQuality::Off);
 
         let lin = parse(&["--sampling", "linear"]).unwrap();
         assert_eq!(lin.ao, None);
         assert_eq!(lin.ao_quality(), AoQuality::Off);
+
+        let low = parse(&["--ao", "low"]).unwrap();
+        assert_eq!(low.ao, Some(Ao::Low));
+        assert_eq!(low.ao_quality(), AoQuality::Low);
 
         let lin_high = parse(&["--sampling", "linear", "--ao", "high"]).unwrap();
         assert_eq!(lin_high.ao, Some(Ao::High));

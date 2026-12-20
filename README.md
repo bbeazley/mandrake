@@ -173,7 +173,7 @@ Run `mandrake --help` for the full list. Common flags:
 | `--write-default-conf FILE` | Write all shipped settings with comments, then exit |
 | `--check-preset PATH... [--strict]` | Validate unified `*.preset.toml` / `.lighting.toml` sidecars without opening a window, then exit |
 | `--console-open` | Start with the floating in-game settings console (`~`) open |
-| `--ao off\|low\|high` | Half-resolution GTAO ambient occlusion on terrain and opaque 3D models (`low` by default; `off` with `--sampling linear`) |
+| `--ao off\|low\|high` | Opt-in half-resolution GTAO ambient occlusion on terrain and opaque 3D models (`off` by default) |
 | `--lighting-sun-softness FACTOR` | Directional sun 24-tap PCSS shadow penumbra softness (`0` to `3`, default `1`; `0` for fixed contact PCF) |
 | `--fire enhanced\|off` | Enable HDR fire, explosions, magic/lightning bloom, colored sparks, shockwave ripples, and dynamic light bounce (Myth II & Myth III) |
 | `--night-brightness PCT` | Adjust night-map ambient brightness (`-50` to `+100`) while keeping dynamic lighting and shadows active |

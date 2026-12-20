@@ -28,7 +28,7 @@ ui_scale = 200
 # The look switches, both games.
 lighting = "on"
 fog = "on"
-ao = "low"
+ao = "off"
 detail_shadows = true
 fire = "enhanced"
 # The Tarn plugin's "Last Stand at Tarn (Water Demo)" (85tl) and the Three Causeways plugin's maps

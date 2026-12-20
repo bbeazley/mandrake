@@ -56,7 +56,7 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers/colored sparks, heat-haze shimmer, refractive shockwave ripples, 4-level color-preserving Dual-Kawase bloom, and filmic composite |
 | `PointLightShadowAtlas`, `PointShadowPipelines`, `PointLightShadowUniforms` | `point_shadow.rs` | Shared 4-face point-light shadow atlas (`POINT_SHADOW_FACE_SIZE = 256`, up to `MAX_SHADOWED_POINT_LIGHTS = 6` lights) casting real-time shadows from terrain, models, and alpha-tested billboards |
 | `SunShadowMap`, `SunShadowFrustum`, `SunShadowConfig`, `SunShadowBounds`, `SunShadowUniforms` | `sun_shadow.rs` | Camera-fitted orthographic directional sun shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native / `2048` wasm32, clamped to device limits) with contact-hardening PCSS soft shadows (`sun_softness`) and off-screen caster stability |
-| `GtaoPass`, `GtaoConfig`, `GtaoUniforms`, `AoQuality` | `gtao.rs` | Half-resolution depth-only Ground-Truth Ambient Occlusion (`--ao off|low|high`, unified via `GtaoPass::prepare_slot`) with cross-bilateral depth-aware blur and multiplicative scene composite (`Off` allocates zero GPU targets) |
+| `GtaoPass`, `GtaoConfig`, `GtaoUniforms`, `AoQuality` | `gtao.rs` | Opt-in half-resolution depth-only Ground-Truth Ambient Occlusion (`--ao off|low|high`, default `off`, unified via `GtaoPass::prepare_slot`) with cross-bilateral depth-aware blur and multiplicative scene composite (`Off` allocates zero GPU targets) |
 | `OverlayRenderer` | `overlay.rs` | HUD and dialog bitmaps (`OverlayImage`, `OverlayLayer`) |
 | `InterfaceScaler` | `interface_scale.rs` | Draws the interface into a logical-size layer and scales it to the window (`composite`, `composite_content`, `composite_into`). Holds the FSR1 and Lanczos-2 passes |
 | `InterfacePresenter`, `MenuCanvasGpu` | `interface_present.rs` | Draws an `InterfacePicture` from the dialogs |
@@ -284,8 +284,8 @@ preset sidecars, or `mandrake.toml`) or forced with `--lighting-darkness` /
 
 ## Ambient occlusion (`--ao`)
 
-`mandrake_render::gtao::GtaoPass` adds depth-only half-resolution Ground-Truth Ambient Occlusion
-(`--ao off|low|high`, or `[display] ao`) across Myth II, TFL, and Myth III:
+`mandrake_render::gtao::GtaoPass` adds opt-in depth-only half-resolution Ground-Truth Ambient Occlusion
+(`--ao off|low|high`, or `[display] ao`, default `off`) across Myth II, TFL, and Myth III:
 
 - **Zero procedural art:** horizon integration samples only the rendered scene `Depth32Float`
   buffer via `inv_proj`, reconstructing minimum-depth-difference view normals and using analytical
