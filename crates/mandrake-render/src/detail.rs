@@ -597,6 +597,12 @@ pub struct DetailTextures {
     pub bind_group: wgpu::BindGroup,
 }
 
+impl Drop for DetailTextures {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 impl DetailTextures {
     pub fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

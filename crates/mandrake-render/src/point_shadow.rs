@@ -731,6 +731,12 @@ struct PointShadowAtlasStorage {
     face_bind_group: wgpu::BindGroup,
 }
 
+impl Drop for PointShadowAtlasStorage {
+    fn drop(&mut self) {
+        self._atlas_texture.destroy();
+    }
+}
+
 impl PointShadowAtlasStorage {
     fn new(device: &wgpu::Device, face_bind_group_layout: &wgpu::BindGroupLayout) -> Self {
         let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {

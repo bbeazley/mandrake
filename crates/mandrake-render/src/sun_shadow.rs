@@ -589,6 +589,12 @@ struct SunShadowStorage {
     face_bind_group: wgpu::BindGroup,
 }
 
+impl Drop for SunShadowStorage {
+    fn drop(&mut self) {
+        self._depth_texture.destroy();
+    }
+}
+
 impl SunShadowStorage {
     fn new(device: &wgpu::Device, face_bind_group_layout: &wgpu::BindGroupLayout) -> Self {
         let map_size = clamped_sun_shadow_map_size(device.limits().max_texture_dimension_2d);

@@ -27,6 +27,12 @@ pub struct LandscapeTexture {
     staging: crate::gpu_buf::GrowableGpuBuffer<u8>,
 }
 
+impl Drop for LandscapeTexture {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 impl LandscapeTexture {
     pub fn staging_buffer_mut(&mut self) -> &mut crate::gpu_buf::GrowableGpuBuffer<u8> {
         &mut self.staging
@@ -662,8 +668,8 @@ impl TerrainRenderer {
         height: u32,
         rgba: &[u8],
     ) -> wgpu::BindGroup {
-        self.create_landscape_texture(device, queue, width, height, rgba)
-            .bind_group
+        self.create_landscape_texture_parts(device, queue, width, height, rgba)
+            .1
     }
 
     pub fn create_landscape_texture(
@@ -674,6 +680,27 @@ impl TerrainRenderer {
         height: u32,
         rgba: &[u8],
     ) -> LandscapeTexture {
+        let (texture, bind_group) =
+            self.create_landscape_texture_parts(device, queue, width, height, rgba);
+        LandscapeTexture {
+            texture,
+            bind_group,
+            staging: crate::gpu_buf::GrowableGpuBuffer::new(
+                wgpu::BufferUsages::COPY_SRC,
+                4096,
+                "Landscape Rectangles",
+            ),
+        }
+    }
+
+    fn create_landscape_texture_parts(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let (upload_w, upload_h, pixels): (u32, u32, std::borrow::Cow<'_, [u8]>) =
             if crate::gpu_buf::validate_rgba_texture(device, width, height, rgba) {
@@ -720,52 +747,53 @@ impl TerrainRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let landscape = LandscapeTexture {
-            bind_group: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Landscape Bind Group"),
-                layout: &self.texture_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&device.create_sampler(
-                            &wgpu::SamplerDescriptor {
-                                label: Some("Landscape Linear Sampler"),
-                                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                                mag_filter: wgpu::FilterMode::Linear,
-                                min_filter: wgpu::FilterMode::Linear,
-                                mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                                anisotropy_clamp: crate::model::MODEL_TEXTURE_ANISOTROPY,
-                                ..Default::default()
-                            },
-                        )),
-                    },
-                ],
-            }),
-            texture,
-            staging: crate::gpu_buf::GrowableGpuBuffer::new(
-                wgpu::BufferUsages::COPY_SRC,
-                4096,
-                "Landscape Rectangles",
-            ),
-        };
-        landscape.write_region(
-            queue,
-            crate::landscape::PixelRect {
-                x: 0,
-                y: 0,
-                width: upload_w,
-                height: upload_h,
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Landscape Bind Group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&device.create_sampler(
+                        &wgpu::SamplerDescriptor {
+                            label: Some("Landscape Linear Sampler"),
+                            address_mode_u: wgpu::AddressMode::ClampToEdge,
+                            address_mode_v: wgpu::AddressMode::ClampToEdge,
+                            mag_filter: wgpu::FilterMode::Linear,
+                            min_filter: wgpu::FilterMode::Linear,
+                            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                            anisotropy_clamp: crate::model::MODEL_TEXTURE_ANISOTROPY,
+                            ..Default::default()
+                        },
+                    )),
+                },
+            ],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
             },
             &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * upload_w),
+                rows_per_image: Some(upload_h),
+            },
+            wgpu::Extent3d {
+                width: upload_w,
+                height: upload_h,
+                depth_or_array_layers: 1,
+            },
         );
-        landscape
+        (texture, bind_group)
     }
 
     pub fn update_uniforms(&self, queue: &wgpu::Queue, uniforms: &SceneUniforms) {

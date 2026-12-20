@@ -2,7 +2,7 @@ use crate::app::frame_budget::{self, GpuTimer};
 use crate::app::shell::{ShellGpu, WindowFacts};
 use crate::app::{ClientApp, GpuWindowState};
 use crate::myth2_rig::{Myth2RenderRig, Myth2WorldPipelines, RigBuildMode, RigBuildSpec};
-use crate::render_passes::create_depth_view;
+use crate::render_passes::create_depth_target;
 use crate::{hud, minimap, window_surface};
 use mandrake_render::{OverlayRenderer, RenderPipelineConfig};
 use std::sync::Arc;
@@ -179,10 +179,10 @@ impl ClientApp {
         drop(detail_packs);
         drop(hd_sprite_packs);
 
-        let depth_view = if rig.scene_scale.is_none() {
-            create_depth_view(&device, width, height)
+        let (depth_texture, depth_view) = if rig.scene_scale.is_none() {
+            create_depth_target(&device, width, height)
         } else {
-            create_depth_view(&device, 1, 1)
+            create_depth_target(&device, 1, 1)
         };
         let overlay = shared.overlay.sharing_pipelines(&device);
         let interface_scaler = shared.scaler.sharing_pipelines(&device);
@@ -193,6 +193,7 @@ impl ClientApp {
             rig,
             surface_config,
             surface_timeouts: window_surface::SurfaceTimeoutLog::default(),
+            depth_texture,
             depth_texture_view: depth_view,
             overlay,
             hud_images: hud::HudImages::default(),

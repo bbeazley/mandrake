@@ -153,9 +153,18 @@ impl VertexLayout for BillboardInstance {
     }
 }
 
+struct OwnedTextureGuard(wgpu::Texture);
+
+impl Drop for OwnedTextureGuard {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 #[derive(Clone)]
 pub struct AtlasShard {
     pub texture: wgpu::Texture,
+    _texture_guard: std::sync::Arc<OwnedTextureGuard>,
     pub view: wgpu::TextureView,
     pub bind_group: wgpu::BindGroup,
     pub width: u32,
@@ -1575,8 +1584,11 @@ fn atlas_shard_from_texture(
             },
         ],
     });
+    #[allow(clippy::arc_with_non_send_sync)]
+    let texture_guard = std::sync::Arc::new(OwnedTextureGuard(texture.clone()));
     AtlasShard {
         texture,
+        _texture_guard: texture_guard,
         view,
         bind_group,
         width: spec.width.max(1),
@@ -1753,8 +1765,11 @@ fn empty_texture_atlas(
     let (texture, view, bind_group) =
         create_texture_from_rgba(device, queue, layout, &img, Some("Empty Atlas"));
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    #[allow(clippy::arc_with_non_send_sync)]
+    let texture_guard = std::sync::Arc::new(OwnedTextureGuard(texture.clone()));
     let shard = AtlasShard {
         texture: texture.clone(),
+        _texture_guard: texture_guard,
         view: view.clone(),
         bind_group: bind_group.clone(),
         width: 1,

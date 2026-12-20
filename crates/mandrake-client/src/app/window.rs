@@ -14,7 +14,7 @@ use crate::interface_setup::{
     layout_interface, load_hud_with_metaserver_and_title, load_minimap_for_m3,
     load_minimap_with_metaserver,
 };
-use crate::render_passes::create_depth_view;
+use crate::render_passes::create_depth_target;
 use crate::start_camera::load_observer_physics_constants_with_addons;
 use crate::startup::Startup;
 use crate::{settings, ui_scale};
@@ -630,8 +630,11 @@ impl ClientApp {
                     edge.resize(&gpu.rig.device, scene_size.0, scene_size.1);
                 }
             } else {
-                gpu.depth_texture_view =
+                let (depth_texture, depth_view) =
                     size_targets(&gpu.rig.device, size, gpu.rig.reflection_edge.as_mut());
+                gpu.depth_texture.destroy();
+                gpu.depth_texture = depth_texture;
+                gpu.depth_texture_view = depth_view;
             }
         }
     }
@@ -645,12 +648,12 @@ pub(crate) fn size_targets(
     device: &wgpu::Device,
     size: PhysicalSize<u32>,
     edge: Option<&mut mandrake_render::ReflectionEdge>,
-) -> wgpu::TextureView {
+) -> (wgpu::Texture, wgpu::TextureView) {
     let (width, height) = surface_extent(size);
     if let Some(edge) = edge {
         edge.resize(device, width, height);
     }
-    create_depth_view(device, width, height)
+    create_depth_target(device, width, height)
 }
 
 fn zoom_screen(window: Option<&winit::window::Window>, own: (u32, u32)) -> (u32, u32) {
@@ -718,7 +721,7 @@ mod tests {
             return;
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _view = size_targets(&device, PhysicalSize::new(0, 0), None);
+        let (_tex, _view) = size_targets(&device, PhysicalSize::new(0, 0), None);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
     }

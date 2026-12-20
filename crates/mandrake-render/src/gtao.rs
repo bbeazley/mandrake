@@ -150,14 +150,25 @@ pub struct GtaoUniforms {
 struct GtaoTargets {
     full_size: (u32, u32),
     half_size: (u32, u32),
+    ao_raw_texture: wgpu::Texture,
     ao_raw_view: wgpu::TextureView,
+    ao_blur_h_texture: wgpu::Texture,
     ao_blur_h_view: wgpu::TextureView,
+    ao_final_texture: wgpu::Texture,
     ao_final_view: wgpu::TextureView,
     depth_view: Option<wgpu::TextureView>,
     ao_bg: Option<wgpu::BindGroup>,
     blur_h_bg: Option<wgpu::BindGroup>,
     blur_v_bg: Option<wgpu::BindGroup>,
     apply_bg: Option<wgpu::BindGroup>,
+}
+
+impl Drop for GtaoTargets {
+    fn drop(&mut self) {
+        self.ao_raw_texture.destroy();
+        self.ao_blur_h_texture.destroy();
+        self.ao_final_texture.destroy();
+    }
 }
 
 impl GtaoTargets {
@@ -182,14 +193,21 @@ impl GtaoTargets {
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
-            tex.create_view(&wgpu::TextureViewDescriptor::default())
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
         };
+        let (ao_raw_texture, ao_raw_view) = create_ao_tex("GTAO Raw Texture");
+        let (ao_blur_h_texture, ao_blur_h_view) = create_ao_tex("GTAO Blur H Texture");
+        let (ao_final_texture, ao_final_view) = create_ao_tex("GTAO Final Texture");
         Self {
             full_size: (full_w, full_h),
             half_size,
-            ao_raw_view: create_ao_tex("GTAO Raw Texture"),
-            ao_blur_h_view: create_ao_tex("GTAO Blur H Texture"),
-            ao_final_view: create_ao_tex("GTAO Final Texture"),
+            ao_raw_texture,
+            ao_raw_view,
+            ao_blur_h_texture,
+            ao_blur_h_view,
+            ao_final_texture,
+            ao_final_view,
             depth_view: None,
             ao_bg: None,
             blur_h_bg: None,

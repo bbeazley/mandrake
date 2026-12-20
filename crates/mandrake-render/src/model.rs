@@ -168,6 +168,14 @@ pub struct AnimatedSubmeshFrames {
     pub frames: Vec<(usize, Option<wgpu::BindGroup>)>,
 }
 
+struct OwnedBuffer(wgpu::Buffer);
+
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 pub struct ModelMesh {
     pub id: u64,
     pub vertex_buffer: wgpu::Buffer,
@@ -182,6 +190,9 @@ pub struct ModelMesh {
     pub depth_keys: Option<wgpu::Buffer>,
     pub animated_submeshes: Option<std::sync::Arc<Vec<AnimatedSubmeshFrames>>>,
     pub local_bounds: ([f32; 3], f32),
+    _vertex_guard: std::sync::Arc<OwnedBuffer>,
+    _index_guard: std::sync::Arc<OwnedBuffer>,
+    _depth_keys_guard: Option<std::sync::Arc<OwnedBuffer>>,
 }
 
 fn compute_local_bounds(vertices: &[ModelVertex]) -> ([f32; 3], f32) {
@@ -260,6 +271,10 @@ impl ModelMesh {
 
         let translucent_triangles = TranslucentTriangle::collect(vertices, indices, &submeshes);
         let local_bounds = compute_local_bounds(vertices);
+        #[allow(clippy::arc_with_non_send_sync)]
+        let _vertex_guard = std::sync::Arc::new(OwnedBuffer(vertex_buffer.clone()));
+        #[allow(clippy::arc_with_non_send_sync)]
+        let _index_guard = std::sync::Arc::new(OwnedBuffer(index_buffer.clone()));
 
         Self {
             id: next_model_mesh_id(),
@@ -275,6 +290,9 @@ impl ModelMesh {
             depth_keys: None,
             animated_submeshes: None,
             local_bounds,
+            _vertex_guard,
+            _index_guard,
+            _depth_keys_guard: None,
         }
     }
 
@@ -306,13 +324,17 @@ impl ModelMesh {
     }
 
     pub fn with_depth_keys(mut self, device: &wgpu::Device) -> Self {
-        self.depth_keys = Some(device.create_buffer(&wgpu::BufferDescriptor {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Model Depth Keys"),
             size: (self.cpu_vertices.len().max(1) * core::mem::size_of::<f32>())
                 as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        }));
+        });
+        #[allow(clippy::arc_with_non_send_sync)]
+        let guard = std::sync::Arc::new(OwnedBuffer(buf.clone()));
+        self._depth_keys_guard = Some(guard);
+        self.depth_keys = Some(buf);
         self
     }
 
@@ -690,6 +712,9 @@ impl ModelMesh {
             depth_keys: self.depth_keys.clone(),
             animated_submeshes: self.animated_submeshes.clone(),
             local_bounds: self.local_bounds,
+            _vertex_guard: self._vertex_guard.clone(),
+            _index_guard: self._index_guard.clone(),
+            _depth_keys_guard: self._depth_keys_guard.clone(),
         }
     }
 
@@ -1177,6 +1202,18 @@ pub struct ModelRenderer {
     pub default_model_buffer: wgpu::Buffer,
     opaque_bundle: Mutex<Option<CachedModelBundle>>,
     depth_only_bundle: Mutex<Option<CachedModelBundle>>,
+    owned_textures: Mutex<Vec<wgpu::Texture>>,
+}
+
+impl Drop for ModelRenderer {
+    fn drop(&mut self) {
+        self.default_model_buffer.destroy();
+        if let Ok(mut textures) = self.owned_textures.lock() {
+            for tex in textures.drain(..) {
+                tex.destroy();
+            }
+        }
+    }
 }
 
 impl ModelRenderer {
@@ -1658,6 +1695,7 @@ impl ModelRenderer {
             default_model_buffer,
             opaque_bundle: Mutex::new(None),
             depth_only_bundle: Mutex::new(None),
+            owned_textures: Mutex::new(Vec::new()),
         }
     }
 
@@ -1728,6 +1766,9 @@ impl ModelRenderer {
         }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        if let Ok(mut textures) = self.owned_textures.lock() {
+            textures.push(texture);
+        }
 
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Model Surface Texture Bind Group"),

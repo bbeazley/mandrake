@@ -243,6 +243,19 @@ pub struct FftWaves {
     pending_encode: AtomicBool,
 }
 
+impl Drop for FftWaves {
+    fn drop(&mut self) {
+        self.texture.destroy();
+        self.spectrum_tex.destroy();
+        for tex in &self.work_a {
+            tex.destroy();
+        }
+        for tex in &self.work_b {
+            tex.destroy();
+        }
+    }
+}
+
 impl FftWaves {
     pub fn new(device: &wgpu::Device, settings: FftSettings) -> Self {
         use wgpu::util::DeviceExt;

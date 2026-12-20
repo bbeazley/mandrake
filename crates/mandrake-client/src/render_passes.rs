@@ -1201,11 +1201,11 @@ pub(crate) fn scale_pixel_rect(
     )
 }
 
-pub(crate) fn create_depth_view(
+pub(crate) fn create_depth_target(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-) -> wgpu::TextureView {
+) -> (wgpu::Texture, wgpu::TextureView) {
     let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Depth Texture"),
         size: wgpu::Extent3d {
@@ -1220,7 +1220,16 @@ pub(crate) fn create_depth_view(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    depth_texture.create_view(&wgpu::TextureViewDescriptor::default())
+    let view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (depth_texture, view)
+}
+
+pub(crate) fn create_depth_view(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> wgpu::TextureView {
+    create_depth_target(device, width, height).1
 }
 
 #[cfg(test)]

@@ -496,6 +496,8 @@ pub struct TerrainMesh {
     media_dirty_occluder_runs: Vec<Range<u32>>,
     media_staging: Option<wgpu::Buffer>,
     media_schedule: Option<MediaSchedule>,
+    pending_retire_media_scatter: Vec<MediaScatterGpu>,
+    retired_media_scatter: Vec<MediaScatterGpu>,
     media_scatter_pipeline: Option<MediaScatterPipeline>,
     vertex_buffer_is_storage: bool,
     cell_size: f32,
@@ -512,6 +514,23 @@ pub struct TerrainMesh {
     grid_dependents: Option<Vec<Vec<u32>>>,
     moved_entries_scratch: Vec<u32>,
     media_time: Option<i32>,
+}
+
+impl Drop for TerrainMesh {
+    fn drop(&mut self) {
+        self.vertex_buffer.destroy();
+        self.index_buffer.destroy();
+        if let Some(buf) = &self.shadow_index_buffer {
+            buf.destroy();
+        }
+        self.occluder_buffer.destroy();
+        if let Some(buf) = &self.media_staging {
+            buf.destroy();
+        }
+        if let Some(buf) = &self.detail_buffer {
+            buf.destroy();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -635,6 +654,13 @@ struct MediaScatterGpu {
     _scatters_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     workgroups: u32,
+}
+
+impl Drop for MediaScatterGpu {
+    fn drop(&mut self) {
+        self.positions_buffer.destroy();
+        self._scatters_buffer.destroy();
+    }
 }
 
 struct MediaSchedule {
@@ -764,12 +790,16 @@ impl MediaSchedule {
         }
         let limits = device.limits();
         let max_binding = limits.max_storage_buffer_binding_size;
+        let max_buffer = limits.max_buffer_size;
         let pos_bytes = (self.positions.len() * core::mem::size_of::<[f32; 3]>()) as u64;
         let scat_bytes = (self.scatters.len() * core::mem::size_of::<MediaScatter>()) as u64;
         let workgroups = (self.scatters.len() as u32).div_ceil(GPU_SCATTER_WORKGROUP_SIZE);
         if pos_bytes > max_binding
             || scat_bytes > max_binding
             || vertex_buffer.size() > max_binding
+            || pos_bytes > max_buffer
+            || scat_bytes > max_buffer
+            || vertex_buffer.size() > max_buffer
             || workgroups > limits.max_compute_workgroups_per_dimension
         {
             return;
@@ -951,7 +981,9 @@ impl TerrainMesh {
         occluder_indices: &[u32],
         occluder_depth: Vec<OccluderDepth>,
     ) -> Self {
-        let vertex_buffer_is_storage = supports_compute_scatter(device);
+        let vertex_bytes = std::mem::size_of_val(vertices) as u64;
+        let vertex_buffer_is_storage = supports_compute_scatter(device)
+            && vertex_bytes <= device.limits().max_storage_buffer_binding_size;
         let mut vertex_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         if vertex_buffer_is_storage {
             vertex_usage |= wgpu::BufferUsages::STORAGE;
@@ -1016,6 +1048,8 @@ impl TerrainMesh {
             media_dirty_occluder_runs: Vec::new(),
             media_staging: None,
             media_schedule: None,
+            pending_retire_media_scatter: Vec::new(),
+            retired_media_scatter: Vec::new(),
             media_scatter_pipeline: None,
             vertex_buffer_is_storage,
             cell_size: 1.0,
@@ -1479,6 +1513,14 @@ impl TerrainMesh {
         )
     }
 
+    pub(crate) fn invalidate_media_schedule(&mut self) {
+        if let Some(mut schedule) = self.media_schedule.take()
+            && let Some(gpu) = schedule.gpu.take()
+        {
+            self.pending_retire_media_scatter.push(gpu);
+        }
+    }
+
     pub fn update_media(
         &mut self,
         device: &wgpu::Device,
@@ -1503,6 +1545,13 @@ impl TerrainMesh {
             return;
         }
         self.media_time = Some(local_time);
+        // Retire GPU scatter buffers that were invalidated on an earlier tick
+        // (guaranteed post-submit, avoiding Firefox WebGPU invalid-buffer errors).
+        self.retired_media_scatter.clear();
+        std::mem::swap(
+            &mut self.retired_media_scatter,
+            &mut self.pending_retire_media_scatter,
+        );
         if self.media_vertices.is_empty() && self.media_mids.is_empty() {
             return;
         }
@@ -1682,12 +1731,15 @@ impl TerrainMesh {
             .as_ref()
             .is_none_or(|buf| buf.size() < needed)
         {
-            self.media_staging = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            let next = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Terrain Media Staging Buffer"),
                 size: needed,
                 usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }));
+            });
+            if let Some(old) = self.media_staging.replace(next) {
+                old.destroy();
+            }
         }
         let staging = self.media_staging.as_ref().unwrap();
         if let Some(mut view) = queue.write_buffer_with(staging, 0, needed_nz) {

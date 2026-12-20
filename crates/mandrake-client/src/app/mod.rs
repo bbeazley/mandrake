@@ -309,6 +309,7 @@ pub(crate) struct GpuWindowState {
     pub(crate) rig: crate::myth2_rig::Myth2RenderRig,
     surface_config: wgpu::SurfaceConfiguration,
     surface_timeouts: window_surface::SurfaceTimeoutLog,
+    depth_texture: wgpu::Texture,
     depth_texture_view: wgpu::TextureView,
     overlay: OverlayRenderer,
     hud_images: hud::HudImages,
@@ -320,6 +321,12 @@ pub(crate) struct GpuWindowState {
     dialog_scaler: mandrake_render::InterfaceScaler,
     gpu_timer: Option<frame_budget::GpuTimer>,
     screen_fade: mandrake_render::ScreenFade,
+}
+
+impl Drop for GpuWindowState {
+    fn drop(&mut self) {
+        self.depth_texture.destroy();
+    }
 }
 
 impl ClientApp {

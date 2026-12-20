@@ -23,6 +23,14 @@ enum SsrColorSource {
     },
 }
 
+impl Drop for SsrColorSource {
+    fn drop(&mut self) {
+        if let Self::Copy { texture, .. } = self {
+            texture.destroy();
+        }
+    }
+}
+
 struct SsrSourceCache {
     src_size: (u32, u32),
     src_format: wgpu::TextureFormat,
@@ -45,6 +53,19 @@ pub(super) struct WaterSsr {
     refl_target: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
     bound_dummy: bool,
     cache: Mutex<Option<SsrSourceCache>>,
+}
+
+impl Drop for WaterSsr {
+    fn drop(&mut self) {
+        self._dummy_texture.destroy();
+        self._refl_dummy_texture.destroy();
+        if let Some((tex, _, _)) = &self.half_target {
+            tex.destroy();
+        }
+        if let Some((tex, _, _)) = &self.refl_target {
+            tex.destroy();
+        }
+    }
 }
 
 impl WaterSsr {
@@ -254,8 +275,12 @@ impl WaterSsr {
         active: bool,
     ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
         if !active {
-            self.half_target = None;
-            self.refl_target = None;
+            if let Some((tex, _, _)) = self.half_target.take() {
+                tex.destroy();
+            }
+            if let Some((tex, _, _)) = self.refl_target.take() {
+                tex.destroy();
+            }
             if let Ok(mut guard) = self.cache.lock() {
                 *guard = None;
             }
@@ -302,8 +327,15 @@ impl WaterSsr {
         };
         let (ssr_tex, ssr_view) = make_half("Water SSR Half-Res Scene");
         let (refl_tex, refl_view) = make_half("Water SSR Half-Res Reflection Trace");
-        self.half_target = Some((ssr_tex, ssr_view.clone(), half));
-        self.refl_target = Some((refl_tex, refl_view.clone(), half));
+        if let Some((old, _, _)) = self.half_target.replace((ssr_tex, ssr_view.clone(), half)) {
+            old.destroy();
+        }
+        if let Some((old, _, _)) = self
+            .refl_target
+            .replace((refl_tex, refl_view.clone(), half))
+        {
+            old.destroy();
+        }
         self.bound_dummy = false;
         Some((ssr_view, refl_view))
     }

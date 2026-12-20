@@ -333,6 +333,12 @@ pub(super) struct Shelter {
     pub(super) inline: Option<Box<(ShelterMap, Vec<[u8; 3]>)>>,
 }
 
+impl Drop for Shelter {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
 pub(super) fn shelter_texels(map: &ShelterMap, static_gba: &[[u8; 3]], job: ShelterJob) -> Vec<u8> {
     let (n, direction, windiness) = job;
     #[cfg(not(target_arch = "wasm32"))]

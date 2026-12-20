@@ -65,6 +65,14 @@ pub struct RippleField {
     pending: Vec<Disturbance>,
 }
 
+impl Drop for RippleField {
+    fn drop(&mut self) {
+        for tex in &self._textures {
+            tex.destroy();
+        }
+    }
+}
+
 /// Pending disturbances kept between steps.
 const MAX_PENDING: usize = 4 * MAX_DISTURBANCES;
 

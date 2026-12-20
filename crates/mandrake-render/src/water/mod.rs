@@ -42,6 +42,8 @@ pub struct WaterShading {
     bindings: Box<WaterBindings>,
     cached_surface_draw: Box<std::sync::Mutex<Option<CachedSurfaceDraw>>>,
     layer: Option<wgpu::Texture>,
+    submerged_texture: Option<wgpu::Texture>,
+    submerged_height_texture: Option<wgpu::Texture>,
     category4: Option<WaterCategory4>,
     display_format: wgpu::TextureFormat,
     ripples: Option<Box<crate::water::ripples::RippleField>>,
@@ -75,6 +77,29 @@ pub struct WaterShading {
     uniforms: WaterUniforms,
     wobble: MediaWobble,
     mesh_flags: u32,
+}
+
+impl Drop for WaterShading {
+    fn drop(&mut self) {
+        if let Some(tex) = &self.layer {
+            tex.destroy();
+        }
+        if let Some(tex) = &self.submerged_texture {
+            tex.destroy();
+        }
+        if let Some(tex) = &self.submerged_height_texture {
+            tex.destroy();
+        }
+        self.sub_band_lut.destroy();
+        self.floor_texture.destroy();
+        self.floor_fast_texture.destroy();
+        self.smooth_floor_texture.destroy();
+        self.map_colors.destroy();
+        self.cell_light.destroy();
+        if let Some(buf) = &self.lowered {
+            buf.destroy();
+        }
+    }
 }
 
 impl WaterShading {
@@ -431,6 +456,8 @@ impl WaterShading {
             bindings,
             cached_surface_draw: Box::new(std::sync::Mutex::new(None)),
             layer: settings.physical.then_some(layer),
+            submerged_texture: Some(submerged),
+            submerged_height_texture: Some(submerged_height),
             category4: settings
                 .physical
                 .then(|| WaterCategory4::new(device, billboards, terrain.config.depth_format)),
@@ -1167,14 +1194,24 @@ impl WaterShading {
         let mut dirty = false;
         if (layer.width(), layer.height()) != (width.max(1), height.max(1)) {
             let next_layer = reflection_layer_texture(device, self.display_format, (width, height));
+            let next_submerged =
+                reflection_layer_texture(device, self.display_format, (width, height));
+            let next_submerged_height =
+                reflection_layer_texture(device, SUBMERGED_HEIGHT_FORMAT, (width, height));
             self.bindings.layer = next_layer.create_view(&wgpu::TextureViewDescriptor::default());
             self.bindings.submerged =
-                reflection_layer_texture(device, self.display_format, (width, height))
-                    .create_view(&wgpu::TextureViewDescriptor::default());
+                next_submerged.create_view(&wgpu::TextureViewDescriptor::default());
             self.bindings.submerged_height =
-                reflection_layer_texture(device, SUBMERGED_HEIGHT_FORMAT, (width, height))
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-            self.layer = Some(next_layer);
+                next_submerged_height.create_view(&wgpu::TextureViewDescriptor::default());
+            if let Some(old) = self.layer.replace(next_layer) {
+                old.destroy();
+            }
+            if let Some(old) = self.submerged_texture.replace(next_submerged) {
+                old.destroy();
+            }
+            if let Some(old) = self.submerged_height_texture.replace(next_submerged_height) {
+                old.destroy();
+            }
             dirty = true;
         }
         if let Some((ssr_view, refl_view)) =

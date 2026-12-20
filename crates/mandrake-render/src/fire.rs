@@ -176,6 +176,18 @@ struct FireTargets {
     fire_depth_bg: Mutex<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
+impl Drop for FireTargets {
+    fn drop(&mut self) {
+        self._hdr_texture.destroy();
+        self._empty_hdr_texture.destroy();
+        self._distort_texture.destroy();
+        self.scene_copy_texture.destroy();
+        for tex in &self._bloom_textures {
+            tex.destroy();
+        }
+    }
+}
+
 enum FireDrawMode<'b, 'a> {
     SingleAtlas(&'a wgpu::BindGroup),
     MultiAtlas {
