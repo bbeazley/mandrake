@@ -609,6 +609,7 @@ impl ClientApp {
         if let Some(end) = self.map_end.as_mut() {
             end.frame_presented(end_fade);
         }
+        let film_ended = crate::app::window::replay_film_ended(self.replay.is_some(), &self.sim);
         let billboard_count = world_output.billboard_count;
         if let (Some(budget), Some(clock)) = (self.frame_budget.as_mut(), clock.take()) {
             let scene = budget_scene(
@@ -621,6 +622,9 @@ impl ClientApp {
                     .count(),
             );
             budget.end_frame(clock, scene, gpu.gpu_timer.as_mut(), &gpu.rig.device);
+            if film_ended {
+                budget.finish_early();
+            }
         }
         if let Some(hud) = self.hud.as_mut() {
             hud.fps

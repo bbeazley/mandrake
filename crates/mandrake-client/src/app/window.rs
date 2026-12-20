@@ -350,10 +350,17 @@ impl ClientApp {
                     scan_ticks: args.frame_budget_scan,
                     wait: args.frame_budget_wait,
                     follow: args.frame_budget_follow,
+                    focus: args.frame_budget_focus,
+                    csv_path: args.frame_budget_csv.clone(),
                 });
                 budget.gpu_resized(width, height);
                 budget
             });
+        if app.frame_budget.as_ref().is_some_and(|b| b.focus.is_some()) {
+            app.follow_unit();
+            app.prev_camera_state = app.camera.current_state();
+            app.render_camera = app.camera.clone();
+        }
         if app.frame_budget.is_some()
             && let Some(ids) = &args.select_ids
         {
@@ -481,6 +488,10 @@ impl ClientApp {
 
     pub(crate) fn quit(&mut self) {
         self.quit_requested = true;
+    }
+
+    pub(crate) fn replay_film_ended(&self) -> bool {
+        replay_film_ended(self.replay.is_some(), &self.sim)
     }
 
     pub(crate) fn finish_map(&mut self) {
@@ -638,6 +649,10 @@ impl ClientApp {
             }
         }
     }
+}
+
+pub(crate) fn replay_film_ended(is_replay: bool, sim: &mandrake_sim::Simulation) -> bool {
+    is_replay && (sim.game_over() || matches!(EndStage::of(sim), EndStage::FilmFrozen))
 }
 
 pub(crate) fn surface_extent(size: PhysicalSize<u32>) -> (u32, u32) {

@@ -393,13 +393,14 @@ when the water is the original's: a textured, wobbling surface with reflections.
 ## Measuring: `--frame-budget`
 
 `app/frame_budget.rs`. Run it as `mandrake --replay FILM --frame-budget 10` (window only). It
-turns vsync and the frame cap off, warms up for 2 s, measures, prints a table and quits:
+turns vsync and the frame cap off, warms up for 2 s, measures, prints a table and quits (stopping
+early with the final report if a `--replay` film ends before the timer expires):
 
 - **CPU stages** (`Lap`): sim, acquire, billboards, landscape upload, prepare, encode, submit,
   present.
 - **GPU spans** come from timestamp queries (`GpuTimer`), one per pass.
-- **For each stage**: average, 99th percentile and maximum, plus the number of frames over
-  `BUDGET_MS` (4.0).
+- **For each stage**: p50 (median), average, 99th percentile and maximum, plus a whole-frame FPS
+  summary (`p50 | p99 | p100`) and the number of frames over `BUDGET_MS` (4.0).
 
 Related options:
 
@@ -408,6 +409,10 @@ Related options:
 - `--frame-budget-wait`: wait for the GPU after each submit.
 - `--frame-budget-overlay DIALOG`: measure with a dialog open.
 - `--frame-budget-follow [UNIT]`: keep the camera on a unit, so runs can be compared.
+- `--frame-budget-focus X,Y`: hold the camera on fixed world coordinates (engine world units, 512
+  per cell); conflicts with `--frame-budget-follow`.
+- `--frame-budget-csv PATH`: write per-frame `tick,frame_ms` rows to a CSV file when the report
+  finishes.
 
 When water is enhanced, some GPU labels hold more than their names say. For example, the
 category-4 span includes `render_under`.

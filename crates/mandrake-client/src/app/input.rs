@@ -2205,6 +2205,11 @@ impl ClientApp {
         if let Some(hud) = self.hud.as_mut() {
             hud.set_local_time(local);
         }
+        if self.replay_film_ended()
+            && let Some(budget) = self.frame_budget.as_mut()
+        {
+            budget.finish_early();
+        }
         if self.frame_budget.as_ref().is_some_and(|b| b.finished()) {
             self.quit();
             return false;

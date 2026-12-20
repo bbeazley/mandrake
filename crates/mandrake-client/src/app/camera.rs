@@ -265,15 +265,15 @@ impl ClientApp {
     fn following(&self) -> bool {
         self.frame_budget
             .as_ref()
-            .is_some_and(|b| b.follow.is_some())
+            .is_some_and(|b| b.focus.is_some())
     }
 
     pub(crate) fn follow_unit(&mut self) {
-        let Some(follow) = self.frame_budget.as_mut().and_then(|b| b.follow.as_mut()) else {
+        let Some(focus) = self.frame_budget.as_mut().and_then(|b| b.focus.as_mut()) else {
             return;
         };
-        let unit = follow.unit;
-        let Some(point) = follow.step(&self.sim) else {
+        let unit = focus.unit();
+        let Some(point) = focus.step(&self.sim) else {
             return;
         };
         if !self.camera_control.user_camera_locked() {
@@ -291,27 +291,51 @@ impl ClientApp {
         let observer = self
             .camera_control
             .observer(&self.observer, self.camera_frame());
-        info!(
-            target: "frame_budget_follow",
-            "tick {} unit {unit} point {},{} eye {:.3},{:.3},{:.3} observer {:?},{:?},{:?},{:?} \
-             view-camera {:?},{:?},{:?},{:?},{:?},{:?}",
-            self.sim.current_tick,
-            point.0,
-            point.1,
-            eye[0],
-            eye[1],
-            eye[2],
-            observer.x,
-            observer.y,
-            observer.facing,
-            observer.zoom,
-            self.camera.target[0],
-            self.camera.target[1],
-            self.camera.target[2],
-            self.camera.distance,
-            self.camera.yaw,
-            self.camera.pitch,
-        );
+        if let Some(unit) = unit {
+            info!(
+                target: "frame_budget_follow",
+                "tick {} unit {unit} point {},{} eye {:.3},{:.3},{:.3} observer {:?},{:?},{:?},{:?} \
+                 view-camera {:?},{:?},{:?},{:?},{:?},{:?}",
+                self.sim.current_tick,
+                point.0,
+                point.1,
+                eye[0],
+                eye[1],
+                eye[2],
+                observer.x,
+                observer.y,
+                observer.facing,
+                observer.zoom,
+                self.camera.target[0],
+                self.camera.target[1],
+                self.camera.target[2],
+                self.camera.distance,
+                self.camera.yaw,
+                self.camera.pitch,
+            );
+        } else {
+            info!(
+                target: "frame_budget_follow",
+                "tick {} focus point {},{} eye {:.3},{:.3},{:.3} observer {:?},{:?},{:?},{:?} \
+                 view-camera {:?},{:?},{:?},{:?},{:?},{:?}",
+                self.sim.current_tick,
+                point.0,
+                point.1,
+                eye[0],
+                eye[1],
+                eye[2],
+                observer.x,
+                observer.y,
+                observer.facing,
+                observer.zoom,
+                self.camera.target[0],
+                self.camera.target[1],
+                self.camera.target[2],
+                self.camera.distance,
+                self.camera.yaw,
+                self.camera.pitch,
+            );
+        }
     }
 
     pub(crate) fn place_camera_at_observer(&mut self) {

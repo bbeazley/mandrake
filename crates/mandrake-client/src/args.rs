@@ -1513,9 +1513,9 @@ pub struct Args {
         value_name = "SECONDS",
         help = "Developer: turn vsync off, measure a whole frame by stage (sim, CPU \
                 build, GPU by pass from timestamp queries, present) for this long after a 2 s \
-                warm-up, print average, 99th percentile and maximum against the 4 ms budget, and \
-                quit. Windowed only. With --session the level or film is measured inside the \
-                session, from BeginPlay"
+                warm-up, print p50 (median), average, 99th percentile and maximum against the \
+                4 ms budget, and quit. Windowed only. With --session the level or film is \
+                measured inside the session, from BeginPlay"
     )]
     pub(crate) frame_budget: Option<f32>,
 
@@ -1620,6 +1620,27 @@ pub struct Args {
                 benchmark follows. RUST_LOG=frame_budget_follow=info logs the camera each tick"
     )]
     pub(crate) frame_budget_follow: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "X,Y",
+        allow_hyphen_values = true,
+        value_parser = parse_world_point,
+        requires = "frame_budget",
+        conflicts_with = "frame_budget_follow",
+        help = "With --frame-budget: hold the view centre on world coordinates X,Y (engine world \
+                units, 512 per cell), with the mouse and keys ignored, so that runs compare"
+    )]
+    pub(crate) frame_budget_focus: Option<(i32, i32)>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "frame_budget",
+        help = "With --frame-budget: write per-frame tick and whole-frame interval (ms) rows to \
+                this CSV file when the report finishes"
+    )]
+    pub(crate) frame_budget_csv: Option<PathBuf>,
 
     #[arg(long, default_value_t = 1280, help = "Window/frame width")]
     pub(crate) width: u32,
@@ -2024,6 +2045,17 @@ pub(crate) fn parse_resolution_scale(text: &str) -> Result<f32, String> {
 pub(crate) fn parse_game(text: &str) -> Result<mandrake_tag::tfl::Game, String> {
     text.parse()
         .map_err(|_| format!("unknown game '{text}' (expected soulblighter, tfl, or myth3)"))
+}
+
+fn parse_world_point(text: &str) -> Result<(i32, i32), String> {
+    let parts = text
+        .split(',')
+        .map(|t| t.trim().parse::<i32>().map_err(|e| format!("{t}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    match parts[..] {
+        [x, y] => Ok((x, y)),
+        _ => Err("two integers in world units (512 per cell), as X,Y".to_owned()),
+    }
 }
 
 fn parse_fog_color(text: &str) -> Result<[f32; 3], String> {
