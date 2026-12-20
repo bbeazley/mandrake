@@ -349,6 +349,7 @@ impl M3ShellApp {
     }
 
     pub(super) fn step_restore(&mut self, budget: Duration) -> bool {
+        let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Tick);
         let started = Instant::now();
         let (done, tick, err) = match &mut self.mode {
             M3Mode::Restoring { app, target_tick } => {
@@ -385,6 +386,7 @@ impl M3ShellApp {
                             break;
                         }
                     }
+                    app.sim_tick = sim.tick;
                     (sim.tick >= target && failed.is_none(), sim.tick, failed)
                 } else {
                     (false, 0, Some("Myth III restore: missing sim".to_owned()))
@@ -664,6 +666,15 @@ impl GameScene for M3ShellApp {
         host.scene_wait(self, event_loop);
     }
 
+    fn game_tick(&self) -> Option<u32> {
+        match &self.mode {
+            M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } => {
+                Some(app.sim_tick)
+            }
+            M3Mode::Menu => None,
+        }
+    }
+
     fn release_gpu(&mut self) -> bool {
         self.set_os_cursor_visible(true);
         self.window = None;
@@ -769,6 +780,7 @@ impl FrameScene for M3ShellApp {
                     format: frame.formats.interface,
                     size: frame.size,
                 };
+                let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
                 self.menus.draw(&mut iface, frame.ui, true);
                 return;
             }
@@ -787,6 +799,7 @@ impl FrameScene for M3ShellApp {
                     format: frame.formats.interface,
                     size: frame.size,
                 };
+                let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
                 self.menus.draw(&mut iface, frame.ui, true);
                 return;
             }
@@ -1097,5 +1110,85 @@ pub(crate) fn run_m3(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
         run_m3_headless(args, &map)
     } else {
         run_m3_window(args, map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn m3_shell_app_game_tick_reflects_active_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mandrake-m3-shell-tick-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("tags")).unwrap();
+        let mono = mandrake_tag::write_monolith(
+            &mandrake_tag::SBMonoHeader {
+                r#type: 3,
+                version: 0,
+                name: mandrake_tag::encode_c_string("small"),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 0,
+                checksum: [0; 4],
+                flags: 0,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: mandrake_tag::SBMonoHeader::SIG_DNG2,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(tmp.join("tags/small.tag"), mono).unwrap();
+
+        let args = Args::parse_from(["mandrake", "--game", "myth3", "--mute"]);
+        let menus = crate::m3_menu::M3Menus::new_headless(&tmp, &args, None).unwrap();
+        let mut shell = M3ShellApp::with_menus(
+            args.clone(),
+            tmp.clone(),
+            Controls::default(),
+            None,
+            None,
+            menus,
+        );
+        assert_eq!(shell.game_tick(), None);
+
+        let mut app = M3WindowApp::new(
+            args.clone(),
+            super::super::game_scene::tests::synthetic_m3_map(2, 1),
+            Controls::default(),
+            None,
+            None,
+        );
+        app.sim_tick = 450;
+        shell.mode = M3Mode::Restoring {
+            app: Box::new(app),
+            target_tick: 900,
+        };
+        assert_eq!(shell.game_tick(), Some(450));
+
+        if let M3Mode::Restoring { mut app, .. } = std::mem::replace(&mut shell.mode, M3Mode::Menu)
+        {
+            app.sim_tick = 1200;
+            shell.mode = M3Mode::Game(app);
+        }
+        assert_eq!(shell.game_tick(), Some(1200));
+
+        if let M3Mode::Game(mut app) = std::mem::replace(&mut shell.mode, M3Mode::Menu) {
+            app.sim_tick = 2400;
+            shell.mode = M3Mode::NetGame(app);
+        }
+        assert_eq!(shell.game_tick(), Some(2400));
+
+        shell.mode = M3Mode::Menu;
+        assert_eq!(shell.game_tick(), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

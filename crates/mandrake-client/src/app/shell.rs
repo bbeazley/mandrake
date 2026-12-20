@@ -505,6 +505,7 @@ pub(crate) fn acquire_surface(
     config: &wgpu::SurfaceConfiguration,
     timeouts: &mut window_surface::SurfaceTimeoutLog,
 ) -> Option<wgpu::SurfaceTexture> {
+    let _phase = super::guard::enter_phase(super::guard::HangPhase::AcquireSurface);
     match surface.get_current_texture() {
         wgpu::CurrentSurfaceTexture::Success(frame)
         | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -726,17 +727,20 @@ impl ShellHost {
             });
         let size = (gpu.surface_config.width, gpu.surface_config.height);
         let flush_streaming = self.scene_shot || self.scene_bug_bundle;
-        scene.frame(SceneFrame {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            encoder: &mut encoder,
-            color: &color,
-            interface: &interface,
-            size,
-            formats,
-            ui: ui_scale::UiScale::new(self.ui_mode, size.0, size.1),
-            flush_streaming,
-        });
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::SceneFrame);
+            scene.frame(SceneFrame {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                encoder: &mut encoder,
+                color: &color,
+                interface: &interface,
+                size,
+                formats,
+                ui: ui_scale::UiScale::new(self.ui_mode, size.0, size.1),
+                flush_streaming,
+            });
+        }
         window_surface::present_canvas(gpu.canvas.as_ref(), &mut encoder, &frame);
         let shot_source = window_surface::screenshot_texture(
             gpu.canvas.as_ref(),
@@ -748,14 +752,21 @@ impl ShellHost {
         let readback = (want_shot || want_bug_bundle)
             .then(|| crate::screenshot::Readback::encode(&gpu.device, &mut encoder, shot_source));
         let timed = self.args.frame_budget.is_some().then(Instant::now);
-        gpu.queue.submit(std::iter::once(encoder.finish()));
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::QueueSubmit);
+            gpu.queue.submit(std::iter::once(encoder.finish()));
+        }
         let submitted = timed.map(|t| (t, Instant::now()));
-        gpu.queue.present(frame);
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::QueuePresent);
+            gpu.queue.present(frame);
+        }
         if let Some((started, submitted)) = submitted {
             let ms = |d: Duration| d.as_secs_f32() * 1e3;
             scene.submitted(ms(submitted - started), ms(submitted.elapsed()));
         }
         let pixels = readback.map(|copy| {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::Readback);
             copy.ok_or_else(|| anyhow::anyhow!("this window's surface can't be read"))
                 .and_then(|copy| copy.read(&gpu.device))
         });
@@ -997,8 +1008,14 @@ impl ShellHost {
             });
         clear_target(&mut encoder, &view, wgpu::Color::BLACK, "Initial Clear");
         window_surface::present_canvas(gpu.canvas.as_ref(), &mut encoder, &frame);
-        gpu.queue.submit(std::iter::once(encoder.finish()));
-        gpu.queue.present(frame);
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::QueueSubmit);
+            gpu.queue.submit(std::iter::once(encoder.finish()));
+        }
+        {
+            let _phase = super::guard::enter_phase(super::guard::HangPhase::QueuePresent);
+            gpu.queue.present(frame);
+        }
     }
 
     fn init_gpu<S: GameScene + ?Sized>(
@@ -1067,6 +1084,7 @@ impl ShellHost {
     }
 
     pub(super) fn follow_monitor(&mut self) {
+        let _phase = super::guard::enter_phase(super::guard::HangPhase::FollowMonitor);
         let (Some(window), Some(gpu)) = (&self.window, &self.gpu) else {
             return;
         };
@@ -1158,6 +1176,7 @@ impl ShellHost {
     }
 
     pub(super) fn pace_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let _phase = super::guard::enter_phase(super::guard::HangPhase::PaceFrame);
         #[cfg(not(target_arch = "wasm32"))]
         if self
             .monitor_checked

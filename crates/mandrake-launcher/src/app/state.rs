@@ -1441,15 +1441,7 @@ impl LauncherApp {
                 });
                 self.launch_error = None;
             } else {
-                let summary = if let Some(err) = &outcome.spawn_error {
-                    err.clone()
-                } else if let Some(sig) = outcome.signal {
-                    format!("Mandrake terminated unexpectedly (signal {sig}).")
-                } else if let Some(code) = outcome.exit_code {
-                    format!("Mandrake exited with non-zero status (exit code {code}).")
-                } else {
-                    "Mandrake terminated unexpectedly.".to_owned()
-                };
+                let summary = crate::bug_report::format_abnormal_exit_summary(&outcome);
 
                 let redaction_ctx = RedactionContext::from_env();
                 let launched_game = launch_ctx.as_ref().map_or(self.state.game, |lc| lc.game);

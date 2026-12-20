@@ -1760,6 +1760,7 @@ impl M3WindowApp {
     }
 
     pub(super) fn tick_to(&mut self, now: Instant) {
+        let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Tick);
         self.last_tick = catch_up_from(self.last_tick, now);
         let mut observer_polls: u32 = 0;
         while now.saturating_duration_since(self.last_tick) >= OBSERVER_TICK {
@@ -1964,6 +1965,10 @@ impl GameScene for M3WindowApp {
 
     fn on_wait(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop) {
         host.scene_wait(self, event_loop);
+    }
+
+    fn game_tick(&self) -> Option<u32> {
+        Some(self.sim_tick)
     }
 
     fn release_gpu(&mut self) -> bool {
@@ -2215,6 +2220,7 @@ impl FrameScene for M3WindowApp {
         self.sync_replay_theater_for_render();
         let target_object_ring = self.active_target_object_ring();
         let show_all_status_bars = self.show_all_status_bars();
+        let _render_phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
         let scene_scale = mandrake_render::SceneScaleTarget::ensure(
             &mut self.scene_scale,
             frame.device,
@@ -2715,30 +2721,40 @@ impl M3WindowApp {
         clean_hud.cursor = None;
         let prev_status_bars = scene.show_all_status_bars;
         scene.set_show_all_status_bars(false);
-        scene.render_scaled(
-            device,
-            queue,
-            &mut encoder,
-            &color,
-            &interface,
-            &depth,
-            None,
-            ui,
-            self.ui_filter,
-            &self.render_camera,
-            &self.map,
-            self.latest_snapshot.as_ref(),
-            self.prev_snapshot.as_ref(),
-            1.0,
-            &clean_hud,
-            &[],
-            self.sim_tick,
-            self.ragdolls.as_mut(),
-        );
+        {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
+            scene.render_scaled(
+                device,
+                queue,
+                &mut encoder,
+                &color,
+                &interface,
+                &depth,
+                None,
+                ui,
+                self.ui_filter,
+                &self.render_camera,
+                &self.map,
+                self.latest_snapshot.as_ref(),
+                self.prev_snapshot.as_ref(),
+                1.0,
+                &clean_hud,
+                &[],
+                self.sim_tick,
+                self.ragdolls.as_mut(),
+            );
+        }
         scene.set_show_all_status_bars(prev_status_bars);
         let readback = crate::screenshot::Readback::encode(device, &mut encoder, &texture);
-        queue.submit(std::iter::once(encoder.finish()));
-        match readback.and_then(|rb| rb.read(device).ok()) {
+        {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::QueueSubmit);
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+        let read = {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::Readback);
+            readback.and_then(|rb| rb.read(device).ok())
+        };
+        match read {
             Some((_, pixels)) => Snapshot {
                 width: size.0,
                 height: size.1,
@@ -2757,14 +2773,14 @@ impl M3WindowApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use clap::Parser;
     use mandrake_tag::TagArchive;
     use mandrake_tag::m3::M3MeshTag;
     use mandrake_view::m3::M3GlobalLight;
 
-    fn synthetic_m3_map(submesh_w: u16, submesh_h: u16) -> M3Map {
+    pub(in super::super) fn synthetic_m3_map(submesh_w: u16, submesh_h: u16) -> M3Map {
         let cell_count = usize::from(submesh_w) * 32 * usize::from(submesh_h) * 32;
         let cell_bytes = cell_count * 32;
         let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + cell_bytes];
@@ -2942,5 +2958,20 @@ mod tests {
         let cam_after = app.camera.current_state();
         assert_eq!(cam_before.target, cam_after.target);
         assert_eq!(cam_before.yaw, cam_after.yaw);
+    }
+
+    #[test]
+    fn m3_window_app_game_tick_reports_sim_tick() {
+        let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+        let mut app = M3WindowApp::new(
+            args,
+            synthetic_m3_map(2, 1),
+            Controls::default(),
+            None,
+            None,
+        );
+        assert_eq!(app.game_tick(), Some(0));
+        app.sim_tick = 1842;
+        assert_eq!(app.game_tick(), Some(1842));
     }
 }

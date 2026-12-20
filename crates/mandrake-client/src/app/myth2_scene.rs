@@ -225,8 +225,10 @@ impl Myth2Scene {
         host.apply_pending_size(self);
         host.frame_drawn();
         if self.menu.is_some() {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M2Render);
             self.session_frame(host, event_loop, true);
         } else if let Some(app) = self.app.as_mut() {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M2Render);
             let dialog = frame_budget::overlay_frame(&mut self.budget_dialog, &host.args, app);
             app.redraw(host.gpu().map(|gpu| gpu.frame_surface()), dialog);
         }
@@ -388,11 +390,10 @@ impl GameScene for Myth2Scene {
         }
         let map_drives = self.app.is_some()
             && !matches!(self.load, LoadFlow::AttachGpu | LoadFlow::Loading { .. });
-        let map_frame = self
-            .app
-            .as_mut()
-            .filter(|_| map_drives)
-            .is_some_and(|app| app.about_to_wait(event_loop));
+        let map_frame = self.app.as_mut().filter(|_| map_drives).is_some_and(|app| {
+            let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M2Tick);
+            app.about_to_wait(event_loop)
+        });
         if map_frame {
             host.pace_frame(event_loop);
         }
@@ -411,6 +412,7 @@ impl GameScene for Myth2Scene {
                     };
                     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wake));
                 }
+                let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M2Tick);
                 self.session_frame(host, event_loop, false);
             } else if !map_drives {
                 host.pace_frame(event_loop);

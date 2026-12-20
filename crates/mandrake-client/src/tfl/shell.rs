@@ -1147,6 +1147,7 @@ impl TflApp {
     }
 
     pub(super) fn restore_step(&mut self) {
+        let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflLoad);
         let (Some(game), Some(menus)) = (self.game.as_mut(), self.menus.as_mut()) else {
             self.load.restored();
             return;
@@ -1204,6 +1205,7 @@ impl TflApp {
         let Some(copy) = game.snapshot_copy.take() else {
             return;
         };
+        let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflSnapshotRead);
         let snapshot = copy
             .and_then(|c| c.read(gpu.device).ok())
             .map(|(size, pixels)| {
@@ -1252,6 +1254,7 @@ impl TflApp {
     }
 
     pub(super) fn launch(&mut self, launch: TflLaunch) {
+        let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflLoad);
         if let TflLaunch::Net(mesh) = launch {
             self.launch_network_game(mesh);
             return;
@@ -1422,6 +1425,7 @@ impl TflApp {
     }
 
     pub(super) fn launch_network_game(&mut self, mesh: FourCC) {
+        let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflLoad);
         let Some(menus) = self.menus.as_mut() else {
             return;
         };
@@ -3173,5 +3177,53 @@ mod startup_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tfl_app_game_tick_reports_none_without_active_sim_and_some_with_live_game() {
+        use crate::app::game_scene::GameScene;
+
+        let args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "tfl",
+            "--mesh",
+            "00tm",
+            "--tfl-data",
+            "/nonexistent",
+        ]);
+        let setup = SceneSetup {
+            audio: None,
+            view: ViewSettings::of(&args),
+            menu_filter: InterfaceFilter::Nearest,
+            cutscene_filter: InterfaceFilter::Nearest,
+        };
+        let map = synthetic_tfl_map(mandrake_tag::TagArchive::from_tfl_tags("test", Vec::new()));
+        let mut app = TflApp::new(&args, setup, map, None, Controls::default()).unwrap();
+        assert_eq!(app.game_tick(), None);
+
+        if let Some(view) = app.game.as_mut() {
+            let solo_game = tfl_live::film::SoloGame::now(FourCC::new(*b"00tm"), 2);
+            let (live, replay) = tfl_live::TflLive::start_with_plugin(
+                std::path::Path::new("/nonexistent"),
+                &mut view.map,
+                solo_game,
+                &tfl_live::TflCarry::default(),
+                None,
+                None,
+            );
+            view.replay = replay;
+            view.live = Some(Live::start(
+                view,
+                LiveGame::Solo(live),
+                &args,
+                None,
+                (FourCC::new(*b"00tm"), 2),
+            ));
+        }
+        assert_eq!(app.game_tick(), Some(0));
+
+        app.game = None;
+        assert_eq!(app.game_tick(), None);
     }
 }

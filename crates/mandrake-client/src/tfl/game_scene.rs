@@ -781,6 +781,7 @@ impl GameView {
 
 impl TflApp {
     pub(super) fn tick(&mut self) {
+        let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflTick);
         self.quit_frame();
         let now = Instant::now();
         let mut ticks = 0;
@@ -1216,6 +1217,8 @@ impl TflApp {
                     }
                 };
                 let scene = game.scene.get_or_insert_with(|| {
+                    let _phase =
+                        crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflSceneNew);
                     let mut scene = TflScene::new(
                         gpu.device,
                         gpu.queue,
@@ -1306,20 +1309,24 @@ impl TflApp {
                 );
                 scene.set_view_size(scene_size);
                 scene.set_glide(game.smooth);
-                if frame.flush_streaming
-                    || (game.snapshots.wanted() && game.snapshot_copy.is_none())
                 {
-                    scene.drain_streaming_sync(gpu.device, gpu.queue);
+                    let _phase =
+                        crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflPrepare);
+                    if frame.flush_streaming
+                        || (game.snapshots.wanted() && game.snapshot_copy.is_none())
+                    {
+                        scene.drain_streaming_sync(gpu.device, gpu.queue);
+                    }
+                    scene.prepare_changed(
+                        gpu.device,
+                        gpu.queue,
+                        &game.map,
+                        game.replay.as_ref(),
+                        &game.render_camera,
+                        game.world,
+                        game.fraction,
+                    );
                 }
-                scene.prepare_changed(
-                    gpu.device,
-                    gpu.queue,
-                    &game.map,
-                    game.replay.as_ref(),
-                    &game.render_camera,
-                    game.world,
-                    game.fraction,
-                );
                 if let Some(replay) = game.replay.as_mut() {
                     let (stains, marks, orders, starts) = scene.consumed();
                     replay.trim_consumed(stains, marks, orders, starts);
@@ -1339,16 +1346,20 @@ impl TflApp {
                         color_texture: Some(frame.color.texture()),
                     },
                 };
-                scene.encode(
-                    gpu.device,
-                    gpu.queue,
-                    encoder,
-                    &world_targets,
-                    scene_size,
-                    &game.render_camera,
-                );
-                if let Some(scaled) = scene_scale {
-                    scaled.blit(encoder, frame.color);
+                {
+                    let _phase =
+                        crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflEncode);
+                    scene.encode(
+                        gpu.device,
+                        gpu.queue,
+                        encoder,
+                        &world_targets,
+                        scene_size,
+                        &game.render_camera,
+                    );
+                    if let Some(scaled) = scene_scale {
+                        scaled.blit(encoder, frame.color);
+                    }
                 }
                 if game.snapshots.wanted() && game.snapshot_copy.is_none() {
                     game.snapshot_copy = Some(crate::screenshot::Readback::encode(
@@ -1740,6 +1751,15 @@ impl GameScene for TflApp {
         {
             menus.pending = menus.pending.take().or(Some(launch));
         }
+    }
+
+    fn game_tick(&self) -> Option<u32> {
+        self.game.as_ref().and_then(|g| {
+            g.replay
+                .as_ref()
+                .map(TflReplay::tick)
+                .or_else(|| g.live.as_ref().map(|l| l.game.tick()))
+        })
     }
 }
 

@@ -107,7 +107,7 @@ mod water_config;
 mod water_ripples_input;
 mod world_assembly;
 mod world_view;
-use controls::user_dirs;
+pub use controls::user_dirs;
 mod corpse;
 mod film_report;
 mod game_speed;
@@ -242,6 +242,9 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(conf_path) = args.conf.as_deref() {
+        user_dirs::init_from_conf(conf_path);
+    }
     conf::migrate(args.conf.as_deref());
     conf::set_in_use(args.conf.clone());
     #[cfg(not(target_arch = "wasm32"))]

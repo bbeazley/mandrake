@@ -1210,7 +1210,7 @@ pub fn record_fatal_error(err: &anyhow::Error) {
 #[cfg(target_arch = "wasm32")]
 pub fn record_fatal_error(_err: &anyhow::Error) {}
 
-pub fn record_hang(tick: Option<u32>, silent_ms: u64) {
+pub fn record_hang(tick: Option<u32>, silent_ms: u64, phase: Option<&str>) {
     if let Some(t) = tick {
         update_tick_atomic(Some(t));
     }
@@ -1218,24 +1218,33 @@ pub fn record_hang(tick: Option<u32>, silent_ms: u64) {
     if !cfg!(test)
         && let Some(config_dir) = crate::user_dirs::config_dir()
     {
-        let _ = record_hang_in(&config_dir, tick, silent_ms);
+        let _ = record_hang_in(&config_dir, tick, silent_ms, phase);
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = silent_ms;
+    let _ = (silent_ms, phase);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn record_hang_in(config_dir: &Path, tick: Option<u32>, silent_ms: u64) -> io::Result<PathBuf> {
+pub fn record_hang_in(
+    config_dir: &Path,
+    tick: Option<u32>,
+    silent_ms: u64,
+    phase: Option<&str>,
+) -> io::Result<PathBuf> {
     if let Some(t) = tick {
         update_tick_atomic(Some(t));
     }
+    let phase_suffix = phase
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(" (phase: {p})"))
+        .unwrap_or_default();
     let detail = match tick {
         Some(t) => format!(
-            "Window unresponsive for {} s at game tick {t}",
+            "Window unresponsive for {} s at game tick {t}{phase_suffix}",
             silent_ms / 1000
         ),
         None => format!(
-            "Window unresponsive for {} s with no active map",
+            "Window unresponsive for {} s with no active map{phase_suffix}",
             silent_ms / 1000
         ),
     };
@@ -2423,17 +2432,26 @@ mod tests {
     fn hang_sim_stop_and_manual_bundle_write_valid_pending_reports() {
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = unique_temp_dir("hang-manual");
-        let hang_path = record_hang_in(&dir, Some(900), 21_000).unwrap();
+        let hang_path = record_hang_in(&dir, Some(900), 21_000, Some("queue_present")).unwrap();
         let hang = read_pending_report(&hang_path).unwrap();
         assert_eq!(hang.kind, ReportKind::Hang);
         assert_eq!(hang.session.tick, Some(900));
-        assert!(
-            hang.failure
-                .as_ref()
-                .and_then(|f| f.message.as_deref())
-                .is_some_and(|m| m.contains("21 s") && m.contains("900"))
+        assert_eq!(
+            hang.failure.as_ref().and_then(|f| f.message.as_deref()),
+            Some("Window unresponsive for 21 s at game tick 900 (phase: queue_present)")
         );
         assert!(validate_submission(&hang.into_submission(None, None, None)).is_ok());
+
+        let idle_hang_path = record_hang_in(&dir, None, 20_000, None).unwrap();
+        let idle_hang = read_pending_report(&idle_hang_path).unwrap();
+        assert_eq!(
+            idle_hang
+                .failure
+                .as_ref()
+                .and_then(|f| f.message.as_deref()),
+            Some("Window unresponsive for 20 s with no active map")
+        );
+        assert!(validate_submission(&idle_hang.into_submission(None, None, None)).is_ok());
 
         let stop_path =
             record_sim_stop_in(&dir, "out_of_sync", "tick 1024 mismatch", None).unwrap();

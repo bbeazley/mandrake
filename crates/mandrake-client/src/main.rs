@@ -7,6 +7,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(code) = mandrake_client::try_run_check_preset(&raw_args) {
         std::process::exit(code);
     }
+    if let Some(conf_path) = mandrake_client::user_dirs::extract_conf_arg(&raw_args) {
+        mandrake_client::user_dirs::init_from_conf(&conf_path);
+    }
     raise_nofile_limit();
     // SAFETY: called at process startup before any worker threads are spawned.
     unsafe { mandrake_client::init_audio_env() };
