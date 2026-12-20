@@ -355,9 +355,14 @@ fn model_reflection_zero_and_negative_water_height_lit_without_nan() {
 
 #[test]
 fn water_submerged_srgb_fallback_matches_non_srgb_target() {
-    let Some((device, queue)) = gpu("b3 test", wgpu::Features::empty()) else {
+    let Some((device, queue, info)) = support::gpu_with_info("b3 test", wgpu::Features::empty())
+    else {
         return;
     };
+    // WARP's shader JIT overflows its own thread stack compiling the water shader.
+    if support::windows_arm64_warp(&info) {
+        return;
+    }
     let size = (64u32, 64u32);
     let mut mesh = synthetic_mesh(8, 8, |_, _| -1024);
     for cell in &mut mesh.cells {
