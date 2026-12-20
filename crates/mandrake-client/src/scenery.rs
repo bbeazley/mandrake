@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::fast_hash::{FxHashMap, FxHashSet};
+
 use mandrake_common::FourCC;
 use mandrake_sim::engine_rng::{self, GameParameters};
 use mandrake_tag::{CollectionSequence, MeshTag, TagArchive, view_for_relative_angle};
@@ -63,11 +65,12 @@ pub struct SceneryObject {
 
 #[derive(Clone, Debug, Default)]
 pub struct SceneryObjects {
-    pub objects: Option<BTreeMap<usize, SceneryObject>>,
+    pub objects: Option<FxHashMap<usize, SceneryObject>>,
     pub media: Option<std::sync::Arc<crate::media::MapMedia>>,
-    pub history: BTreeMap<usize, SceneryObject>,
+    pub history: FxHashMap<usize, SceneryObject>,
     pub team_colours: std::sync::Arc<crate::team_colours::TeamColours>,
     pub generation: u64,
+    pub(crate) dirty_markers: FxHashSet<usize>,
 }
 
 impl SceneryObjects {
@@ -94,15 +97,18 @@ impl SceneryObjects {
         history_shape: bool,
     ) -> Option<SceneryObject> {
         let live = self.object(marker, base_scale)?;
+        if !history_shape {
+            return Some(live);
+        }
         Some(match self.history.get(&marker) {
-            Some(h) if history_shape => SceneryObject {
+            Some(h) => SceneryObject {
                 sequence: h.sequence,
                 frame: h.frame,
                 tick: h.tick,
                 view: h.view,
                 ..live
             },
-            _ => live,
+            None => live,
         })
     }
 
@@ -111,19 +117,27 @@ impl SceneryObjects {
             return false;
         };
         let mut changed = !self.history.is_empty();
+        for &marker in self.history.keys() {
+            self.dirty_markers.insert(marker);
+        }
         self.history.clear();
         for s in scenery {
             if s.deleted {
-                changed |= objects.remove(&s.marker).is_some();
+                if objects.remove(&s.marker).is_some() {
+                    self.dirty_markers.insert(s.marker);
+                    changed = true;
+                }
             } else if let Some(object) = objects.get_mut(&s.marker) {
                 let now = s.object;
                 if now.flag_team != object.flag_team {
                     object.flag_team = now.flag_team;
+                    self.dirty_markers.insert(s.marker);
                     changed = true;
                 }
                 if *object != now {
                     self.history.insert(s.marker, *object);
                     *object = now;
+                    self.dirty_markers.insert(s.marker);
                     changed = true;
                 }
             }
@@ -132,6 +146,21 @@ impl SceneryObjects {
             self.generation = self.generation.wrapping_add(1);
         }
         changed
+    }
+
+    #[cfg(test)]
+    pub fn has_dirty_markers(&self) -> bool {
+        !self.dirty_markers.is_empty()
+    }
+
+    pub(crate) fn clear_dirty_markers(&mut self) {
+        self.dirty_markers.clear();
+    }
+
+    pub(crate) fn take_dirty_markers_sorted(&mut self, out: &mut Vec<usize>) {
+        out.clear();
+        out.extend(self.dirty_markers.drain());
+        out.sort_unstable();
     }
 }
 
@@ -467,9 +496,10 @@ fn scenery_objects(
 ) -> SceneryObjects {
     SceneryObjects {
         media: None,
-        history: BTreeMap::new(),
+        history: FxHashMap::default(),
         team_colours: Default::default(),
         generation: 0,
+        dirty_markers: FxHashSet::default(),
         objects: Some(
             scenery
                 .iter()
@@ -970,10 +1000,11 @@ pub(crate) mod tests {
         );
         let some = SceneryObjects {
             media: None,
-            history: BTreeMap::new(),
+            history: FxHashMap::default(),
             team_colours: Default::default(),
             generation: 0,
-            objects: Some(BTreeMap::from([(
+            dirty_markers: FxHashSet::default(),
+            objects: Some(FxHashMap::from_iter([(
                 3,
                 SceneryObject {
                     permutation: 0,
@@ -1053,10 +1084,11 @@ pub(crate) mod tests {
 
         let objects = SceneryObjects {
             media: None,
-            objects: Some(BTreeMap::from([(7, remains)])),
-            history: BTreeMap::from([(7, intact)]),
+            objects: Some(FxHashMap::from_iter([(7, remains)])),
+            history: FxHashMap::from_iter([(7, intact)]),
             team_colours: Default::default(),
             generation: 0,
+            dirty_markers: FxHashSet::default(),
         };
         let drawn = objects.drawn(7, 0x100, true).unwrap();
         assert_eq!((drawn.sequence, drawn.frame, drawn.kind), (0, 1, 0));
@@ -1114,5 +1146,150 @@ pub(crate) mod tests {
         assert_eq!(anim.generation(), 0);
         anim.tick(&visuals);
         assert_eq!(anim.generation(), 1);
+    }
+
+    #[test]
+    fn follow_tracks_dirty_markers_for_deletion_flag_team_and_history_graduation() {
+        let base = SceneryObject {
+            scale: 0x100,
+            frame: 0,
+            view: 0,
+            tick: 0,
+            permutation: 0,
+            sequence: 0,
+            kind: 1,
+            flag_team: None,
+        };
+        let flag = SceneryObject {
+            kind: 4,
+            flag_team: Some(0),
+            ..base
+        };
+        let mut objects = SceneryObjects {
+            objects: Some(FxHashMap::from_iter([(2, base), (5, base), (9, flag)])),
+            ..SceneryObjects::default()
+        };
+        let mut dirty = Vec::new();
+
+        assert!(!objects.follow([
+            ViewScenery {
+                marker: 2,
+                deleted: false,
+                object: base,
+            },
+            ViewScenery {
+                marker: 5,
+                deleted: false,
+                object: base,
+            },
+            ViewScenery {
+                marker: 9,
+                deleted: false,
+                object: flag,
+            },
+        ]));
+        assert!(!objects.has_dirty_markers());
+        assert_eq!(objects.generation, 0);
+
+        let flag_team1 = SceneryObject {
+            flag_team: Some(1),
+            ..flag
+        };
+        assert!(objects.follow([
+            ViewScenery {
+                marker: 2,
+                deleted: true,
+                object: base,
+            },
+            ViewScenery {
+                marker: 5,
+                deleted: false,
+                object: base,
+            },
+            ViewScenery {
+                marker: 9,
+                deleted: false,
+                object: flag_team1,
+            },
+        ]));
+        assert!(objects.history.is_empty());
+        objects.take_dirty_markers_sorted(&mut dirty);
+        assert_eq!(dirty, vec![2, 9]);
+        assert_eq!(objects.generation, 1);
+
+        assert!(!objects.follow([
+            ViewScenery {
+                marker: 2,
+                deleted: true,
+                object: base,
+            },
+            ViewScenery {
+                marker: 5,
+                deleted: false,
+                object: base,
+            },
+            ViewScenery {
+                marker: 9,
+                deleted: false,
+                object: flag_team1,
+            },
+        ]));
+        assert!(!objects.has_dirty_markers());
+        assert_eq!(objects.generation, 1);
+
+        let remains = SceneryObject {
+            sequence: 1,
+            frame: 2,
+            kind: 0,
+            ..base
+        };
+        assert!(objects.follow([
+            ViewScenery {
+                marker: 5,
+                deleted: false,
+                object: remains,
+            },
+            ViewScenery {
+                marker: 9,
+                deleted: false,
+                object: flag_team1,
+            },
+        ]));
+        assert_eq!(objects.history.get(&5), Some(&base));
+        objects.take_dirty_markers_sorted(&mut dirty);
+        assert_eq!(dirty, vec![5]);
+        assert_eq!(objects.generation, 2);
+
+        assert!(objects.follow([
+            ViewScenery {
+                marker: 5,
+                deleted: false,
+                object: remains,
+            },
+            ViewScenery {
+                marker: 9,
+                deleted: false,
+                object: flag_team1,
+            },
+        ]));
+        assert!(objects.history.is_empty());
+        objects.take_dirty_markers_sorted(&mut dirty);
+        assert_eq!(dirty, vec![5]);
+        assert_eq!(objects.generation, 3);
+
+        assert!(!objects.follow([
+            ViewScenery {
+                marker: 5,
+                deleted: false,
+                object: remains,
+            },
+            ViewScenery {
+                marker: 9,
+                deleted: false,
+                object: flag_team1,
+            },
+        ]));
+        assert!(!objects.has_dirty_markers());
+        assert_eq!(objects.generation, 3);
     }
 }

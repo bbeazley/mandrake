@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use crate::fast_hash::FxHashMap;
 
 use mandrake_common::FourCC;
 use mandrake_math::engine::{arctangent, trig_tables};
@@ -2622,8 +2624,8 @@ struct LocalSequenceEntry {
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalSprites {
-    sequences: HashMap<(FourCC, u8), LocalSequenceEntry>,
-    overlays: HashMap<(FourCC, u8), Vec<Option<ShadowSprite>>>,
+    sequences: FxHashMap<(FourCC, u8), LocalSequenceEntry>,
+    overlays: FxHashMap<(FourCC, u8), Vec<Option<ShadowSprite>>>,
 }
 
 impl LocalSprites {

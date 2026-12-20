@@ -205,12 +205,14 @@ impl ClientApp {
                 true,
             );
             rig.scenery_animator.tick(&rig.sprite_mgr.scenery_visuals);
-            if rig
+            let scenery_changed = rig
                 .sprite_mgr
                 .scenery_objects
-                .follow(crate::world_view::myth2::scenery_view(&self.sim.engine))
-                || force_landscape_sync
-            {
+                .follow(crate::world_view::myth2::scenery_view(&self.sim.engine));
+            if force_landscape_sync {
+                rig.invalidate_static_scenery_cache();
+            }
+            if scenery_changed || force_landscape_sync {
                 refresh_static_scenery(
                     rig,
                     &self.mesh_tag,

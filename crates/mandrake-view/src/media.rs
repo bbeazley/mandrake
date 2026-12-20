@@ -190,6 +190,22 @@ pub fn build_tinting_shader(
         if untinted {
             return SLOT0_IDENTITY;
         }
+        if slot.kind == 1 {
+            let v = f32::from(slot.value) * S8;
+            let r = f32::from(slot.data[0]) * S16;
+            let g = f32::from(slot.data[1]) * S16;
+            let b = f32::from(slot.data[2]) * S16;
+            return [
+                tint_byte((1.0 - v) * 255.0),
+                tint_byte((r * v) * 255.0),
+                tint_byte((g * v) * 255.0),
+                tint_byte((v * b) * 255.0),
+                0,
+                0,
+                0,
+                0,
+            ];
+        }
     }
     if slot.kind < 0 || slot.kind > 2 || (slot.kind == 0 && slot.value == 0) {
         let p = S8 * f32::from(fraction);
@@ -633,6 +649,36 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kind1_zero_fraction_fast_path_matches_full_formula_across_slot_values() {
+        let data_samples = [
+            [0, 0, 0, 0],
+            [0, 0, 0x8000, 0],
+            [0xffff, 0x8000, 0x0001, 0],
+            [0x1234, 0x5678, 0x9abc, 0xdef0],
+            [0x7fff, 0xfffe, 0x4000, 0],
+            [10093, 21654, 22937, 0],
+        ];
+        let colors = [[0, 0, 0], [0xffff, 0xffff, 0xffff], [10093, 21654, 22937]];
+        let slot3 = ENGINE_SHADING_SLOTS[3];
+        for value in (-256i16..=512).step_by(3) {
+            for &data in &data_samples {
+                let slot = ShadingSlot {
+                    kind: 1,
+                    value,
+                    data,
+                };
+                for &color in &colors {
+                    assert_eq!(
+                        build_tinting_shader(slot, 0, color, slot3),
+                        build_tinting_shader_full(slot, 0, color, slot3),
+                        "mismatch for value={value} data={data:?} color={color:?}",
+                    );
                 }
             }
         }

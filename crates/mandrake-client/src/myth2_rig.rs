@@ -14,8 +14,8 @@ use crate::projectile_local::LocalProjectiles;
 use crate::render_passes::{PassRule, WorldPasses, WorldTargets};
 use crate::scenery;
 use crate::scenery_billboards::{
-    ObjectShadow, ReflectionRipple, SceneryPart, SceneryView, apply_reflection_ripples,
-    baked_shadow_scale_for_sun, generate_connector_billboards,
+    ObjectShadow, ReflectionRipple, SceneryPart, SceneryView, StaticSceneryCache,
+    apply_reflection_ripples, baked_shadow_scale_for_sun, generate_connector_billboards,
     generate_scenery_billboards_with_fire, generate_scenery_billboards_with_options,
     scale_darken_overlay,
 };
@@ -352,6 +352,7 @@ pub(crate) struct Myth2RenderRig {
     static_scenery_index: StaticSceneryIndex,
     static_scenery_gen: u64,
     static_ripples_gen: u64,
+    pub(crate) static_scenery_cache: StaticSceneryCache,
     dynamic_scenery_cache: DynamicSceneryCache,
     frame_caches: Myth2FrameCaches,
     pub(crate) streamer: crate::asset_stream::AssetStreamer,
@@ -1083,81 +1084,96 @@ impl Myth2RenderRig {
         );
 
         let baked_shadow_scale_256 = baked_shadow_scale_for_sun(spec.sun_shadow_strength);
-        let (scenery_billboards, scenery_ripples, static_shadows, static_lights, landscape) =
-            if let Some(ticks) = single_frame_ticks {
-                for _ in 0..ticks {
-                    scenery_animator.tick(&sprite_mgr.scenery_visuals);
-                }
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
-            } else {
-                let (mut scenery_billboards, scenery_ripples, static_shadows) =
-                    generate_scenery_billboards_with_fire(
-                        spec.mesh_tag,
-                        &sprite_mgr,
-                        media::local_time(spec.sim.current_tick),
-                        SceneryView::new(spec.mesh_tag, spec.camera_eye, &scenery_animator, 0),
-                        SceneryPart::Static,
-                        spec.fire_enhanced,
-                    );
-                let bed = repainted_water_bed(
-                    spec.terrain_texture,
-                    water.as_ref(),
-                    spec.water,
-                    sprite_mgr.scenery_objects.media.as_deref(),
-                    spec.mesh_tag,
-                );
-                let landscape = spec.terrain_texture.map(|original| {
-                    let tex = bed.as_ref().unwrap_or(original);
-                    let mut texels = LandscapeTexels::new(tex, &spec.mesh_tag.landscape_shading);
-                    texels.prepare_stains();
-                    let overlays: Vec<ShadeOverlay<'_>> = static_shadows
-                        .iter()
-                        .map(|s| s.overlay_scaled(baked_shadow_scale_256))
-                        .chain(
-                            animating_shadow_overlays(&model_instances)
-                                .into_iter()
-                                .map(|o| scale_darken_overlay(o, baked_shadow_scale_256)),
-                        )
-                        .collect();
-                    let rgba = texels.rgba_tracking(&overlays);
-                    if let Some(water) = water.as_mut() {
-                        let painted = bed.as_ref().map(|_| {
-                            crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index)
-                        });
-                        water.set_landscape(
-                            &queue,
-                            spec.mesh_tag,
-                            &texels,
-                            painted.as_deref().unwrap_or(&rgba),
-                        );
-                    }
-                    let texture = terrain_renderer.create_landscape_texture(
-                        &device,
-                        &queue,
-                        texels.width,
-                        texels.height,
-                        &rgba,
-                    );
-                    (texels, texture)
-                });
-                scenery_billboards.extend(generate_connector_billboards(
+        let initial_local_time = media::local_time(spec.sim.current_tick);
+        let (
+            static_scenery_cache,
+            scenery_billboards,
+            scenery_ripples,
+            scenery_ripples_time,
+            static_shadows,
+            static_lights,
+            landscape,
+        ) = if let Some(ticks) = single_frame_ticks {
+            for _ in 0..ticks {
+                scenery_animator.tick(&sprite_mgr.scenery_visuals);
+            }
+            (
+                StaticSceneryCache::default(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+        } else {
+            let (static_scenery_cache, scenery_billboards, scenery_ripples, static_shadows) =
+                StaticSceneryCache::build_initial(
                     spec.mesh_tag,
                     spec.connectors,
-                    &sprite_mgr,
-                ));
-                let static_lights = crate::lighting::extract_static_torch_lights(
-                    &static_shadows,
-                    spec.sim,
-                    spec.mesh_tag,
+                    &mut sprite_mgr,
+                    &scenery_animator,
+                    initial_local_time,
+                    spec.camera_eye,
+                    spec.fire_enhanced,
+                    0,
                 );
-                (
-                    scenery_billboards,
-                    scenery_ripples,
-                    static_shadows,
-                    static_lights,
-                    landscape,
-                )
-            };
+            let bed = repainted_water_bed(
+                spec.terrain_texture,
+                water.as_ref(),
+                spec.water,
+                sprite_mgr.scenery_objects.media.as_deref(),
+                spec.mesh_tag,
+            );
+            let landscape = spec.terrain_texture.map(|original| {
+                let tex = bed.as_ref().unwrap_or(original);
+                let mut texels = LandscapeTexels::new(tex, &spec.mesh_tag.landscape_shading);
+                texels.prepare_stains();
+                let overlays: Vec<ShadeOverlay<'_>> = static_shadows
+                    .iter()
+                    .map(|s| s.overlay_scaled(baked_shadow_scale_256))
+                    .chain(
+                        animating_shadow_overlays(&model_instances)
+                            .into_iter()
+                            .map(|o| scale_darken_overlay(o, baked_shadow_scale_256)),
+                    )
+                    .collect();
+                let rgba = texels.rgba_tracking(&overlays);
+                if let Some(water) = water.as_mut() {
+                    let painted = bed.as_ref().map(|_| {
+                        crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index)
+                    });
+                    water.set_landscape(
+                        &queue,
+                        spec.mesh_tag,
+                        &texels,
+                        painted.as_deref().unwrap_or(&rgba),
+                    );
+                }
+                let texture = terrain_renderer.create_landscape_texture(
+                    &device,
+                    &queue,
+                    texels.width,
+                    texels.height,
+                    &rgba,
+                );
+                (texels, texture)
+            });
+            let static_lights = crate::lighting::extract_static_torch_lights(
+                &static_shadows,
+                spec.sim,
+                spec.mesh_tag,
+            );
+            (
+                static_scenery_cache,
+                scenery_billboards,
+                scenery_ripples,
+                Some(initial_local_time),
+                static_shadows,
+                static_lights,
+                landscape,
+            )
+        };
 
         let deferred_tiles = landscape
             .as_ref()
@@ -1224,7 +1240,7 @@ impl Myth2RenderRig {
             scenery_billboards,
             billboard_scratch: Vec::new(),
             scenery_ripples,
-            scenery_ripples_time: None,
+            scenery_ripples_time,
             scenery_animator,
             scenery_shadow_rects: Vec::new(),
             landscape_upload: LandscapeUpload::default(),
@@ -1234,6 +1250,7 @@ impl Myth2RenderRig {
             static_scenery_index,
             static_scenery_gen: 0,
             static_ripples_gen: 0,
+            static_scenery_cache,
             dynamic_scenery_cache: DynamicSceneryCache::default(),
             frame_caches: Myth2FrameCaches::default(),
             streamer,
@@ -1392,23 +1409,19 @@ impl Myth2RenderRig {
             self.streamer.has_pending_scenery_hd(),
         ) {
             self.scenery_hd_dirty = false;
-            let (mut scenery_billboards, scenery_ripples, _) =
-                generate_scenery_billboards_with_fire(
-                    mesh_tag,
-                    &self.sprite_mgr,
-                    local_time,
-                    SceneryView::new(mesh_tag, camera_eye, &self.scenery_animator, 0),
-                    SceneryPart::Static,
-                    self.fire.is_some(),
-                );
-            scenery_billboards.extend(generate_connector_billboards(
+            self.static_scenery_cache.rebuild_billboards_for_hd_upgrade(
                 mesh_tag,
                 connectors,
                 &self.sprite_mgr,
-            ));
-            self.scenery_billboards = scenery_billboards;
-            self.scenery_ripples = scenery_ripples;
-            self.scenery_ripples_time = None;
+                &self.scenery_animator,
+                local_time,
+                camera_eye,
+                self.fire.is_some(),
+                self.frame_caches.media_revision,
+                &mut self.scenery_billboards,
+                &mut self.scenery_ripples,
+            );
+            self.scenery_ripples_time = Some(local_time);
             self.static_ripples_gen = self.static_ripples_gen.wrapping_add(1);
             self.on_static_scenery_rebuilt(mesh_tag);
         }
@@ -2268,10 +2281,28 @@ impl Myth2RenderRig {
         self.invalidate_dynamic_caches_after_jump();
     }
 
+    pub(crate) fn media_revision(&self) -> u64 {
+        self.frame_caches.media_revision
+    }
+
+    pub(crate) fn note_static_ripples_updated(&mut self, local_time: i32) {
+        self.scenery_ripples_time = Some(local_time);
+        self.static_ripples_gen = self.static_ripples_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn invalidate_static_scenery_cache(&mut self) {
+        self.static_scenery_cache.invalidate();
+    }
+
+    pub(crate) fn invalidate_static_shadow_grid(&mut self) {
+        self.static_shadow_grid.valid = false;
+    }
+
     pub(crate) fn invalidate_dynamic_caches_after_jump(&mut self) {
         self.team_cache_tick = None;
         self.scenery_ripples_time = None;
         self.dynamic_scenery_cache = DynamicSceneryCache::default();
+        self.static_scenery_cache.invalidate();
     }
 
     pub(crate) fn default_world_passes(
