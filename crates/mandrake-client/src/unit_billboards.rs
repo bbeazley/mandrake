@@ -1,4 +1,5 @@
 use crate::corpse;
+use crate::fast_hash::FxHashMap;
 use crate::interface_state;
 use crate::media;
 use crate::object_bounds;
@@ -61,9 +62,9 @@ struct ShadowCacheContext {
 pub(crate) struct UnitShadowCache {
     context: Option<ShadowCacheContext>,
     prev_monsters: Vec<(MonsterShadowKey, Option<ObjectShadow>)>,
-    monster_map: HashMap<MonsterShadowKey, Option<ObjectShadow>>,
+    monster_map: FxHashMap<MonsterShadowKey, Option<ObjectShadow>>,
     prev_objects: Vec<(ProjectileShadowKey, Option<ObjectShadow>)>,
-    object_map: HashMap<ProjectileShadowKey, Option<ObjectShadow>>,
+    object_map: FxHashMap<ProjectileShadowKey, Option<ObjectShadow>>,
 }
 
 impl UnitShadowCache {

@@ -3,6 +3,7 @@ use crate::effects::{
     ambient_local_sources, fire_local_groups, local_projectile_tags, marker_local_groups,
     particle_tags,
 };
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::interface_state;
 use crate::lightning_draw;
 use crate::media;
@@ -45,32 +46,32 @@ pub(crate) struct ClientSpriteManager {
     pub(crate) drawn_world_cache:
         std::cell::RefCell<Option<crate::world_view::myth2::DrawnWorldCache>>,
     pub(crate) unit_visuals: BTreeMap<FourCC, UnitSpriteVisual>,
-    pub(crate) velocity_aligned_unit_sequences: std::collections::HashSet<(FourCC, u8)>,
+    pub(crate) velocity_aligned_unit_sequences: FxHashSet<(FourCC, u8)>,
     pub(crate) connector_visual: Option<ConnectorVisual>,
     pub(crate) interface_colors: Option<InterfaceColorTable>,
-    pub(crate) scenery_cores: HashMap<FourCC, media::CoreRef>,
-    pub(crate) unit_cores: HashMap<FourCC, media::CoreRef>,
-    pub(crate) unit_media: std::cell::RefCell<HashMap<u32, media::MonsterMediaFlags>>,
-    pub(crate) placed_monster_flags: BTreeMap<u32, (i16, u32)>,
-    permuted_atlas: HashMap<(FourCC, usize, usize), usize>,
-    permuted_cores: HashSet<FourCC>,
-    team_atlas: HashMap<(FourCC, i16, usize), usize>,
-    team_rows: HashSet<(FourCC, i16)>,
-    flag_atlas: HashMap<(usize, i16), usize>,
+    pub(crate) scenery_cores: FxHashMap<FourCC, media::CoreRef>,
+    pub(crate) unit_cores: FxHashMap<FourCC, media::CoreRef>,
+    pub(crate) unit_media: std::cell::RefCell<FxHashMap<u32, media::MonsterMediaFlags>>,
+    pub(crate) placed_monster_flags: FxHashMap<u32, (i16, u32)>,
+    permuted_atlas: FxHashMap<(FourCC, usize, usize), usize>,
+    permuted_cores: FxHashSet<FourCC>,
+    team_atlas: FxHashMap<(FourCC, i16, usize), usize>,
+    team_rows: FxHashSet<(FourCC, i16)>,
+    flag_atlas: FxHashMap<(usize, i16), usize>,
     flag_core: Option<FourCC>,
-    flag_scenery: HashSet<FourCC>,
+    flag_scenery: FxHashSet<FourCC>,
     pub(crate) team_cache: TeamSpriteCache,
-    pub(crate) scenery_core_ids: HashMap<FourCC, FourCC>,
-    pub(crate) unit_core_ids: HashMap<FourCC, FourCC>,
-    pub(crate) collection_cores: HashMap<FourCC, FourCC>,
-    pub(crate) core_tints: HashMap<FourCC, media::CoreRef>,
+    pub(crate) scenery_core_ids: FxHashMap<FourCC, FourCC>,
+    pub(crate) unit_core_ids: FxHashMap<FourCC, FourCC>,
+    pub(crate) collection_cores: FxHashMap<FourCC, FourCC>,
+    pub(crate) core_tints: FxHashMap<FourCC, media::CoreRef>,
     pub(crate) corpse_sprites: corpse::CorpseSprites,
     pub(crate) particle_sprites: Option<particles::ParticleSprites>,
     pub(crate) local_projectile_sprites: projectile_local::LocalSprites,
     pub(crate) lightning: lightning_draw::LightningDraw,
     pub(crate) mesh_effect_sprites: crate::mesh_effect_sprites::MeshEffectSprites,
     pub(crate) projfx_log: Option<projfx_log::ProjfxLog>,
-    marker_sprites: BTreeMap<i16, move_marker::MarkerSprite>,
+    marker_sprites: FxHashMap<i16, move_marker::MarkerSprite>,
 }
 
 impl ClientSpriteManager {
@@ -122,7 +123,7 @@ impl ClientSpriteManager {
                     .unwrap_or(base),
             ));
         }
-        if !self.team_cache.rows.contains(&(unit, player)) {
+        if self.team_cache.rows.is_empty() || !self.team_cache.rows.contains(&(unit, player)) {
             return None;
         }
         Some(match self.team_cache.index.get(&(unit, player, base)) {
@@ -148,7 +149,9 @@ impl ClientSpriteManager {
             &cache.sources,
             cache.rows.iter().copied(),
             &mut cache_atlas,
-        );
+        )
+        .into_iter()
+        .collect();
         let atlas = cache_atlas.build_atlas(device, queue, layout);
         info!(
             "Team colours: {} rows taken after the map load drawn, {} unique sprite images ({} frames) in a {}x{}x{} px texture",
@@ -1133,7 +1136,7 @@ impl ClientSpriteManager {
 
         let velocity_aligned_unit_sequences =
             collect_velocity_aligned_unit_sequences(&unit_visuals);
-        let permuted_cores: HashSet<FourCC> = permuted_atlas.keys().map(|&(c, _, _)| c).collect();
+        let permuted_cores: FxHashSet<FourCC> = permuted_atlas.keys().map(|&(c, _, _)| c).collect();
 
         let mgr = Self {
             atlas,
@@ -1170,7 +1173,7 @@ impl ClientSpriteManager {
             lightning,
             mesh_effect_sprites,
             projfx_log: None,
-            marker_sprites,
+            marker_sprites: marker_sprites.into_iter().collect(),
         };
         (mgr, hd_plan)
     }
@@ -1213,29 +1216,29 @@ impl ClientSpriteManager {
             velocity_aligned_unit_sequences,
             connector_visual: None,
             interface_colors: None,
-            scenery_cores: HashMap::new(),
-            unit_cores: HashMap::new(),
+            scenery_cores: FxHashMap::default(),
+            unit_cores: FxHashMap::default(),
             unit_media: Default::default(),
-            placed_monster_flags: BTreeMap::new(),
-            permuted_atlas: HashMap::new(),
-            permuted_cores: HashSet::new(),
-            team_atlas: HashMap::new(),
-            team_rows: HashSet::new(),
-            flag_atlas: HashMap::new(),
+            placed_monster_flags: FxHashMap::default(),
+            permuted_atlas: FxHashMap::default(),
+            permuted_cores: FxHashSet::default(),
+            team_atlas: FxHashMap::default(),
+            team_rows: FxHashSet::default(),
+            flag_atlas: FxHashMap::default(),
             flag_core: None,
-            flag_scenery: HashSet::new(),
+            flag_scenery: FxHashSet::default(),
             team_cache: TeamSpriteCache::default(),
-            scenery_core_ids: HashMap::new(),
-            unit_core_ids: HashMap::new(),
-            collection_cores: HashMap::new(),
-            core_tints: HashMap::new(),
+            scenery_core_ids: FxHashMap::default(),
+            unit_core_ids: FxHashMap::default(),
+            collection_cores: FxHashMap::default(),
+            core_tints: FxHashMap::default(),
             corpse_sprites: corpse::CorpseSprites::default(),
             particle_sprites: None,
             local_projectile_sprites: projectile_local::LocalSprites::default(),
             lightning: lightning_draw::LightningDraw::default(),
             mesh_effect_sprites: crate::mesh_effect_sprites::MeshEffectSprites::default(),
             projfx_log: None,
-            marker_sprites: BTreeMap::new(),
+            marker_sprites: FxHashMap::default(),
         }
     }
 
@@ -1255,8 +1258,8 @@ impl ClientSpriteManager {
 
 fn collect_velocity_aligned_unit_sequences(
     unit_visuals: &BTreeMap<FourCC, UnitSpriteVisual>,
-) -> std::collections::HashSet<(FourCC, u8)> {
-    let mut set = std::collections::HashSet::new();
+) -> FxHashSet<(FourCC, u8)> {
+    let mut set = FxHashSet::default();
     for (&arch, visual) in unit_visuals {
         for (&seq, flags) in &visual.instance_flags {
             if let Ok(seq_u8) = u8::try_from(seq)
@@ -3116,7 +3119,7 @@ fn collect_deferred_hd_plan(
 pub(crate) struct TeamSpriteCache {
     sources: BTreeMap<FourCC, TeamUnitSprites>,
     rows: std::collections::BTreeSet<(FourCC, i16)>,
-    index: BTreeMap<(FourCC, i16, usize), usize>,
+    index: FxHashMap<(FourCC, i16, usize), usize>,
     pub(crate) atlas: Option<TextureAtlas>,
 }
 
@@ -3128,7 +3131,7 @@ pub(crate) enum TeamSprite {
     Cache(usize),
 }
 
-fn placed_monster_flags(mesh_tag: &MeshTag) -> BTreeMap<u32, (i16, u32)> {
+fn placed_monster_flags(mesh_tag: &MeshTag) -> FxHashMap<u32, (i16, u32)> {
     mesh_tag
         .unit_markers()
         .filter_map(|marker| {

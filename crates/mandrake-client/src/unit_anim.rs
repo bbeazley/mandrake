@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use mandrake_common::FourCC;
 use mandrake_math::Angle512;
@@ -11,6 +11,7 @@ use mandrake_tag::{
 };
 use tracing::{info, warn};
 
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::world_view::UnitPose;
 
 use crate::minimap;
@@ -122,11 +123,11 @@ impl EngineIdleUnit {
 
 pub struct EngineIdleModel {
     collections: std::sync::Arc<mandrake_sim::entities::TagIdMap<Vec<SequenceHeader>>>,
-    units: BTreeMap<u32, EngineIdleUnit>,
+    units: FxHashMap<u32, EngineIdleUnit>,
     order: Vec<u32>,
     stop: Option<(u32, Unmodelled)>,
     ticks: u32,
-    shapes: BTreeMap<u32, ObjectShape>,
+    shapes: FxHashMap<u32, ObjectShape>,
     visibility: Option<Box<DrawVisibility>>,
     visible: std::sync::Arc<Vec<u32>>,
     mesh_cells: (i32, i32),
@@ -184,11 +185,11 @@ impl EngineIdleModel {
         let visible = std::sync::Arc::new(buffers.visible.clone());
         let mut model = Self {
             collections: std::sync::Arc::new(world.collections.clone()),
-            units: BTreeMap::new(),
+            units: FxHashMap::default(),
             order: Vec::new(),
             stop: None,
             ticks: 0,
-            shapes: BTreeMap::new(),
+            shapes: FxHashMap::default(),
             visibility: Some(Box::new(DrawVisibility {
                 buffers,
                 before_tick: seers,
@@ -256,10 +257,51 @@ impl EngineIdleModel {
 
     fn read_shapes(&mut self, sim: &Simulation) {
         self.shapes.clear();
-        for &id in sim.units.keys() {
-            if let Some(shape) = sim.unit_shape(id) {
-                self.shapes.insert(id, shape);
+        if sim.engine_stop.is_some() {
+            return;
+        }
+        let mut first_unmodelled: Option<FxHashMap<u32, (bool, i32)>> = None;
+        let mut rejected: Option<FxHashSet<u32>> = None;
+        for m in &sim.engine.monsters {
+            let Some(id) = m.unit_key() else {
+                continue;
+            };
+            if self.shapes.contains_key(&id) || rejected.as_ref().is_some_and(|r| r.contains(&id)) {
+                continue;
             }
+            if m.unmodelled.is_some() {
+                first_unmodelled
+                    .get_or_insert_with(FxHashMap::default)
+                    .entry(id)
+                    .or_insert((m.mirrored, m.object.z));
+                continue;
+            }
+            let Some(unit) = sim.units.get(&id) else {
+                continue;
+            };
+            let o = &m.object;
+            if o.sequence == 0xff {
+                rejected.get_or_insert_with(FxHashSet::default).insert(id);
+                continue;
+            }
+            let facing = unit.engine.as_ref().map_or(0, |em| em.facing);
+            let (mirrored, z) = first_unmodelled
+                .as_ref()
+                .and_then(|map| map.get(&id).copied())
+                .unwrap_or((m.mirrored, o.z));
+            self.shapes.insert(
+                id,
+                ObjectShape {
+                    collection: o.collection,
+                    sequence: o.sequence,
+                    frame: o.frame,
+                    view: o.view,
+                    facing,
+                    permutation: o.permutation,
+                    mirrored,
+                    z,
+                },
+            );
         }
     }
 
@@ -397,8 +439,8 @@ pub struct DrawnShape {
 
 #[derive(Clone, Debug, Default)]
 pub struct UnitMotions {
-    units: BTreeMap<u32, ObjectMotion>,
-    ticks_per_frame: BTreeMap<u32, i8>,
+    units: FxHashMap<u32, ObjectMotion>,
+    ticks_per_frame: FxHashMap<u32, i8>,
     origin: [f32; 2],
     tick: i32,
 }
@@ -497,17 +539,42 @@ pub struct DrawnUnit {
     pub bounds_sequences: (Option<usize>, Option<usize>, i32),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedUnitTick {
+    pub(crate) live_motion: Option<ObjectMotion>,
+    pub(crate) history_motion: Option<ObjectMotion>,
+    pub(crate) stride: Option<Stride>,
+    pub(crate) fallback_world: [i32; 3],
+    pub(crate) fallback_position: [f32; 3],
+    pub(crate) fallback_facing: u16,
+    pub(crate) hist_shape: Option<DrawnShape>,
+    pub(crate) live_shape: Option<DrawnShape>,
+    pub(crate) flags: u32,
+    pub(crate) mirrored: bool,
+    pub(crate) live_bob: i32,
+    pub(crate) next_bob: i32,
+    pub(crate) visibility: Option<minimap::ObjectVisibility>,
+    pub(crate) hidden: bool,
+}
+
+impl ResolvedUnitTick {
+    pub(crate) fn motion_differs(&self) -> bool {
+        self.live_motion
+            .is_some_and(|live| self.history_motion.is_some_and(|h| h != live))
+    }
+}
+
 #[derive(Default)]
 pub struct UnitAnimator {
-    states: BTreeMap<u32, UnitAnim>,
+    states: FxHashMap<u32, UnitAnim>,
     engine: Option<EngineIdleModel>,
-    diverged: BTreeSet<u32>,
+    diverged: FxHashSet<u32>,
     live: UnitMotions,
-    history: BTreeMap<u32, ObjectMotion>,
-    shape_history: BTreeMap<u32, DrawnShape>,
+    history: FxHashMap<u32, ObjectMotion>,
+    shape_history: FxHashMap<u32, DrawnShape>,
     renamed: Vec<(u32, u32)>,
     fraction: i32,
-    strides: BTreeMap<u32, Stride>,
+    strides: FxHashMap<u32, Stride>,
     glide: bool,
     generation: u64,
 }
@@ -529,6 +596,89 @@ impl UnitAnimator {
         self.generation
     }
 
+    pub(crate) fn live_origin(&self) -> [f32; 2] {
+        self.live.origin
+    }
+
+    pub(crate) fn live_tick(&self) -> i32 {
+        self.live.tick
+    }
+
+    pub(crate) fn resolve_unit_tick(&self, unit: &(impl UnitPose + ?Sized)) -> ResolvedUnitTick {
+        let id = unit.id();
+        let live_motion = self.live.units.get(&id).copied();
+        let history_motion = live_motion.and_then(|_| self.history.get(&id).copied());
+        let stride = if self.glide && live_motion.is_some() {
+            self.strides.get(&id).copied().filter(|s| s.duration > 1)
+        } else {
+            None
+        };
+        let (fallback_world, fallback_position, fallback_facing) = if live_motion.is_some() {
+            ([0; 3], [0.0; 3], 0)
+        } else {
+            let pos = unit.position();
+            let (wx, wy) = self.live.world_ground_point([pos[0], pos[2]]);
+            let wz = (pos[1] * mandrake_tag::MarkerEntry::WORLD_ONE).round() as i32;
+            ([wx, wy, wz], pos, unit.engine_facing())
+        };
+        let engine = self.engine.as_ref();
+        let engine_unit = engine.and_then(|e| e.unit(id));
+        let hist_shape = self.shape_history.get(&id).copied();
+        let live_shape = self.live_shape_with(id, engine_unit);
+        let flags = engine_unit.map_or(0, |u| u.object.flags | u32::from(u.mirrored) << 17);
+        let mirrored = engine_unit.is_some_and(|u| u.mirrored);
+        let (live_bob, next_bob) = match engine_unit {
+            Some(u) => {
+                let cosine = &mandrake_math::engine::trig_tables().cosine;
+                (
+                    mandrake_view::projectile::bob_offset(
+                        u.object.flags,
+                        u.object.index,
+                        self.live.tick,
+                        cosine,
+                    ),
+                    mandrake_view::projectile::bob_offset(
+                        u.object.flags,
+                        u.object.index,
+                        self.live.tick.wrapping_add(1),
+                        cosine,
+                    ),
+                )
+            }
+            None => (0, 0),
+        };
+        let visibility = match (engine, engine_unit, live_motion) {
+            (Some(engine), Some(u), Some(live)) => {
+                let vis_flags = u.object.flags | if u.object.no_shape { 0x200 } else { 0 };
+                Some(engine.object_visibility(
+                    vis_flags,
+                    u.object.kind,
+                    (live.world[0], live.world[1]),
+                ))
+            }
+            _ => None,
+        };
+        let hidden =
+            engine_unit.is_some_and(|u| u.object.no_shape) || visibility.is_some_and(|v| !v.drawn);
+        ResolvedUnitTick {
+            live_motion,
+            history_motion,
+            stride,
+            fallback_world,
+            fallback_position,
+            fallback_facing,
+            hist_shape,
+            live_shape,
+            flags,
+            mirrored,
+            live_bob,
+            next_bob,
+            visibility,
+            hidden,
+        }
+    }
+
+    #[cfg(test)]
     pub fn varies_with_fraction(&self, id: u32) -> bool {
         if let Some(live) = self.live.units.get(&id) {
             if self.history.get(&id).is_some_and(|h| h != live) {
@@ -1771,5 +1921,129 @@ mod tests {
         assert_ne!(moved_state.cell_bits(dest.0, dest.1), 0);
         assert_ne!(moved_state.clone().cell_bits(dest.0, dest.1), 0);
         assert_eq!(cloned_state.cell_bits(dest.0, dest.1), 0);
+    }
+
+    #[test]
+    fn read_shapes_matches_sim_unit_shape_across_edge_cases() {
+        let mut sim = idle_sim(1, false);
+        let arch = FourCC::new(*b"tmon");
+        let headers = idle_headers();
+        let move_def = mandrake_sim::engine_move::MovementDefinition::from_tags(
+            arch,
+            &vec![0u8; 0x224],
+            &headers,
+            0,
+        )
+        .unwrap();
+        let spawn = |sim: &mut Simulation, id: u32, facing: u16| {
+            sim.spawn_unit_with_id(id, arch, 0, mandrake_math::Vec3Fixed::ZERO);
+            if let Some(u) = sim.units.get_mut(&id) {
+                u.engine = Some(mandrake_sim::engine_move::EngineMover::new(
+                    move_def.clone(),
+                    0,
+                    0,
+                    facing,
+                ));
+            }
+        };
+        let make_monster = |index: usize,
+                            id: i16,
+                            seq: u8,
+                            frame: i8,
+                            mirrored: bool,
+                            z: i32,
+                            unmodelled: Option<String>| {
+            let mut obj = idle_object();
+            obj.sequence = seq;
+            obj.frame = frame;
+            obj.z = z;
+            EngineMonster {
+                index,
+                identifier: id,
+                first_draw: 0,
+                definition: 0,
+                object: obj,
+                mode: 1,
+                anim_state: 0x1a,
+                speed: 0,
+                position: (0, 0),
+                flags: 0,
+                flags_8: 0,
+                ambient: None,
+                unmodelled,
+                mirrored,
+                team: 0,
+                owner: 0,
+                facing: 0,
+                impassable: 0,
+                neighbours: 0,
+                formation: Default::default(),
+                cell_link: 0,
+                flying_height: 0,
+            }
+        };
+
+        sim.engine.monsters.clear();
+        spawn(&mut sim, 10, 0x1234);
+        sim.engine
+            .monsters
+            .push(make_monster(0, 10, 2, 1, true, 42, None));
+        spawn(&mut sim, 11, 0x5678);
+        sim.engine.monsters.push(make_monster(
+            1,
+            11,
+            0,
+            0,
+            true,
+            99,
+            Some("unmodelled first".to_string()),
+        ));
+        sim.engine
+            .monsters
+            .push(make_monster(2, 11, 3, 2, false, -5, None));
+        spawn(&mut sim, 12, 0x1111);
+        sim.engine
+            .monsters
+            .push(make_monster(3, 12, 0xff, 0, false, 0, None));
+        sim.engine
+            .monsters
+            .push(make_monster(4, 12, 1, 0, false, 0, None));
+        spawn(&mut sim, 13, 0x2222);
+        sim.engine
+            .monsters
+            .push(make_monster(5, 13, 1, 3, false, 7, None));
+        sim.engine
+            .monsters
+            .push(make_monster(6, 13, 2, 4, true, 8, None));
+        sim.engine
+            .monsters
+            .push(make_monster(7, 14, 1, 0, false, 0, None));
+        sim.engine
+            .monsters
+            .push(make_monster(8, 0, 1, 0, false, 0, None));
+
+        let mut model = EngineIdleModel::new(&sim).expect("engine model");
+        for id in [0u32, 10, 11, 12, 13, 14, 99] {
+            assert_eq!(
+                model.shape(id).copied(),
+                sim.unit_shape(id),
+                "shape mismatch for id={id}"
+            );
+        }
+        assert!(model.shape(10).is_some());
+        let s11 = model.shape(11).copied().expect("id 11 shape");
+        assert_eq!(s11.sequence, 3);
+        assert!(s11.mirrored);
+        assert_eq!(s11.z, 99);
+        assert!(model.shape(12).is_none());
+        assert_eq!(model.shape(13).unwrap().sequence, 1);
+        assert!(model.shape(14).is_none());
+
+        sim.engine_stop = Some(Unmodelled::new(1, "stopped"));
+        model.read_shapes(&sim);
+        for id in [10u32, 11, 12, 13, 14] {
+            assert_eq!(model.shape(id).copied(), sim.unit_shape(id));
+            assert!(model.shape(id).is_none());
+        }
     }
 }

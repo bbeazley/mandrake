@@ -425,6 +425,12 @@ impl FrameBudget {
         self.options.wait
     }
 
+    pub(crate) fn needs_scan_middle(&self, tick: u32) -> bool {
+        self.phase == Phase::Measuring
+            && self.options.scan_ticks.is_some()
+            && tick >= self.scan_next_tick
+    }
+
     pub(crate) fn finished(&self) -> bool {
         self.phase == Phase::Done
     }

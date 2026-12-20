@@ -70,22 +70,35 @@ impl SelectionInventoryCache {
     }
 }
 
-fn budget_scene(sim: &mandrake_sim::Simulation, billboards: usize, models: usize) -> FrameScene {
-    let (mut xs, mut ys): (Vec<i32>, Vec<i32>) = sim
-        .units
-        .values()
-        .filter(|u| u.is_alive())
-        .map(|u| sim.world_to_command_point(u.position))
-        .unzip();
-    xs.sort_unstable();
-    ys.sort_unstable();
-    let middle = |v: &[i32]| v.get(v.len() / 2).map_or(0.0, |&p| p as f32 / 512.0);
+fn budget_scene(
+    sim: &mandrake_sim::Simulation,
+    billboards: usize,
+    models: usize,
+    compute_middle: bool,
+) -> FrameScene {
+    let (living, living_middle) = if compute_middle {
+        let (mut xs, mut ys): (Vec<i32>, Vec<i32>) = sim
+            .units
+            .values()
+            .filter(|u| u.is_alive())
+            .map(|u| sim.world_to_command_point(u.position))
+            .unzip();
+        xs.sort_unstable();
+        ys.sort_unstable();
+        let middle = |v: &[i32]| v.get(v.len() / 2).map_or(0.0, |&p| p as f32 / 512.0);
+        (xs.len(), [middle(&xs), middle(&ys)])
+    } else {
+        (
+            sim.units.values().filter(|u| u.is_alive()).count(),
+            [0.0, 0.0],
+        )
+    };
     FrameScene {
         tick: sim.current_tick,
         billboards,
         models,
-        living: xs.len(),
-        living_middle: [middle(&xs), middle(&ys)],
+        living,
+        living_middle,
     }
 }
 
@@ -620,6 +633,7 @@ impl ClientApp {
                     .iter()
                     .filter(|i| i.in_region.get())
                     .count(),
+                budget.needs_scan_middle(self.sim.current_tick),
             );
             budget.end_frame(clock, scene, gpu.gpu_timer.as_mut(), &gpu.rig.device);
             if film_ended {

@@ -40,6 +40,7 @@ mod controls;
 pub mod crash_report;
 pub mod dev_console;
 mod effects;
+mod fast_hash;
 mod fire_fx;
 mod fog;
 mod fog_config;

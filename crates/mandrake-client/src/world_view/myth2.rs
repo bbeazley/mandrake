@@ -2,13 +2,14 @@ use mandrake_math::Fixed16;
 use mandrake_sim::{CombatEvent, Simulation, UnitEntity};
 use mandrake_tag::MonsterSequenceSlot;
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{
     MinimapStart, MinimapView, UnitObject, UnitPose, ViewGame, ViewMonster, ViewScenery, ViewUnit,
     WorldView,
 };
 use crate::corpse::LandscapeEdit;
+use crate::fast_hash::FxHashMap;
 use crate::interface_state;
 use crate::map_load::LOCAL_PLAYER_TEAM;
 use crate::media;
@@ -95,26 +96,158 @@ struct MovingProjectileEntry {
     shape_differs: bool,
 }
 
-enum MonsterTickSlot {
-    Static(Option<DrawnObject>),
-    Dynamic(usize),
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ResolvedMonsterShape {
+    sequence: u8,
+    frame: i32,
+    view: u8,
+    shading_slot: u8,
+    hist_bounds: mandrake_view::selection::ObjectBounds,
+    live_bounds: mandrake_view::selection::ObjectBounds,
+    bounds_differ: bool,
+}
+
+fn resolve_monster_shape(
+    shape: Option<unit_anim::DrawnShape>,
+    unit: &ViewUnit,
+    visual: &unit_anim::UnitSpriteVisual,
+    scale: u16,
+    bounds_hist_seq: Option<usize>,
+    bounds_live_seq: Option<usize>,
+) -> Option<ResolvedMonsterShape> {
+    let index = shape
+        .map(|s| s.sequence)
+        .filter(|i| visual.sequences.contains_key(i))
+        .or_else(|| {
+            visual
+                .slot_index(unit.state_slot)
+                .filter(|i| visual.sequences.contains_key(i))
+        })?;
+    let seq_u8 = u8::try_from(index).ok().filter(|&s| s != 0xff)?;
+    let sequence = visual.sequences.get(&index)?;
+    let of = |seq_idx: Option<usize>| {
+        let s = seq_idx
+            .and_then(|i| visual.sequences.get(&i))
+            .unwrap_or(sequence);
+        mandrake_view::selection::ObjectBounds::from_sequence(s.object_bounds, scale as i16)
+    };
+    let live_bounds = of(bounds_live_seq);
+    let hist_bounds = if bounds_hist_seq == bounds_live_seq {
+        live_bounds
+    } else {
+        of(bounds_hist_seq)
+    };
+    Some(ResolvedMonsterShape {
+        sequence: seq_u8,
+        frame: shape.map_or(0, |s| s.frame as i32),
+        view: shape.map_or(0, |s| s.view),
+        shading_slot: shape.map_or(0, |s| s.shading_slot),
+        hist_bounds,
+        live_bounds,
+        bounds_differ: hist_bounds != live_bounds,
+    })
+}
+
+struct DynamicMonsterEntry {
+    monster_index: usize,
+    live_motion: Option<object_history::ObjectMotion>,
+    history_motion: Option<object_history::ObjectMotion>,
+    motion_differs: bool,
+    stride: Option<object_history::Stride>,
+    hist_shape: ResolvedMonsterShape,
+    live_shape: ResolvedMonsterShape,
+    shape_differs: bool,
+    live_bob: i32,
+    next_bob: i32,
+}
+
+impl DynamicMonsterEntry {
+    fn apply(
+        &self,
+        monster: &mut DrawnObject,
+        origin: [f32; 2],
+        tick: u32,
+        fraction: i32,
+        history_shape: bool,
+    ) {
+        if (self.motion_differs || self.stride.is_some())
+            && let Some(live) = self.live_motion
+        {
+            let mut m = match self.history_motion {
+                Some(history) if self.motion_differs => {
+                    object_history::ObjectMotion::interpolated(&history, &live, fraction)
+                }
+                _ => live,
+            };
+            if let Some(stride) = self.stride
+                && let Some(world) = stride.at_tick(tick, fraction)
+            {
+                m.world = world;
+            }
+            monster.world = m.world;
+            let one = mandrake_tag::MarkerEntry::WORLD_ONE;
+            monster.position = [
+                origin[0] - m.world[0] as f32 / one,
+                m.world[2] as f32 / one,
+                origin[1] + m.world[1] as f32 / one,
+            ];
+            monster.velocity = m.velocity;
+            monster.facing = m.facing;
+            if let Some(md) = monster.monster.as_mut() {
+                md.still = m.velocity == [0; 3];
+            }
+        }
+        if self.shape_differs {
+            let s = if history_shape {
+                &self.hist_shape
+            } else {
+                &self.live_shape
+            };
+            monster.sequence = s.sequence;
+            monster.frame = s.frame;
+            monster.view = s.view;
+            monster.shading_slot = s.shading_slot;
+            if let Some(md) = monster.monster.as_mut() {
+                md.bounds = if s.bounds_differ {
+                    crate::object_bounds::interpolated_bounds(
+                        s.hist_bounds,
+                        s.live_bounds,
+                        fraction,
+                    )
+                } else {
+                    s.live_bounds
+                };
+            }
+        }
+        if self.live_bob != self.next_bob
+            && let Some(md) = monster.monster.as_mut()
+        {
+            md.bob_height = if fraction <= 0 || fraction > 0xffff {
+                self.live_bob
+            } else {
+                i32::from(crate::object_history::interpolate_i16(
+                    self.live_bob as i16,
+                    self.next_bob as i16,
+                    fraction,
+                ))
+            };
+        }
+    }
 }
 
 pub(crate) struct DrawnWorldCache {
     key: DrawnWorldCacheKey,
-    tick: u32,
-    engine_stopped: bool,
-    game: ViewGame,
-    origin: [f32; 2],
-    units: Vec<ViewUnit>,
-    minimap: Option<MinimapView>,
-    blips: Vec<minimap::BlipMonster>,
-    parasites: Vec<(u32, DrawnObject)>,
-    base_objects: Vec<DrawnObject>,
+    world: Arc<WorldView>,
+    base_objects_len: usize,
     moving_objects: Vec<MovingProjectileEntry>,
     fade_copies_history: Vec<DrawnObject>,
     fade_copies_live: Vec<DrawnObject>,
-    monster_slots: Vec<MonsterTickSlot>,
+    dynamic_monsters: Vec<DynamicMonsterEntry>,
+    conditional_monsters: bool,
+    animator_origin: [f32; 2],
+    animator_tick: u32,
+    last_fraction: Option<i32>,
+    last_fade_history: Option<bool>,
 }
 
 impl DrawnWorldCache {
@@ -125,7 +258,7 @@ impl DrawnWorldCache {
         sprite_mgr: &ClientSpriteManager,
     ) -> Self {
         let trace = sprite_mgr.projfx_log.as_ref();
-        let (base_objects, moving_objects, fade_copies_history, fade_copies_live, parasites) =
+        let (mut objects, moving_objects, fade_copies_history, fade_copies_live, parasites) =
             match trace {
                 Some(t) => {
                     let objs = t
@@ -145,8 +278,19 @@ impl DrawnWorldCache {
                 None => {
                     let live_views = sim.projectile_views();
                     let marker_views = object_history::marker_projectile_views(sim);
+                    let fade_copies_history: Vec<DrawnObject> = sim
+                        .drawn_fade_copy_views()
+                        .iter()
+                        .map(DrawnObject::from)
+                        .collect();
+                    let fade_copies_live: Vec<DrawnObject> = sim
+                        .fade_copy_views()
+                        .iter()
+                        .map(DrawnObject::from)
+                        .collect();
+                    let extra_fade = fade_copies_history.len().max(fade_copies_live.len());
                     let mut base_objects =
-                        Vec::with_capacity(live_views.len() + marker_views.len());
+                        Vec::with_capacity(live_views.len() + marker_views.len() + extra_fade);
                     let mut moving_objects = Vec::new();
                     for (index, live_v) in live_views.iter().enumerate() {
                         if let Some(h) = sim.engine.object_history.get(&live_v.object) {
@@ -203,16 +347,6 @@ impl DrawnWorldCache {
                         base_objects.push(DrawnObject::from(live_v));
                     }
                     base_objects.extend(marker_views.iter().map(DrawnObject::from));
-                    let fade_copies_history = sim
-                        .drawn_fade_copy_views()
-                        .iter()
-                        .map(DrawnObject::from)
-                        .collect();
-                    let fade_copies_live = sim
-                        .fade_copy_views()
-                        .iter()
-                        .map(DrawnObject::from)
-                        .collect();
                     let parasites = object_history::parasite_views(sim)
                         .iter()
                         .map(|p| (p.host, DrawnObject::from(&p.view)))
@@ -226,56 +360,182 @@ impl DrawnWorldCache {
                     )
                 }
             };
+        let base_objects_len = objects.len();
+        objects.shrink_to(base_objects_len + fade_copies_history.len().max(fade_copies_live.len()));
         let units = live_unit_views(sim);
         let minimap = minimap_view(sim);
         let blips = blip_monsters(&sim.engine);
         let hdr = header(sim);
-        let monster_slots = units
-            .iter()
-            .enumerate()
-            .map(|(idx, u)| {
-                if animator.varies_with_fraction(u.id) {
-                    MonsterTickSlot::Dynamic(idx)
-                } else {
-                    MonsterTickSlot::Static(unit_object(u, &hdr.game, animator, sprite_mgr))
+        let animator_origin = animator.live_origin();
+        let animator_tick = animator.live_tick().max(0) as u32;
+        let mut monsters = Vec::with_capacity(units.len());
+        let mut dynamic_monsters = Vec::new();
+        let mut conditional_monsters = false;
+        let one = mandrake_tag::MarkerEntry::WORLD_ONE;
+        for u in &units {
+            let Some(visual) = sprite_mgr.unit_visuals.get(&u.archetype) else {
+                continue;
+            };
+            let resolved = animator.resolve_unit_tick(u);
+            if resolved.hidden {
+                continue;
+            }
+            let scale = unit_billboards::unit_object_scale(u, visual);
+            let live_seq = resolved.live_shape.map(|s| s.sequence);
+            let hist_seq = resolved.hist_shape.map(|s| s.sequence);
+            let bounds_hist_seq = hist_seq.or(live_seq);
+            let shape_when_history = resolved.hist_shape.or(resolved.live_shape);
+            let shape_when_live = resolved.live_shape;
+            let hist_resolved = resolve_monster_shape(
+                shape_when_history,
+                u,
+                visual,
+                scale,
+                bounds_hist_seq,
+                live_seq,
+            );
+            let live_resolved = if shape_when_history == shape_when_live {
+                hist_resolved
+            } else {
+                resolve_monster_shape(shape_when_live, u, visual, scale, bounds_hist_seq, live_seq)
+            };
+            let (hist_shape, live_shape) = match (hist_resolved, live_resolved) {
+                (Some(h), Some(l)) => (h, l),
+                (None, None) => continue,
+                _ => {
+                    conditional_monsters = true;
+                    continue;
                 }
-            })
-            .collect();
-        Self {
-            key,
+            };
+            let (world_pos, position, velocity, facing, still) = match resolved.live_motion {
+                Some(m) => {
+                    let pos = [
+                        animator_origin[0] - m.world[0] as f32 / one,
+                        m.world[2] as f32 / one,
+                        animator_origin[1] + m.world[1] as f32 / one,
+                    ];
+                    (m.world, pos, m.velocity, m.facing, m.velocity == [0; 3])
+                }
+                None => (
+                    resolved.fallback_world,
+                    resolved.fallback_position,
+                    [0; 3],
+                    resolved.fallback_facing,
+                    u.still,
+                ),
+            };
+            let team = u.monster.map_or(i16::from(u.team), |m| m.team);
+            let flags_8 = u.monster.map_or(0, |m| m.flags_8);
+            let monster_index = monsters.len();
+            monsters.push(DrawnObject {
+                kind: ObjectKind::Dormant,
+                object: u.id as i32,
+                world: world_pos,
+                position,
+                velocity,
+                facing,
+                collection: u.archetype,
+                sequence: live_shape.sequence,
+                frame: live_shape.frame,
+                view: live_shape.view,
+                scale: i32::from(scale),
+                flags: resolved.flags,
+                hidden: false,
+                mirror_x: resolved.mirrored,
+                mirror_y: false,
+                permutation: u.object.map_or(0, |o| o.permutation),
+                player: -1,
+                shading_slot: live_shape.shading_slot,
+                core: sprite_mgr.unit_core_ids.get(&u.archetype).copied(),
+                transfer: (0, 0, 0),
+                monster: Some(MonsterDraw {
+                    id: u.id,
+                    bob_height: resolved.live_bob,
+                    colour_row: u.colour_row,
+                    bounds: live_shape.live_bounds,
+                    still,
+                    definition_199: u.monster.map_or(0, |m| m.definition_199),
+                    underwater: hdr.game.underwater.monster(team, flags_8),
+                    outer_ring: resolved.visibility.is_some_and(|v| !v.full),
+                }),
+            });
+            let motion_differs = resolved.motion_differs();
+            let shape_differs =
+                hist_shape != live_shape || hist_shape.bounds_differ || live_shape.bounds_differ;
+            if motion_differs
+                || resolved.stride.is_some()
+                || shape_differs
+                || resolved.live_bob != resolved.next_bob
+            {
+                dynamic_monsters.push(DynamicMonsterEntry {
+                    monster_index,
+                    live_motion: resolved.live_motion,
+                    history_motion: resolved.history_motion,
+                    motion_differs,
+                    stride: resolved.stride,
+                    hist_shape,
+                    live_shape,
+                    shape_differs,
+                    live_bob: resolved.live_bob,
+                    next_bob: resolved.next_bob,
+                });
+            }
+        }
+        let world = Arc::new(WorldView {
             tick: hdr.tick,
             engine_stopped: hdr.engine_stopped,
             game: hdr.game,
-            origin: hdr.origin,
             units,
+            objects,
+            parasites,
+            monsters,
+            origin: hdr.origin,
             minimap,
             blips,
-            parasites,
-            base_objects,
+            sight: None,
+        });
+        Self {
+            key,
+            world,
+            base_objects_len,
             moving_objects,
             fade_copies_history,
             fade_copies_live,
-            monster_slots,
+            dynamic_monsters,
+            conditional_monsters,
+            animator_origin,
+            animator_tick,
+            last_fraction: None,
+            last_fade_history: None,
         }
     }
 
-    fn materialize(
-        &self,
+    fn update_in_place(
+        &mut self,
         sim: &Simulation,
         animator: &unit_anim::UnitAnimator,
         sprite_mgr: &ClientSpriteManager,
-    ) -> WorldView {
+        sync_selection: bool,
+    ) {
         let fraction = animator.fraction();
+        let fraction_changed = self.last_fraction != Some(fraction);
+        if !sync_selection && !fraction_changed {
+            return;
+        }
+        let world = Arc::make_mut(&mut self.world);
+        if sync_selection {
+            for u in &mut world.units {
+                if let Some(su) = sim.units.get(&u.id) {
+                    u.selected = su.selected;
+                }
+            }
+        }
+        if !fraction_changed {
+            return;
+        }
         let history_shape = object_history::shows_history_shape(fraction);
-        let fade_copies = if history_shape {
-            &self.fade_copies_history
-        } else {
-            &self.fade_copies_live
-        };
-        let mut objects = Vec::with_capacity(self.base_objects.len() + fade_copies.len());
-        objects.extend_from_slice(&self.base_objects);
         for entry in &self.moving_objects {
-            let obj = &mut objects[entry.index];
+            let obj = &mut world.objects[entry.index];
             if entry.shape_differs {
                 let s = if history_shape {
                     &entry.history_shape
@@ -304,41 +564,37 @@ impl DrawnWorldCache {
                 obj.scale = i32::from(m.scale);
             }
         }
-        objects.extend_from_slice(fade_copies);
-
-        let mut units = self.units.clone();
-        for u in &mut units {
-            if let Some(su) = sim.units.get(&u.id) {
-                u.selected = su.selected;
+        if self.last_fade_history != Some(history_shape) {
+            if !self.fade_copies_history.is_empty() || !self.fade_copies_live.is_empty() {
+                let fade_copies = if history_shape {
+                    &self.fade_copies_history
+                } else {
+                    &self.fade_copies_live
+                };
+                world.objects.truncate(self.base_objects_len);
+                world.objects.extend_from_slice(fade_copies);
             }
+            self.last_fade_history = Some(history_shape);
         }
-
-        let mut monsters = Vec::with_capacity(self.monster_slots.len());
-        for slot in &self.monster_slots {
-            match slot {
-                MonsterTickSlot::Static(Some(obj)) => monsters.push(obj.clone()),
-                MonsterTickSlot::Static(None) => {}
-                MonsterTickSlot::Dynamic(idx) => {
-                    if let Some(obj) = unit_object(&units[*idx], &self.game, animator, sprite_mgr) {
-                        monsters.push(obj);
-                    }
+        if self.conditional_monsters {
+            world.monsters.clear();
+            for u in &world.units {
+                if let Some(obj) = unit_object(u, &world.game, animator, sprite_mgr) {
+                    world.monsters.push(obj);
                 }
             }
+        } else {
+            for entry in &self.dynamic_monsters {
+                entry.apply(
+                    &mut world.monsters[entry.monster_index],
+                    self.animator_origin,
+                    self.animator_tick,
+                    fraction,
+                    history_shape,
+                );
+            }
         }
-
-        WorldView {
-            tick: self.tick,
-            engine_stopped: self.engine_stopped,
-            game: self.game.clone(),
-            units,
-            objects,
-            parasites: self.parasites.clone(),
-            monsters,
-            origin: self.origin,
-            minimap: self.minimap.clone(),
-            blips: self.blips.clone(),
-            sight: None,
-        }
+        self.last_fraction = Some(fraction);
     }
 }
 
@@ -346,14 +602,18 @@ pub(crate) fn drawn_world(
     sim: &Simulation,
     animator: &unit_anim::UnitAnimator,
     sprite_mgr: &ClientSpriteManager,
-) -> WorldView {
+) -> Arc<WorldView> {
     let key = DrawnWorldCacheKey::of(sim, animator, sprite_mgr);
     let mut cache = sprite_mgr.drawn_world_cache.borrow_mut();
-    let entry = match cache.as_ref() {
-        Some(c) if c.key == key => c,
-        _ => cache.insert(DrawnWorldCache::build(key, sim, animator, sprite_mgr)),
+    let (entry, hit) = match cache.as_mut() {
+        Some(c) if c.key == key => (c, true),
+        _ => (
+            cache.insert(DrawnWorldCache::build(key, sim, animator, sprite_mgr)),
+            false,
+        ),
     };
-    entry.materialize(sim, animator, sprite_mgr)
+    entry.update_in_place(sim, animator, sprite_mgr, hit);
+    Arc::clone(&entry.world)
 }
 
 pub(crate) fn drawn_units(
@@ -466,7 +726,8 @@ fn underwater_game(sim: &Simulation) -> media::UnderwaterGame {
 fn live_unit_views(sim: &Simulation) -> Vec<ViewUnit> {
     let mut units: Vec<&UnitEntity> = sim.units.values().filter(|u| u.is_alive()).collect();
     units.sort_by_key(|u| u.id);
-    let mut by_id: HashMap<u16, usize> = HashMap::with_capacity(sim.engine.monsters.len());
+    let mut by_id: FxHashMap<u16, usize> =
+        FxHashMap::with_capacity_and_hasher(sim.engine.monsters.len(), Default::default());
     for (i, m) in sim.engine.monsters.iter().enumerate() {
         let id = m.identifier as u16;
         if id != 0 {
@@ -1011,5 +1272,157 @@ mod tests {
         assert_eq!(view.archetype, morphed);
         assert_eq!(view.colour_row, Some((morphed, 0)));
         assert_eq!(view.object.unwrap().permutation, 0);
+    }
+
+    #[test]
+    fn drawn_world_cache_reuses_arc_and_matches_unit_object_across_fractions() {
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let config = mandrake_render::RenderPipelineConfig {
+            width: 16,
+            height: 16,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let renderer = mandrake_render::BillboardRenderer::new(&device, &queue, &config);
+        let atlas = mandrake_render::billboard::create_atlas_from_images_with_offsets(
+            &device,
+            &queue,
+            &renderer.texture_bind_group_layout,
+            &[image::RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba([255, 255, 255, 255]),
+            )],
+            &[(0, 0)],
+        );
+
+        let arch = FourCC(*b"tmon");
+        let make_seq = |idx: usize, top: i16| {
+            let seq = mandrake_tag::CollectionSequence {
+                index: idx,
+                name: format!("seq{idx}"),
+                flags: 0,
+                pixels_to_world: 1,
+                num_views: 1,
+                frames_per_view: 4,
+                ticks_per_frame: 1,
+                key_frame: -1,
+                loop_frame: 0,
+                bitmap_indices: vec![0; 4],
+                shadow_indices: vec![-1; 4],
+                bounds: Default::default(),
+            };
+            let frames = (0..4)
+                .map(|_| unit_anim::FrameVisual {
+                    views: vec![Some(unit_anim::ViewSprite {
+                        atlas_index: 0,
+                        world_size: [1.0, 1.0],
+                    })],
+                    shadow: None,
+                    shadow_sources: Vec::new(),
+                })
+                .collect();
+            unit_anim::SequenceVisual {
+                sequence: seq,
+                frames,
+                object_bounds: mandrake_tag::SequenceWorldBounds {
+                    half_width: 64,
+                    bottom: 0,
+                    top,
+                },
+            }
+        };
+        let mut visual = unit_anim::UnitSpriteVisual::default();
+        visual.slots[MonsterSequenceSlot::STANDING.0] = Some(0);
+        visual.slots[MonsterSequenceSlot::MOVING.0] = Some(1);
+        visual.sequences.insert(0, make_seq(0, 100));
+        visual.sequences.insert(1, make_seq(1, 200));
+        let visuals = std::collections::BTreeMap::from([(arch, visual)]);
+        let sprite_mgr = ClientSpriteManager::for_unit_test(atlas, visuals);
+
+        let mut sim = Simulation::command_line_game(1);
+        let static_ids = [3u32, 17, 101, 500, 999];
+        for &id in &static_ids {
+            sim.spawn_unit_with_id(id, arch, 0, mandrake_math::Vec3Fixed::ZERO);
+        }
+        let id_moving = sim.spawn_unit_with_id(
+            102,
+            arch,
+            0,
+            mandrake_math::Vec3Fixed::new(
+                Fixed16::from_i32(2),
+                Fixed16::ZERO,
+                Fixed16::from_i32(3),
+            ),
+        );
+        let mut animator = unit_anim::UnitAnimator::with_engine_idle(None);
+        animator.seed_motions(unit_anim::unit_motions(&sim, None));
+        animator.tick_units(sim.units.values(), &sprite_mgr.unit_visuals);
+
+        sim.current_tick = 1;
+        if let Some(u) = sim.units.get_mut(&id_moving) {
+            u.position = mandrake_math::Vec3Fixed::new(
+                Fixed16::from_i32(4),
+                Fixed16::ZERO,
+                Fixed16::from_i32(5),
+            );
+            u.facing = mandrake_math::Angle512::from_raw(128);
+            u.state = mandrake_sim::UnitState::Moving;
+        }
+        animator.observe(&sim);
+        animator.tick_units(sim.units.values(), &sprite_mgr.unit_visuals);
+
+        let all_ids = [3u32, 17, 101, 102, 500, 999];
+        for glide in [false, true] {
+            animator.set_glide(glide);
+            let mut prev_ptr: Option<*const WorldView> = None;
+            for (step, fraction) in [0, 0x4000, 0x7fff, 0x8000, 0xc000, 0x10000]
+                .into_iter()
+                .enumerate()
+            {
+                animator.set_fraction(fraction);
+                for (idx, &uid) in all_ids.iter().enumerate() {
+                    sim.units.get_mut(&uid).unwrap().selected = ((step + idx) & 1) == 1;
+                }
+
+                let world = drawn_world(&sim, &animator, &sprite_mgr);
+                let ptr = Arc::as_ptr(&world);
+                if let Some(p) = prev_ptr {
+                    assert_eq!(ptr, p, "cache hit must reuse WorldView Arc in place");
+                }
+                prev_ptr = Some(ptr);
+
+                for (idx, &uid) in all_ids.iter().enumerate() {
+                    assert_eq!(
+                        world.unit(uid).unwrap().selected,
+                        ((step + idx) & 1) == 1,
+                        "selection sync mismatch for uid={uid} step={step}"
+                    );
+                }
+                assert_eq!(world.monsters.len(), all_ids.len());
+                for (actual, u) in world.monsters.iter().zip(world.units.iter()) {
+                    let expected = unit_object(u, &world.game, &animator, &sprite_mgr).unwrap();
+                    assert_eq!(actual.world, expected.world, "fraction={fraction:#x}");
+                    assert_eq!(actual.position, expected.position, "fraction={fraction:#x}");
+                    assert_eq!(actual.velocity, expected.velocity, "fraction={fraction:#x}");
+                    assert_eq!(actual.facing, expected.facing, "fraction={fraction:#x}");
+                    assert_eq!(actual.sequence, expected.sequence, "fraction={fraction:#x}");
+                    assert_eq!(actual.frame, expected.frame, "fraction={fraction:#x}");
+                    assert_eq!(actual.view, expected.view, "fraction={fraction:#x}");
+                    assert_eq!(
+                        actual.shading_slot, expected.shading_slot,
+                        "fraction={fraction:#x}"
+                    );
+                    let am = actual.monster.unwrap();
+                    let em = expected.monster.unwrap();
+                    assert_eq!(am.bounds, em.bounds, "fraction={fraction:#x}");
+                    assert_eq!(am.bob_height, em.bob_height, "fraction={fraction:#x}");
+                    assert_eq!(am.still, em.still, "fraction={fraction:#x}");
+                }
+                drop(world);
+            }
+        }
     }
 }
