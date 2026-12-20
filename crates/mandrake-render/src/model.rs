@@ -25,6 +25,7 @@ struct CachedModelEntry {
 }
 
 struct CachedModelBundle {
+    color_format: wgpu::TextureFormat,
     scene_bg: wgpu::BindGroup,
     entries: Vec<CachedModelEntry>,
     bundle: wgpu::RenderBundle,
@@ -1167,6 +1168,8 @@ struct ModelPipelines {
     keyed_pipeline: wgpu::RenderPipeline,
     depth_only_pipeline: wgpu::RenderPipeline,
     keyed_depth_only_pipeline: wgpu::RenderPipeline,
+    interface_depth_only_pipeline: Option<wgpu::RenderPipeline>,
+    interface_keyed_depth_only_pipeline: Option<wgpu::RenderPipeline>,
     category2_pipeline: wgpu::RenderPipeline,
     reflection_pipeline: wgpu::RenderPipeline,
     soft_reflection_pipeline: wgpu::RenderPipeline,
@@ -1187,6 +1190,8 @@ pub struct ModelRenderer {
     pub keyed_pipeline: wgpu::RenderPipeline,
     pub depth_only_pipeline: wgpu::RenderPipeline,
     pub keyed_depth_only_pipeline: wgpu::RenderPipeline,
+    interface_depth_only_pipeline: Option<wgpu::RenderPipeline>,
+    interface_keyed_depth_only_pipeline: Option<wgpu::RenderPipeline>,
     pub category2_pipeline: wgpu::RenderPipeline,
     pub reflection_pipeline: wgpu::RenderPipeline,
     pub soft_reflection_pipeline: wgpu::RenderPipeline,
@@ -1459,6 +1464,36 @@ impl ModelRenderer {
             (true, wgpu::CompareFunction::LessEqual),
             ("vs_keyed", "fs_main"),
         );
+        let (interface_depth_only_pipeline, interface_keyed_depth_only_pipeline) =
+            if reflection_format != config.target_format {
+                let interface_config = RenderPipelineConfig {
+                    target_format: reflection_format,
+                    ..*config
+                };
+                (
+                    Some(Self::create_pipeline(
+                        device,
+                        &interface_config,
+                        &pipeline_layout,
+                        &shader,
+                        "Model Interface Depth-Only Pipeline",
+                        (wgpu::BlendState::REPLACE, wgpu::ColorWrites::empty()),
+                        true,
+                    )),
+                    Some(Self::create_pipeline_with(
+                        device,
+                        &interface_config,
+                        &pipeline_layout,
+                        &shader,
+                        "Model Interface Keyed Depth-Only Pipeline",
+                        (wgpu::BlendState::REPLACE, wgpu::ColorWrites::empty()),
+                        (true, wgpu::CompareFunction::LessEqual),
+                        ("vs_keyed", "fs_main"),
+                    )),
+                )
+            } else {
+                (None, None)
+            };
         let category2_pipeline = Self::create_pipeline(
             device,
             config,
@@ -1596,6 +1631,8 @@ impl ModelRenderer {
                 keyed_pipeline,
                 depth_only_pipeline,
                 keyed_depth_only_pipeline,
+                interface_depth_only_pipeline,
+                interface_keyed_depth_only_pipeline,
                 category2_pipeline,
                 reflection_pipeline,
                 soft_reflection_pipeline,
@@ -1621,6 +1658,10 @@ impl ModelRenderer {
                 keyed_pipeline: self.keyed_pipeline.clone(),
                 depth_only_pipeline: self.depth_only_pipeline.clone(),
                 keyed_depth_only_pipeline: self.keyed_depth_only_pipeline.clone(),
+                interface_depth_only_pipeline: self.interface_depth_only_pipeline.clone(),
+                interface_keyed_depth_only_pipeline: self
+                    .interface_keyed_depth_only_pipeline
+                    .clone(),
                 category2_pipeline: self.category2_pipeline.clone(),
                 reflection_pipeline: self.reflection_pipeline.clone(),
                 soft_reflection_pipeline: self.soft_reflection_pipeline.clone(),
@@ -1644,6 +1685,8 @@ impl ModelRenderer {
             keyed_pipeline,
             depth_only_pipeline,
             keyed_depth_only_pipeline,
+            interface_depth_only_pipeline,
+            interface_keyed_depth_only_pipeline,
             category2_pipeline,
             reflection_pipeline,
             soft_reflection_pipeline,
@@ -1680,6 +1723,8 @@ impl ModelRenderer {
             keyed_pipeline,
             depth_only_pipeline,
             keyed_depth_only_pipeline,
+            interface_depth_only_pipeline,
+            interface_keyed_depth_only_pipeline,
             category2_pipeline,
             reflection_pipeline,
             soft_reflection_pipeline,
@@ -2031,6 +2076,27 @@ impl ModelRenderer {
         }
     }
 
+    pub fn supports_depth_only_format(&self, format: wgpu::TextureFormat) -> bool {
+        format == self.target_format
+            || (format == self.reflection_format && self.interface_depth_only_pipeline.is_some())
+    }
+
+    fn depth_only_pipelines_for_format(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> Option<(&wgpu::RenderPipeline, &wgpu::RenderPipeline)> {
+        if format == self.target_format {
+            Some((&self.depth_only_pipeline, &self.keyed_depth_only_pipeline))
+        } else if format == self.reflection_format {
+            Some((
+                self.interface_depth_only_pipeline.as_ref()?,
+                self.interface_keyed_depth_only_pipeline.as_ref()?,
+            ))
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_tfl_opaque_keyed_depth<'a>(
         &'a self,
@@ -2041,11 +2107,36 @@ impl ModelRenderer {
         instances: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
         opaque_fallback: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
     ) {
+        self.render_tfl_opaque_keyed_depth_for_format(
+            device,
+            render_pass,
+            scene_bind_group,
+            batch,
+            instances,
+            opaque_fallback,
+            self.target_format,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_tfl_opaque_keyed_depth_for_format<'a>(
+        &'a self,
+        device: Option<&wgpu::Device>,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        batch: &'a TranslucentBatch,
+        instances: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        opaque_fallback: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        target_format: wgpu::TextureFormat,
+    ) {
         if Self::batch_has_opaque_runs(batch, instances) {
+            let (depth_only, keyed_depth_only) = self
+                .depth_only_pipelines_for_format(target_format)
+                .unwrap_or((&self.depth_only_pipeline, &self.keyed_depth_only_pipeline));
             let count = batch.keys.len() as u32;
             self.render_batch_triangles_filtered(
-                &self.depth_only_pipeline,
-                Some(&self.keyed_depth_only_pipeline),
+                depth_only,
+                Some(keyed_depth_only),
                 render_pass,
                 scene_bind_group,
                 batch,
@@ -2055,7 +2146,13 @@ impl ModelRenderer {
                 |sub| !sub.translucent && !sub.category2,
             );
         } else {
-            self.render_depth_only_batch(device, render_pass, scene_bind_group, opaque_fallback);
+            self.render_depth_only_batch_for_format(
+                device,
+                render_pass,
+                scene_bind_group,
+                opaque_fallback,
+                target_format,
+            );
         }
     }
 
@@ -2300,6 +2397,7 @@ impl ModelRenderer {
         self.render_batch_with(
             device,
             &self.pipeline,
+            self.target_format,
             &self.opaque_bundle,
             "Opaque Models Bundle",
             render_pass,
@@ -2315,9 +2413,31 @@ impl ModelRenderer {
         scene_bind_group: &wgpu::BindGroup,
         models: &[(&wgpu::BindGroup, &ModelMesh)],
     ) {
+        self.render_depth_only_batch_for_format(
+            device,
+            render_pass,
+            scene_bind_group,
+            models,
+            self.target_format,
+        );
+    }
+
+    pub fn render_depth_only_batch_for_format(
+        &self,
+        device: Option<&wgpu::Device>,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scene_bind_group: &wgpu::BindGroup,
+        models: &[(&wgpu::BindGroup, &ModelMesh)],
+        target_format: wgpu::TextureFormat,
+    ) {
+        let (pipeline, color_format) = match self.depth_only_pipelines_for_format(target_format) {
+            Some((pipeline, _)) => (pipeline, target_format),
+            None => (&self.depth_only_pipeline, self.target_format),
+        };
         self.render_batch_with(
             device,
-            &self.depth_only_pipeline,
+            pipeline,
+            color_format,
             &self.depth_only_bundle,
             "Depth-Only Models Bundle",
             render_pass,
@@ -2331,6 +2451,7 @@ impl ModelRenderer {
         &self,
         device: Option<&wgpu::Device>,
         pipeline: &wgpu::RenderPipeline,
+        color_format: wgpu::TextureFormat,
         cache_slot: &Mutex<Option<CachedModelBundle>>,
         label: &str,
         render_pass: &mut wgpu::RenderPass<'_>,
@@ -2343,7 +2464,10 @@ impl ModelRenderer {
         if let Some(device) = device {
             let mut guard = cache_slot.lock().unwrap_or_else(|e| e.into_inner());
             let matches = guard.as_ref().is_some_and(|cached| {
-                if cached.scene_bg != *scene_bind_group || cached.entries.len() != models.len() {
+                if cached.color_format != color_format
+                    || cached.scene_bg != *scene_bind_group
+                    || cached.entries.len() != models.len()
+                {
                     return false;
                 }
                 cached
@@ -2373,7 +2497,7 @@ impl ModelRenderer {
                 let mut bundle_encoder =
                     device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                         label: Some(label),
-                        color_formats: &[Some(self.target_format)],
+                        color_formats: &[Some(color_format)],
                         depth_stencil: self.depth_format.map(|format| {
                             wgpu::RenderBundleDepthStencil {
                                 format,
@@ -2427,6 +2551,7 @@ impl ModelRenderer {
                 let bundle =
                     bundle_encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) });
                 *guard = Some(CachedModelBundle {
+                    color_format,
                     scene_bg: scene_bind_group.clone(),
                     entries,
                     bundle,

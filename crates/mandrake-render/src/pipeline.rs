@@ -104,7 +104,9 @@ impl LandscapeTexture {
 struct TerrainPipelines {
     terrain_pipeline: wgpu::RenderPipeline,
     occluder_pipeline: wgpu::RenderPipeline,
+    interface_occluder_pipeline: Option<wgpu::RenderPipeline>,
     tfl_occluder_pipeline: SharedOccluderPipeline,
+    tfl_interface_occluder_pipeline: SharedOccluderPipeline,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     default_texture_bind_group: wgpu::BindGroup,
@@ -124,7 +126,9 @@ pub struct DetailPipeline {
 pub struct TerrainRenderer {
     pub terrain_pipeline: wgpu::RenderPipeline,
     pub occluder_pipeline: wgpu::RenderPipeline,
+    interface_occluder_pipeline: Option<wgpu::RenderPipeline>,
     tfl_occluder_pipeline: SharedOccluderPipeline,
+    tfl_interface_occluder_pipeline: SharedOccluderPipeline,
     pub uniform_buffer: wgpu::Buffer,
     pub uniform_bind_group: wgpu::BindGroup,
     pub uniform_bind_group_layout: wgpu::BindGroupLayout,
@@ -246,13 +250,31 @@ impl TerrainRenderer {
             cache: None,
         });
 
+        let occluder_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Occluder WGSL Shader"),
+            source: wgpu::ShaderSource::Wgsl(Self::OCCLUDER_SHADER_SRC.into()),
+        });
         let occluder_pipeline = Self::occluder_pipeline(
             device,
-            config,
+            &occluder_shader,
+            config.target_format,
+            config.depth_format,
             &occluder_pipeline_layout,
             "Sprite Occluder Depth Pipeline",
             "vs_main",
         );
+        let interface_format = config.target_format.remove_srgb_suffix();
+        let interface_occluder_pipeline = (interface_format != config.target_format).then(|| {
+            Self::occluder_pipeline(
+                device,
+                &occluder_shader,
+                interface_format,
+                config.depth_format,
+                &occluder_pipeline_layout,
+                "Sprite Interface Occluder Depth Pipeline",
+                "vs_main",
+            )
+        });
 
         let default_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Default 1x1 White Texture"),
@@ -321,7 +343,9 @@ impl TerrainRenderer {
             TerrainPipelines {
                 terrain_pipeline,
                 occluder_pipeline,
+                interface_occluder_pipeline,
                 tfl_occluder_pipeline: SharedOccluderPipeline::default(),
+                tfl_interface_occluder_pipeline: SharedOccluderPipeline::default(),
                 uniform_bind_group_layout,
                 texture_bind_group_layout,
                 default_texture_bind_group,
@@ -333,16 +357,14 @@ impl TerrainRenderer {
 
     fn occluder_pipeline(
         device: &wgpu::Device,
-        config: &RenderPipelineConfig,
+        occluder_shader: &wgpu::ShaderModule,
+        target_format: wgpu::TextureFormat,
+        depth_format: Option<wgpu::TextureFormat>,
         layout: &wgpu::PipelineLayout,
         label: &str,
         vertex_entry: &str,
     ) -> wgpu::RenderPipeline {
-        let occluder_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Occluder WGSL Shader"),
-            source: wgpu::ShaderSource::Wgsl(Self::OCCLUDER_SHADER_SRC.into()),
-        });
-        let occluder_depth_stencil = config.depth_format.map(|format| wgpu::DepthStencilState {
+        let occluder_depth_stencil = depth_format.map(|format| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(true),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
@@ -353,16 +375,16 @@ impl TerrainRenderer {
             label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {
-                module: &occluder_shader,
+                module: occluder_shader,
                 entry_point: Some(vertex_entry),
                 buffers: &[Some(OccluderVertex::desc())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &occluder_shader,
+                module: occluder_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: config.target_format,
+                    format: target_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::empty(),
                 })],
@@ -393,14 +415,33 @@ impl TerrainRenderer {
             bind_group_layouts: &[Some(&self.uniform_bind_group_layout)],
             immediate_size: 0,
         });
+        let occluder_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("TFL Occluder WGSL Shader"),
+            source: wgpu::ShaderSource::Wgsl(Self::OCCLUDER_SHADER_SRC.into()),
+        });
         let pipeline = Self::occluder_pipeline(
             device,
-            &self.config,
+            &occluder_shader,
+            self.config.target_format,
+            self.config.depth_format,
             &layout,
             "TFL Bucket Occluder Pipeline",
             "vs_tfl_bucket",
         );
         let _ = self.tfl_occluder_pipeline.set(pipeline);
+        let interface_format = self.config.target_format.remove_srgb_suffix();
+        if interface_format != self.config.target_format {
+            let interface_pipeline = Self::occluder_pipeline(
+                device,
+                &occluder_shader,
+                interface_format,
+                self.config.depth_format,
+                &layout,
+                "TFL Bucket Interface Occluder Pipeline",
+                "vs_tfl_bucket",
+            );
+            let _ = self.tfl_interface_occluder_pipeline.set(interface_pipeline);
+        }
     }
 
     pub fn enable_detail(&mut self, device: &wgpu::Device) {
@@ -523,7 +564,9 @@ impl TerrainRenderer {
             TerrainPipelines {
                 terrain_pipeline: self.terrain_pipeline.clone(),
                 occluder_pipeline: self.occluder_pipeline.clone(),
+                interface_occluder_pipeline: self.interface_occluder_pipeline.clone(),
                 tfl_occluder_pipeline: self.tfl_occluder_pipeline.clone(),
+                tfl_interface_occluder_pipeline: self.tfl_interface_occluder_pipeline.clone(),
                 uniform_bind_group_layout: self.uniform_bind_group_layout.clone(),
                 texture_bind_group_layout: self.texture_bind_group_layout.clone(),
                 default_texture_bind_group: self.default_texture_bind_group.clone(),
@@ -542,7 +585,9 @@ impl TerrainRenderer {
         let TerrainPipelines {
             terrain_pipeline,
             occluder_pipeline,
+            interface_occluder_pipeline,
             tfl_occluder_pipeline,
+            tfl_interface_occluder_pipeline,
             uniform_bind_group_layout,
             texture_bind_group_layout,
             default_texture_bind_group,
@@ -571,7 +616,9 @@ impl TerrainRenderer {
         let renderer = Self {
             terrain_pipeline,
             occluder_pipeline,
+            interface_occluder_pipeline,
             tfl_occluder_pipeline,
+            tfl_interface_occluder_pipeline,
             uniform_buffer,
             uniform_bind_group,
             uniform_bind_group_layout,
@@ -945,17 +992,46 @@ impl TerrainRenderer {
         render_pass.draw_indexed(indices, 0, 0..1);
     }
 
+    pub fn supports_occluder_format(&self, target_format: wgpu::TextureFormat) -> bool {
+        target_format == self.config.target_format
+            || (target_format == self.config.target_format.remove_srgb_suffix()
+                && self.interface_occluder_pipeline.is_some())
+    }
+
     pub fn render_terrain_occluders<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,
         mesh: &'a TerrainMesh,
     ) {
+        self.render_terrain_occluders_for_format(render_pass, mesh, self.config.target_format);
+    }
+
+    pub fn render_terrain_occluders_for_format<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a TerrainMesh,
+        target_format: wgpu::TextureFormat,
+    ) {
         if mesh.num_occluder_vertices == 0 {
             return;
         }
-        let pipeline = match (mesh.occluder_rule, self.tfl_occluder_pipeline.get()) {
-            (OccluderRule::TflBuckets, Some(tfl)) => tfl,
-            _ => &self.occluder_pipeline,
+        let pipeline = if target_format == self.config.target_format {
+            match (mesh.occluder_rule, self.tfl_occluder_pipeline.get()) {
+                (OccluderRule::TflBuckets, Some(tfl)) => tfl,
+                _ => &self.occluder_pipeline,
+            }
+        } else if target_format == self.config.target_format.remove_srgb_suffix() {
+            match (
+                mesh.occluder_rule,
+                self.tfl_interface_occluder_pipeline.get(),
+                self.interface_occluder_pipeline.as_ref(),
+            ) {
+                (OccluderRule::TflBuckets, Some(tfl), _) => tfl,
+                (_, _, Some(iface)) => iface,
+                _ => &self.occluder_pipeline,
+            }
+        } else {
+            &self.occluder_pipeline
         };
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);

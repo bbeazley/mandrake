@@ -237,6 +237,31 @@ pub(crate) fn finish_sprites(
     order
 }
 
+pub(crate) fn has_category4_work(
+    sprite_order: &SpritePassOrder,
+    reflections: &ReflectionBatch,
+) -> bool {
+    !sprite_order.reflection_keys.is_empty() || !reflections.keys().is_empty()
+}
+
+pub(crate) fn can_merge_scene_opaque_pass(
+    rule: PassRule,
+    has_water: bool,
+    skip_category4: bool,
+    has_category4_work: bool,
+) -> bool {
+    rule == PassRule::Myth2 && !has_water && (skip_category4 || !has_category4_work)
+}
+
+pub(crate) fn can_merge_sprite_passes(
+    terrain_renderer: &TerrainRenderer,
+    model_renderer: &ModelRenderer,
+    interface_format: wgpu::TextureFormat,
+) -> bool {
+    terrain_renderer.supports_occluder_format(interface_format)
+        && model_renderer.supports_depth_only_format(interface_format)
+}
+
 pub(crate) fn encode_world(
     encoder: &mut wgpu::CommandEncoder,
     targets: &WorldTargets<'_>,
@@ -309,6 +334,12 @@ pub(crate) fn encode_world(
             sun_map.upload_disabled(queue);
         }
     }
+    let merge_scene_opaque = can_merge_scene_opaque_pass(
+        rule,
+        draws.water.is_some(),
+        passes.skip.category4,
+        has_category4_work(draws.sprite_order, draws.reflections),
+    );
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Scene Pass"),
@@ -359,132 +390,157 @@ pub(crate) fn encode_world(
             }
         }
         mark_pass(&mut pass, Mark::Media);
-    }
-    if !passes.skip.category4 {
-        encode_category4(encoder, targets, draws, rule, |encoder| {
-            mark(encoder, Mark::SoftEdgeMask);
-        });
-    }
-    let water_active = match (draws.water, rule, passes.skip.scene) {
-        (Some(water), PassRule::Myth2, false) => Some(water),
-        _ => None,
-    };
-    let water_lowered = water_active.filter(|w| w.lowered_buffer().is_some());
-    let pre_water_dry =
-        water_lowered.is_some_and(mandrake_render::water::WaterShading::is_physical);
-    if let Some(water) = water_lowered
-        && pre_water_dry
-        && !passes.skip.opaque
-    {
-        let mut pass = begin_opaque_continue(encoder, targets.color, targets.depth);
-        water.render_dry(
-            &mut pass,
-            draws.terrain_renderer,
-            draws.terrain_mesh,
-            draws.landscape,
-        );
-        water.render_wet(
-            &mut pass,
-            draws.terrain_renderer,
-            draws.terrain_mesh,
-            draws.landscape,
-        );
-    }
-    if let Some(water) = water_active {
-        water.capture_ssr_scene(
-            draws.device,
-            draws.queue,
-            encoder,
-            targets.color_texture,
-            targets.depth,
-        );
-        let mut pass = begin_opaque_continue(encoder, targets.interface, targets.depth);
-        water.render_under(
-            &mut pass,
-            draws.terrain_renderer,
-            draws.terrain_mesh,
-            draws.landscape,
-        );
-    }
-    mark(encoder, Mark::Category4);
-    {
-        let mut pass = match rule {
-            PassRule::Myth2 => begin_opaque_continue(encoder, targets.color, targets.depth),
-            PassRule::Tfl => begin_depth_cleared(encoder, targets.color, targets.depth),
-        };
-        let water = water_lowered;
-        if let Some(water) = water {
-            if !pre_water_dry && !passes.skip.opaque {
-                water.render_dry(
+        if merge_scene_opaque {
+            if !passes.skip.category4 {
+                mark_pass(&mut pass, Mark::SoftEdgeMask);
+            }
+            mark_pass(&mut pass, Mark::Category4);
+            if !passes.skip.opaque {
+                draws.model_renderer.render_opaque_batch(
+                    draws.device,
                     &mut pass,
-                    draws.terrain_renderer,
-                    draws.terrain_mesh,
-                    draws.landscape,
+                    scene,
+                    draws.opaque_models,
                 );
-                water.render_wet(
+            }
+            mark_pass(&mut pass, Mark::OpaqueModels);
+            if !passes.skip.opaque {
+                draws.terrain_renderer.render_terrain_dry(
                     &mut pass,
-                    draws.terrain_renderer,
                     draws.terrain_mesh,
                     draws.landscape,
                 );
             }
-            water.render_surface_depth(
+            mark_pass(&mut pass, Mark::DryLandscape);
+        }
+    }
+    if !merge_scene_opaque {
+        if !passes.skip.category4 {
+            encode_category4(encoder, targets, draws, rule, |encoder| {
+                mark(encoder, Mark::SoftEdgeMask);
+            });
+        }
+        let water_active = match (draws.water, rule, passes.skip.scene) {
+            (Some(water), PassRule::Myth2, false) => Some(water),
+            _ => None,
+        };
+        let water_lowered = water_active.filter(|w| w.lowered_buffer().is_some());
+        let pre_water_dry =
+            water_lowered.is_some_and(mandrake_render::water::WaterShading::is_physical);
+        if let Some(water) = water_lowered
+            && pre_water_dry
+            && !passes.skip.opaque
+        {
+            let mut pass = begin_opaque_continue(encoder, targets.color, targets.depth);
+            water.render_dry(
+                &mut pass,
+                draws.terrain_renderer,
+                draws.terrain_mesh,
+                draws.landscape,
+            );
+            water.render_wet(
                 &mut pass,
                 draws.terrain_renderer,
                 draws.terrain_mesh,
                 draws.landscape,
             );
         }
-        match rule {
-            PassRule::Myth2 => {
-                if !passes.skip.opaque {
-                    draws.model_renderer.render_opaque_batch(
-                        draws.device,
+        if let Some(water) = water_active {
+            water.capture_ssr_scene(
+                draws.device,
+                draws.queue,
+                encoder,
+                targets.color_texture,
+                targets.depth,
+            );
+            let mut pass = begin_opaque_continue(encoder, targets.interface, targets.depth);
+            water.render_under(
+                &mut pass,
+                draws.terrain_renderer,
+                draws.terrain_mesh,
+                draws.landscape,
+            );
+        }
+        mark(encoder, Mark::Category4);
+        {
+            let mut pass = match rule {
+                PassRule::Myth2 => begin_opaque_continue(encoder, targets.color, targets.depth),
+                PassRule::Tfl => begin_depth_cleared(encoder, targets.color, targets.depth),
+            };
+            let water = water_lowered;
+            if let Some(water) = water {
+                if !pre_water_dry && !passes.skip.opaque {
+                    water.render_dry(
                         &mut pass,
-                        scene,
-                        draws.opaque_models,
+                        draws.terrain_renderer,
+                        draws.terrain_mesh,
+                        draws.landscape,
                     );
-                }
-                mark_pass(&mut pass, Mark::OpaqueModels);
-                if !passes.skip.opaque && water.is_none() {
-                    draws.terrain_renderer.render_terrain_dry(
+                    water.render_wet(
                         &mut pass,
+                        draws.terrain_renderer,
                         draws.terrain_mesh,
                         draws.landscape,
                     );
                 }
-                mark_pass(&mut pass, Mark::DryLandscape);
+                water.render_surface_depth(
+                    &mut pass,
+                    draws.terrain_renderer,
+                    draws.terrain_mesh,
+                    draws.landscape,
+                );
             }
-            PassRule::Tfl => {
-                if !passes.skip.opaque && water.is_none() {
-                    draws.terrain_renderer.render_terrain_dry(
-                        &mut pass,
-                        draws.terrain_mesh,
-                        draws.landscape,
-                    );
-                }
-                mark_pass(&mut pass, Mark::DryLandscape);
-                if gtao_active {
-                    if !passes.skip.scene {
-                        draws.model_renderer.render_category2_depth(
-                            &mut pass,
-                            scene,
-                            draws.category2,
-                            draws.category2_draws,
-                        );
-                    }
+            match rule {
+                PassRule::Myth2 => {
                     if !passes.skip.opaque {
-                        draws.model_renderer.render_tfl_opaque_triangles(
+                        draws.model_renderer.render_opaque_batch(
                             draws.device,
                             &mut pass,
                             scene,
-                            draws.translucent,
-                            draws.translucent_draws,
                             draws.opaque_models,
                         );
                     }
+                    mark_pass(&mut pass, Mark::OpaqueModels);
+                    if !passes.skip.opaque && water.is_none() {
+                        draws.terrain_renderer.render_terrain_dry(
+                            &mut pass,
+                            draws.terrain_mesh,
+                            draws.landscape,
+                        );
+                    }
+                    mark_pass(&mut pass, Mark::DryLandscape);
                 }
-                mark_pass(&mut pass, Mark::OpaqueModels);
+                PassRule::Tfl => {
+                    if !passes.skip.opaque && water.is_none() {
+                        draws.terrain_renderer.render_terrain_dry(
+                            &mut pass,
+                            draws.terrain_mesh,
+                            draws.landscape,
+                        );
+                    }
+                    mark_pass(&mut pass, Mark::DryLandscape);
+                    if gtao_active {
+                        if !passes.skip.scene {
+                            draws.model_renderer.render_category2_depth(
+                                &mut pass,
+                                scene,
+                                draws.category2,
+                                draws.category2_draws,
+                            );
+                        }
+                        if !passes.skip.opaque {
+                            draws.model_renderer.render_tfl_opaque_triangles(
+                                draws.device,
+                                &mut pass,
+                                scene,
+                                draws.translucent,
+                                draws.translucent_draws,
+                                draws.opaque_models,
+                            );
+                        }
+                    }
+                    mark_pass(&mut pass, Mark::OpaqueModels);
+                }
             }
         }
     }
@@ -576,6 +632,134 @@ fn begin_depth_cleared<'a>(
     })
 }
 
+fn encode_sprite_occluders<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    draws: &WorldDraws<'a>,
+    rule: PassRule,
+    tfl_opaque_pre_gtao: bool,
+    target_format: wgpu::TextureFormat,
+) {
+    let scene_bind_group = &draws.terrain_renderer.uniform_bind_group;
+    let models = draws.model_renderer;
+    match rule {
+        PassRule::Myth2 => {
+            models.render_depth_only_batch_for_format(
+                draws.device,
+                pass,
+                scene_bind_group,
+                draws.opaque_models,
+                target_format,
+            );
+            draws.terrain_renderer.render_terrain_occluders_for_format(
+                pass,
+                draws.terrain_mesh,
+                target_format,
+            );
+        }
+        PassRule::Tfl => {
+            draws.terrain_renderer.render_terrain_occluders_for_format(
+                pass,
+                draws.terrain_mesh,
+                target_format,
+            );
+            if tfl_opaque_pre_gtao {
+                models.render_tfl_opaque_keyed_depth_for_format(
+                    draws.device,
+                    pass,
+                    scene_bind_group,
+                    draws.translucent,
+                    draws.translucent_draws,
+                    draws.opaque_models,
+                    target_format,
+                );
+            }
+        }
+    }
+}
+
+fn encode_sprite_steps<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    draws: &WorldDraws<'a>,
+    steps: &[SpriteStep],
+    only_translucent_triangles: bool,
+) {
+    let (instances, translucent_batch) = (draws.billboards, draws.translucent);
+    let scene_bind_group = &draws.terrain_renderer.uniform_bind_group;
+    let models = draws.model_renderer;
+    let mut triangle_state = TrianglePassState::default();
+    let skip_fire = draws.fire.is_some();
+    let multi_shard_device = draws
+        .device
+        .filter(|_| draws.atlases.team.is_some() || draws.atlases.atlas.shard_count() > 1);
+    let mut billboard_pipeline_bound = false;
+    for step in steps {
+        match step {
+            SpriteStep::Triangles(range) => {
+                billboard_pipeline_bound = false;
+                models.render_sprite_triangles_filtered(
+                    pass,
+                    scene_bind_group,
+                    translucent_batch,
+                    draws.translucent_draws,
+                    range.clone(),
+                    &mut triangle_state,
+                    only_translucent_triangles,
+                );
+            }
+            SpriteStep::Billboards(range) if !range.is_empty() => {
+                if let Some(device) = multi_shard_device {
+                    mandrake_render::billboard::for_each_multi_shard_chunk(
+                        instances,
+                        range.clone(),
+                        draws.atlases.team.is_some(),
+                        TEAM_CACHE_FLAG,
+                        |b| !skip_fire || (b.flags & BILLBOARD_FLAG_FIRE_ANY) == 0,
+                        |keys, run| {
+                            draws.billboard_renderer.render_multi_range(
+                                device,
+                                pass,
+                                triangle_state.scene_to_bind(scene_bind_group),
+                                draws.atlases.atlas,
+                                draws.atlases.team,
+                                keys,
+                                draws.billboard_buf,
+                                run,
+                                skip_fire,
+                                !billboard_pipeline_bound,
+                            );
+                            billboard_pipeline_bound = true;
+                        },
+                    );
+                } else {
+                    draws
+                        .atlases
+                        .for_each_run(instances, range.clone(), |atlas, run| {
+                            draws.billboard_renderer.render_range_with_fire_skip(
+                                pass,
+                                triangle_state.scene_to_bind(scene_bind_group),
+                                Some(atlas),
+                                draws.billboard_buf,
+                                run,
+                                skip_fire,
+                            );
+                        });
+                    billboard_pipeline_bound = false;
+                }
+            }
+            SpriteStep::Interface(range) if !range.is_empty() => {
+                billboard_pipeline_bound = false;
+                draws.billboard_renderer.render_interface_range(
+                    pass,
+                    triangle_state.scene_to_bind(scene_bind_group),
+                    draws.billboard_buf,
+                    range.clone(),
+                )
+            }
+            SpriteStep::Billboards(_) | SpriteStep::Interface(_) => {}
+        }
+    }
+}
+
 fn encode_sprite_category(
     encoder: &mut wgpu::CommandEncoder,
     targets: &WorldTargets<'_>,
@@ -585,8 +769,6 @@ fn encode_sprite_category(
     after_occluders: impl FnOnce(&mut wgpu::RenderPass<'_>),
 ) {
     let (instances, translucent_batch) = (draws.billboards, draws.translucent);
-    let scene_bind_group = &draws.terrain_renderer.uniform_bind_group;
-    let models = draws.model_renderer;
     let only_translucent_triangles = rule == PassRule::Tfl && tfl_opaque_pre_gtao;
     let steps = sprite_category_steps(instances, draws.sprite_order, translucent_batch.keys());
     let steps = match translucent_batch.view_proj() {
@@ -595,6 +777,48 @@ fn encode_sprite_category(
         }),
         None => steps,
     };
+    let interface_format = draws.billboard_renderer.interface_format;
+    if can_merge_sprite_passes(
+        draws.terrain_renderer,
+        draws.model_renderer,
+        interface_format,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Sprite Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: targets.interface,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        encode_sprite_occluders(
+            &mut pass,
+            draws,
+            rule,
+            tfl_opaque_pre_gtao,
+            interface_format,
+        );
+        after_occluders(&mut pass);
+        if !steps.is_empty() {
+            encode_sprite_steps(&mut pass, draws, &steps, only_translucent_triangles);
+        }
+        return;
+    }
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Sprite Occluder Pass"),
@@ -619,34 +843,13 @@ fn encode_sprite_category(
             timestamp_writes: None,
             multiview_mask: None,
         });
-        match rule {
-            PassRule::Myth2 => {
-                models.render_depth_only_batch(
-                    draws.device,
-                    &mut pass,
-                    scene_bind_group,
-                    draws.opaque_models,
-                );
-                draws
-                    .terrain_renderer
-                    .render_terrain_occluders(&mut pass, draws.terrain_mesh);
-            }
-            PassRule::Tfl => {
-                draws
-                    .terrain_renderer
-                    .render_terrain_occluders(&mut pass, draws.terrain_mesh);
-                if tfl_opaque_pre_gtao {
-                    models.render_tfl_opaque_keyed_depth(
-                        draws.device,
-                        &mut pass,
-                        scene_bind_group,
-                        translucent_batch,
-                        draws.translucent_draws,
-                        draws.opaque_models,
-                    );
-                }
-            }
-        }
+        encode_sprite_occluders(
+            &mut pass,
+            draws,
+            rule,
+            tfl_opaque_pre_gtao,
+            draws.terrain_renderer.config.target_format,
+        );
         after_occluders(&mut pass);
     }
     if steps.is_empty() {
@@ -675,78 +878,7 @@ fn encode_sprite_category(
         timestamp_writes: None,
         multiview_mask: None,
     });
-    let mut triangle_state = TrianglePassState::default();
-    let skip_fire = draws.fire.is_some();
-    let multi_shard_device = draws
-        .device
-        .filter(|_| draws.atlases.team.is_some() || draws.atlases.atlas.shard_count() > 1);
-    let mut billboard_pipeline_bound = false;
-    for step in &steps {
-        match step {
-            SpriteStep::Triangles(range) => {
-                billboard_pipeline_bound = false;
-                models.render_sprite_triangles_filtered(
-                    &mut pass,
-                    scene_bind_group,
-                    translucent_batch,
-                    draws.translucent_draws,
-                    range.clone(),
-                    &mut triangle_state,
-                    only_translucent_triangles,
-                );
-            }
-            SpriteStep::Billboards(range) if !range.is_empty() => {
-                if let Some(device) = multi_shard_device {
-                    mandrake_render::billboard::for_each_multi_shard_chunk(
-                        instances,
-                        range.clone(),
-                        draws.atlases.team.is_some(),
-                        TEAM_CACHE_FLAG,
-                        |b| !skip_fire || (b.flags & BILLBOARD_FLAG_FIRE_ANY) == 0,
-                        |keys, run| {
-                            draws.billboard_renderer.render_multi_range(
-                                device,
-                                &mut pass,
-                                triangle_state.scene_to_bind(scene_bind_group),
-                                draws.atlases.atlas,
-                                draws.atlases.team,
-                                keys,
-                                draws.billboard_buf,
-                                run,
-                                skip_fire,
-                                !billboard_pipeline_bound,
-                            );
-                            billboard_pipeline_bound = true;
-                        },
-                    );
-                } else {
-                    draws
-                        .atlases
-                        .for_each_run(instances, range.clone(), |atlas, run| {
-                            draws.billboard_renderer.render_range_with_fire_skip(
-                                &mut pass,
-                                triangle_state.scene_to_bind(scene_bind_group),
-                                Some(atlas),
-                                draws.billboard_buf,
-                                run,
-                                skip_fire,
-                            );
-                        });
-                    billboard_pipeline_bound = false;
-                }
-            }
-            SpriteStep::Interface(range) if !range.is_empty() => {
-                billboard_pipeline_bound = false;
-                draws.billboard_renderer.render_interface_range(
-                    &mut pass,
-                    triangle_state.scene_to_bind(scene_bind_group),
-                    draws.billboard_buf,
-                    range.clone(),
-                )
-            }
-            SpriteStep::Billboards(_) | SpriteStep::Interface(_) => {}
-        }
-    }
+    encode_sprite_steps(&mut pass, draws, &steps, only_translucent_triangles);
 }
 
 fn encode_category4(
@@ -1631,5 +1763,422 @@ mod team_cache_tests {
             sum_high + 2500 < sum_off,
             "expected TFL 3D wall + terrain crease to darken under GTAO High: off={sum_off}, high={sum_high}"
         );
+    }
+
+    #[test]
+    fn scene_opaque_merge_gating_respects_rule_water_and_category4() {
+        assert!(can_merge_scene_opaque_pass(
+            PassRule::Myth2,
+            false,
+            false,
+            false
+        ));
+        assert!(can_merge_scene_opaque_pass(
+            PassRule::Myth2,
+            false,
+            true,
+            true
+        ));
+        assert!(!can_merge_scene_opaque_pass(
+            PassRule::Myth2,
+            false,
+            false,
+            true
+        ));
+        assert!(!can_merge_scene_opaque_pass(
+            PassRule::Myth2,
+            true,
+            false,
+            false
+        ));
+        assert!(!can_merge_scene_opaque_pass(
+            PassRule::Myth2,
+            true,
+            true,
+            false
+        ));
+        assert!(!can_merge_scene_opaque_pass(
+            PassRule::Tfl,
+            false,
+            false,
+            false
+        ));
+        assert!(!can_merge_scene_opaque_pass(
+            PassRule::Tfl,
+            false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn merged_myth2_passes_match_unmerged_on_srgb_and_linear_surfaces() {
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let (w, h) = (64u32, 64u32);
+        let formats = [
+            (
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            (
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ),
+            (
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                wgpu::TextureFormat::Rgb10a2Unorm,
+            ),
+        ];
+
+        for (scene_format, interface_format) in formats {
+            let config = mandrake_render::RenderPipelineConfig {
+                width: w,
+                height: h,
+                target_format: scene_format,
+                depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            };
+            let terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+            let model_renderer =
+                ModelRenderer::with_reflection_format(&device, &queue, &config, interface_format);
+            let mut billboard_renderer = BillboardRenderer::with_interface_format(
+                &device,
+                &queue,
+                &config,
+                interface_format,
+            );
+
+            assert!(can_merge_sprite_passes(
+                &terrain_renderer,
+                &model_renderer,
+                interface_format
+            ));
+            assert!(can_merge_sprite_passes(
+                &terrain_renderer,
+                &model_renderer,
+                scene_format
+            ));
+            assert!(!can_merge_sprite_passes(
+                &terrain_renderer,
+                &model_renderer,
+                wgpu::TextureFormat::Rgba16Float
+            ));
+
+            let mut atlas_builder = crate::sprite_manager::SpriteAtlasBuilder::default();
+            atlas_builder.push_unique_frame(
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 230, 40, 255])),
+                (2, 2),
+            );
+            atlas_builder.push_unique_frame(
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([230, 20, 30, 255])),
+                (2, 2),
+            );
+            let atlas = atlas_builder.build_atlas(
+                &device,
+                &queue,
+                &billboard_renderer.texture_bind_group_layout,
+            );
+
+            let floor_verts = [
+                mandrake_render::TerrainVertex::new([-6.0, -2.0, -6.0], [0.0, 0.0], 0),
+                mandrake_render::TerrainVertex::new([-6.0, -2.0, 6.0], [0.0, 1.0], 0),
+                mandrake_render::TerrainVertex::new([6.0, -2.0, 6.0], [1.0, 1.0], 0),
+                mandrake_render::TerrainVertex::new([6.0, -2.0, -6.0], [1.0, 0.0], 0),
+            ];
+            let terrain_mesh = TerrainMesh::from_raw(
+                &device,
+                "Merge Test Floor",
+                &floor_verts,
+                &[0, 1, 2, 0, 2, 3],
+            );
+
+            let wall_verts = vec![
+                mandrake_view::model::ModelVertex::new(
+                    [-3.0, -2.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 1.0],
+                ),
+                mandrake_view::model::ModelVertex::new(
+                    [3.0, -2.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 1.0],
+                ),
+                mandrake_view::model::ModelVertex::new(
+                    [3.0, 2.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0],
+                ),
+                mandrake_view::model::ModelVertex::new(
+                    [-3.0, 2.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0],
+                ),
+            ];
+            let wall_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 80, 220, 255]));
+            let wall_tex_bg = model_renderer.create_texture_bind_group(
+                &device,
+                &queue,
+                &wall_img,
+                Some("Merge Test Wall"),
+            );
+            let wall_mesh = ModelMesh::from_submeshes(
+                &device,
+                "Merge Test Wall",
+                &wall_verts,
+                &[0, 1, 2, 0, 2, 3],
+                vec![mandrake_render::ModelSubMesh {
+                    index_offset: 0,
+                    index_count: 6,
+                    bitmap_index: Some(0),
+                    texture_bind_group: Some(wall_tex_bg),
+                    two_sided: true,
+                    translucent: false,
+                    category2: false,
+                    material: Some(0),
+                }],
+            );
+            let identity = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let (_wall_ub, wall_bg) =
+                model_renderer.create_model_bind_group(&device, &identity, &[1.0, 1.0, 1.0, 1.0]);
+            let model_draws = [(&wall_bg, &wall_mesh)];
+
+            let camera = mandrake_view::camera::Camera::new([0.0, 0.0, 0.0], 5.0, 0.0, 0.0);
+            let uniforms =
+                mandrake_render::SceneUniforms::from_camera(&camera, 1.0).with_viewport(w, h);
+            terrain_renderer.update_uniforms(&queue, &uniforms);
+
+            let green_frame = atlas.frame(0).unwrap();
+            let red_frame = atlas.frame(1).unwrap();
+            let mut billboards = vec![
+                BillboardInstance::from_atlas_frame(red_frame, [0.0, 0.0, -1.0], [2.0, 2.0], false),
+                BillboardInstance::from_atlas_frame(
+                    green_frame,
+                    [1.2, 0.0, 1.5],
+                    [1.2, 1.2],
+                    false,
+                ),
+            ];
+            let merged_order = finish_sprites(&mut billboards, &camera);
+            let billboard_buf = billboard_renderer.upload_instances(&device, &queue, &billboards);
+            let empty_cat2 = TranslucentBatch::new(&device);
+            let empty_translucent = TranslucentBatch::new(&device);
+            let empty_refl = ReflectionBatch::new(&device);
+            let mut dummy_refl = ReflectionBatch::new(&device);
+            dummy_refl.prepare(
+                &device,
+                &queue,
+                &[mandrake_view::model_surfaces::ReflectionTriangle {
+                    instance: 0,
+                    submesh: 0,
+                    surface: 0,
+                    key: 1.0,
+                    vertices: [
+                        mandrake_view::model::ModelVertex::new(
+                            [100.0, 100.0, 100.0],
+                            [0.0, 1.0, 0.0],
+                            [0.0, 0.0],
+                        ),
+                        mandrake_view::model::ModelVertex::new(
+                            [101.0, 100.0, 100.0],
+                            [0.0, 1.0, 0.0],
+                            [1.0, 0.0],
+                        ),
+                        mandrake_view::model::ModelVertex::new(
+                            [100.0, 101.0, 100.0],
+                            [0.0, 1.0, 0.0],
+                            [0.0, 1.0],
+                        ),
+                    ],
+                }],
+            );
+            assert!(!has_category4_work(&merged_order, &empty_refl));
+            assert!(has_category4_work(&merged_order, &dummy_refl));
+
+            let render_frame = |reflections: &ReflectionBatch| -> Vec<u8> {
+                let view_formats = [interface_format];
+                let view_formats_slice: &[wgpu::TextureFormat] = if interface_format != scene_format
+                {
+                    &view_formats
+                } else {
+                    &[]
+                };
+                let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Merge Test Color"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: scene_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: view_formats_slice,
+                });
+                let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(scene_format),
+                    ..Default::default()
+                });
+                let interface_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(interface_format),
+                    ..Default::default()
+                });
+                let depth_view = create_depth_view(&device, w, h);
+
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Merge Test Encoder"),
+                });
+                encode_world(
+                    &mut encoder,
+                    &WorldTargets {
+                        color: &color_view,
+                        interface: &interface_view,
+                        depth: &depth_view,
+                        color_texture: Some(&color_tex),
+                    },
+                    &WorldDraws {
+                        terrain_renderer: &terrain_renderer,
+                        terrain_mesh: &terrain_mesh,
+                        landscape: None,
+                        model_renderer: &model_renderer,
+                        billboard_renderer: &billboard_renderer,
+                        atlases: SpriteAtlases {
+                            atlas: &atlas,
+                            team: None,
+                        },
+                        billboard_buf: &billboard_buf,
+                        billboards: &billboards,
+                        visible_billboard_count: billboards.len() as u32,
+                        sun_shadow_billboard_range: 0..0,
+                        sprite_order: &merged_order,
+                        category2: &empty_cat2,
+                        category2_draws: &[],
+                        reflections,
+                        reflection_draws: &model_draws,
+                        soft_edge: None,
+                        water: None,
+                        fire: None,
+                        gtao: None,
+                        device: Some(&device),
+                        queue: Some(&queue),
+                        point_shadow_atlas: None,
+                        point_shadows: None,
+                        sun_shadow_map: None,
+                        sun_shadow: None,
+                        sun_shadow_models: &[],
+                        sun_shadow_model_bounds: None,
+                        shadow_models: &[],
+                        shadow_model_bounds: None,
+                        opaque_models: &model_draws,
+                        translucent: &empty_translucent,
+                        translucent_draws: &[],
+                    },
+                    WorldPasses {
+                        rule: PassRule::Myth2,
+                        clear: wgpu::Color::BLACK,
+                        skip: PassSkips::default(),
+                    },
+                    None,
+                );
+                let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Merge Test Readback"),
+                    size: u64::from(w * h * 4),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &color_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(core::iter::once(encoder.finish()));
+                let slice = readback.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |_| {});
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let out = slice.get_mapped_range().expect("mapped readback").to_vec();
+                readback.unmap();
+                out
+            };
+
+            let merged = render_frame(&empty_refl);
+            let unmerged = render_frame(&dummy_refl);
+            assert_eq!(
+                merged, unmerged,
+                "merged Scene+Opaque pass diverged from unmerged path on {scene_format:?}/{interface_format:?}"
+            );
+
+            let center = (((h / 2) * w + (w / 2)) * 4) as usize;
+            let px = &merged[center..center + 4];
+            if scene_format == wgpu::TextureFormat::Rgba8UnormSrgb {
+                assert!(
+                    px[2] > 180 && px[0] < 80,
+                    "expected occluded center pixel to stay blue wall, got {px:?}"
+                );
+                assert!(
+                    merged
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|p| p[1] > 180 && p[0] < 80 && p[2] < 80),
+                    "expected foreground green sprite to render in merged Sprite Pass"
+                );
+            } else if scene_format == wgpu::TextureFormat::Bgra8UnormSrgb {
+                assert!(
+                    px[0] > 180 && px[2] < 80,
+                    "expected occluded center pixel to stay blue wall (BGRA), got {px:?}"
+                );
+                assert!(
+                    merged
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|p| p[1] > 180 && p[0] < 80 && p[2] < 80),
+                    "expected foreground green sprite to render in merged Sprite Pass (BGRA)"
+                );
+            }
+        }
     }
 }
