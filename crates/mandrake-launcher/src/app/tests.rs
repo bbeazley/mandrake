@@ -3134,3 +3134,133 @@ fn bagrada_account_card_minimize_expand_persistence_auto_transitions_and_chat_re
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn server_tab_ordering_capture_filenames_and_render_in_dark_and_light() {
+    let bagrada_pos = LauncherTab::ALL
+        .iter()
+        .position(|&t| t == LauncherTab::Bagrada)
+        .expect("Bagrada tab present");
+    let server_pos = LauncherTab::ALL
+        .iter()
+        .position(|&t| t == LauncherTab::Server)
+        .expect("Server tab present");
+    let advanced_pos = LauncherTab::ALL
+        .iter()
+        .position(|&t| t == LauncherTab::Advanced)
+        .expect("Advanced tab present");
+    assert_eq!(server_pos, bagrada_pos + 1);
+    assert_eq!(advanced_pos, server_pos + 1);
+
+    let filenames: std::collections::BTreeSet<&str> = LauncherTab::ALL
+        .iter()
+        .map(|t| t.capture_filename())
+        .collect();
+    assert_eq!(filenames.len(), LauncherTab::ALL.len());
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-server-tab-render-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    app.active_tab = LauncherTab::Server;
+
+    for theme in [LauncherTheme::Dark, LauncherTheme::Light] {
+        let ctx = egui::Context::default();
+        LauncherApp::configure_style(&ctx);
+        app.active_theme = theme;
+        app.apply_active_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(980.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::Panel::top("server_tab_test_header").show(ui, |ui| {
+                app.render_header(ui);
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.render_server_tab(ui);
+            });
+        });
+        assert!(!output.shapes.is_empty());
+        output.textures_delta.clear();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_extra_args() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-join-server-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m2_dir = dir.join("myth2");
+    std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
+    let mut dng2 = vec![0u8; 128];
+    dng2[0..2].copy_from_slice(&2u16.to_be_bytes());
+    dng2[124..128].copy_from_slice(b"dng2");
+    std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+
+    let fake_server = dir.join("fake-server.sh");
+    std::fs::write(&fake_server, "#!/bin/sh\nsleep 30\n").expect("write fake server");
+    let fake_mandrake = dir.join("fake-mandrake.sh");
+    std::fs::write(&fake_mandrake, "#!/bin/sh\nexit 0\n").expect("write fake mandrake");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    app.mandrake_bin = PathBuf::from("/bin/sh");
+    app.folders
+        .set_dir(&dir, Game::Myth2, &m2_dir)
+        .expect("set m2 dir");
+    app.state.game = Game::Tfl;
+    app.state.extra_args = "--vsync on".to_owned();
+
+    app.server_process
+        .start(
+            Path::new("/bin/sh"),
+            &fake_server,
+            Game::Myth2,
+            3477,
+            "arena-pw".to_owned(),
+            None,
+        )
+        .expect("start fake server");
+
+    let ctx = egui::Context::default();
+    app.join_running_server(&ctx);
+
+    assert_eq!(app.state.game, Game::Myth2);
+    assert_eq!(app.state.extra_args, "--vsync on");
+    let active = app.active_launch.as_ref().expect("active launch recorded");
+    assert_eq!(active.game, Game::Myth2);
+    assert!(
+        active
+            .cli_args
+            .windows(2)
+            .any(|w| w == ["--net-join", "127.0.0.1:3477"]),
+        "expected --net-join 127.0.0.1:3477 in {:?}",
+        active.cli_args
+    );
+    assert!(
+        active
+            .cli_args
+            .windows(2)
+            .any(|w| w == ["--net-password", "arena-pw"]),
+        "expected --net-password arena-pw in {:?}",
+        active.cli_args
+    );
+
+    if let Some(rx) = app.running_rx.take() {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+    app.server_process.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

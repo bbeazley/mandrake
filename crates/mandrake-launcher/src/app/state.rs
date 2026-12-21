@@ -1390,6 +1390,7 @@ impl LauncherApp {
 
     pub(super) fn reload_after_game_exit(&mut self) {
         self.refresh_ballistic_binary();
+        self.server_bin = resolve_server_binary();
         self.store.refresh();
         self.plugins_tab.invalidate_caches();
         self.plugins_tab.reload_registry_settings(&self.config_dir);
@@ -1617,6 +1618,21 @@ impl LauncherApp {
         self.poll_bagrada_events();
         self.poll_update_events();
         self.poll_report_modal_tasks(ctx);
+        self.server_process.poll();
+        if let Some(rx) = &self.server_films_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.server_films_picker_rx = None;
+                    if let Some(path) = picked {
+                        self.server_config.films_dir = path.to_string_lossy().into_owned();
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.server_films_picker_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     pub(super) fn step_capture_script(&mut self, ctx: &egui::Context) {
