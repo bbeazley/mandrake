@@ -2340,8 +2340,8 @@ fn join_invite_modal_and_replay_film_quick_launch_leave_extra_args_untouched() {
         assert!(
             join_cli
                 .windows(2)
-                .any(|w| w == ["--net-join", "play.example.com:3456"]),
-            "expected --net-join in {join_cli:?}"
+                .any(|w| w == ["--join-lobby", "play.example.com:3456"]),
+            "expected --join-lobby in {join_cli:?}"
         );
         if let Some(rx) = app.running_rx.take() {
             let outcome = rx.recv().expect("receive join completion");
@@ -3245,8 +3245,8 @@ fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_e
         active
             .cli_args
             .windows(2)
-            .any(|w| w == ["--net-join", "127.0.0.1:3477"]),
-        "expected --net-join 127.0.0.1:3477 in {:?}",
+            .any(|w| w == ["--join-lobby", "127.0.0.1:3477"]),
+        "expected --join-lobby 127.0.0.1:3477 in {:?}",
         active.cli_args
     );
     assert!(

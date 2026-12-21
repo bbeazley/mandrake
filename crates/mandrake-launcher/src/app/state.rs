@@ -738,7 +738,10 @@ impl LauncherApp {
         }
         self.invite_resolve_rx = None;
         self.modal = None;
-        let session_args = [OsString::from("--net-join"), OsString::from(resolved_addr)];
+        let session_args = [
+            OsString::from("--join-lobby"),
+            OsString::from(resolved_addr),
+        ];
         self.trigger_play_with_session_args(ctx, &session_args);
     }
 

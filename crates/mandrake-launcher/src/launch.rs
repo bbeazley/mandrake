@@ -242,7 +242,7 @@ pub fn build_replay_session_args(game: Game, game_dir: &Path, film_path: &Path) 
 
 pub fn build_join_server_session_args(port: u16, password: &str) -> Vec<OsString> {
     let mut args = vec![
-        OsString::from("--net-join"),
+        OsString::from("--join-lobby"),
         OsString::from(format!("127.0.0.1:{port}")),
     ];
     if !password.is_empty() {
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(
             open,
             vec![
-                OsString::from("--net-join"),
+                OsString::from("--join-lobby"),
                 OsString::from("127.0.0.1:3453"),
             ]
         );
@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(
             locked,
             vec![
-                OsString::from("--net-join"),
+                OsString::from("--join-lobby"),
                 OsString::from("127.0.0.1:4000"),
                 OsString::from("--net-password"),
                 OsString::from("secret pw"),
@@ -537,7 +537,7 @@ mod tests {
             &[
                 "--vsync",
                 "on",
-                "--net-join",
+                "--join-lobby",
                 "127.0.0.1:4000",
                 "--net-password",
                 "secret pw",

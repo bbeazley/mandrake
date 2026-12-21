@@ -285,6 +285,11 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
             args.resolved_invite_address = Some(resolved);
         }
     }
+    if args.is_headless()
+        && let Some(addr) = args.join_lobby.take()
+    {
+        args.net_join = Some(addr);
+    }
     #[cfg(target_arch = "wasm32")]
     let _ = parsed_open_url_target;
     #[cfg(not(target_arch = "wasm32"))]

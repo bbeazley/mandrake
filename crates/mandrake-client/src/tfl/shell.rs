@@ -184,6 +184,7 @@ pub(super) struct Menus {
     pub(super) metaserver_settings: mandrake_session::MetaserverSettings,
     pub(super) disk_metaserver_host_override: Option<String>,
     pub(super) cli_metaserver_host: Option<String>,
+    pub(super) pending_join_lobby: Option<(mandrake_session::Text, mandrake_session::Text)>,
     pub(super) pending_metaserver_startup: Option<Option<mandrake_session::MetaserverAction>>,
     pub(super) game_dir: std::path::PathBuf,
 }
@@ -373,6 +374,14 @@ impl Menus {
         } else {
             None
         };
+        let pending_join_lobby = args.interactive_join_address().map(|addr| {
+            let password = args
+                .net_password
+                .as_deref()
+                .map(|p| mandrake_session::Text(p.as_bytes().to_vec()))
+                .unwrap_or_default();
+            (mandrake_session::Text(addr.as_bytes().to_vec()), password)
+        });
         let pending_metaserver_startup = Self::prepare_metaserver_startup(
             args,
             &mut session,
@@ -411,6 +420,7 @@ impl Menus {
             metaserver_settings,
             disk_metaserver_host_override,
             cli_metaserver_host,
+            pending_join_lobby,
             pending_metaserver_startup,
             game_dir: game_dir.to_path_buf(),
         })
@@ -662,7 +672,10 @@ impl Menus {
             return self.movie_frame(*movie);
         }
         self.net.step(&mut self.session);
-        if let Some(connect_action) = self.pending_metaserver_startup.take() {
+        if let Some((address, password)) = self.pending_join_lobby.take() {
+            self.session
+                .act(mandrake_session::Action::JoinByAddress { address, password });
+        } else if let Some(connect_action) = self.pending_metaserver_startup.take() {
             self.session.act(mandrake_session::Action::Multiplayer);
             if let Some(action) = connect_action {
                 self.session.metaserver_action(action);

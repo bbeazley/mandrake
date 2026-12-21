@@ -228,7 +228,7 @@ impl LauncherApp {
                         join_resp.clone().on_disabled_hover_text(reason);
                     } else {
                         join_resp.clone().on_hover_text(
-                            "Launch Mandrake directly into this local server (--net-join 127.0.0.1:<port>)",
+                            "Launch Mandrake directly into this local server (--join-lobby 127.0.0.1:<port>)",
                         );
                     }
                     if join_resp.clicked() {

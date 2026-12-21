@@ -257,6 +257,14 @@ fn parse_open_url(text: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn parse_join_lobby(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("expected a HOST:PORT address".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn parse_stream_budget_mb(text: &str) -> Result<f32, String> {
     let value: f32 = text.trim().parse().map_err(|_| {
         format!(
@@ -618,6 +626,42 @@ pub struct Args {
     pub(crate) net_join: Option<String>,
 
     #[arg(
+        long = "join-lobby",
+        value_name = "HOST:PORT",
+        value_parser = parse_join_lobby,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "metaserver_room",
+            "metaserver_join_host",
+            "metaserver_join_game",
+            "metaserver_host_game",
+            "metaserver_guest",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Open the interactive multiplayer lobby and join the TCP/IP game at HOST:PORT \
+                on startup (uses --net-password if set)"
+    )]
+    pub(crate) join_lobby: Option<String>,
+
+    #[arg(
         long,
         value_name = "PORT",
         conflicts_with_all = ["replay", "play", "net_join"],
@@ -689,7 +733,7 @@ pub struct Args {
     #[arg(
         long,
         value_name = "TEXT",
-        help = "The game's password for --net-host, the one sent for --net-join"
+        help = "The game's password for --net-host, or the one sent for --net-join / --join-lobby"
     )]
     pub(crate) net_password: Option<String>,
 
@@ -2322,6 +2366,12 @@ impl Args {
         self.metaserver_guest
     }
 
+    pub(crate) fn interactive_join_address(&self) -> Option<&str> {
+        self.join_lobby
+            .as_deref()
+            .or(self.resolved_invite_address.as_deref())
+    }
+
     pub(crate) fn fire_enhanced_enabled(&self) -> bool {
         self.fire.unwrap_or_default().is_enhanced()
     }
@@ -3535,6 +3585,47 @@ mod sound_flag_tests {
                 let argv = [startup_flag, conflicting].concat();
                 assert!(parse(&argv).is_err(), "expected conflict for {argv:?}");
             }
+        }
+    }
+
+    #[test]
+    fn join_lobby_parses_wants_menu_and_enforces_conflicts() {
+        let join = parse(&["--join-lobby", " 127.0.0.1:3453 "]).unwrap();
+        assert_eq!(join.join_lobby.as_deref(), Some("127.0.0.1:3453"));
+        assert_eq!(join.interactive_join_address(), Some("127.0.0.1:3453"));
+        assert!(wants_menu(&join));
+
+        let with_pw = parse(&[
+            "--join-lobby",
+            "127.0.0.1:3453",
+            "--net-password",
+            "secret pw",
+        ])
+        .unwrap();
+        assert_eq!(with_pw.interactive_join_address(), Some("127.0.0.1:3453"));
+        assert_eq!(with_pw.net_password.as_deref(), Some("secret pw"));
+        assert!(wants_menu(&with_pw));
+
+        assert!(parse(&["--join-lobby", ""]).is_err());
+        assert!(parse(&["--join-lobby", "   "]).is_err());
+
+        for conflicting in [
+            &["--replay", "a.m2rec"][..],
+            &["--play", "cr01"],
+            &["--mesh", "00tm"],
+            &["--m3-map", "dorf"],
+            &["--net-host", "3453"],
+            &["--net-join", "127.0.0.1:3453"],
+            &["--room", "Dwarves42"],
+            &["--open-url", "mandrake://join/play.example.com/abc"],
+            &["--metaserver-room", "0"],
+            &["--metaserver-join-host", "7"],
+            &["--metaserver-join-game", "Match"],
+            &["--metaserver-host-game"],
+            &["--metaserver-guest"],
+        ] {
+            let argv = [&["--join-lobby", "127.0.0.1:3453"][..], conflicting].concat();
+            assert!(parse(&argv).is_err(), "expected conflict for {argv:?}");
         }
     }
 }

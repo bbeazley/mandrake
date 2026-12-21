@@ -829,12 +829,18 @@ impl Myth2Scene {
             {
                 let reqs = menu.act(mandrake_session::Action::Multiplayer);
                 self.perform(shell, reqs, event_loop);
-            } else if let Some(addr) = shell.args.resolved_invite_address.clone()
+            } else if let Some(addr) = shell.args.interactive_join_address().map(str::to_owned)
                 && let Some(menu) = self.menu.as_mut()
             {
+                let password = shell
+                    .args
+                    .net_password
+                    .as_deref()
+                    .map(|p| Text(p.as_bytes().to_vec()))
+                    .unwrap_or_default();
                 let reqs = menu.act(mandrake_session::Action::JoinByAddress {
                     address: Text(addr.into_bytes()),
-                    password: Text::default(),
+                    password,
                 });
                 self.perform(shell, reqs, event_loop);
             } else if shell.args.metaserver_startup_requested() {
