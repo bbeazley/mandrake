@@ -136,7 +136,7 @@ impl ClientApp {
         let interface_colors = self.interface_colors.take();
         let scenery_objects = std::mem::take(&mut self.scenery_objects);
 
-        let rig = Myth2RenderRig::new(
+        let Some(rig) = Myth2RenderRig::try_new(
             device.clone(),
             queue,
             RigBuildSpec {
@@ -171,7 +171,9 @@ impl ClientApp {
                 m3_map: self.m3_map.as_ref(),
             },
             Some(&shared.world),
-        );
+        ) else {
+            return;
+        };
         if self.replay_theater.is_none() {
             self.terrain_texture = None;
         }

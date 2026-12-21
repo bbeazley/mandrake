@@ -1216,6 +1216,12 @@ impl TflApp {
                         depth
                     }
                 };
+                let shared_water = self
+                    .water_pipelines
+                    .get_or_insert_with(|| {
+                        mandrake_render::water::SharedWaterPipelines::new(gpu.device)
+                    })
+                    .clone();
                 let scene = game.scene.get_or_insert_with(|| {
                     let _phase =
                         crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflSceneNew);
@@ -1232,6 +1238,7 @@ impl TflApp {
                         &game.map,
                         game.replay.as_ref(),
                     );
+                    scene.set_shared_water_pipelines(shared_water);
                     if let Some(look) = game.look.take() {
                         scene.set_look(look);
                     }

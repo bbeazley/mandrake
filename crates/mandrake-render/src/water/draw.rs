@@ -41,12 +41,12 @@ impl WaterShading {
             return true;
         }
         match (submerged, soft_edge) {
-            (true, _) => pass.set_pipeline(&c4.submerged),
+            (true, _) => pass.set_pipeline(c4.submerged()),
             (false, Some(edge)) => {
-                pass.set_pipeline(&c4.soft_reflection);
+                pass.set_pipeline(c4.soft_reflection());
                 pass.set_bind_group(2, edge, &[]);
             }
-            (false, None) => pass.set_pipeline(&c4.reflection),
+            (false, None) => pass.set_pipeline(c4.reflection()),
         }
         pass.set_bind_group(0, uniform_bind_group, &[]);
         pass.set_bind_group(
@@ -80,9 +80,9 @@ impl WaterShading {
         let (media_buf, media_range) = self.media_draw(mesh);
         let detail = self.detail_bindings(&draw);
         let bed_media = if detail.is_some() {
-            &self.pipelines.bed_media_detail
+            self.pipelines.bed_media_detail()
         } else {
-            &self.pipelines.bed_media
+            self.pipelines.bed_media()
         };
         self.draw_with_detail(
             pass,
@@ -96,7 +96,7 @@ impl WaterShading {
         let (dry_buf, dry_range) = self.near_dry_draw(mesh);
         self.draw(
             pass,
-            &self.pipelines.bed_dry,
+            self.pipelines.bed_dry(),
             &draw,
             lowered,
             dry_buf,
@@ -128,7 +128,7 @@ impl WaterShading {
         if self.physical {
             self.draw(
                 pass,
-                &self.pipelines.surface,
+                self.pipelines.surface(),
                 &draw,
                 surf_verts,
                 surf_idx,
@@ -137,7 +137,7 @@ impl WaterShading {
         } else {
             self.draw(
                 pass,
-                &self.pipelines.keep,
+                self.pipelines.keep(),
                 &draw,
                 surf_verts,
                 surf_idx,
@@ -145,7 +145,7 @@ impl WaterShading {
             );
             self.draw(
                 pass,
-                &self.pipelines.surface_under,
+                self.pipelines.surface_under(),
                 &draw,
                 surf_verts,
                 surf_idx,
@@ -154,9 +154,9 @@ impl WaterShading {
         }
         let detail = self.detail_bindings(&draw);
         let bed_under = if detail.is_some() {
-            &self.pipelines.bed_under_detail
+            self.pipelines.bed_under_detail()
         } else {
-            &self.pipelines.bed_under
+            self.pipelines.bed_under()
         };
         self.draw_with_detail(pass, bed_under, &draw, lowered, near_buf, near, detail);
     }
@@ -170,7 +170,10 @@ impl WaterShading {
         mesh: &'a TerrainMesh,
         texture_bind_group: Option<&'a wgpu::BindGroup>,
     ) {
-        let (Some(pipeline), Some(lowered)) = (&self.pipelines.wet, &self.lowered) else {
+        if !self.wet_enabled {
+            return;
+        }
+        let Some(lowered) = &self.lowered else {
             return;
         };
         let draw = Draw {
@@ -179,7 +182,7 @@ impl WaterShading {
             texture_bind_group,
         };
         let (near_buf, near) = self.near_all_draw(mesh);
-        self.draw(pass, pipeline, &draw, lowered, near_buf, near);
+        self.draw(pass, self.pipelines.wet(), &draw, lowered, near_buf, near);
     }
 
     /// First in the opaque pass: the surface's depth, which hides the lowered dry triangles under
@@ -199,7 +202,7 @@ impl WaterShading {
         let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
         self.draw(
             pass,
-            &self.pipelines.surface_depth,
+            self.pipelines.surface_depth(),
             &draw,
             surf_verts,
             surf_idx,
@@ -261,10 +264,10 @@ impl WaterShading {
             && !draw.range.is_empty()
         {
             let state = self.ripples.as_ref().map_or(0, |r| r.current());
-            pass.set_pipeline(&self.pipelines.refl_half);
+            pass.set_pipeline(self.pipelines.refl_half());
             pass.set_bind_group(0, &draw.uniform_bind_group, &[]);
             pass.set_bind_group(1, &draw.texture_bind_group, &[]);
-            pass.set_bind_group(2, &self.pipelines.empty_group, &[]);
+            pass.set_bind_group(2, self.pipelines.empty_group(), &[]);
             pass.set_bind_group(3, &self.refl_half_bind_groups[state], &[]);
             pass.set_vertex_buffer(0, draw.vertices.slice(..));
             pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -324,7 +327,7 @@ impl WaterShading {
                 pass.set_vertex_buffer(1, detail_buffer.slice(..));
             }
             None => {
-                pass.set_bind_group(2, &self.pipelines.empty_group, &[]);
+                pass.set_bind_group(2, self.pipelines.empty_group(), &[]);
             }
         }
         let state = self.ripples.as_ref().map_or(0, |r| r.current());

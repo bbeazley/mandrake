@@ -94,6 +94,7 @@ pub(crate) struct WaterGpu<'g> {
     pub(crate) queue: &'g wgpu::Queue,
     pub(crate) terrain: &'g TerrainRenderer,
     pub(crate) billboards: &'g BillboardRenderer,
+    pub(crate) shared: Option<&'g mandrake_render::water::SharedWaterPipelines>,
 }
 
 impl TflWater {
@@ -111,7 +112,7 @@ impl TflWater {
         }
         let mesh = water_mesh(&map.mesh, cells);
         let surface = media_surface(map);
-        let mut shading = WaterShading::new(
+        let mut shading = WaterShading::new_with_shared(
             gpu.device,
             gpu.queue,
             gpu.terrain,
@@ -121,6 +122,7 @@ impl TflWater {
             settings,
             gpu.billboards.interface_format,
             gpu.billboards,
+            gpu.shared,
         );
         if terrain_mesh.is_plain_grid() {
             shading.set_lowered(

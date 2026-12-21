@@ -23,6 +23,7 @@ use shelter::*;
 use ssr::*;
 use uniforms::*;
 
+pub use pipelines::SharedWaterPipelines;
 pub use shelter::{FETCH_MAX, ShelterMap};
 
 use crate::media::{MediaSurface, MediaWobble};
@@ -32,8 +33,9 @@ use crate::vertex::TerrainVertex;
 use bytemuck::{Pod, Zeroable};
 
 pub struct WaterShading {
-    pipelines: WaterPipelines,
+    pipelines: std::sync::Arc<CachedWaterPipelines>,
     physical: bool,
+    wet_enabled: bool,
     ssr_enabled: bool,
     ssr: Box<WaterSsr>,
     uniform_buffer: wgpu::Buffer,
@@ -44,7 +46,7 @@ pub struct WaterShading {
     layer: Option<wgpu::Texture>,
     submerged_texture: Option<wgpu::Texture>,
     submerged_height_texture: Option<wgpu::Texture>,
-    category4: Option<WaterCategory4>,
+    category4: Option<std::sync::Arc<CachedWaterCategory4>>,
     display_format: wgpu::TextureFormat,
     ripples: Option<Box<crate::water::ripples::RippleField>>,
     wind: Option<mandrake_view::water::wind::RippleWind>,
@@ -108,18 +110,37 @@ impl WaterShading {
         include_str!("../../shaders/filter_helpers.wgsl"),
         include_str!("../../shaders/terrain.wgsl"),
         include_str!("../../shaders/fog.wgsl"),
+        include_str!("../../shaders/water_types.wgsl"),
+        include_str!("../../shaders/water_simple.wgsl"),
+        include_str!("../../shaders/water_bed_detail.wgsl"),
+        include_str!("../../shaders/water_bed_media.wgsl"),
+        include_str!("../../shaders/water_grid.wgsl"),
+        include_str!("../../shaders/water_vs_bed.wgsl"),
         include_str!("../../shaders/water.wgsl"),
+        include_str!("../../shaders/water_vs_surface.wgsl"),
+        include_str!("../../shaders/water_fetch.wgsl"),
         include_str!("../../shaders/water_waves.wgsl"),
+        include_str!("../../shaders/water_shore.wgsl"),
+        include_str!("../../shaders/water_light.wgsl"),
+        include_str!("../../shaders/water_column.wgsl"),
+        include_str!("../../shaders/water_wet_terms.wgsl"),
+        include_str!("../../shaders/water_wet.wgsl"),
         include_str!("../../shaders/water_bed.wgsl"),
-        include_str!("../../shaders/water_surface.wgsl")
+        include_str!("../../shaders/water_surface.wgsl"),
+        include_str!("../../shaders/water_non_physical.wgsl")
     );
 
     pub const REFL_HALF_SHADER_SRC: &'static str = concat!(
-        include_str!("../../shaders/scene_uniforms.wgsl"),
-        include_str!("../../shaders/filter_helpers.wgsl"),
-        include_str!("../../shaders/terrain.wgsl"),
+        include_str!("../../shaders/water_header_scene.wgsl"),
+        include_str!("../../shaders/water_header_sun.wgsl"),
+        include_str!("../../shaders/water_header_diffuse.wgsl"),
+        include_str!("../../shaders/water_header_vertex.wgsl"),
         include_str!("../../shaders/fog.wgsl"),
+        include_str!("../../shaders/water_types.wgsl"),
+        include_str!("../../shaders/water_grid.wgsl"),
         include_str!("../../shaders/water.wgsl"),
+        include_str!("../../shaders/water_vs_surface.wgsl"),
+        include_str!("../../shaders/water_fetch.wgsl"),
         include_str!("../../shaders/water_waves.wgsl"),
         include_str!("../../shaders/water_refl_half.wgsl")
     );
@@ -136,6 +157,41 @@ impl WaterShading {
         display_format: wgpu::TextureFormat,
         billboards: &crate::billboard::BillboardRenderer,
     ) -> Self {
+        Self::new_with_shared(
+            device,
+            queue,
+            terrain,
+            mesh,
+            cell_size,
+            surface,
+            settings,
+            display_format,
+            billboards,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_shared(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        terrain: &TerrainRenderer,
+        mesh: &mandrake_tag::MeshTag,
+        cell_size: f32,
+        surface: MediaSurface,
+        settings: &WaterSettings,
+        display_format: wgpu::TextureFormat,
+        billboards: &crate::billboard::BillboardRenderer,
+        shared: Option<&SharedWaterPipelines>,
+    ) -> Self {
+        let local_shared;
+        let shared = match shared {
+            Some(s) => s,
+            None => {
+                local_shared = SharedWaterPipelines::new(device);
+                &local_shared
+            }
+        };
         let (w, h, info) = grid_info(mesh, surface.mesh_flags);
         let wet: Vec<(u32, u32)> = (0..w * h)
             .filter(|&i| info[i as usize][3] > 0.5)
@@ -216,7 +272,7 @@ impl WaterShading {
         let mut uniforms = initial(mesh, cell_size, &wobble, settings, display_format);
         let floor_view = floor_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let ripples = if settings.ripples {
-            crate::water::ripples::RippleField::new(
+            crate::water::ripples::RippleField::new_with_shared(
                 device,
                 queue,
                 &floor_view,
@@ -226,6 +282,7 @@ impl WaterShading {
                 settings.meters_per_cell,
                 settings.ripple_strength,
                 settings.ripple_damping,
+                shared,
             )
             .map(Box::new)
         } else {
@@ -258,8 +315,8 @@ impl WaterShading {
         });
         queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let layout = layout(device);
-        let refl_half_bgl = refl_half_layout(device);
+        let layout = shared.water_layout();
+        let refl_half_bgl = shared.refl_half_layout();
         let map_colors = cell_texture(device, mesh, "Water Map Colours");
         let cell_light = cell_texture(device, mesh, "Water Cell Light");
         write_cell_texture(
@@ -272,13 +329,14 @@ impl WaterShading {
             ],
         );
         let (fft, fft_view) = if settings.wind_ripples {
-            let fft = Box::new(crate::water::fft::FftWaves::new(
+            let fft = Box::new(crate::water::fft::FftWaves::new_with_shared(
                 device,
                 crate::water::fft::FftSettings {
                     min_wavelength: settings.ripple_min_wavelength,
                     max_wavelength: settings.ripple_max_wavelength,
                     choppiness: settings.choppiness,
                 },
+                shared,
             ));
             let view = fft.texture().create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -406,8 +464,9 @@ impl WaterShading {
         let sub_band_lut_view = sub_band_lut.create_view(&wgpu::TextureViewDescriptor::default());
         let map_colors_view = map_colors.create_view(&wgpu::TextureViewDescriptor::default());
         let cell_light_view = cell_light.create_view(&wgpu::TextureViewDescriptor::default());
-        let ssr = Box::new(WaterSsr::new(device, queue));
+        let ssr = Box::new(WaterSsr::new_with_shared(device, queue, shared.ssr()));
         let ssr_enabled = settings.physical && settings.ssr && settings.ssr_strength > 0.0;
+        let wet_enabled = settings.wet_sand || settings.physical;
         let layer = reflection_layer_texture(device, display_format, (1, 1));
         let submerged = reflection_layer_texture(device, display_format, (1, 1));
         let submerged_height = reflection_layer_texture(device, SUBMERGED_HEIGHT_FORMAT, (1, 1));
@@ -437,17 +496,14 @@ impl WaterShading {
         });
         let bind_groups = bindings.groups(device);
         let refl_half_bind_groups = bindings.refl_half_groups(device);
-        let pipelines = WaterPipelines::new(
-            device,
-            terrain,
-            &layout,
-            &refl_half_bgl,
-            settings,
-            display_format,
-        );
+        let pipelines = shared.water_pipelines(terrain, display_format);
+        let category4 = settings
+            .physical
+            .then(|| shared.category4_pipelines(billboards, terrain.config.depth_format));
         let water = Self {
             pipelines,
             physical: settings.physical,
+            wet_enabled,
             ssr_enabled,
             ssr,
             uniform_buffer,
@@ -458,9 +514,7 @@ impl WaterShading {
             layer: settings.physical.then_some(layer),
             submerged_texture: Some(submerged),
             submerged_height_texture: Some(submerged_height),
-            category4: settings
-                .physical
-                .then(|| WaterCategory4::new(device, billboards, terrain.config.depth_format)),
+            category4,
             display_format,
             ripples,
             fft,
@@ -509,6 +563,39 @@ impl WaterShading {
         };
         water.write_floor(queue, (w, h), &info);
         water
+    }
+
+    pub fn prewarm(&self, detail: bool, soft_edge: bool) {
+        if detail {
+            let _ = self.pipelines.bed_media_detail();
+            let _ = self.pipelines.bed_under_detail();
+        } else {
+            let _ = self.pipelines.bed_media();
+            let _ = self.pipelines.bed_under();
+        }
+        let _ = self.pipelines.bed_dry();
+        let _ = self.pipelines.surface_depth();
+        if self.physical {
+            let _ = self.pipelines.surface();
+        } else {
+            let _ = self.pipelines.keep();
+            let _ = self.pipelines.surface_under();
+        }
+        if self.wet_enabled {
+            let _ = self.pipelines.wet();
+        }
+        if self.ssr_enabled {
+            let _ = self.pipelines.refl_half();
+            self.ssr.prewarm();
+        }
+        if let Some(c4) = &self.category4 {
+            let _ = c4.submerged();
+            if soft_edge {
+                let _ = c4.soft_reflection();
+            } else {
+                let _ = c4.reflection();
+            }
+        }
     }
 
     pub fn update_terrain(
@@ -892,7 +979,7 @@ impl WaterShading {
         let want_shelter = settings.shelter && settings.wind_ripples;
         let max_wavelength = std::f32::consts::TAU / self.uniforms.fetch[3].max(1e-6);
         settings.physical != self.physical
-            || want_wet != self.pipelines.wet.is_some()
+            || want_wet != self.wet_enabled
             || settings.wind_ripples != self.wind.is_some()
             || settings.ripples != self.ripples.is_some()
             || want_shelter != self.shelter.is_some()

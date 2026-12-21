@@ -224,12 +224,16 @@ impl TflScene {
             return;
         }
         self.water = self.look.water.as_ref().and_then(|settings| {
+            let shared = self
+                .water_pipelines
+                .get_or_init(|| mandrake_render::water::SharedWaterPipelines::new(device));
             crate::tfl_water::TflWater::new(
                 &crate::tfl_water::WaterGpu {
                     device,
                     queue,
                     terrain: &self.terrain_renderer,
                     billboards: &self.billboard_renderer,
+                    shared: Some(shared),
                 },
                 map,
                 &self.cell_flags,

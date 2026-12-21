@@ -54,6 +54,7 @@ pub(crate) struct Myth2WorldPipelines {
     billboards: BillboardRenderer,
     reflection_edge: std::sync::OnceLock<mandrake_render::ReflectionEdge>,
     point_shadow: Arc<std::sync::OnceLock<mandrake_render::PointShadowPipelines>>,
+    water: std::sync::OnceLock<mandrake_render::water::SharedWaterPipelines>,
 }
 
 impl Myth2WorldPipelines {
@@ -74,6 +75,7 @@ impl Myth2WorldPipelines {
             ),
             reflection_edge: std::sync::OnceLock::new(),
             point_shadow: Arc::new(std::sync::OnceLock::new()),
+            water: std::sync::OnceLock::new(),
         }
     }
 }
@@ -832,6 +834,22 @@ impl Myth2RenderRig {
         spec: RigBuildSpec<'_>,
         shared: Option<&Myth2WorldPipelines>,
     ) -> Self {
+        Self::try_new(device, queue, spec, shared).expect("uncancelled rig build")
+    }
+
+    pub(crate) fn try_new(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        spec: RigBuildSpec<'_>,
+        shared: Option<&Myth2WorldPipelines>,
+    ) -> Option<Self> {
+        let cancelled = || {
+            spec.progress
+                .is_some_and(crate::startup::LoadProgress::is_cancelled)
+        };
+        if cancelled() {
+            return None;
+        }
         let mut scene_scale = None;
         let scene_size = mandrake_render::SceneScaleTarget::ensure(
             &mut scene_scale,
@@ -892,6 +910,9 @@ impl Myth2RenderRig {
         let translucent_batch = TranslucentBatch::new(&device);
         let category2_batch = TranslucentBatch::new(&device);
         let reflection_batch = mandrake_render::ReflectionBatch::new(&device);
+        if cancelled() {
+            return None;
+        }
         let (mut model_meshes, mut model_instances) = load_model_instances_with_hd_sprites(
             &device,
             &queue,
@@ -902,6 +923,9 @@ impl Myth2RenderRig {
             spec.hd_sprites,
             spec.hd_sprite_packs,
         );
+        if cancelled() {
+            return None;
+        }
         if let Some(progress) = spec.progress {
             progress.set_fraction(36);
         }
@@ -929,6 +953,9 @@ impl Myth2RenderRig {
                 spec.progress,
                 incremental_streaming && spec.hd_sprites,
             );
+        if cancelled() {
+            return None;
+        }
         if let Some(plan) = deferred_hd_plan {
             for (priority, job) in plan.jobs {
                 streamer.submit(
@@ -1025,6 +1052,9 @@ impl Myth2RenderRig {
                     .and_then(|m| m.lod.as_ref()),
             )
         });
+        if cancelled() {
+            return None;
+        }
         let terrain_mesh = build_terrain_mesh(
             &device,
             mesh_ripple.mesh(spec.mesh_tag),
@@ -1033,6 +1063,9 @@ impl Myth2RenderRig {
             spec.landscape_detail,
             mesh_ripple.lod(),
         );
+        if cancelled() {
+            return None;
+        }
 
         let mut water = match (
             spec.m3_map,
@@ -1040,7 +1073,11 @@ impl Myth2RenderRig {
             sprite_mgr.scenery_objects.media.as_deref(),
         ) {
             (None, Some(settings), Some(map)) => {
-                let mut water = mandrake_render::water::WaterShading::new(
+                let shared_water = shared.map(|s| {
+                    s.water
+                        .get_or_init(|| mandrake_render::water::SharedWaterPipelines::new(&device))
+                });
+                let mut water = mandrake_render::water::WaterShading::new_with_shared(
                     &device,
                     &queue,
                     &terrain_renderer,
@@ -1050,6 +1087,7 @@ impl Myth2RenderRig {
                     settings,
                     billboard_renderer.interface_format,
                     &billboard_renderer,
+                    shared_water,
                 );
                 water.update_terrain(
                     &device,
@@ -1057,14 +1095,27 @@ impl Myth2RenderRig {
                     mesh_ripple.mesh(spec.mesh_tag),
                     &terrain_mesh,
                 );
+                if cancelled() {
+                    return None;
+                }
+                let has_detail = !terrain_mesh.is_plain_grid()
+                    && terrain_renderer.detail_textures.is_some()
+                    && terrain_mesh.detail_buffer.is_some();
+                water.prewarm(has_detail, spec.reflection_soft_edge);
                 Some(water)
             }
             _ => None,
         };
+        if cancelled() {
+            return None;
+        }
 
         let fire = spec.fire_enhanced.then(|| {
             mandrake_render::fire::FireShading::new(&device, &render_config, &billboard_renderer)
         });
+        if cancelled() {
+            return None;
+        }
         let gtao = spec
             .ao_config
             .is_enabled()
@@ -1107,6 +1158,9 @@ impl Myth2RenderRig {
                 None,
             )
         } else {
+            if cancelled() {
+                return None;
+            }
             let (static_scenery_cache, scenery_billboards, scenery_ripples, static_shadows) =
                 StaticSceneryCache::build_initial(
                     spec.mesh_tag,
@@ -1118,6 +1172,9 @@ impl Myth2RenderRig {
                     spec.fire_enhanced,
                     0,
                 );
+            if cancelled() {
+                return None;
+            }
             let bed = repainted_water_bed(
                 spec.terrain_texture,
                 water.as_ref(),
@@ -1125,40 +1182,52 @@ impl Myth2RenderRig {
                 sprite_mgr.scenery_objects.media.as_deref(),
                 spec.mesh_tag,
             );
-            let landscape = spec.terrain_texture.map(|original| {
-                let tex = bed.as_ref().unwrap_or(original);
-                let mut texels = LandscapeTexels::new(tex, &spec.mesh_tag.landscape_shading);
-                texels.prepare_stains();
-                let overlays: Vec<ShadeOverlay<'_>> = static_shadows
-                    .iter()
-                    .map(|s| s.overlay_scaled(baked_shadow_scale_256))
-                    .chain(
-                        animating_shadow_overlays(&model_instances)
-                            .into_iter()
-                            .map(|o| scale_darken_overlay(o, baked_shadow_scale_256)),
-                    )
-                    .collect();
-                let rgba = texels.rgba_tracking(&overlays);
-                if let Some(water) = water.as_mut() {
-                    let painted = bed.as_ref().map(|_| {
-                        crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index)
-                    });
-                    water.set_landscape(
+            if cancelled() {
+                return None;
+            }
+            let landscape = match spec.terrain_texture {
+                Some(original) => {
+                    let tex = bed.as_ref().unwrap_or(original);
+                    let mut texels = LandscapeTexels::new(tex, &spec.mesh_tag.landscape_shading);
+                    texels.prepare_stains();
+                    let overlays: Vec<ShadeOverlay<'_>> = static_shadows
+                        .iter()
+                        .map(|s| s.overlay_scaled(baked_shadow_scale_256))
+                        .chain(
+                            animating_shadow_overlays(&model_instances)
+                                .into_iter()
+                                .map(|o| scale_darken_overlay(o, baked_shadow_scale_256)),
+                        )
+                        .collect();
+                    if cancelled() {
+                        return None;
+                    }
+                    let rgba = texels.rgba_tracking(&overlays);
+                    if cancelled() {
+                        return None;
+                    }
+                    if let Some(water) = water.as_mut() {
+                        let painted = bed.as_ref().map(|_| {
+                            crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index)
+                        });
+                        water.set_landscape(
+                            &queue,
+                            spec.mesh_tag,
+                            &texels,
+                            painted.as_deref().unwrap_or(&rgba),
+                        );
+                    }
+                    let texture = terrain_renderer.create_landscape_texture(
+                        &device,
                         &queue,
-                        spec.mesh_tag,
-                        &texels,
-                        painted.as_deref().unwrap_or(&rgba),
+                        texels.width,
+                        texels.height,
+                        &rgba,
                     );
+                    Some((texels, texture))
                 }
-                let texture = terrain_renderer.create_landscape_texture(
-                    &device,
-                    &queue,
-                    texels.width,
-                    texels.height,
-                    &rgba,
-                );
-                (texels, texture)
-            });
+                None => None,
+            };
             let static_lights = crate::lighting::extract_static_torch_lights(
                 &static_shadows,
                 spec.sim,
@@ -1182,6 +1251,9 @@ impl Myth2RenderRig {
             })
             .unwrap_or_default();
 
+        if cancelled() {
+            return None;
+        }
         let m3_gpu = spec.m3_map.map(|loaded| {
             mandrake_m3_in_m2_render::M3InM2Gpu::new(
                 &device,
@@ -1200,7 +1272,7 @@ impl Myth2RenderRig {
             spec.mesh_tag.cell_height,
         );
 
-        Self {
+        Some(Self {
             device,
             queue,
             terrain_renderer,
@@ -1256,7 +1328,7 @@ impl Myth2RenderRig {
             streamer,
             pending_detail: None,
             scenery_hd_dirty: false,
-        }
+        })
     }
 
     pub(crate) fn pump_streaming(
@@ -2856,5 +2928,56 @@ mod tests {
         assert!(should_rebuild_static_scenery(true, false, true, false));
         assert!(should_rebuild_static_scenery(true, true, true, true));
         assert!(should_rebuild_static_scenery(true, false, false, true));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn try_new_returns_none_immediately_when_progress_is_cancelled() {
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let progress = crate::startup::LoadProgress::default();
+        progress.cancel();
+        let archive = TagArchive::from_tfl_tags("empty", Vec::new());
+        let mesh = synthetic_mesh(4, 4, vec![Default::default(); 16]);
+        let connectors = MeshConnectorList::default();
+        let sim = Simulation::new(0);
+        let rig = Myth2RenderRig::try_new(
+            device,
+            queue,
+            RigBuildSpec {
+                output_size: (64, 64),
+                scene_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                interface_format: wgpu::TextureFormat::Rgba8Unorm,
+                resolution_scale: 1.0,
+                reflection_soft_edge: false,
+                fire_enhanced: false,
+                ao_config: mandrake_render::GtaoConfig::default(),
+                sun_shadow_strength: None,
+                water: None,
+                terrain_texture: None,
+                landscape_detail: None,
+                detail_textures: false,
+                detail_packs: &[],
+                hd_sprites: false,
+                hd_sprite_packs: &[],
+                async_streaming: false,
+                stream_budget_mb: 4.0,
+                archive: &archive,
+                large_archive: None,
+                mesh_tag: &mesh,
+                connectors: &connectors,
+                interface_collection: None,
+                interface_colors: None,
+                scenery_objects: scenery::SceneryObjects::default(),
+                sim: &sim,
+                camera_eye: [0.0, 10.0, 0.0],
+                mode: RigBuildMode::Incremental,
+                progress: Some(&progress),
+                m3_map: None,
+            },
+            None,
+        );
+        assert!(rig.is_none(), "cancelled RigBuildSpec must return None");
     }
 }
