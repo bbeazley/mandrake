@@ -14,6 +14,7 @@ use crate::bot::commands::{
     encode_general, encode_inventory, encode_movement, encode_target,
 };
 use crate::bot::params::BotParams;
+use crate::bot::policy::{TacticalPolicyNet, extract_target_features};
 use crate::bot::rng::BotRng;
 use crate::bot::roles::{
     RoleCache, UnitProfile, UnitRole, is_enemy_perceivable, is_explosive_projectile,
@@ -327,6 +328,39 @@ pub fn issue_micro_orders(
     memory: &mut MicroMemoryState,
     budget_left: usize,
 ) -> Vec<CommandPacket> {
+    issue_micro_orders_with_policy(
+        sim,
+        tick,
+        bot_net_id,
+        bot_team,
+        bot_formation,
+        params,
+        &TacticalPolicyNet::TRAINED_V3,
+        terrain,
+        roles,
+        snapshot,
+        rng,
+        memory,
+        budget_left,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn issue_micro_orders_with_policy(
+    sim: &Simulation,
+    tick: u32,
+    bot_net_id: u8,
+    bot_team: i16,
+    bot_formation: &FormationDefinition,
+    params: &BotParams,
+    policy: &TacticalPolicyNet,
+    terrain: &TerrainGrid,
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    rng: &mut BotRng,
+    memory: &mut MicroMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
     memory.sync_active_flights(sim, tick);
     let focus_pos = memory.update_attention_focus(sim, snapshot, tick, params.attention_radius_wu);
 
@@ -374,6 +408,7 @@ pub fn issue_micro_orders(
             bot_net_id,
             bot_team,
             params,
+            policy,
             roles,
             snapshot,
             memory,
@@ -418,6 +453,7 @@ pub fn issue_micro_orders(
             bot_net_id,
             bot_team,
             params,
+            policy,
             focus_pos,
             roles,
             snapshot,
@@ -433,6 +469,7 @@ pub fn issue_micro_orders(
             bot_net_id,
             bot_team,
             params,
+            policy,
             focus_pos,
             roles,
             snapshot,
@@ -451,6 +488,7 @@ fn handle_friendly_fire_gate_and_artillery(
     bot_net_id: u8,
     bot_team: i16,
     params: &BotParams,
+    policy: &TacticalPolicyNet,
     roles: &mut RoleCache,
     snapshot: &WorldSnapshot,
     memory: &mut MicroMemoryState,
@@ -474,8 +512,9 @@ fn handle_friendly_fire_gate_and_artillery(
 
         let current_unsafe =
             is_current_artillery_aim_unsafe(world, roles, bot_team, art_idx, &profile, params);
-        let best_safe_target =
-            find_best_safe_artillery_target(world, roles, bot_team, art_idx, &profile, params);
+        let best_safe_target = find_best_safe_artillery_target_with_policy(
+            world, roles, bot_team, art_idx, &profile, params, policy,
+        );
 
         if let Some((safe_target_idx, _score)) = best_safe_target {
             if params.enable_focus_fire || current_unsafe {
@@ -636,6 +675,26 @@ pub fn find_best_safe_artillery_target(
     profile: &UnitProfile,
     params: &BotParams,
 ) -> Option<(usize, i32)> {
+    find_best_safe_artillery_target_with_policy(
+        world,
+        roles,
+        bot_team,
+        art_idx,
+        profile,
+        params,
+        &TacticalPolicyNet::TRAINED_V3,
+    )
+}
+
+pub fn find_best_safe_artillery_target_with_policy(
+    world: &EngineWorld,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    art_idx: usize,
+    profile: &UnitProfile,
+    params: &BotParams,
+    policy: &TacticalPolicyNet,
+) -> Option<(usize, i32)> {
     let art = &world.monsters[art_idx];
     let art_pos = art.position;
     let art_z = art.object.z.max(sample_ground_z(world, art_pos));
@@ -690,7 +749,14 @@ pub fn find_best_safe_artillery_target(
             UnitRole::RangedDirect | UnitRole::HealerSupport => 250,
             UnitRole::MeleeVanguard => 0,
         };
-        let total_score = ff + role_bonus - (dist / 32) - wet_pen;
+        let policy_bonus = if params.use_learned_policy && params.policy_weight_pct > 0 {
+            let t_feats =
+                extract_target_features(world, roles, art_pos, art_z, profile.max_range, true, idx);
+            (policy.score_target(&t_feats) * params.policy_weight_pct.clamp(0, 100)) / 100
+        } else {
+            0
+        };
+        let total_score = ff + role_bonus + policy_bonus - (dist / 32) - wet_pen;
         if best.is_none_or(|(b, _)| total_score > b) {
             best = Some((total_score, idx));
         }
@@ -885,6 +951,7 @@ fn handle_ranged_focus_fire(
     bot_net_id: u8,
     bot_team: i16,
     params: &BotParams,
+    policy: &TacticalPolicyNet,
     focus_pos: (i32, i32),
     roles: &mut RoleCache,
     snapshot: &WorldSnapshot,
@@ -956,7 +1023,23 @@ fn handle_ranged_focus_fire(
         };
         let low_hp_bonus = (100 - monster_hp_percent(enemy)).clamp(0, 100) * 6;
         let in_range_bonus = if dist <= max_range { 400 } else { 0 };
-        let score = role_priority + low_hp_bonus + in_range_bonus - (dist / 8);
+        let heuristic_score = role_priority + low_hp_bonus + in_range_bonus - (dist / 8);
+        let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
+            let w = params.policy_weight_pct.clamp(0, 100);
+            let t_feats = extract_target_features(
+                world,
+                roles,
+                ranged_center,
+                ranged_z,
+                max_range,
+                false,
+                idx,
+            );
+            let learned = policy.score_target(&t_feats);
+            ((heuristic_score * (100 - w / 2)) / 100) + ((learned * 2 * w) / 100)
+        } else {
+            heuristic_score
+        };
         if best_target.is_none_or(|(b, _)| score > b) {
             best_target = Some((score, idx));
         }
@@ -1013,6 +1096,7 @@ fn handle_melee_assault_focus(
     bot_net_id: u8,
     bot_team: i16,
     params: &BotParams,
+    policy: &TacticalPolicyNet,
     focus_pos: (i32, i32),
     roles: &mut RoleCache,
     snapshot: &WorldSnapshot,
@@ -1059,6 +1143,7 @@ fn handle_melee_assault_focus(
     }
 
     let melee_center = world.centerpoint(&ready_melee);
+    let melee_z = sample_ground_z(world, melee_center);
     let pounce_window = 5 * WORLD_UNITS_PER_CELL + 256;
     let mut best_target: Option<(i32, usize)> = None;
     for idx in 0..world.monsters.len() {
@@ -1088,7 +1173,23 @@ fn handle_melee_assault_focus(
         if role_bonus <= 250 && wounded_bonus < 150 && dist > 3 * WORLD_UNITS_PER_CELL {
             continue;
         }
-        let score = role_bonus + wounded_bonus - (dist / 4);
+        let heuristic_score = role_bonus + wounded_bonus - (dist / 4);
+        let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
+            let w = params.policy_weight_pct.clamp(0, 100);
+            let t_feats = extract_target_features(
+                world,
+                roles,
+                melee_center,
+                melee_z,
+                pounce_window,
+                false,
+                idx,
+            );
+            let learned = policy.score_target(&t_feats);
+            ((heuristic_score * (100 - w / 2)) / 100) + ((learned * w) / 100)
+        } else {
+            heuristic_score
+        };
         if best_target.is_none_or(|(b, _)| score > b) {
             best_target = Some((score, idx));
         }

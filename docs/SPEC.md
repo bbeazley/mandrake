@@ -331,8 +331,9 @@ It runs `mandrake-client` unchanged. See [web.md](web.md).
   Myth II and Myth III lobbies with a metaserver (`metaserver_host`), and optionally manages an
   on-demand multi-room pool (`rooms/{mod,backend,control}`: `RoomManager`, per-IP creation rate limits,
   idle/empty room reaping, loopback control API).
-- `mandrake-bot-arena` binary: multi-threaded headless Myth II bot self-play benchmark (`bench`) and
-  evolutionary parameter trainer (`train`) built on `bot::arena`.
+- `mandrake-bot-arena` binary: multi-threaded headless Myth II bot self-play benchmark (`bench`),
+  `.m2rec` behavioral-cloning policy trainer (`imitate`), human-anchored self-play policy refiner
+  (`refine-policy`), and evolutionary parameter trainer (`train`) built on `bot::{arena, imitation, policy}`.
 - `mandrake-metaserver` binary: standalone Myth II / TFL / Myth III metaserver (login + room servers, chat,
   buddy/order lists, game hosting & reverse-connect proxy coordination, scoring, and film uploads).
 - `mandrake-ws-proxy` binary (`proxy/{mod,config,rooms_bridge,session}` + shared `http`): carries

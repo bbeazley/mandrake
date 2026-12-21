@@ -2180,3 +2180,144 @@ fn flank_attack_wings_bottle_baiting_scout_loose_aoe_formations_poke_and_screen_
         "kite cooldown hysteresis must let archer shoot between retreat steps instead of fleeing endlessly"
     );
 }
+
+#[test]
+fn learned_policy_v3_features_body_count_masking_lmoth_endgame_override_and_tier_caps() {
+    use mandrake_server::bot::{
+        FormationChoice, MASKED_LOGIT, MacroAction, POLICY_FEATURES, POLICY_Q8_ONE, RoleCache,
+        TacticalPolicyNet, extract_policy_features, is_lmoth_endgame_override,
+    };
+
+    let easy_p = BotDifficulty::Easy.params();
+    assert!(!easy_p.use_learned_policy);
+    assert_eq!(easy_p.policy_weight_pct, 0);
+
+    let normal_p = BotDifficulty::Normal.params();
+    assert!(normal_p.use_learned_policy);
+    assert_eq!(normal_p.max_commands_per_second, 2);
+    assert_eq!(normal_p.reaction_delay_ticks, 21);
+    assert_eq!(normal_p.attention_radius_wu, 10 * WORLD_UNITS_PER_CELL);
+    assert_eq!(normal_p.juke_chance_pct, 35);
+    assert!(!normal_p.enable_kiting);
+
+    let hard_p = BotDifficulty::Hard.params();
+    assert!(hard_p.use_learned_policy);
+    assert_eq!(hard_p.max_commands_per_second, 3);
+    assert_eq!(hard_p.reaction_delay_ticks, 9);
+
+    let (mut bc_sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    bc_sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    spawn_unit(&mut bc_sim, defs.warrior, 1, 0, (10, 12), 400, 400);
+    spawn_unit(&mut bc_sim, defs.warrior, 1, 0, (10, 13), 200, 400);
+    spawn_unit(&mut bc_sim, defs.archer, 1, 0, (9, 12), 300, 300);
+    spawn_unit(&mut bc_sim, defs.bomber, 2, 1, (18, 12), 300, 300);
+    spawn_unit(&mut bc_sim, defs.detonator, 2, 1, (16, 13), 200, 200);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world(&bc_sim.engine);
+    let snapshot = mandrake_server::bot::strategy::build_world_snapshot(&bc_sim, &mut roles, 1, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let feats_a = extract_policy_features(&bc_sim, 0, &snapshot, &terrain, &influence, &mut roles);
+    let feats_b = extract_policy_features(&bc_sim, 0, &snapshot, &terrain, &influence, &mut roles);
+    assert_eq!(feats_a.len(), POLICY_FEATURES);
+    assert_eq!(feats_a, feats_b);
+    for (idx, &v) in feats_a.iter().enumerate() {
+        assert!(
+            (-256..=256).contains(&i32::from(v)),
+            "feature[{idx}] = {v} out of Q8 [-256, 256] range"
+        );
+    }
+    assert_eq!(feats_a[16], -(POLICY_Q8_ONE as i16));
+    assert!(
+        feats_a[3] > 0,
+        "enemy artillery within 14 cells must be > 0"
+    );
+    assert!(
+        feats_a[4] > 0,
+        "enemy detonator within 12 cells must be > 0"
+    );
+    assert!(feats_a[14] > 0, "wounded friendly fraction must be > 0");
+
+    let mut adversarial_obj_policy = TacticalPolicyNet::TRAINED_V3;
+    adversarial_obj_policy.macro_b[MacroAction::ContestObjective.index()] = 50_000_000;
+    adversarial_obj_policy.macro_b[MacroAction::StageNearObjective.index()] = 50_000_000;
+    adversarial_obj_policy.form_b[FormationChoice::StaggeredLine.index()] = 50_000_000;
+
+    let bc_eval = adversarial_obj_policy.evaluate(&feats_a, false);
+    assert_eq!(
+        bc_eval.macro_logits[MacroAction::ContestObjective.index()],
+        MASKED_LOGIT
+    );
+    assert_eq!(
+        bc_eval.macro_logits[MacroAction::StageNearObjective.index()],
+        MASKED_LOGIT
+    );
+    assert!(!bc_eval.best_macro.is_objective_action());
+    assert_eq!(bc_eval.best_formation, FormationChoice::StaggeredLine);
+
+    let mut bc_bot =
+        BotBrain::with_params_and_policy(901, 1, 0, BotParams::NORMAL, adversarial_obj_policy);
+    let _ = bc_bot.tick_at(&bc_sim, 0);
+    let bc_plan = bc_bot.strategic_plan().expect("strategic plan computed");
+    assert!(
+        bc_plan
+            .learned_macro
+            .is_some_and(|m| !m.is_objective_action()),
+        "Body Count learned_macro must never be an objective posture"
+    );
+    assert_eq!(
+        bc_plan.recommended_formation,
+        Some(FORMATION_STAGGERED_LINE)
+    );
+
+    let mut easy_bot = BotBrain::with_difficulty(902, 1, 0, BotDifficulty::Easy);
+    let _ = easy_bot.tick_at(&bc_sim, 0);
+    assert_eq!(easy_bot.strategic_plan().unwrap().learned_macro, None);
+    assert_eq!(
+        easy_bot.strategic_plan().unwrap().recommended_formation,
+        None
+    );
+
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut lmoth_sim, lm_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    lmoth_sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    lmoth_sim.engine.game.state = 2;
+    lmoth_sim.engine.game.timer = LMOTH_ENDGAME_TICKS - 50;
+    lmoth_sim
+        .engine
+        .flag_data
+        .new_flag(9099, None, -1, -1, 0, 0, hill_pos);
+    spawn_unit(&mut lmoth_sim, lm_defs.warrior, 1, 0, (12, 24), 400, 400);
+    spawn_unit(&mut lmoth_sim, lm_defs.warrior, 2, 1, (24, 24), 400, 400);
+
+    assert!(is_lmoth_endgame_override(
+        &lmoth_sim,
+        0,
+        (12 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL)
+    ));
+
+    let mut anti_hill_policy = TacticalPolicyNet::ZERO;
+    anti_hill_policy.macro_b[MacroAction::RetreatOrDisengage.index()] = 80_000_000;
+    anti_hill_policy.macro_b[MacroAction::StageNearObjective.index()] = 80_000_000;
+    let mut lmoth_bot = BotBrain::with_params_and_policy(
+        903,
+        1,
+        0,
+        BotParams {
+            policy_weight_pct: 100,
+            ..BotParams::HARD
+        },
+        anti_hill_policy,
+    );
+    let _ = lmoth_bot.tick_at(&lmoth_sim, 0);
+    assert!(
+        matches!(
+            lmoth_bot.strategic_plan().unwrap().posture,
+            StrategicPosture::CommitHill {
+                capture_radius: LMOTH_CAPTURE_RADIUS,
+                ..
+            }
+        ),
+        "LMOTH endgame hard override must enforce CommitHill regardless of policy logits"
+    );
+}

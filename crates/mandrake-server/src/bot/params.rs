@@ -73,6 +73,8 @@ pub struct BotParams {
     pub enable_flanking: bool,
     pub enable_scout_decoy: bool,
     pub enable_poke_and_screen: bool,
+    pub use_learned_policy: bool,
+    pub policy_weight_pct: i32,
     pub ffa_hold_value_ratio_pct: i32,
     pub trade_ranged_advantage_weight: i32,
     pub trade_uphill_penalty_per_100z: i32,
@@ -369,6 +371,15 @@ pub const TUNABLE_I32_PARAMS: &[ParamSpec] = &[
         get: |p| p.detonator_worth_ratio_pct,
         set: |p, v| p.detonator_worth_ratio_pct = v,
     },
+    ParamSpec {
+        name: "policy_weight_pct",
+        min: 0,
+        max: 100,
+        train_min: 40,
+        train_max: 100,
+        get: |p| p.policy_weight_pct,
+        set: |p, v| p.policy_weight_pct = v,
+    },
 ];
 
 impl BotParams {
@@ -385,6 +396,8 @@ impl BotParams {
         enable_flanking: false,
         enable_scout_decoy: false,
         enable_poke_and_screen: false,
+        use_learned_policy: false,
+        policy_weight_pct: 0,
         ffa_hold_value_ratio_pct: 85,
         trade_ranged_advantage_weight: 60,
         trade_uphill_penalty_per_100z: 60,
@@ -425,6 +438,8 @@ impl BotParams {
         enable_flanking: true,
         enable_scout_decoy: false,
         enable_poke_and_screen: false,
+        use_learned_policy: true,
+        policy_weight_pct: 65,
         ffa_hold_value_ratio_pct: 85,
         trade_ranged_advantage_weight: 130,
         trade_uphill_penalty_per_100z: 150,
@@ -465,6 +480,8 @@ impl BotParams {
         enable_flanking: true,
         enable_scout_decoy: true,
         enable_poke_and_screen: true,
+        use_learned_policy: true,
+        policy_weight_pct: 85,
         ffa_hold_value_ratio_pct: 84,
         trade_ranged_advantage_weight: 155,
         trade_uphill_penalty_per_100z: 167,
@@ -511,6 +528,7 @@ impl BotParams {
         self.enable_flanking = true;
         self.enable_scout_decoy = true;
         self.enable_poke_and_screen = true;
+        self.use_learned_policy = true;
         for spec in TUNABLE_I32_PARAMS {
             let v = (spec.get)(&self).clamp(spec.train_min, spec.train_max);
             (spec.set)(&mut self, v);
@@ -555,7 +573,8 @@ impl BotParams {
              enable_ballistic_los = {}\n\
              enable_flanking = {}\n\
              enable_scout_decoy = {}\n\
-             enable_poke_and_screen = {}\n",
+             enable_poke_and_screen = {}\n\
+             use_learned_policy = {}\n",
             self.max_commands_per_second,
             self.reaction_delay_ticks,
             self.attention_radius_wu,
@@ -568,6 +587,7 @@ impl BotParams {
             self.enable_flanking,
             self.enable_scout_decoy,
             self.enable_poke_and_screen,
+            self.use_learned_policy,
         ));
         for spec in &TUNABLE_I32_PARAMS[3..] {
             out.push_str(&format!("{} = {}\n", spec.name, (spec.get)(self)));
@@ -595,6 +615,9 @@ impl BotParams {
                 "enable_scout_decoy" => out.enable_scout_decoy = parse_toml_bool(key, item)?,
                 "enable_poke_and_screen" => {
                     out.enable_poke_and_screen = parse_toml_bool(key, item)?;
+                }
+                "use_learned_policy" => {
+                    out.use_learned_policy = parse_toml_bool(key, item)?;
                 }
                 _ => {
                     let Some(spec) = TUNABLE_I32_PARAMS.iter().find(|s| s.name == key) else {
@@ -634,6 +657,8 @@ impl BotParams {
              \x20       enable_flanking: {},\n\
              \x20       enable_scout_decoy: {},\n\
              \x20       enable_poke_and_screen: {},\n\
+             \x20       use_learned_policy: {},\n\
+             \x20       policy_weight_pct: {},\n\
              \x20       ffa_hold_value_ratio_pct: {},\n\
              \x20       trade_ranged_advantage_weight: {},\n\
              \x20       trade_uphill_penalty_per_100z: {},\n\
@@ -672,6 +697,8 @@ impl BotParams {
             self.enable_flanking,
             self.enable_scout_decoy,
             self.enable_poke_and_screen,
+            self.use_learned_policy,
+            self.policy_weight_pct,
             self.ffa_hold_value_ratio_pct,
             self.trade_ranged_advantage_weight,
             self.trade_uphill_penalty_per_100z,

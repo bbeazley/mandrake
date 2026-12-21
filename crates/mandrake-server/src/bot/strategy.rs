@@ -11,6 +11,10 @@ use crate::bot::commands::{
 };
 use crate::bot::micro::MicroMemoryState;
 use crate::bot::params::BotParams;
+use crate::bot::policy::{
+    MacroAction, PolicyEvaluation, TacticalPolicyNet, extract_policy_features,
+    has_active_objective_flag,
+};
 use crate::bot::rng::BotRng;
 use crate::bot::roles::{
     RoleCache, UnitRole, is_enemy_perceivable, is_friendly_controllable, monster_combat_value,
@@ -98,6 +102,8 @@ pub struct StrategicPlan {
     pub our_value: i32,
     pub total_enemy_value: i32,
     pub active_enemy_teams: usize,
+    pub learned_macro: Option<MacroAction>,
+    pub recommended_formation: Option<i16>,
     pub updated_tick: u32,
 }
 
@@ -320,6 +326,34 @@ pub fn evaluate_strategic_plan(
     influence: &InfluenceGrid,
     rng: &mut BotRng,
 ) -> StrategicPlan {
+    let mut roles = RoleCache::default();
+    evaluate_strategic_plan_with_policy(
+        sim,
+        tick,
+        bot_team,
+        params,
+        snapshot,
+        terrain,
+        influence,
+        &mut roles,
+        &TacticalPolicyNet::TRAINED_V3,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_strategic_plan_with_policy(
+    sim: &Simulation,
+    tick: u32,
+    bot_team: i16,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    roles: &mut RoleCache,
+    policy: &TacticalPolicyNet,
+    rng: &mut BotRng,
+) -> StrategicPlan {
     let raw_game_type = if sim.engine.game_type != 0 {
         sim.engine.game_type
     } else {
@@ -329,6 +363,15 @@ pub fn evaluate_strategic_plan(
         GAME_TYPE_KING_OF_THE_HILL => GameModeKind::KingOfTheHill,
         GAME_TYPE_LAST_MAN_ON_THE_HILL => GameModeKind::LastManOnTheHill,
         _ => GameModeKind::BodyCount,
+    };
+
+    let policy_eval = if params.use_learned_policy && params.policy_weight_pct > 0 {
+        let feats = extract_policy_features(sim, bot_team, snapshot, terrain, influence, roles);
+        let has_obj = mode != GameModeKind::BodyCount
+            && has_active_objective_flag(sim, bot_team, snapshot.army_center);
+        Some(policy.evaluate(&feats, has_obj))
+    } else {
+        None
     };
 
     let total_enemy_value: i32 = snapshot.enemy_by_team.values().copied().sum();
@@ -345,6 +388,7 @@ pub fn evaluate_strategic_plan(
             influence,
             primary_threat,
             active_enemy_teams,
+            policy_eval.as_ref(),
             rng,
         ),
         GameModeKind::KingOfTheHill => evaluate_koth_posture(
@@ -356,6 +400,7 @@ pub fn evaluate_strategic_plan(
             influence,
             primary_threat,
             active_enemy_teams,
+            policy_eval.as_ref(),
             rng,
         ),
         GameModeKind::LastManOnTheHill => evaluate_lmoth_posture(
@@ -367,6 +412,7 @@ pub fn evaluate_strategic_plan(
             influence,
             primary_threat,
             active_enemy_teams,
+            policy_eval.as_ref(),
             rng,
         ),
     };
@@ -377,6 +423,8 @@ pub fn evaluate_strategic_plan(
         our_value: snapshot.our_value,
         total_enemy_value,
         active_enemy_teams,
+        learned_macro: policy_eval.map(|e| e.best_macro),
+        recommended_formation: policy_eval.map(|e| e.best_formation.to_formation_id()),
         updated_tick: tick,
     }
 }
@@ -490,7 +538,15 @@ pub fn issue_squad_tactical_orders(
                 threat_pos.1.wrapping_sub(center_goal.1),
             );
             let center_form = if aoe_nearby {
-                FORMATION_LOOSE_LINE
+                if plan.recommended_formation == Some(FORMATION_STAGGERED_LINE) {
+                    FORMATION_STAGGERED_LINE
+                } else {
+                    FORMATION_LOOSE_LINE
+                }
+            } else if let Some(rec) = plan.recommended_formation
+                && center_ids.len() >= 3
+            {
+                rec
             } else if center_ids.len() <= 5 {
                 FORMATION_SHORT_LINE
             } else {
@@ -531,6 +587,12 @@ pub fn issue_squad_tactical_orders(
                 threat_pos.1.wrapping_sub(flank_goal.1),
             );
             let flank_form = if aoe_nearby {
+                if plan.recommended_formation == Some(FORMATION_LOOSE_LINE) {
+                    FORMATION_LOOSE_LINE
+                } else {
+                    FORMATION_STAGGERED_LINE
+                }
+            } else if plan.recommended_formation == Some(FORMATION_STAGGERED_LINE) {
                 FORMATION_STAGGERED_LINE
             } else {
                 FORMATION_SHORT_LINE
@@ -610,8 +672,16 @@ pub fn issue_squad_tactical_orders(
                 hysteresis_wu,
             ) {
                 let formation = if aoe_nearby && !tight_ring {
-                    FORMATION_LOOSE_LINE
-                } else if tight_ring || free_vanguard.len() <= 5 {
+                    if plan.recommended_formation == Some(FORMATION_STAGGERED_LINE) {
+                        FORMATION_STAGGERED_LINE
+                    } else {
+                        FORMATION_LOOSE_LINE
+                    }
+                } else if tight_ring || free_vanguard.len() <= 2 {
+                    FORMATION_SHORT_LINE
+                } else if let Some(rec) = plan.recommended_formation {
+                    rec
+                } else if free_vanguard.len() <= 5 {
                     FORMATION_SHORT_LINE
                 } else {
                     FORMATION_LONG_LINE
@@ -693,6 +763,13 @@ pub fn issue_squad_tactical_orders(
             .collect();
         let ranged_form = if aoe_nearby {
             FORMATION_LOOSE_LINE
+        } else if let Some(rec) = plan.recommended_formation
+            && matches!(
+                rec,
+                FORMATION_LOOSE_LINE | FORMATION_STAGGERED_LINE | FORMATION_LONG_LINE
+            )
+        {
+            rec
         } else {
             FORMATION_STAGGERED_LINE
         };
@@ -840,6 +917,7 @@ fn evaluate_body_count_posture(
     influence: &InfluenceGrid,
     primary_threat: (i32, i32),
     active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
     rng: &mut BotRng,
 ) -> StrategicPosture {
     if snapshot.enemy_clusters.is_empty() {
@@ -848,30 +926,14 @@ fn evaluate_body_count_posture(
     }
 
     let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
+    let nearest_enemy_dist = distance2d(
+        primary_threat.0 - snapshot.army_center.0,
+        primary_threat.1 - snapshot.army_center.1,
+    );
     let outnumbered_ffa = active_enemy_teams >= 2
         && i64::from(snapshot.our_value) * 100
             < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct)
         && rivals_closer_to_each_other_than_us(snapshot);
-
-    if outnumbered_ffa {
-        let nearest_enemy_dist = distance2d(
-            primary_threat.0 - snapshot.army_center.0,
-            primary_threat.1 - snapshot.army_center.1,
-        );
-        if nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
-            let anchor_pos = terrain.choose_high_ground_staging(
-                snapshot.army_center,
-                primary_threat,
-                7 * WORLD_UNITS_PER_CELL,
-                16 * WORLD_UNITS_PER_CELL,
-                influence,
-            );
-            return StrategicPosture::HoldHighGround {
-                anchor_pos,
-                threat_pos: primary_threat,
-            };
-        }
-    }
 
     let (target_pos, target_val) = select_target_enemy_cluster(snapshot, params);
     let trade = estimate_engagement_trade(
@@ -882,23 +944,61 @@ fn evaluate_body_count_posture(
         terrain,
         params,
     );
+    let dist_to_target = distance2d(
+        target_pos.0 - snapshot.army_center.0,
+        target_pos.1 - snapshot.army_center.1,
+    );
+    let terrain_pen = trade.uphill_penalty + trade.wet_penalty + trade.choke_penalty;
+    let unfavorable_approach = nearest_enemy_dist >= 8 * WORLD_UNITS_PER_CELL
+        && dist_to_target >= 8 * WORLD_UNITS_PER_CELL
+        && terrain_pen >= 420
+        && trade.net_score < -150;
+    let can_flank = params.enable_flanking
+        && snapshot.friendly_vanguard.len() >= params.flank_min_vanguard.max(2) as usize;
 
-    if params.enable_poke_and_screen && snapshot.our_ranged_value > 0 {
-        let dist_to_target = distance2d(
-            target_pos.0 - snapshot.army_center.0,
-            target_pos.1 - snapshot.army_center.1,
-        );
-        let nearest_enemy_dist = distance2d(
-            primary_threat.0 - snapshot.army_center.0,
-            primary_threat.1 - snapshot.army_center.1,
-        );
-        let terrain_pen = trade.uphill_penalty + trade.wet_penalty + trade.choke_penalty;
-        let unfavorable_approach = nearest_enemy_dist >= 8 * WORLD_UNITS_PER_CELL
-            && dist_to_target >= 8 * WORLD_UNITS_PER_CELL
-            && terrain_pen >= 420
-            && trade.net_score < -150;
+    if let Some(eval) = policy_eval {
+        let w = params.policy_weight_pct.clamp(0, 100);
+        let mut priors = [0i32; 4];
+        if outnumbered_ffa && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
+            priors[MacroAction::HoldOrCrestPerch.index()] += 950;
+            priors[MacroAction::RetreatOrDisengage.index()] += 700;
+        }
+        if params.enable_poke_and_screen && snapshot.our_ranged_value > 0 && unfavorable_approach {
+            priors[MacroAction::HoldOrCrestPerch.index()] += 900;
+        }
+        if can_flank {
+            if !snapshot.enemy_aoe_positions.is_empty() {
+                priors[MacroAction::FlankMove.index()] += 700;
+            } else {
+                priors[MacroAction::FlankMove.index()] += 120;
+            }
+        } else {
+            priors[MacroAction::FlankMove.index()] -= 1_400;
+        }
+        if active_enemy_teams == 1
+            && trade.net_score >= 150
+            && snapshot.enemy_aoe_positions.is_empty()
+        {
+            priors[MacroAction::DirectAdvance.index()] += 550;
+        }
 
-        if unfavorable_approach {
+        let mut best_action = MacroAction::DirectAdvance;
+        let mut best_score = i32::MIN;
+        for action in [
+            MacroAction::DirectAdvance,
+            MacroAction::FlankMove,
+            MacroAction::HoldOrCrestPerch,
+            MacroAction::RetreatOrDisengage,
+        ] {
+            let idx = action.index();
+            let s = ((eval.macro_logits[idx] * w) / 100).saturating_add(priors[idx]);
+            if s > best_score {
+                best_score = s;
+                best_action = action;
+            }
+        }
+
+        let make_poke = || {
             let desired_standoff = (snapshot.our_max_range_wu - WORLD_UNITS_PER_CELL)
                 .clamp(6 * WORLD_UNITS_PER_CELL, 13 * WORLD_UNITS_PER_CELL);
             let perch_pos = terrain.choose_high_ground_staging(
@@ -909,18 +1009,110 @@ fn evaluate_body_count_posture(
                 influence,
             );
             let screen_pos = compute_screen_position(perch_pos, target_pos, terrain);
-            return StrategicPosture::PokeAndScreen {
+            StrategicPosture::PokeAndScreen {
                 perch_pos,
                 screen_pos,
                 threat_pos: target_pos,
-            };
-        }
+            }
+        };
+        let make_hold = || {
+            let anchor_pos = terrain.choose_high_ground_staging(
+                snapshot.army_center,
+                primary_threat,
+                7 * WORLD_UNITS_PER_CELL,
+                16 * WORLD_UNITS_PER_CELL,
+                influence,
+            );
+            StrategicPosture::HoldHighGround {
+                anchor_pos,
+                threat_pos: primary_threat,
+            }
+        };
+
+        return match best_action {
+            MacroAction::DirectAdvance => StrategicPosture::Advance { target_pos },
+            MacroAction::FlankMove => {
+                if can_flank {
+                    build_flank_posture(snapshot, terrain, influence, target_pos, params)
+                } else {
+                    StrategicPosture::Advance { target_pos }
+                }
+            }
+            MacroAction::HoldOrCrestPerch => {
+                if params.enable_poke_and_screen
+                    && snapshot.our_ranged_value > 0
+                    && nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
+                    && terrain_pen >= 340
+                    && trade.net_score < -100
+                {
+                    make_poke()
+                } else if (outnumbered_ffa || trade.net_score < -450)
+                    && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL
+                {
+                    make_hold()
+                } else if can_flank && !snapshot.enemy_aoe_positions.is_empty() {
+                    build_flank_posture(snapshot, terrain, influence, target_pos, params)
+                } else {
+                    StrategicPosture::Advance { target_pos }
+                }
+            }
+            MacroAction::RetreatOrDisengage => {
+                if (outnumbered_ffa || trade.net_score < -450)
+                    && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL
+                {
+                    make_hold()
+                } else if params.enable_poke_and_screen
+                    && snapshot.our_ranged_value > 0
+                    && nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
+                    && terrain_pen >= 340
+                    && trade.net_score < -100
+                {
+                    make_poke()
+                } else if can_flank && !snapshot.enemy_aoe_positions.is_empty() {
+                    build_flank_posture(snapshot, terrain, influence, target_pos, params)
+                } else {
+                    StrategicPosture::Advance { target_pos }
+                }
+            }
+            MacroAction::ContestObjective | MacroAction::StageNearObjective => {
+                StrategicPosture::Advance { target_pos }
+            }
+        };
     }
 
-    if params.enable_flanking
-        && snapshot.friendly_vanguard.len() >= params.flank_min_vanguard.max(2) as usize
-        && !snapshot.enemy_aoe_positions.is_empty()
-    {
+    if outnumbered_ffa && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
+        let anchor_pos = terrain.choose_high_ground_staging(
+            snapshot.army_center,
+            primary_threat,
+            7 * WORLD_UNITS_PER_CELL,
+            16 * WORLD_UNITS_PER_CELL,
+            influence,
+        );
+        return StrategicPosture::HoldHighGround {
+            anchor_pos,
+            threat_pos: primary_threat,
+        };
+    }
+
+    if params.enable_poke_and_screen && snapshot.our_ranged_value > 0 && unfavorable_approach {
+        let desired_standoff = (snapshot.our_max_range_wu - WORLD_UNITS_PER_CELL)
+            .clamp(6 * WORLD_UNITS_PER_CELL, 13 * WORLD_UNITS_PER_CELL);
+        let perch_pos = terrain.choose_high_ground_staging(
+            snapshot.army_center,
+            target_pos,
+            (desired_standoff - 2 * WORLD_UNITS_PER_CELL).max(5 * WORLD_UNITS_PER_CELL),
+            desired_standoff + params.poke_standoff_margin_wu,
+            influence,
+        );
+        let screen_pos = compute_screen_position(perch_pos, target_pos, terrain);
+        return StrategicPosture::PokeAndScreen {
+            perch_pos,
+            screen_pos,
+            threat_pos: target_pos,
+        };
+    }
+
+    if can_flank && !snapshot.enemy_aoe_positions.is_empty() {
         return build_flank_posture(snapshot, terrain, influence, target_pos, params);
     }
 
@@ -1109,6 +1301,7 @@ fn evaluate_koth_posture(
     influence: &InfluenceGrid,
     primary_threat: (i32, i32),
     active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
     rng: &mut BotRng,
 ) -> StrategicPosture {
     let Some(hill_pos) = select_hill_flag(sim, bot_team, snapshot.army_center) else {
@@ -1120,10 +1313,57 @@ fn evaluate_koth_posture(
             influence,
             primary_threat,
             active_enemy_teams,
+            policy_eval,
             rng,
         );
     };
     let threat_pos = nearest_enemy_position(snapshot, hill_pos).unwrap_or(primary_threat);
+
+    if let Some(eval) = policy_eval
+        && active_enemy_teams >= 2
+    {
+        let we_hold_hill = sim
+            .engine
+            .flag_data
+            .records
+            .iter()
+            .flatten()
+            .any(|f| f.position == hill_pos && f.team == bot_team);
+        let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
+        let watch_rad = KOTH_CAPTURE_RADIUS + 4 * WORLD_UNITS_PER_CELL;
+        let mut rival_teams_on_hill = Vec::new();
+        for cluster in &snapshot.enemy_clusters {
+            if distance2d(cluster.center.0 - hill_pos.0, cluster.center.1 - hill_pos.1) <= watch_rad
+                && !rival_teams_on_hill.contains(&cluster.team)
+            {
+                rival_teams_on_hill.push(cluster.team);
+            }
+        }
+        let outnumbered = i64::from(snapshot.our_value) * 100
+            < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct);
+        if !we_hold_hill && outnumbered && rival_teams_on_hill.len() >= 2 {
+            let w = params.policy_weight_pct.clamp(0, 100);
+            let contest_s =
+                ((eval.macro_logits[MacroAction::ContestObjective.index()] * w) / 100) + 250;
+            let stage_s =
+                ((eval.macro_logits[MacroAction::StageNearObjective.index()] * w) / 100) + 200;
+            if stage_s > contest_s {
+                let stage_pos = terrain.choose_high_ground_staging(
+                    snapshot.army_center,
+                    hill_pos,
+                    KOTH_CAPTURE_RADIUS + 2 * WORLD_UNITS_PER_CELL,
+                    KOTH_CAPTURE_RADIUS + 7 * WORLD_UNITS_PER_CELL,
+                    influence,
+                );
+                return StrategicPosture::StageOutsideHill {
+                    hill_pos,
+                    stage_pos,
+                    capture_radius: KOTH_CAPTURE_RADIUS,
+                };
+            }
+        }
+    }
+
     StrategicPosture::ControlHill {
         hill_pos,
         capture_radius: KOTH_CAPTURE_RADIUS,
@@ -1141,6 +1381,7 @@ fn evaluate_lmoth_posture(
     influence: &InfluenceGrid,
     primary_threat: (i32, i32),
     active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
     rng: &mut BotRng,
 ) -> StrategicPosture {
     let Some(hill_pos) = select_hill_flag(sim, bot_team, snapshot.army_center) else {
@@ -1152,6 +1393,7 @@ fn evaluate_lmoth_posture(
             influence,
             primary_threat,
             active_enemy_teams,
+            policy_eval,
             rng,
         );
     };
@@ -1190,7 +1432,25 @@ fn evaluate_lmoth_posture(
         && i64::from(enemy_value_on_hill) * 100
             <= i64::from(snapshot.our_value) * i64::from(params.lmoth_early_push_ratio_pct);
 
-    if lone_weak_holder {
+    if let Some(eval) = policy_eval
+        && !(active_enemy_teams >= 2 && rival_teams_on_hill.len() >= 2)
+    {
+        let w = params.policy_weight_pct.clamp(0, 100);
+        let contest_prior = if lone_weak_holder { 550 } else { 0 };
+        let stage_prior = if active_enemy_teams >= 2 { 450 } else { 180 };
+        let contest_s =
+            ((eval.macro_logits[MacroAction::ContestObjective.index()] * w) / 100) + contest_prior;
+        let stage_logit = eval.macro_logits[MacroAction::StageNearObjective.index()]
+            .max(eval.macro_logits[MacroAction::HoldOrCrestPerch.index()]);
+        let stage_s = ((stage_logit * w) / 100) + stage_prior;
+        if contest_s >= stage_s && (lone_weak_holder || active_enemy_teams <= 1) {
+            return StrategicPosture::ControlHill {
+                hill_pos,
+                capture_radius: LMOTH_CAPTURE_RADIUS,
+                threat_pos,
+            };
+        }
+    } else if lone_weak_holder {
         return StrategicPosture::ControlHill {
             hill_pos,
             capture_radius: LMOTH_CAPTURE_RADIUS,

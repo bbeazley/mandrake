@@ -1,7 +1,9 @@
 pub mod arena;
 pub mod commands;
+pub mod imitation;
 pub mod micro;
 pub mod params;
+pub mod policy;
 pub mod rng;
 pub mod roles;
 pub mod strategy;
@@ -25,6 +27,12 @@ pub use micro::{
     projected_impact_point,
 };
 pub use params::{BotDifficulty, BotParams, ParamSpec, TUNABLE_I32_PARAMS};
+pub use policy::{
+    FormationChoice, MASKED_LOGIT, MacroAction, POLICY_FEATURES, POLICY_FORMATIONS, POLICY_HIDDEN,
+    POLICY_MACRO_ACTIONS, POLICY_Q8_ONE, POLICY_TARGET_FEATURES, PolicyEvaluation,
+    TacticalPolicyNet, extract_policy_features, extract_target_features, has_active_objective_flag,
+    is_lmoth_endgame_override, select_primary_objective_flag,
+};
 pub use rng::BotRng;
 pub use roles::{
     MELEE_RANGE_THRESHOLD_WU, MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE,
@@ -82,6 +90,7 @@ pub struct BotBrain {
     bot_slot: usize,
     difficulty: BotDifficulty,
     params: BotParams,
+    policy: TacticalPolicyNet,
     rng: BotRng,
     roles: RoleCache,
     terrain: Option<TerrainGrid>,
@@ -110,10 +119,27 @@ impl BotBrain {
             bot_slot,
             difficulty,
             difficulty.params(),
+            TacticalPolicyNet::TRAINED_V3,
         )
     }
 
     pub fn with_params(game_seed: u32, bot_net_id: u8, bot_slot: usize, params: BotParams) -> Self {
+        Self::with_params_and_policy(
+            game_seed,
+            bot_net_id,
+            bot_slot,
+            params,
+            TacticalPolicyNet::TRAINED_V3,
+        )
+    }
+
+    pub fn with_params_and_policy(
+        game_seed: u32,
+        bot_net_id: u8,
+        bot_slot: usize,
+        params: BotParams,
+        policy: TacticalPolicyNet,
+    ) -> Self {
         let clamped = params.clamped();
         let difficulty = if clamped == BotParams::EASY {
             BotDifficulty::Easy
@@ -122,7 +148,7 @@ impl BotBrain {
         } else {
             BotDifficulty::Normal
         };
-        Self::new_internal(game_seed, bot_net_id, bot_slot, difficulty, clamped)
+        Self::new_internal(game_seed, bot_net_id, bot_slot, difficulty, clamped, policy)
     }
 
     fn new_internal(
@@ -131,12 +157,14 @@ impl BotBrain {
         bot_slot: usize,
         difficulty: BotDifficulty,
         params: BotParams,
+        policy: TacticalPolicyNet,
     ) -> Self {
         Self {
             bot_net_id,
             bot_slot,
             difficulty,
             params: params.clamped(),
+            policy,
             rng: BotRng::new(game_seed, bot_net_id),
             roles: RoleCache::default(),
             terrain: None,
@@ -163,6 +191,10 @@ impl BotBrain {
 
     pub fn params(&self) -> &BotParams {
         &self.params
+    }
+
+    pub fn policy(&self) -> &TacticalPolicyNet {
+        &self.policy
     }
 
     pub fn attention_focus(&self) -> Option<(i32, i32)> {
@@ -288,7 +320,7 @@ impl BotBrain {
         let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
 
         if due_strategic {
-            self.strategic_plan = Some(strategy::evaluate_strategic_plan(
+            self.strategic_plan = Some(strategy::evaluate_strategic_plan_with_policy(
                 sim,
                 tick,
                 identity.team,
@@ -296,19 +328,22 @@ impl BotBrain {
                 &snapshot,
                 terrain,
                 &influence,
+                &mut self.roles,
+                &self.policy,
                 &mut self.rng,
             ));
         }
 
         if due_micro {
             let budget = self.remaining_budget();
-            let orders = micro::issue_micro_orders(
+            let orders = micro::issue_micro_orders_with_policy(
                 sim,
                 tick,
                 self.bot_net_id,
                 identity.team,
                 &self.formation_definition,
                 &self.params,
+                &self.policy,
                 terrain,
                 &mut self.roles,
                 &snapshot,
@@ -421,13 +456,26 @@ impl BotMatchRoster {
     }
 
     pub fn with_bot_params(game_seed: u32, bot_configs: &[(u8, BotParams)]) -> Self {
+        let with_policies: Vec<(u8, BotParams, TacticalPolicyNet)> = bot_configs
+            .iter()
+            .map(|&(id, p)| (id, p, TacticalPolicyNet::TRAINED_V3))
+            .collect();
+        Self::with_bot_policies(game_seed, &with_policies)
+    }
+
+    pub fn with_bot_policies(
+        game_seed: u32,
+        bot_configs: &[(u8, BotParams, TacticalPolicyNet)],
+    ) -> Self {
         let mut sorted = bot_configs.to_vec();
-        sorted.sort_by_key(|&(id, _)| id);
-        sorted.dedup_by_key(|(id, _)| *id);
+        sorted.sort_by_key(|&(id, _, _)| id);
+        sorted.dedup_by_key(|(id, _, _)| *id);
         let bots = sorted
             .into_iter()
             .enumerate()
-            .map(|(slot, (net_id, params))| BotBrain::with_params(game_seed, net_id, slot, params))
+            .map(|(slot, (net_id, params, policy))| {
+                BotBrain::with_params_and_policy(game_seed, net_id, slot, params, policy)
+            })
             .collect();
         Self {
             game_seed,
@@ -457,6 +505,16 @@ impl BotMatchRoster {
         bot_configs: &[(u8, BotParams)],
     ) -> Self {
         let mut roster = Self::with_bot_params(game_seed, bot_configs);
+        roster.terrain = Some(TerrainGrid::from_world(&sim.engine));
+        roster
+    }
+
+    pub fn from_sim_with_bot_policies(
+        sim: &Simulation,
+        game_seed: u32,
+        bot_configs: &[(u8, BotParams, TacticalPolicyNet)],
+    ) -> Self {
+        let mut roster = Self::with_bot_policies(game_seed, bot_configs);
         roster.terrain = Some(TerrainGrid::from_world(&sim.engine));
         roster
     }

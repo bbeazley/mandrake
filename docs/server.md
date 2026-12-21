@@ -43,7 +43,7 @@ bot Elo benchmark and evolutionary parameter trainer). Module map:
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
-| `mandrake_server::bot` | Myth II dedicated-server tactical bots (`BotMatchRoster`, `BotBrain`, `BotDifficulty`, `BotParams`, ballistic LOS, wet-dud & friendly-fire micro, multi-squad flanking, and headless `arena`) |
+| `mandrake_server::bot` | Myth II dedicated-server tactical bots (`BotMatchRoster`, `BotBrain`, `BotDifficulty`, `BotParams`, `TacticalPolicyNet`, ballistic LOS, wet-dud & friendly-fire micro, multi-squad flanking, `.m2rec` behavioral cloning `imitation`, and headless `arena`) |
 | `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
 | `mandrake_server::rooms` | bounded on-demand multi-room manager (`rooms::{backend, control}`: `RoomManager`, `RoomBackend`, `validate_room_code`), port pool, atomic per-IP rate limiting, reaper, and loopback HTTP control API |
 | `mandrake_server::proxy` | the WebSocket proxy (`proxy::{config, rooms_bridge, session}`), allowlist-only metaserver bridge, trusted reverse-proxy header resolution, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `TrustedProxy`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
@@ -234,13 +234,19 @@ Myth II lobbies on `mandrake-server` support server-side tactical bot seats with
   1-cell heightfield ballistic LOS (`has_clear_ballistic_los`) and `4x4`-cell terrain/media
   influence grids, humanized reaction latency (`reaction_delay_ticks`), a single virtual-camera
   attention window (`attention_radius_wu`), bounded perpendicular trajectory juking
-  (`juke_chance_pct`), mode and trade postures (`FlankAttack`, `PokeAndScreen`,
-  `HoldHighGround`, KOTH/LMOTH hill control), anti-AoE loose formations, wet-dud and
-  friendly-fire splash gating, shoot-step ranged kiting (`Hard`), and healer/detonator specials.
-- **Headless benchmark and trainer (`mandrake-bot-arena`)**: runs multi-threaded socket-free
-  lockstep `Simulation` matches (`mandrake-bot-arena bench` for mirrored-seed W/L/D, Elo + 95% CI,
-  damage trade, friendly-fire, wet-dud, and projectile dodge rates; `mandrake-bot-arena train` for
-  antithetic rank-weighted diagonal NES optimization within humanization clamps).
+  (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`, active
+  on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH endgame hill override),
+  mode and trade postures (`FlankAttack`, `PokeAndScreen`, `HoldHighGround`, KOTH/LMOTH hill
+  control), learned 4-class and anti-AoE loose formations, wet-dud and friendly-fire splash
+  gating, shoot-step ranged kiting (`Hard`), and healer/detonator specials.
+- **Headless benchmark, behavioral cloning, and trainer (`mandrake-bot-arena`)**: runs
+  multi-threaded socket-free lockstep `Simulation` matches and `.m2rec` film replays
+  (`mandrake-bot-arena bench` for mirrored-seed W/L/D, Elo + 95% CI, damage trade, friendly-fire,
+  wet-dud, and projectile dodge rates; `mandrake-bot-arena imitate` for pure-Rust `.m2rec`
+  behavioral cloning of macro postures, formations, and pairwise focus-fire target priority into a
+  quantized `Q8` `TacticalPolicyNet`; `mandrake-bot-arena refine-policy` for L2-anchored mirrored
+  self-play output-head refinement; `mandrake-bot-arena train` for antithetic rank-weighted
+  diagonal NES `BotParams` tuning within humanization clamps).
 
 ## One lobby and its games (`mandrake_server::game`)
 

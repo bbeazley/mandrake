@@ -3,9 +3,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow, bail};
 use mandrake_common::FourCC;
 use mandrake_server::bot::arena::{
-    ArenaEnvironment, BenchConfig, TrainConfig, run_mirrored_benchmark, run_nes_training,
+    ArenaEnvironment, BenchConfig, RefinePolicyConfig, TrainConfig, run_mirrored_policy_benchmark,
+    run_nes_training, run_policy_refinement,
+};
+use mandrake_server::bot::imitation::{
+    ImitationTrainConfig, extract_imitation_dataset, train_imitation_policy,
 };
 use mandrake_server::bot::params::{BotDifficulty, BotParams};
+use mandrake_server::bot::policy::{FormationChoice, MacroAction, TacticalPolicyNet};
 use mandrake_server::config::{Config, ResolvedConfig};
 
 fn main() -> anyhow::Result<()> {
@@ -19,7 +24,11 @@ fn main() -> anyhow::Result<()> {
     match subcmd.as_str() {
         "bench" => cmd_bench(&args),
         "train" => cmd_train(&args),
-        other => bail!("unknown subcommand {other:?} (expected 'bench' or 'train')"),
+        "imitate" => cmd_imitate(&args),
+        "refine-policy" => cmd_refine_policy(&args),
+        other => bail!(
+            "unknown subcommand {other:?} (expected 'bench', 'train', 'imitate', or 'refine-policy')"
+        ),
     }
 }
 
@@ -27,30 +36,57 @@ fn print_usage() {
     println!(
         "Usage:\n\
          \x20 mandrake-bot-arena bench [options]\n\
-         \x20   --data-dir <PATH>        Myth II folder (defaults to MYTH2_DATA_DIR / auto-detect)\n\
-         \x20   --myth3-dir <PATH>       Optional Myth III folder for M3-in-M2 maps\n\
-         \x20   --maps <LIST>            Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu)\n\
-         \x20   --modes <LIST>           Comma-separated game types (default: 0,2,9)\n\
-         \x20   --pairs <N>              Mirrored-seed pairs (default: 30 -> 60 matches)\n\
-         \x20   --max-ticks <T>          Match time limit in ticks (default: 5400)\n\
-         \x20   --seed <U32>             Base seed (default: 20261221)\n\
-         \x20   --threads <N>            Worker threads (0 = available_parallelism)\n\
-         \x20   --candidate <TIER|TOML>  easy | normal | hard | path/to/params.toml (default: hard)\n\
-         \x20   --baseline <TIER|TOML>   easy | normal | hard | path/to/params.toml (default: normal)\n\n\
+         \x20   --data-dir <PATH>          Myth II folder (defaults to MYTH2_DATA_DIR / auto-detect)\n\
+         \x20   --myth3-dir <PATH>         Optional Myth III folder for M3-in-M2 maps\n\
+         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu)\n\
+         \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
+         \x20   --pairs <N>                Mirrored-seed pairs (default: 30 -> 60 matches)\n\
+         \x20   --max-ticks <T>            Match time limit in ticks (default: 5400)\n\
+         \x20   --seed <U32>               Base seed (default: 20261221)\n\
+         \x20   --threads <N>              Worker threads (0 = available_parallelism)\n\
+         \x20   --candidate <TIER|TOML>    easy | normal | hard | path/to/params.toml (default: hard)\n\
+         \x20   --baseline <TIER|TOML>     easy | normal | hard | path/to/params.toml (default: normal)\n\
+         \x20   --candidate-policy <SPEC>  baked | off | path/to/policy.toml (default: baked)\n\
+         \x20   --baseline-policy <SPEC>   baked | off | path/to/policy.toml (default: baked)\n\n\
          \x20 mandrake-bot-arena train [options]\n\
-         \x20   --data-dir <PATH>        Myth II folder\n\
-         \x20   --myth3-dir <PATH>       Optional Myth III folder\n\
-         \x20   --maps <LIST>            Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu)\n\
-         \x20   --modes <LIST>           Comma-separated game types (default: 0,2,9)\n\
-         \x20   --generations <N>        NES generations (default: 8)\n\
-         \x20   --population <N>         Antithetic candidates per generation (default: 8)\n\
-         \x20   --eval-pairs <N>         Mirrored pairs per candidate (default: 6)\n\
-         \x20   --val-pairs <N>          Validation mirrored pairs for promotion (default: 15)\n\
-         \x20   --max-ticks <T>          Match time limit in ticks (default: 4500)\n\
-         \x20   --seed <U64>             Trainer RNG seed (default: 20261221)\n\
-         \x20   --threads <N>            Worker threads (0 = available_parallelism)\n\
-         \x20   --init <TIER|TOML>       Starting parameters (default: hard)\n\
-         \x20   --out <PATH.toml>        Output TOML path for best evolved parameters"
+         \x20   --data-dir <PATH>          Myth II folder\n\
+         \x20   --myth3-dir <PATH>         Optional Myth III folder\n\
+         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu)\n\
+         \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
+         \x20   --generations <N>          NES generations (default: 8)\n\
+         \x20   --population <N>           Antithetic candidates per generation (default: 8)\n\
+         \x20   --eval-pairs <N>           Mirrored pairs per candidate (default: 6)\n\
+         \x20   --val-pairs <N>            Validation mirrored pairs for promotion (default: 15)\n\
+         \x20   --max-ticks <T>            Match time limit in ticks (default: 4500)\n\
+         \x20   --seed <U64>               Trainer RNG seed (default: 20261221)\n\
+         \x20   --threads <N>              Worker threads (0 = available_parallelism)\n\
+         \x20   --init <TIER|TOML>         Starting parameters (default: hard)\n\
+         \x20   --out <PATH.toml>          Output TOML path for best evolved parameters\n\n\
+         \x20 mandrake-bot-arena imitate [options]\n\
+         \x20   --films-dir <PATH>         Directory containing .m2rec recordings\n\
+         \x20   --data-dir <PATH>          Myth II folder (defaults to MYTH2_DATA_DIR / auto-detect)\n\
+         \x20   --extra-plugins-dir <PATH> Optional directory recursively scanned for map plugins\n\
+         \x20   --epochs <N>               AdamW training epochs (default: 60)\n\
+         \x20   --batch-size <N>           Mini-batch size (default: 64)\n\
+         \x20   --lr <F32>                 Initial learning rate (default: 0.006)\n\
+         \x20   --seed <U64>               Trainer RNG seed (default: 20261221)\n\
+         \x20   --threads <N>              Worker threads for parallel film replay (default: 0)\n\
+         \x20   --out <PATH.toml>          Output TOML path for quantized Q8 TacticalPolicyNet\n\n\
+         \x20 mandrake-bot-arena refine-policy [options]\n\
+         \x20   --init <PATH.toml>         Behavioral-cloned TacticalPolicyNet TOML checkpoint\n\
+         \x20   --data-dir <PATH>          Myth II folder (defaults to MYTH2_DATA_DIR / auto-detect)\n\
+         \x20   --myth3-dir <PATH>         Optional Myth III folder\n\
+         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu)\n\
+         \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
+         \x20   --generations <N>          Self-play NES generations (default: 12)\n\
+         \x20   --population <N>           Antithetic candidates per generation (default: 8)\n\
+         \x20   --eval-pairs <N>           Mirrored pairs per candidate (default: 6)\n\
+         \x20   --val-pairs <N>            Validation mirrored pairs for promotion (default: 15)\n\
+         \x20   --max-ticks <T>            Match time limit in ticks (default: 4500)\n\
+         \x20   --anchor-l2 <F64>          L2 anchor weight to imitation policy (default: 0.05)\n\
+         \x20   --seed <U64>               Trainer RNG seed (default: 20261221)\n\
+         \x20   --threads <N>              Worker threads (0 = available_parallelism)\n\
+         \x20   --out <PATH.toml>          Output TOML path for refined Q8 TacticalPolicyNet"
     );
 }
 
@@ -65,6 +101,8 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
     let mut threads = 0usize;
     let mut candidate_spec = String::from("hard");
     let mut baseline_spec = String::from("normal");
+    let mut candidate_policy_spec = String::from("baked");
+    let mut baseline_policy_spec = String::from("baked");
 
     let mut i = 0;
     while i < args.len() {
@@ -87,6 +125,8 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
             "--threads" => threads = val.parse().context("invalid --threads")?,
             "--candidate" => candidate_spec = val.clone(),
             "--baseline" => baseline_spec = val.clone(),
+            "--candidate-policy" => candidate_policy_spec = val.clone(),
+            "--baseline-policy" => baseline_policy_spec = val.clone(),
             other => bail!("unknown bench option {other:?}"),
         }
         i += 2;
@@ -95,12 +135,14 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
     let resolved_dir = resolve_myth2_dir(data_dir)?;
     let maps = parse_maps(&maps_raw)?;
     let modes = parse_modes(&modes_raw)?;
-    let candidate = parse_params_spec(&candidate_spec)?;
-    let baseline = parse_params_spec(&baseline_spec)?;
+    let mut candidate = parse_params_spec(&candidate_spec)?;
+    let mut baseline = parse_params_spec(&baseline_spec)?;
+    let candidate_policy = apply_policy_spec(&mut candidate, &candidate_policy_spec)?;
+    let baseline_policy = apply_policy_spec(&mut baseline, &baseline_policy_spec)?;
 
     let env = ArenaEnvironment::load(&resolved_dir, myth3_dir.as_deref(), &maps)?;
     println!(
-        "Running mirrored benchmark: {} ({candidate_spec}) vs {} ({baseline_spec}) | {} pairs ({} games) | maps={} | modes={modes:?} | max_ticks={max_ticks}",
+        "Running mirrored benchmark: {} ({candidate_spec}, policy={candidate_policy_spec}) vs {} ({baseline_spec}, policy={baseline_policy_spec}) | {} pairs ({} games) | maps={} | modes={modes:?} | max_ticks={max_ticks}",
         describe_tier(&candidate),
         describe_tier(&baseline),
         pairs,
@@ -108,7 +150,7 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
         maps_raw,
     );
 
-    let summary = run_mirrored_benchmark(
+    let summary = run_mirrored_policy_benchmark(
         &env,
         &BenchConfig {
             maps,
@@ -120,6 +162,8 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
             candidate,
             baseline,
         },
+        candidate_policy,
+        baseline_policy,
     )?;
 
     print_bench_summary(&candidate_spec, &baseline_spec, &summary);
@@ -235,6 +279,263 @@ fn cmd_train(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn cmd_imitate(args: &[String]) -> anyhow::Result<()> {
+    let mut films_dir: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut extra_plugins_dir: Option<PathBuf> = None;
+    let mut epochs = 60usize;
+    let mut batch_size = 64usize;
+    let mut learning_rate = 0.006f32;
+    let mut seed = 20_261_221u64;
+    let mut threads = 0usize;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if matches!(flag, "-h" | "--help") {
+            print_usage();
+            return Ok(());
+        }
+        let val = args
+            .get(i + 1)
+            .with_context(|| format!("missing value for {flag}"))?;
+        match flag {
+            "--films-dir" => films_dir = Some(PathBuf::from(val)),
+            "--data-dir" => data_dir = Some(PathBuf::from(val)),
+            "--extra-plugins-dir" => extra_plugins_dir = Some(PathBuf::from(val)),
+            "--epochs" => epochs = val.parse().context("invalid --epochs")?,
+            "--batch-size" => batch_size = val.parse().context("invalid --batch-size")?,
+            "--lr" => learning_rate = val.parse().context("invalid --lr")?,
+            "--seed" => seed = val.parse().context("invalid --seed")?,
+            "--threads" => threads = val.parse().context("invalid --threads")?,
+            "--out" => out_path = Some(PathBuf::from(val)),
+            other => bail!("unknown imitate option {other:?}"),
+        }
+        i += 2;
+    }
+
+    let films_dir = films_dir.context("--films-dir is required for imitate")?;
+    let resolved_dir = resolve_myth2_dir(data_dir)?;
+
+    println!(
+        "Extracting human demonstrations from {} (extra_plugins={})...",
+        films_dir.display(),
+        extra_plugins_dir
+            .as_ref()
+            .map_or_else(|| String::from("none"), |p| p.display().to_string())
+    );
+    let dataset = extract_imitation_dataset(
+        &resolved_dir,
+        &films_dir,
+        extra_plugins_dir.as_deref(),
+        threads,
+    )?;
+
+    let st = &dataset.stats;
+    println!(
+        "Extraction summary:\n\
+         \x20 Films found / replayed:  {} / {}  (skipped: {} missing plugin, {} stop, {} other)\n\
+         \x20 Movement samples:        {}  (with 4-class formation: {})\n\
+         \x20 Pairwise target samples: {}",
+        st.total_films_found,
+        st.films_replayed,
+        st.films_skipped_missing_plugin,
+        st.films_skipped_stop,
+        st.films_skipped_other,
+        st.total_movement_samples,
+        st.total_formation_samples,
+        st.total_target_pairs,
+    );
+    print!("  Macro distribution:     ");
+    for action in MacroAction::ALL {
+        print!(" {}={}", action.as_str(), st.macro_counts[action.index()]);
+    }
+    println!();
+    print!("  Formation distribution: ");
+    for form in FormationChoice::ALL {
+        print!(" {}={}", form.as_str(), st.formation_counts[form.index()]);
+    }
+    println!();
+
+    if dataset.films.is_empty() {
+        bail!("zero valid human demonstrations extracted from films");
+    }
+
+    let cfg = ImitationTrainConfig {
+        epochs,
+        batch_size,
+        learning_rate,
+        weight_decay: 0.001,
+        val_fraction_pct: 15,
+        seed,
+    };
+    println!(
+        "\nTraining TacticalPolicyNet (epochs={epochs}, batch_size={batch_size}, lr={learning_rate}, film_val_split=15%)..."
+    );
+    let outcome = train_imitation_policy(&dataset.films, &cfg);
+    println!(
+        "Split: {} train films / {} held-out validation films",
+        outcome.train_films, outcome.val_films
+    );
+    println!(
+        "Quantized Q8 Train metrics:\n\
+         \x20 Macro posture:  loss {:.4} (uniform {:.4}) | top-1 {:.2}% ({} samples)\n\
+         \x20 Formation:      loss {:.4} (uniform {:.4}) | top-1 {:.2}% ({} samples)\n\
+         \x20 Target ranking: loss {:.4} (uniform {:.4}) | pair-acc {:.2}% ({} pairs)",
+        outcome.train_metrics.macro_loss,
+        outcome.train_metrics.uniform_macro_loss,
+        outcome.train_metrics.macro_top1_pct,
+        outcome.train_metrics.macro_samples,
+        outcome.train_metrics.formation_loss,
+        outcome.train_metrics.uniform_formation_loss,
+        outcome.train_metrics.formation_top1_pct,
+        outcome.train_metrics.formation_samples,
+        outcome.train_metrics.target_loss,
+        outcome.train_metrics.uniform_target_loss,
+        outcome.train_metrics.target_pair_acc_pct,
+        outcome.train_metrics.target_pairs,
+    );
+    println!(
+        "Quantized Q8 Held-Out Validation metrics:\n\
+         \x20 Macro posture:  loss {:.4} (uniform {:.4}) | top-1 {:.2}% ({} samples)\n\
+         \x20 Formation:      loss {:.4} (uniform {:.4}) | top-1 {:.2}% ({} samples)\n\
+         \x20 Target ranking: loss {:.4} (uniform {:.4}) | pair-acc {:.2}% ({} pairs)",
+        outcome.val_metrics.macro_loss,
+        outcome.val_metrics.uniform_macro_loss,
+        outcome.val_metrics.macro_top1_pct,
+        outcome.val_metrics.macro_samples,
+        outcome.val_metrics.formation_loss,
+        outcome.val_metrics.uniform_formation_loss,
+        outcome.val_metrics.formation_top1_pct,
+        outcome.val_metrics.formation_samples,
+        outcome.val_metrics.target_loss,
+        outcome.val_metrics.uniform_target_loss,
+        outcome.val_metrics.target_pair_acc_pct,
+        outcome.val_metrics.target_pairs,
+    );
+
+    if let Some(path) = &out_path {
+        outcome.policy.save_toml(path).map_err(|e| anyhow!("{e}"))?;
+        println!("Saved quantized Q8 policy TOML to {}", path.display());
+    }
+
+    Ok(())
+}
+
+fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
+    let mut init_path: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut myth3_dir: Option<PathBuf> = None;
+    let mut maps_raw = String::from("85gi,10ph,50gu");
+    let mut modes_raw = String::from("0,2,9");
+    let mut generations = 12usize;
+    let mut population = 8usize;
+    let mut eval_pairs = 6usize;
+    let mut val_pairs = 15usize;
+    let mut max_ticks = 4_500u32;
+    let mut anchor_l2 = 0.05f64;
+    let mut seed = 20_261_221u64;
+    let mut threads = 0usize;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if matches!(flag, "-h" | "--help") {
+            print_usage();
+            return Ok(());
+        }
+        let val = args
+            .get(i + 1)
+            .with_context(|| format!("missing value for {flag}"))?;
+        match flag {
+            "--init" => init_path = Some(PathBuf::from(val)),
+            "--data-dir" => data_dir = Some(PathBuf::from(val)),
+            "--myth3-dir" => myth3_dir = Some(PathBuf::from(val)),
+            "--maps" => maps_raw = val.clone(),
+            "--modes" => modes_raw = val.clone(),
+            "--generations" => generations = val.parse().context("invalid --generations")?,
+            "--population" => population = val.parse().context("invalid --population")?,
+            "--eval-pairs" => eval_pairs = val.parse().context("invalid --eval-pairs")?,
+            "--val-pairs" => val_pairs = val.parse().context("invalid --val-pairs")?,
+            "--max-ticks" => max_ticks = val.parse().context("invalid --max-ticks")?,
+            "--anchor-l2" => anchor_l2 = val.parse().context("invalid --anchor-l2")?,
+            "--seed" => seed = val.parse().context("invalid --seed")?,
+            "--threads" => threads = val.parse().context("invalid --threads")?,
+            "--out" => out_path = Some(PathBuf::from(val)),
+            other => bail!("unknown refine-policy option {other:?}"),
+        }
+        i += 2;
+    }
+
+    let init_path = init_path.context("--init <PATH.toml> is required for refine-policy")?;
+    let initial = TacticalPolicyNet::load_toml(&init_path).map_err(|e| anyhow!("{e}"))?;
+    let resolved_dir = resolve_myth2_dir(data_dir)?;
+    let maps = parse_maps(&maps_raw)?;
+    let modes = parse_modes(&modes_raw)?;
+    let env = ArenaEnvironment::load(&resolved_dir, myth3_dir.as_deref(), &maps)?;
+
+    println!(
+        "Starting human-anchored policy refinement: generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} anchor_l2={anchor_l2} maps={maps_raw} modes={modes:?} max_ticks={max_ticks}"
+    );
+
+    let outcome = run_policy_refinement(
+        &env,
+        &RefinePolicyConfig {
+            maps,
+            modes,
+            generations,
+            population,
+            eval_pairs_per_candidate: eval_pairs,
+            validation_pairs: val_pairs,
+            max_ticks,
+            anchor_l2,
+            seed,
+            threads,
+            initial,
+            checkpoint_path: out_path.clone(),
+        },
+    )?;
+
+    for rep in &outcome.history {
+        println!(
+            "  gen {:2}: best_fit={:7.1} mean_fit={:7.1} rms_drift={:.4} promoted={} val_elo={} ({:.1}s)",
+            rep.generation,
+            rep.best_gen_fitness,
+            rep.mean_gen_fitness,
+            rep.anchor_rms_drift,
+            rep.promoted,
+            rep.validation_elo_vs_incumbent
+                .map_or_else(|| String::from("-"), |e| format!("{e:+.1}")),
+            rep.elapsed_secs,
+        );
+    }
+
+    println!(
+        "\nRefined policy vs behavioral-cloned anchor (RMS drift {:.4}):",
+        outcome.anchor_rms_drift
+    );
+    print_bench_summary("refined-v3", "imitated-anchor", &outcome.final_vs_initial);
+
+    if let Some(path) = &out_path {
+        outcome
+            .best_policy
+            .save_toml(path)
+            .map_err(|e| anyhow!("{e}"))?;
+        println!(
+            "Saved refined quantized Q8 policy TOML to {}",
+            path.display()
+        );
+    }
+
+    println!(
+        "\nRust constant literal:\n{}",
+        outcome.best_policy.to_rust_const("TRAINED_V3")
+    );
+    Ok(())
+}
+
 fn print_bench_summary(
     cand_name: &str,
     base_name: &str,
@@ -333,6 +634,22 @@ fn parse_params_spec(spec: &str) -> anyhow::Result<BotParams> {
         return Ok(diff.params());
     }
     BotParams::load_toml(Path::new(spec)).map_err(|e| anyhow!("{e}"))
+}
+
+fn apply_policy_spec(params: &mut BotParams, spec: &str) -> anyhow::Result<TacticalPolicyNet> {
+    if spec.eq_ignore_ascii_case("baked") {
+        Ok(TacticalPolicyNet::TRAINED_V3)
+    } else if spec.eq_ignore_ascii_case("off") {
+        params.use_learned_policy = false;
+        params.policy_weight_pct = 0;
+        Ok(TacticalPolicyNet::ZERO)
+    } else {
+        params.use_learned_policy = true;
+        if params.policy_weight_pct == 0 {
+            params.policy_weight_pct = 85;
+        }
+        TacticalPolicyNet::load_toml(Path::new(spec)).map_err(|e| anyhow!("{e}"))
+    }
 }
 
 fn describe_tier(p: &BotParams) -> &'static str {

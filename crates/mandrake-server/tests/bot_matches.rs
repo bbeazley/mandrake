@@ -1324,4 +1324,64 @@ fn headless_arena_mirrored_bench_nes_micro_train_and_film_replay() {
     assert_eq!(trained.final_vs_initial.out_of_sync, 0);
     let reloaded = BotParams::load_toml(&out_toml).expect("reload trained TOML");
     assert_eq!(reloaded, trained.best_params);
+
+    use mandrake_server::bot::TacticalPolicyNet;
+    use mandrake_server::bot::arena::{RefinePolicyConfig, run_policy_refinement};
+    use mandrake_server::bot::imitation::{
+        ImitationTrainConfig, extract_imitation_dataset, train_imitation_policy,
+    };
+
+    let extracted =
+        extract_imitation_dataset(&dir.root, &dir.films, None, 1).expect("extract synthetic film");
+    assert_eq!(extracted.stats.films_replayed, 1);
+    assert!(
+        extracted.stats.total_movement_samples > 0,
+        "recorded bot match film must yield post-planning Movement samples"
+    );
+
+    let imitated = train_imitation_policy(
+        &extracted.films,
+        &ImitationTrainConfig {
+            epochs: 12,
+            batch_size: 16,
+            learning_rate: 0.01,
+            weight_decay: 0.001,
+            val_fraction_pct: 0,
+            seed: 99,
+        },
+    );
+    let imitated_toml = dir.root.join("imitated_policy.toml");
+    imitated
+        .policy
+        .save_toml(&imitated_toml)
+        .expect("save imitated policy TOML");
+    let loaded_policy =
+        TacticalPolicyNet::load_toml(&imitated_toml).expect("load imitated policy TOML");
+    assert_eq!(loaded_policy, imitated.policy);
+
+    let refined_toml = dir.root.join("refined_policy.toml");
+    let refined = run_policy_refinement(
+        &env,
+        &RefinePolicyConfig {
+            maps: vec![map_id],
+            modes: vec![GAME_TYPE_BODY_COUNT],
+            generations: 1,
+            population: 4,
+            eval_pairs_per_candidate: 1,
+            validation_pairs: 1,
+            max_ticks: 240,
+            anchor_l2: 0.05,
+            seed: 7777,
+            threads: 2,
+            initial: loaded_policy,
+            checkpoint_path: Some(refined_toml.clone()),
+        },
+    )
+    .expect("1-gen anchored policy refinement");
+    assert_eq!(refined.history.len(), 1);
+    assert_eq!(refined.final_vs_initial.stops, 0);
+    assert_eq!(refined.final_vs_initial.out_of_sync, 0);
+    let reloaded_refined =
+        TacticalPolicyNet::load_toml(&refined_toml).expect("reload refined policy TOML");
+    assert_eq!(reloaded_refined, refined.best_policy);
 }
