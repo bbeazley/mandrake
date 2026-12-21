@@ -34,6 +34,7 @@ pub struct DrawnObject {
     pub player: i16,
     pub shading_slot: u8,
     pub core: Option<FourCC>,
+    pub colour_row: Option<(FourCC, i16)>,
     pub transfer: (u8, u8, u8),
     pub monster: Option<MonsterDraw>,
 }
@@ -96,6 +97,7 @@ impl From<&ProjectileView> for DrawnObject {
             player: -1,
             shading_slot: v.shading_slot,
             core: v.core,
+            colour_row: v.colour_row,
             transfer: v.transfer,
             monster: None,
         }
@@ -185,10 +187,12 @@ impl ObjectSprites for ClientSpriteManager {
     }
 
     fn placed(&self, o: &DrawnObject, base: usize) -> Option<(&TextureAtlas, usize, u32)> {
-        let Some(m) = &o.monster else {
-            return Some((self.atlas(), self.atlas_index(o, base), 0));
-        };
-        Some(match self.team_sprite(m.colour_row, base) {
+        let colour_row = o
+            .monster
+            .as_ref()
+            .and_then(|m| m.colour_row)
+            .or(o.colour_row);
+        Some(match self.team_sprite(colour_row, base) {
             Some(TeamSprite::Cache(index)) => {
                 (self.team_cache.atlas.as_ref()?, index, TEAM_CACHE_FLAG)
             }
@@ -610,6 +614,7 @@ mod tests {
             player: -1,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
             monster: Some(MonsterDraw {
                 id: 1,
@@ -854,6 +859,7 @@ mod tests {
             player: -1,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
             monster: None,
         };
@@ -864,5 +870,63 @@ mod tests {
         core_obj.core = Some(core);
         assert_eq!(mgr.atlas_index(&core_obj, 0), 1);
         assert_eq!(mgr.table_core(&core_obj).tint.fraction, 128);
+    }
+
+    #[test]
+    fn placed_uses_team_sprite_for_non_monster_object_with_colour_row() {
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let config = RenderPipelineConfig {
+            width: 16,
+            height: 16,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let renderer = BillboardRenderer::new(&device, &queue, &config);
+        let atlas = create_atlas_from_images_with_offsets(
+            &device,
+            &queue,
+            &renderer.texture_bind_group_layout,
+            &[
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 211, 0, 255])),
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 40, 40, 255])),
+            ],
+            &[(0, 0), (0, 0)],
+        );
+        let mut mgr = ClientSpriteManager::for_unit_test(atlas, BTreeMap::new());
+        let unit = FourCC::new(*b"warr");
+        mgr.insert_test_team_sprite(unit, 2, 0, 1);
+
+        let mut corpse = DrawnObject {
+            kind: ObjectKind::Dormant,
+            object: 7,
+            world: [0; 3],
+            position: [0.0; 3],
+            velocity: [0; 3],
+            facing: 0,
+            collection: FourCC::new(*b"wa01"),
+            sequence: 3,
+            frame: 0,
+            view: 0,
+            scale: i32::from(mandrake_view::selection::OBJECT_SCALE_ONE),
+            flags: 0,
+            hidden: false,
+            mirror_x: false,
+            mirror_y: false,
+            permutation: 0,
+            player: -1,
+            shading_slot: 0,
+            core: None,
+            colour_row: Some((unit, 2)),
+            transfer: (0, 0, 0),
+            monster: None,
+        };
+        let (_, idx, flag) = mgr.placed(&corpse, 0).expect("placed team corpse");
+        assert_eq!((idx, flag), (1, 0));
+
+        corpse.colour_row = None;
+        let (_, idx, flag) = mgr.placed(&corpse, 0).expect("placed plain corpse");
+        assert_eq!((idx, flag), (0, 0));
     }
 }

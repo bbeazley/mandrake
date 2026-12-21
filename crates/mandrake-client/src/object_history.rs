@@ -174,6 +174,7 @@ pub(crate) fn interpolated_drawn(
         sequence: shape.sequence,
         frame: shape.frame,
         view: shape.view,
+        colour_row: shape.colour_row,
         ..live.clone()
     }
 }
@@ -277,6 +278,7 @@ pub fn marker_projectile_views(sim: &Simulation) -> Vec<ProjectileView> {
                 permutation: o.permutation,
                 shading_slot: o.shading_slot,
                 core: o.core,
+                colour_row: o.colour_row,
                 transfer: (o.sub_kind, o.sub_count, o.sub_limit),
             }
         })
@@ -337,6 +339,7 @@ pub fn parasite_views(sim: &Simulation) -> Vec<ParasiteView> {
                 permutation: o.permutation,
                 shading_slot: o.shading_slot,
                 core: o.core,
+                colour_row: o.colour_row,
                 transfer: (o.sub_kind, o.sub_count, o.sub_limit),
             };
             Some((r.index, ParasiteView { host, view }))

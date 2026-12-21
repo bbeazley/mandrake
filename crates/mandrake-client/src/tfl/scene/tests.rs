@@ -902,6 +902,7 @@ fn tfl_static_caster_grid_queries_only_eligible_casters_in_xz_rect() {
             player: -1,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
             monster: None,
         };

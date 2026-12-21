@@ -2446,6 +2446,7 @@ mod tests {
             player: -1,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
             monster: None,
         }

@@ -244,7 +244,7 @@ impl ClientSpriteManager {
             .into_iter()
             .filter(|r| !self.team_rows.contains(r) && cache.sources.contains_key(&r.0))
             .collect();
-        cache.rows = drawn;
+        cache.rows.extend(drawn);
         self.rebuild_team_cache(device, queue, layout);
     }
 
@@ -1030,19 +1030,8 @@ impl ClientSpriteManager {
             })
             .unwrap_or_default();
 
-        let unit_sprites: BTreeMap<FourCC, std::collections::BTreeSet<usize>> = unit_visuals
-            .iter()
-            .map(|(&arch, v)| {
-                let sprites = v
-                    .sequences
-                    .values()
-                    .flat_map(|s| &s.frames)
-                    .flat_map(|f| f.views.iter().flatten())
-                    .map(|view| view.atlas_index)
-                    .collect();
-                (arch, sprites)
-            })
-            .collect();
+        let unit_sprites =
+            collect_unit_sprites(&unit_visuals, &unit_collections, &corpse_sprites.sequences);
         let team_sources = team_unit_sprites(
             team_colours,
             &unit_collections,
@@ -1253,6 +1242,28 @@ impl ClientSpriteManager {
         self.permuted_atlas
             .insert((core, base, permutation), target);
         self.permuted_cores.insert(core);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_team_sprite(
+        &mut self,
+        unit: FourCC,
+        player: i16,
+        base: usize,
+        target: usize,
+    ) {
+        Arc::make_mut(&mut self.scenery_objects.team_colours)
+            .rows
+            .insert(
+                (unit, player),
+                team_colours::TeamTable {
+                    base: 0,
+                    primary: [0; 4],
+                    secondary: [0; 4],
+                },
+            );
+        self.team_atlas.insert((unit, player, base), target);
+        self.team_rows.insert((unit, player));
     }
 }
 
@@ -2851,6 +2862,36 @@ pub(crate) struct TeamUnitSprites {
     bitmaps: Vec<(usize, usize)>,
 }
 
+pub(crate) fn collect_unit_sprites(
+    unit_visuals: &BTreeMap<FourCC, UnitSpriteVisual>,
+    unit_collections: &BTreeMap<FourCC, (FourCC, FourCC)>,
+    corpse_sequences: &FxHashMap<(FourCC, u8), SequenceVisual>,
+) -> BTreeMap<FourCC, std::collections::BTreeSet<usize>> {
+    unit_visuals
+        .iter()
+        .map(|(&arch, v)| {
+            let mut sprites: std::collections::BTreeSet<usize> = v
+                .sequences
+                .values()
+                .flat_map(|s| &s.frames)
+                .flat_map(|f| f.views.iter().flatten())
+                .map(|view| view.atlas_index)
+                .collect();
+            if let Some(&(_, coll_id)) = unit_collections.get(&arch) {
+                sprites.extend(
+                    corpse_sequences
+                        .iter()
+                        .filter(|&(&(coll, _), _)| coll == coll_id)
+                        .flat_map(|(_, s)| &s.frames)
+                        .flat_map(|f| f.views.iter().flatten())
+                        .map(|view| view.atlas_index),
+                );
+            }
+            (arch, sprites)
+        })
+        .collect()
+}
+
 pub(crate) fn team_unit_sprites(
     team: &team_colours::TeamColours,
     units: &BTreeMap<FourCC, (FourCC, FourCC)>,
@@ -4317,5 +4358,57 @@ mod tests {
             1,
             "8-bit placeholder image is shared without duplicate 8-bit decodes"
         );
+    }
+
+    #[test]
+    fn collect_unit_sprites_includes_corpse_sequences_for_matching_collection() {
+        let unit = FourCC::new(*b"warr");
+        let core = FourCC::new(*b"wcor");
+        let coll = FourCC::new(*b"wa01");
+        let other_coll = FourCC::new(*b"othr");
+
+        let seq_with = |atlas_index: usize| SequenceVisual {
+            sequence: mandrake_tag::CollectionSequence {
+                index: 0,
+                name: String::new(),
+                flags: 0,
+                pixels_to_world: 1,
+                num_views: 1,
+                frames_per_view: 1,
+                ticks_per_frame: 1,
+                key_frame: -1,
+                loop_frame: 0,
+                bitmap_indices: vec![0],
+                shadow_indices: vec![-1],
+                bounds: mandrake_tag::SequenceBounds::default(),
+            },
+            frames: vec![FrameVisual {
+                views: vec![Some(ViewSprite {
+                    atlas_index,
+                    world_size: [1.0, 1.0],
+                })],
+                ..FrameVisual::default()
+            }],
+            object_bounds: mandrake_tag::SequenceWorldBounds::default(),
+        };
+
+        let mut unit_visuals = BTreeMap::new();
+        unit_visuals.insert(
+            unit,
+            UnitSpriteVisual {
+                sequences: BTreeMap::from([(0usize, seq_with(10))]),
+                ..UnitSpriteVisual::default()
+            },
+        );
+        let unit_collections = BTreeMap::from([(unit, (core, coll))]);
+        let mut corpse_sequences = FxHashMap::default();
+        corpse_sequences.insert((coll, 5), seq_with(42));
+        corpse_sequences.insert((other_coll, 5), seq_with(99));
+
+        let collected = collect_unit_sprites(&unit_visuals, &unit_collections, &corpse_sequences);
+        let sprites = collected.get(&unit).expect("unit sprites");
+        assert!(sprites.contains(&10));
+        assert!(sprites.contains(&42));
+        assert!(!sprites.contains(&99));
     }
 }

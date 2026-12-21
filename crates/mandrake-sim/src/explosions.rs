@@ -1937,6 +1937,7 @@ impl Simulation {
             shading: old.permutation,
             shading_slot: old.shading_slot,
             core: old.core,
+            colour_row: old.colour_row,
         };
         let made = crate::projectile_groups::new_projectile(
             &mut crate::projectile_groups::SimSpawn {
@@ -2862,6 +2863,7 @@ impl crate::engine_rng::EngineWorld {
             shading: o.permutation,
             shading_slot: o.shading_slot,
             core: o.core,
+            colour_row: o.colour_row,
         })
     }
 
@@ -3394,6 +3396,7 @@ impl crate::engine_rng::EngineWorld {
             shading: old.permutation,
             shading_slot: old.shading_slot,
             core: old.core,
+            colour_row: old.colour_row,
         };
         let made = crate::projectile_groups::new_projectile(
             &mut crate::projectile_groups::EngineSpawn {

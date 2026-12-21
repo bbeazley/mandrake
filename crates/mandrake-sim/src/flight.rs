@@ -151,6 +151,8 @@ pub struct ProjectileView {
     pub permutation: i16,
     pub shading_slot: u8,
     pub core: Option<FourCC>,
+    #[serde(default)]
+    pub colour_row: Option<(FourCC, i16)>,
     pub transfer: (u8, u8, u8),
 }
 
@@ -275,6 +277,7 @@ impl ObjectHistory {
             permutation: o.permutation,
             shading_slot: o.shading_slot,
             core: o.core,
+            colour_row: o.colour_row,
             frame: o.frame,
             view: o.view,
         }
@@ -293,6 +296,7 @@ pub struct ObjectHistory {
     pub permutation: i16,
     pub shading_slot: u8,
     pub core: Option<FourCC>,
+    pub colour_row: Option<(FourCC, i16)>,
     pub frame: i8,
     pub view: u8,
 }
@@ -482,6 +486,7 @@ impl Simulation {
                     v.permutation = h.permutation;
                     v.shading_slot = h.shading_slot;
                     v.core = h.core;
+                    v.colour_row = h.colour_row;
                     v.frame = h.frame;
                     v.view = h.view;
                     let (heading, pitch) = velocity_angles(h.velocity, v.facing);
@@ -516,6 +521,7 @@ impl Simulation {
                     v.permutation = h.permutation;
                     v.shading_slot = h.shading_slot;
                     v.core = h.core;
+                    v.colour_row = h.colour_row;
                     v.frame = h.frame;
                     v.view = h.view;
                 }
@@ -639,6 +645,7 @@ impl Simulation {
                         permutation: fo.permutation,
                         shading_slot: fo.shading_slot,
                         core: fo.core,
+                        colour_row: w.monster_colour_row(first[&id]),
                         frame: fo.frame,
                         view: fo.view,
                     },
@@ -689,6 +696,7 @@ impl Simulation {
             permutation: o.permutation,
             shading_slot: o.shading_slot,
             core: o.core,
+            colour_row: o.colour_row,
             transfer: (o.sub_kind, o.sub_count, o.sub_limit),
         }
     }
@@ -1749,6 +1757,7 @@ impl Simulation {
                     shading: o.permutation,
                     shading_slot: o.shading_slot,
                     core: o.core,
+                    colour_row: o.colour_row,
                 };
                 let desc = crate::projectile_groups::GroupDescriptor {
                     flags: 0,
@@ -3231,6 +3240,7 @@ mod history_map_tests {
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             frame: 0,
             view: 0,
         }

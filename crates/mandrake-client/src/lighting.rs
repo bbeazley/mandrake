@@ -1746,6 +1746,7 @@ light_intensity = 2.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
 
@@ -1775,6 +1776,7 @@ light_intensity = 2.0
             player: -1,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
             monster: None,
         }];
@@ -1818,6 +1820,7 @@ light_intensity = 2.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
 
@@ -1885,6 +1888,7 @@ light_intensity = 2.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
         let frame = WorldFrame::new(128, 128);
@@ -2198,6 +2202,7 @@ flicker = 0.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
 
@@ -2360,6 +2365,7 @@ flicker = 0.0
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
 
@@ -2453,6 +2459,7 @@ intensity = -2.4
             permutation: 0,
             shading_slot: 0,
             core: None,
+            colour_row: None,
             transfer: (0, 0, 0),
         };
         let projs = [

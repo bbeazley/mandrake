@@ -447,6 +447,7 @@ impl DrawnWorldCache {
                 player: -1,
                 shading_slot: live_shape.shading_slot,
                 core: sprite_mgr.unit_core_ids.get(&u.archetype).copied(),
+                colour_row: u.colour_row,
                 transfer: (0, 0, 0),
                 monster: Some(MonsterDraw {
                     id: u.id,
@@ -857,6 +858,7 @@ pub(crate) fn unit_object(
         player: -1,
         shading_slot: drawn.shape.map_or(0, |s| s.shading_slot),
         core: sprite_mgr.unit_core_ids.get(&unit.archetype).copied(),
+        colour_row: unit.colour_row,
         transfer: (0, 0, 0),
         monster: Some(MonsterDraw {
             id: unit.id,
