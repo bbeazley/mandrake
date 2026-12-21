@@ -1837,6 +1837,7 @@ version = "0.7.3"
 dependencies = [
  "anyhow",
  "mandrake-common",
+ "mandrake-conf",
  "mandrake-m3-in-m2",
  "mandrake-m3-sim",
  "mandrake-net",

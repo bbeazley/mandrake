@@ -40,7 +40,7 @@ Prebuilt releases are not code-signed with a paid developer certificate (macOS b
 - **Windows (SmartScreen):** Click **More info** → **Run anyway**.
 - **macOS (Gatekeeper):** Because releases are ad-hoc signed rather than notarized with an Apple Developer ID, macOS Sequoia (15+) shows `"Mandrake.app" is damaged and can't be opened` on downloaded apps (and removed the old Right-click → Open bypass). Remove the download quarantine flag in Terminal from your Myth II folder:
   ```bash
-  xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app"
+  xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app" mandrake-server
   ```
   *(Tip: you can also open Terminal, type `xattr -dr com.apple.quarantine ` with a trailing space, drag `Mandrake.app` and `Mandrake Ballistic.app` from Finder into the Terminal window, and press **Return**.)*
 
@@ -191,9 +191,16 @@ Run `mandrake --help` for the full list. Common flags:
 
 ---
 
-## Self-Hosting: Dedicated Server & Web Client
+## Self-Hosting: Dedicated Server, Local AI Bots & Web Client
 
-The dedicated server (`mandrake-server`), WebSocket proxy (`mandrake-ws-proxy`), and WebGPU browser client (`mandrake-web`) are designed for self-hosting via Docker or from source.
+Every release archive ships **`mandrake-server`** (`mandrake-server.exe` on Windows) alongside `server.example.toml` for zero-config local and LAN Myth II hosting (including tactical AI bots), and the full server + WebSocket proxy (`mandrake-ws-proxy`) + WebGPU browser client (`mandrake-web`) can also be self-hosted via Docker or from source.
+
+### Local / LAN Dedicated Server & AI Bots (Zero Config)
+
+1. Run **`mandrake-server.exe`** (Windows) or **`./mandrake-server`** (macOS / Linux) with no arguments. It automatically finds your Myth II 1.8.5 folder (beside the executable, via `[game] myth2_data` from `mandrake-launcher`, or via `MYTH2_DATA_DIR`) and hosts `"Myth II Server"` on TCP port `3453`.
+2. In Mandrake (or original Myth II 1.8.5), open **Multiplayer → Join Game** and join **`"Myth II Server"`** (`127.0.0.1:3453`). The first Mandrake player to join owns the lobby and can change maps, modes, and plugins in **Game Options**.
+3. Type **`.bot 3`** in Myth II lobby chat (or `!bot 3` from original Myth II 1.8.5) to add tactical AI bots in Body Count, Last Man on the Hill, or King of the Hill (`.bot 0` to clear).
+4. To customize the port, server name, password, TFL / Myth III hosting, or metaserver auto-registration, copy `server.example.toml` to `server.toml` beside `mandrake-server` (preserved across launcher updates) or pass `mandrake-server my-server.toml`.
 
 ### Docker (Server + Web Client)
 

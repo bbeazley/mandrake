@@ -12,6 +12,33 @@ use mandrake_net::metaserver::wire::DEFAULT_LOGIN_PORT;
 use mandrake_net::tfl::{DataChecksums, TflWireMode};
 
 pub const DEFAULT_PORT: u16 = 3453;
+pub const DEFAULT_SERVER_NAME: &str = "Myth II Server";
+pub const DEFAULT_MYTH2_MAP: [u8; 4] = *b"85gi";
+pub const DEFAULT_MYTH2_GAME_TYPE: i16 = 0;
+pub const DEFAULT_MYTH2_TIME_LIMIT_MINUTES: i32 = 10;
+pub const DEFAULT_MYTH2_MAX_PLAYERS: i16 = 16;
+pub const SERVER_TOML_NAME: &str = "server.toml";
+
+const MISSING_MYTH2_DATA_HELP: &str = "\
+could not find a complete Myth II 1.8.5 installation (tags/ and required 1.8.5 patches in plugins/).
+
+To start mandrake-server:
+  1. Place mandrake-server inside your Myth II folder (the folder containing tags/), or configure your Myth II folder in mandrake-launcher; OR
+  2. Copy server.example.toml to server.toml, set data_dir to your Myth II folder, and run mandrake-server (or pass mandrake-server path/to/server.toml).";
+
+#[derive(Debug, Clone)]
+pub enum ResolvedConfig {
+    LoadedFile { config: Config, path: PathBuf },
+    AutoDiscovered(Config),
+}
+
+pub(crate) struct DiscoveryInputs<'a> {
+    pub cwd: Option<&'a Path>,
+    pub exe_dir: Option<&'a Path>,
+    pub os_config_base: Option<&'a Path>,
+    pub home_dir: Option<&'a Path>,
+    pub env_myth2_data_dir: Option<&'a Path>,
+}
 pub const DEFAULT_ROOMS_CONTROL_BIND: &str = "127.0.0.1:3452";
 pub const DEFAULT_MAX_ROOMS: usize = 8;
 pub const MAX_ALLOWED_ROOMS: usize = 64;
@@ -409,8 +436,180 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("config {}", path.display()))?;
-        let base = path.parent().unwrap_or(Path::new("."));
+        let base = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         Config::parse(&text, base).with_context(|| format!("config {}", path.display()))
+    }
+
+    pub fn is_complete_myth2_data_dir(dir: &Path) -> bool {
+        let tags = dir.join("tags");
+        let has_foundation = mandrake_tag::tag_files::FOUNDATION_FILES
+            .iter()
+            .chain(mandrake_tag::tag_files::INTERNATIONAL_FILES.iter())
+            .any(|name| tags.join(name).is_file());
+        has_foundation && mandrake_tag::tag_files::engine_tag_files(dir, &[]).complete()
+    }
+
+    pub fn default_myth2(data_dir: PathBuf, base_dir: &Path) -> Config {
+        let os_cfg = mandrake_common::user_dirs::os_config_base();
+        Self::default_myth2_with_os_config(data_dir, base_dir, os_cfg.as_deref())
+    }
+
+    pub(crate) fn default_myth2_with_os_config(
+        data_dir: PathBuf,
+        base_dir: &Path,
+        os_config_base: Option<&Path>,
+    ) -> Config {
+        let (films_dir, work_dir) = if mandrake_common::user_dirs::dir_is_writable(base_dir) {
+            (base_dir.join("films"), base_dir.join("work"))
+        } else {
+            let temp_root = std::env::temp_dir().join("mandrake-server");
+            let films = os_config_base
+                .filter(|cfg_base| {
+                    cfg_base
+                        .ancestors()
+                        .find(|p| p.is_dir())
+                        .is_some_and(mandrake_common::user_dirs::dir_is_writable)
+                })
+                .map(|cfg_base| {
+                    cfg_base
+                        .join(mandrake_common::user_dirs::APP_DIR)
+                        .join("server")
+                        .join("films")
+                })
+                .unwrap_or_else(|| temp_root.join("films"));
+            (films, temp_root.join("work"))
+        };
+
+        Config {
+            kind: GameKind::Myth2,
+            tfl_wire: TflWireMode::Mandrake,
+            tfl_plugin: None,
+            tfl_data_words: DEFAULT_TFL_DATA_WORDS,
+            tfl_data_words_explicit: false,
+            data_dir,
+            plugins_dir: None,
+            port: DEFAULT_PORT,
+            name: DEFAULT_SERVER_NAME.to_owned(),
+            films_dir,
+            work_dir,
+            download_url: None,
+            download_url_explicit: false,
+            experimental_m3_maps: false,
+            myth3_data: None,
+            m3_maps_dir: base_dir.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR),
+            m3_assets_dir: base_dir.join(mandrake_m3_in_m2::M3_ASSETS_SUBDIR),
+            game: GameConfig {
+                description_file: None,
+                map: Some(DEFAULT_MYTH2_MAP),
+                game_type: Some(DEFAULT_MYTH2_GAME_TYPE),
+                time_limit_minutes: Some(DEFAULT_MYTH2_TIME_LIMIT_MINUTES),
+                difficulty: None,
+                max_players: Some(DEFAULT_MYTH2_MAX_PLAYERS),
+                cooperative: None,
+                password: String::new(),
+            },
+            metaserver: None,
+            rooms: RoomsConfig::default(),
+            plugins: ServerPluginsConfig::default(),
+        }
+    }
+
+    pub fn resolve_default() -> anyhow::Result<ResolvedConfig> {
+        let cwd = std::env::current_dir().ok();
+        let exe_dir = mandrake_common::data_dirs::portable_exe_dir();
+        let os_config_base = mandrake_common::user_dirs::os_config_base();
+        let home_dir = mandrake_common::user_dirs::home_dir();
+        let env_myth2 = std::env::var_os("MYTH2_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let inputs = DiscoveryInputs {
+            cwd: cwd.as_deref(),
+            exe_dir: exe_dir.as_deref(),
+            os_config_base: os_config_base.as_deref(),
+            home_dir: home_dir.as_deref(),
+            env_myth2_data_dir: env_myth2.as_deref(),
+        };
+        Self::resolve_default_with(&inputs, Self::is_complete_myth2_data_dir)
+    }
+
+    pub(crate) fn resolve_default_with(
+        inputs: &DiscoveryInputs<'_>,
+        is_valid_myth2_dir: impl Fn(&Path) -> bool,
+    ) -> anyhow::Result<ResolvedConfig> {
+        for dir in [inputs.cwd, inputs.exe_dir].into_iter().flatten() {
+            let server_toml = dir.join(SERVER_TOML_NAME);
+            if server_toml.is_file() {
+                let config = Self::load(&server_toml)?;
+                return Ok(ResolvedConfig::LoadedFile {
+                    config,
+                    path: server_toml,
+                });
+            }
+        }
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(env_dir) = inputs
+            .env_myth2_data_dir
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            candidates.push(env_dir.to_path_buf());
+        }
+
+        let conf_name = mandrake_common::user_dirs::DEFAULT_CONF_NAME;
+        let mut conf_paths: Vec<PathBuf> = Vec::new();
+        if let Some(cwd) = inputs.cwd {
+            conf_paths.push(cwd.join(conf_name));
+        }
+        if let Some(exe_dir) = inputs.exe_dir {
+            conf_paths.push(exe_dir.join(conf_name));
+        }
+        if let Some(os_base) = inputs.os_config_base {
+            conf_paths.push(
+                os_base
+                    .join(mandrake_common::user_dirs::APP_DIR)
+                    .join(conf_name),
+            );
+        }
+        for conf_path in conf_paths {
+            if let Ok(text) = std::fs::read_to_string(&conf_path) {
+                let configured = mandrake_conf::toml_patch::read_game_paths(
+                    &text,
+                    conf_path.parent(),
+                    inputs.home_dir,
+                );
+                if let Some(myth2_dir) = configured.myth2_data {
+                    candidates.push(myth2_dir);
+                }
+            }
+        }
+
+        if let Some(exe_dir) = inputs.exe_dir {
+            candidates.push(exe_dir.to_path_buf());
+        }
+        if let Some(cwd) = inputs.cwd {
+            candidates.push(cwd.to_path_buf());
+        }
+        if let Some(exe_dir) = inputs.exe_dir {
+            candidates.push(exe_dir.join("data"));
+        }
+        if let Some(cwd) = inputs.cwd {
+            candidates.push(cwd.join("data"));
+        }
+
+        if let Some(data_dir) = candidates.into_iter().find(|dir| is_valid_myth2_dir(dir)) {
+            let base_dir = inputs
+                .exe_dir
+                .or(inputs.cwd)
+                .unwrap_or_else(|| Path::new("."));
+            let config =
+                Self::default_myth2_with_os_config(data_dir, base_dir, inputs.os_config_base);
+            return Ok(ResolvedConfig::AutoDiscovered(config));
+        }
+
+        bail!("{MISSING_MYTH2_DATA_HELP}");
     }
 
     pub fn parse(text: &str, base: &Path) -> anyhow::Result<Config> {
@@ -1450,5 +1649,272 @@ mod tests {
             external_cdn.effective_download_url(),
             Some("https://cdn.example.com/myth-plugins/")
         );
+    }
+
+    fn create_synthetic_myth2_install(dir: &Path) {
+        use mandrake_tag::SBMonoHeader;
+        use mandrake_tag::tag_files::{REQUIRED_PATCHES, TYPE_PATCH};
+
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::write(dir.join("tags").join("small install"), b"synthetic").unwrap();
+        let versions = [2u16, 3, 4, 5, 8];
+        for (name, version) in REQUIRED_PATCHES.iter().zip(versions) {
+            let mut header = vec![0u8; SBMonoHeader::SIZE];
+            header[0..2].copy_from_slice(&TYPE_PATCH.to_be_bytes());
+            header[2..4].copy_from_slice(&version.to_be_bytes());
+            header[124..128].copy_from_slice(b"mth2");
+            std::fs::write(dir.join("plugins").join(name), header).unwrap();
+        }
+    }
+
+    fn fresh_config_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake_server_cfg_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn shipped_server_example_toml_parses_cleanly() {
+        let cfg = Config::parse(include_str!("../server.example.toml"), Path::new(".")).unwrap();
+        assert_eq!(cfg.kind, GameKind::Myth2);
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert_eq!(cfg.name, DEFAULT_SERVER_NAME);
+        assert_eq!(cfg.game.map, Some(DEFAULT_MYTH2_MAP));
+        assert_eq!(cfg.game.game_type, Some(DEFAULT_MYTH2_GAME_TYPE));
+        assert_eq!(
+            cfg.game.time_limit_minutes,
+            Some(DEFAULT_MYTH2_TIME_LIMIT_MINUTES)
+        );
+        assert_eq!(cfg.game.max_players, Some(DEFAULT_MYTH2_MAX_PLAYERS));
+        assert_eq!(cfg.game.cooperative, Some(false));
+        assert!(cfg.game.password.is_empty());
+        assert!(!cfg.plugins.allow_downloads);
+        assert!(!cfg.plugins.allow_peer_uploads);
+        assert_eq!(cfg.effective_download_url(), None);
+        let desc = cfg.description().unwrap();
+        assert_eq!(&desc.parameters.mesh, b"85gi");
+        assert_ne!(desc.parameters.options & HOST_OBSERVER, 0);
+    }
+
+    #[test]
+    fn is_complete_myth2_data_dir_requires_foundation_and_patches() {
+        let tmp = fresh_config_test_dir("complete_m2");
+        assert!(!Config::is_complete_myth2_data_dir(&tmp));
+
+        create_synthetic_myth2_install(&tmp);
+        assert!(Config::is_complete_myth2_data_dir(&tmp));
+
+        std::fs::remove_file(tmp.join("plugins").join("Patch 1.4")).unwrap();
+        assert!(!Config::is_complete_myth2_data_dir(&tmp));
+
+        create_synthetic_myth2_install(&tmp);
+        std::fs::remove_file(tmp.join("tags").join("small install")).unwrap();
+        assert!(!Config::is_complete_myth2_data_dir(&tmp));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_myth2_config_has_expected_fields_and_readonly_fallback() {
+        let tmp = fresh_config_test_dir("default_m2");
+        let data_dir = tmp.join("myth2_data");
+        let writable_base = tmp.join("portable");
+        std::fs::create_dir_all(&writable_base).unwrap();
+
+        let cfg = Config::default_myth2(data_dir.clone(), &writable_base);
+        assert_eq!(cfg.kind, GameKind::Myth2);
+        assert_eq!(cfg.data_dir, data_dir);
+        assert_eq!(cfg.plugins_dir, None);
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert_eq!(cfg.name, DEFAULT_SERVER_NAME);
+        assert_eq!(cfg.download_url, None);
+        assert!(cfg.effective_download_url().is_none());
+        assert_eq!(cfg.game.map, Some(*b"85gi"));
+        assert_eq!(cfg.game.game_type, Some(0));
+        assert_eq!(cfg.game.time_limit_minutes, Some(10));
+        assert_eq!(cfg.game.max_players, Some(16));
+        assert_eq!(cfg.films_dir, writable_base.join("films"));
+        assert_eq!(cfg.work_dir, writable_base.join("work"));
+        let desc = cfg.description().unwrap();
+        assert_eq!(&desc.parameters.mesh, b"85gi");
+        assert_eq!(desc.parameters.game_type, 0);
+        assert_eq!(desc.parameters.time_limit, 18000);
+        assert_eq!(desc.parameters.max_players, 16);
+
+        let missing_readonly_base = tmp.join("nonexistent_readonly_base");
+        let os_cfg_base = tmp.join("os_config");
+        std::fs::create_dir_all(&os_cfg_base).unwrap();
+        let fallback_cfg = Config::default_myth2_with_os_config(
+            data_dir,
+            &missing_readonly_base,
+            Some(&os_cfg_base),
+        );
+        assert_eq!(
+            fallback_cfg.films_dir,
+            os_cfg_base.join("mandrake").join("server").join("films")
+        );
+        assert_eq!(
+            fallback_cfg.work_dir,
+            std::env::temp_dir().join("mandrake-server").join("work")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn implicit_server_toml_prefers_cwd_over_portable_exe_dir() {
+        let tmp = fresh_config_test_dir("implicit_toml");
+        let cwd = tmp.join("cwd");
+        let exe_dir = tmp.join("exe");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        std::fs::write(
+            exe_dir.join("server.toml"),
+            "data_dir = \"exe_data\"\nname = \"Exe Server\"\n[game]\nmap = \"85gi\"\n",
+        )
+        .unwrap();
+
+        let inputs = DiscoveryInputs {
+            cwd: Some(&cwd),
+            exe_dir: Some(&exe_dir),
+            os_config_base: None,
+            home_dir: None,
+            env_myth2_data_dir: None,
+        };
+
+        match Config::resolve_default_with(&inputs, Config::is_complete_myth2_data_dir).unwrap() {
+            ResolvedConfig::LoadedFile { config, path } => {
+                assert_eq!(path, exe_dir.join("server.toml"));
+                assert_eq!(config.name, "Exe Server");
+                assert_eq!(config.data_dir, exe_dir.join("exe_data"));
+            }
+            other => panic!("expected LoadedFile from exe_dir, got {other:?}"),
+        }
+
+        std::fs::write(
+            cwd.join("server.toml"),
+            "data_dir = \"cwd_data\"\nname = \"Cwd Server\"\n[game]\nmap = \"85gi\"\n",
+        )
+        .unwrap();
+
+        match Config::resolve_default_with(&inputs, Config::is_complete_myth2_data_dir).unwrap() {
+            ResolvedConfig::LoadedFile { config, path } => {
+                assert_eq!(path, cwd.join("server.toml"));
+                assert_eq!(config.name, "Cwd Server");
+                assert_eq!(config.data_dir, cwd.join("cwd_data"));
+            }
+            other => panic!("expected LoadedFile from cwd, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn myth2_data_discovery_follows_priority_order_and_reports_actionable_error() {
+        let tmp = fresh_config_test_dir("discovery_order");
+        let env_m2 = tmp.join("01_env");
+        let conf_cwd_m2 = tmp.join("02_conf_cwd");
+        let conf_exe_m2 = tmp.join("03_conf_exe");
+        let conf_os_m2 = tmp.join("04_conf_os");
+        let exe_dir = tmp.join("05_exe");
+        let cwd = tmp.join("06_cwd");
+        let os_cfg = tmp.join("os_cfg");
+        let home = tmp.join("user_home");
+
+        for d in [
+            &env_m2,
+            &conf_cwd_m2,
+            &conf_exe_m2,
+            &conf_os_m2,
+            &exe_dir,
+            &cwd,
+            &exe_dir.join("data"),
+            &cwd.join("data"),
+        ] {
+            create_synthetic_myth2_install(d);
+        }
+        std::fs::create_dir_all(os_cfg.join("mandrake")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        std::fs::write(
+            cwd.join("mandrake.toml"),
+            format!("[game]\nmyth2_data = {:?}\n", conf_cwd_m2.to_str().unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            exe_dir.join("mandrake.toml"),
+            format!("[game]\nmyth2_data = {:?}\n", conf_exe_m2.to_str().unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            os_cfg.join("mandrake").join("mandrake.toml"),
+            format!("[game]\nmyth2_data = {:?}\n", conf_os_m2.to_str().unwrap()),
+        )
+        .unwrap();
+
+        let resolve = |env_override: Option<&Path>| -> PathBuf {
+            let inputs = DiscoveryInputs {
+                cwd: Some(&cwd),
+                exe_dir: Some(&exe_dir),
+                os_config_base: Some(&os_cfg),
+                home_dir: Some(&home),
+                env_myth2_data_dir: env_override,
+            };
+            match Config::resolve_default_with(&inputs, Config::is_complete_myth2_data_dir).unwrap()
+            {
+                ResolvedConfig::AutoDiscovered(cfg) => cfg.data_dir,
+                other => panic!("expected AutoDiscovered, got {other:?}"),
+            }
+        };
+
+        assert_eq!(resolve(Some(&env_m2)), env_m2);
+
+        assert_eq!(resolve(None), conf_cwd_m2);
+        std::fs::remove_dir_all(&conf_cwd_m2).unwrap();
+
+        assert_eq!(resolve(None), conf_exe_m2);
+        std::fs::remove_dir_all(&conf_exe_m2).unwrap();
+
+        assert_eq!(resolve(None), conf_os_m2);
+        std::fs::remove_dir_all(&conf_os_m2).unwrap();
+
+        assert_eq!(resolve(None), exe_dir);
+        std::fs::remove_dir_all(exe_dir.join("tags")).unwrap();
+
+        assert_eq!(resolve(None), cwd);
+        std::fs::remove_dir_all(cwd.join("tags")).unwrap();
+
+        assert_eq!(resolve(None), exe_dir.join("data"));
+        std::fs::remove_dir_all(exe_dir.join("data")).unwrap();
+
+        assert_eq!(resolve(None), cwd.join("data"));
+        std::fs::remove_dir_all(cwd.join("data")).unwrap();
+
+        let empty_inputs = DiscoveryInputs {
+            cwd: Some(&cwd),
+            exe_dir: Some(&exe_dir),
+            os_config_base: Some(&os_cfg),
+            home_dir: Some(&home),
+            env_myth2_data_dir: None,
+        };
+        let err = Config::resolve_default_with(&empty_inputs, Config::is_complete_myth2_data_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Myth II folder"), "{err}");
+        assert!(err.contains("mandrake-launcher"), "{err}");
+        assert!(err.contains("server.example.toml"), "{err}");
+        assert!(err.contains("server.toml"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

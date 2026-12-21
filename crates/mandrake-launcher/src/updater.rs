@@ -619,8 +619,11 @@ pub fn is_allowed_release_file(rel_name: &str) -> bool {
             | "mandrake-launcher.exe"
             | "mandrake-ballistic"
             | "mandrake-ballistic.exe"
+            | "mandrake-server"
+            | "mandrake-server.exe"
             | "mandrake.sh"
             | "mandrake.original.toml"
+            | "server.example.toml"
             | "README.txt"
             | "THIRD_PARTY_NOTICES.md"
     ) {
@@ -643,7 +646,7 @@ pub fn is_allowed_macos_bundle(name: &str) -> bool {
 fn is_executable_release_file(name: &str) -> bool {
     matches!(
         name,
-        "mandrake" | "mandrake-launcher" | "mandrake-ballistic" | "mandrake.sh"
+        "mandrake" | "mandrake-launcher" | "mandrake-ballistic" | "mandrake-server" | "mandrake.sh"
     )
 }
 
@@ -2520,6 +2523,21 @@ not-a-valid-hash  ignored.bin
                 b"new-ballistic",
                 None,
             ),
+            build_tar_entry("mandrake/mandrake-server", 0o644, b'0', b"new-server", None),
+            build_tar_entry(
+                "mandrake/server.example.toml",
+                0o644,
+                b'0',
+                b"port = 3453\n",
+                None,
+            ),
+            build_tar_entry(
+                "mandrake/server.toml",
+                0o644,
+                b'0',
+                b"SHOULD_NOT_OVERWRITE_SERVER_TOML",
+                None,
+            ),
             build_tar_entry("mandrake/mandrake.sh", 0o755, b'0', b"#!/bin/sh\n", None),
             build_tar_entry(
                 "mandrake/mandrake.original.toml",
@@ -2540,11 +2558,37 @@ not-a-valid-hash  ignored.bin
         ]);
         fs::write(&archive, &gz).expect("write archive");
 
+        fs::write(install_root.join("server.toml"), b"custom_port = 3453\n")
+            .expect("user server config");
         let updated = install_linux_tar_gz(&archive, &install_root).expect("install linux");
         assert!(updated.contains(&"mandrake-launcher".to_owned()));
         assert!(updated.contains(&"mandrake".to_owned()));
         assert!(updated.contains(&"mandrake-ballistic".to_owned()));
+        assert!(updated.contains(&"mandrake-server".to_owned()));
+        assert!(updated.contains(&"server.example.toml".to_owned()));
         assert!(!updated.contains(&"mandrake.toml".to_owned()));
+        assert!(!updated.contains(&"server.toml".to_owned()));
+
+        assert!(is_allowed_release_file("mandrake-server"));
+        assert!(is_allowed_release_file("mandrake-server.exe"));
+        assert!(is_allowed_release_file("server.example.toml"));
+        assert!(!is_allowed_release_file("server.toml"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let server_mode = fs::metadata(install_root.join("mandrake-server"))
+                .expect("server meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(server_mode, 0o755);
+        }
+
+        assert_eq!(
+            fs::read_to_string(install_root.join("server.toml")).expect("user server toml"),
+            "custom_port = 3453\n"
+        );
 
         assert_eq!(
             fs::read(install_root.join("mandrake-launcher")).expect("new launcher"),
@@ -2594,15 +2638,26 @@ not-a-valid-hash  ignored.bin
             ("mandrake-launcher.exe", b"new-win-launcher"),
             ("mandrake.exe", b"new-win-game"),
             ("mandrake-ballistic.exe", b"new-win-ballistic"),
+            ("mandrake-server.exe", b"new-win-server"),
+            ("server.example.toml", b"port = 3453\n"),
+            ("server.toml", b"CLOBBER_SERVER_TOML"),
             ("README.txt", b"windows readme"),
             ("mandrake.toml", b"CLOBBER_ATTEMPT"),
         ]);
         let zip_path = dir.join("mandrake-v0.2.0-windows-x86_64.zip");
         fs::write(&zip_path, &zip_bytes).unwrap();
+        fs::write(install_root.join("server.toml"), b"keep_server = 1\n").unwrap();
 
         let updated = install_windows_zip(&zip_path, &install_root).expect("install win zip");
         assert!(updated.contains(&"mandrake-launcher.exe".to_owned()));
+        assert!(updated.contains(&"mandrake-server.exe".to_owned()));
+        assert!(updated.contains(&"server.example.toml".to_owned()));
         assert!(!updated.contains(&"mandrake.toml".to_owned()));
+        assert!(!updated.contains(&"server.toml".to_owned()));
+        assert_eq!(
+            fs::read_to_string(install_root.join("server.toml")).unwrap(),
+            "keep_server = 1\n"
+        );
 
         assert_eq!(
             fs::read(install_root.join("mandrake-launcher.exe")).unwrap(),

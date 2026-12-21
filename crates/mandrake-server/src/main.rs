@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
-use mandrake_server::config::Config;
+use mandrake_net::game_kind::GameKind;
+use mandrake_server::config::{Config, ResolvedConfig};
 use mandrake_server::game::Server;
 use mandrake_server::rooms::{RoomManager, ServerRoomBackend, run_control_server};
 use tracing::{info, warn};
 
-const USAGE: &str = "usage: mandrake-server CONFIG.toml [--games N] [--lobby-timeout SECONDS]";
+const USAGE: &str = "usage: mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS]";
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -46,8 +47,22 @@ fn main() -> anyhow::Result<()> {
             _ => bail!("{a}?\n{USAGE}"),
         }
     }
-    let path = config.ok_or_else(|| anyhow!("{USAGE}"))?;
-    let config = Config::load(&path)?;
+    let config = match config {
+        Some(path) => Config::load(&path)?,
+        None => match Config::resolve_default()? {
+            ResolvedConfig::LoadedFile { config, path } => {
+                info!("mandrake-server: loaded config {}", path.display());
+                config
+            }
+            ResolvedConfig::AutoDiscovered(config) => {
+                info!(
+                    "mandrake-server: auto-discovered Myth II data at {}",
+                    config.data_dir.display()
+                );
+                config
+            }
+        },
+    };
     let stop_at_tick = std::env::var("M2_TEST_STOP_AT_TICK")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -84,6 +99,17 @@ fn main() -> anyhow::Result<()> {
         server.game_dir.display(),
         server.config.films_dir.display()
     );
+    if server.config.kind == GameKind::Myth2 {
+        info!(
+            "mandrake-server: listening on port {} ({addr}) — in Myth II, open Multiplayer -> Join Game, join {:?}, and type .bot 3 in lobby chat",
+            server.config.port, server.config.name
+        );
+    } else {
+        info!(
+            "mandrake-server: listening on port {} ({addr}) — open Multiplayer -> Join Game and join {:?}",
+            server.config.port, server.config.name
+        );
+    }
     if let Some(meta) = &server.config.metaserver {
         info!(
             "mandrake-server: metaserver {}:{} room {} (login: {})",

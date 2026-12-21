@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 mandrake-common.workspace = true
+mandrake-conf.workspace = true
 mandrake-tag.workspace = true
 mandrake-rec.workspace = true
 mandrake-sim.workspace = true

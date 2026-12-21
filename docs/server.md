@@ -57,7 +57,7 @@ for game data.
 ## `mandrake-server` command line
 
 ```
-mandrake-server CONFIG.toml [--games N] [--lobby-timeout SECONDS]
+mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS]
 ```
 
 It hosts lobbies one after another (`Server::host_one` in a loop) until `--games N` games have
@@ -65,6 +65,24 @@ been played (default: forever). `--lobby-timeout` ends a lobby that hasn't start
 (and the process, after that lobby). Each finished game is logged with its end tick, its
 out-of-sync count and its film. The exit code is non-zero if any game went out of sync, stopped
 (the server's sim hit something it can't run) or had its start refused (the map didn't load).
+
+When `CONFIG.toml` is omitted, `mandrake-server` (`Config::resolve_default`):
+
+1. Looks for `server.toml` in the current working directory first, then beside the executable
+   (`mandrake_common::data_dirs::portable_exe_dir()`), and loads it via `Config::load` if found.
+2. Otherwise auto-discovers a complete Myth II 1.8.5 installation (`Config::is_complete_myth2_data_dir`:
+   a foundation tag archive in `tags/` plus all required 1.8.5 patches from `engine_tag_files`),
+   checking `MYTH2_DATA_DIR`, `[game] myth2_data` in `mandrake.toml` (CWD, beside the executable,
+   or the OS user config directory via `mandrake_conf::toml_patch::read_game_paths`),
+   `portable_exe_dir()`, CWD, `<portable_exe_dir>/data`, and `./data`.
+3. Starts a default Myth II lobby (`Config::default_myth2`) on port `3453` named `"Myth II Server"`
+   (`map = "85gi"`, `game_type = 0` Body Count, `time_limit_minutes = 10`, `max_players = 16`,
+   plugin downloads disabled, and `films_dir`/`work_dir` beside the executable or falling back to
+   the OS config/temp folder when the install folder is read-only).
+
+Release archives include `mandrake-server` (`mandrake-server.exe` on Windows) and
+`crates/mandrake-server/server.example.toml` so players can run local or LAN bot matches out of the
+box or copy `server.example.toml` to `server.toml` to customize settings.
 
 ## Config file (`mandrake_server::config`)
 
