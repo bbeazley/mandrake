@@ -2,6 +2,9 @@ use mandrake_common::FourCC;
 use mandrake_rec::{
     CommandPacket, CommandPayload, CommandType, MOVEMENT_FLAG_MATCHED, WORLD_UNITS_PER_CELL,
 };
+use mandrake_server::bot::roles::{
+    MONSTER_MODE_DEAD, MONSTER_MODE_DYING, OBJECT_FLAG_MEDIA_SUBMERGED, OBJECT_FLAG_NO_SHAPE,
+};
 use mandrake_server::bot::{
     BotBrain, BotMatchRoster, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL,
     GAME_TYPE_LAST_MAN_ON_THE_HILL, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP,
@@ -1413,4 +1416,162 @@ fn movement_hysteresis_and_all_wire_encoders_execute_cleanly() {
     sim.step_with_commands();
     assert_eq!(sim.engine_stop, None);
     assert!(sim.out_of_sync.is_empty());
+}
+
+#[test]
+fn shallow_water_spawned_units_are_controllable_and_perceivable_while_deep_water_enemies_stay_hidden()
+ {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+
+    let set_cell_heights =
+        |sim: &mut Simulation, (cx, cy): (i32, i32), floor_z: i16, media_z: i16| {
+            let cell_idx = sim.engine.cells.cell_index(cx, cy);
+            sim.engine.cells.flags[cell_idx] |= CELL_MEDIA;
+            sim.engine.heights[cell_idx] = (floor_z, media_z);
+        };
+
+    set_cell_heights(&mut sim, (10, 10), 0, 64);
+    set_cell_heights(&mut sim, (11, 10), 0, 64);
+    let (wading_ally_a, wading_ally_a_id) =
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 10), 400, 400);
+    let (wading_ally_b, wading_ally_b_id) =
+        spawn_unit(&mut sim, defs.archer, 1, 0, (11, 10), 300, 300);
+    for idx in [wading_ally_a, wading_ally_b] {
+        sim.engine.monsters[idx].object.z = 0;
+        sim.engine.monsters[idx].object.flags |= 0xc0;
+    }
+
+    set_cell_heights(&mut sim, (26, 26), 0, 64);
+    let (wading_enemy, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (26, 26), 400, 400);
+    sim.engine.monsters[wading_enemy].object.z = 0;
+    sim.engine.monsters[wading_enemy].object.flags |= 0xc0;
+
+    set_cell_heights(&mut sim, (20, 10), 0, 1024);
+    let (deep_enemy, deep_enemy_id) = spawn_unit(&mut sim, defs.warrior, 2, 1, (20, 10), 400, 400);
+    sim.engine.monsters[deep_enemy].object.z = 0;
+    sim.engine.monsters[deep_enemy].object.flags |= 0x40 | OBJECT_FLAG_MEDIA_SUBMERGED;
+
+    let (dying_unit, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (14, 10), 50, 400);
+    sim.engine.monsters[dying_unit].mode = MONSTER_MODE_DYING;
+
+    let (dead_unit, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (15, 10), 50, 400);
+    sim.engine.monsters[dead_unit].mode = MONSTER_MODE_DEAD;
+
+    let (no_shape_ally, no_shape_ally_id) =
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (12, 10), 400, 400);
+    sim.engine.monsters[no_shape_ally].object.flags |= OBJECT_FLAG_NO_SHAPE;
+
+    let (no_shape_enemy, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (16, 10), 400, 400);
+    sim.engine.monsters[no_shape_enemy].object.flags |= OBJECT_FLAG_NO_SHAPE;
+
+    assert!(is_friendly_controllable(&sim.engine, wading_ally_a, 1, 0));
+    assert!(is_friendly_controllable(&sim.engine, wading_ally_b, 1, 0));
+    assert!(is_enemy_perceivable(&sim.engine, wading_enemy, 0));
+
+    assert!(
+        !is_enemy_perceivable(&sim.engine, deep_enemy, 0),
+        "deep-water submerged enemy must remain underwater-stealthed to rival bots"
+    );
+    assert!(
+        is_friendly_controllable(&sim.engine, deep_enemy, 2, 1),
+        "deep-water submerged unit must remain controllable by its own player"
+    );
+
+    assert!(!is_enemy_perceivable(&sim.engine, dying_unit, 0));
+    assert!(!is_friendly_controllable(&sim.engine, dying_unit, 2, 1));
+    assert!(!is_enemy_perceivable(&sim.engine, dead_unit, 0));
+    assert!(!is_friendly_controllable(&sim.engine, dead_unit, 2, 1));
+    assert!(!is_friendly_controllable(&sim.engine, no_shape_ally, 1, 0));
+    assert!(!is_enemy_perceivable(&sim.engine, no_shape_enemy, 0));
+
+    let mut bot = BotBrain::new(77, 1, 0);
+    let mut orders = bot.tick_at(&sim, 0);
+    let moved_wading_vanguard_tick0 = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids.contains(&wading_ally_a_id) && !m.unit_ids.contains(&no_shape_ally_id)
+        }
+        _ => false,
+    });
+    assert!(
+        moved_wading_vanguard_tick0,
+        "bot must immediately issue a Movement order at tick 0 for shallow-water-spawned vanguard: {orders:?}"
+    );
+
+    orders.extend(bot.tick_at(&sim, 20));
+    orders.extend(bot.tick_at(&sim, 40));
+    let moved_wading_ranged = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) => m.unit_ids.contains(&wading_ally_b_id),
+        _ => false,
+    });
+    assert!(
+        moved_wading_ranged,
+        "bot must issue Movement orders for shallow-water-spawned ranged squad: {orders:?}"
+    );
+    let targeted_deep_enemy = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => t.target_ids.contains(&deep_enemy_id),
+        _ => false,
+    });
+    assert!(!targeted_deep_enemy);
+}
+
+#[test]
+fn five_player_equal_army_body_count_ffa_advances_instead_of_camping() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2), (4, 3), (5, 4)]);
+    sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    for cy in 2..10 {
+        for cx in 2..10 {
+            sim.engine.heights[(cy * 48 + cx) as usize] = (500, 0);
+        }
+    }
+
+    let mut our_warriors = Vec::new();
+    for dx in 0..3 {
+        let (idx, _) = spawn_unit(&mut sim, defs.warrior, 1, 0, (6 + dx, 6), 400, 400);
+        our_warriors.push(idx);
+    }
+
+    let rival_spawns = [
+        (2i16, 1i16, (26, 24)),
+        (3, 2, (31, 24)),
+        (4, 3, (26, 29)),
+        (5, 4, (31, 29)),
+    ];
+    for &(owner, team, base) in &rival_spawns {
+        for dx in 0..3 {
+            spawn_unit(
+                &mut sim,
+                defs.warrior,
+                owner,
+                team,
+                (base.0 + dx, base.1),
+                400,
+                400,
+            );
+        }
+    }
+
+    let mut bot = BotBrain::new(88, 1, 0);
+    let _ = bot.tick_at(&sim, 0);
+    let plan = bot.strategic_plan().expect("strategic plan computed");
+    assert_eq!(plan.active_enemy_teams, 4);
+    assert_eq!(plan.total_enemy_value, plan.our_value * 4);
+    assert!(
+        matches!(plan.posture, StrategicPosture::Advance { .. }),
+        "equal-strength army in 5-player Body Count FFA must Advance rather than camp, got {:?}",
+        plan.posture
+    );
+
+    for &idx in &our_warriors {
+        sim.engine.monsters[idx].object.vitality = 200;
+    }
+    let _ = bot.tick_at(&sim, 60);
+    let weakened_plan = bot.strategic_plan().expect("updated strategic plan");
+    assert!(
+        matches!(
+            weakened_plan.posture,
+            StrategicPosture::HoldHighGround { .. }
+        ),
+        "weakened army (<85% of strongest rival) in 5-player FFA should HoldHighGround, got {:?}",
+        weakened_plan.posture
+    );
 }

@@ -13,7 +13,9 @@ pub const MONSTER_FLAG_INVISIBLE: u32 = 0x4000_0000;
 pub const MONSTER_FLAG8_MAGICAL_INVISIBLE_MASK: u32 = 0x0000_001c;
 pub const MONSTER_FLAG8_LOCKED_MASK: u32 = 0x0000_4100;
 pub const MONSTER_FLAG8_NONCOMBATANT: u32 = 0x0008_0000;
-pub const OBJECT_FLAG_DEAD_OR_DYING: u32 = 0x0000_0280;
+pub const OBJECT_FLAG_MEDIA_SUBMERGED: u32 = 0x0000_0080;
+pub const OBJECT_FLAG_NO_SHAPE: u32 = 0x0000_0200;
+pub const MONSTER_MODE_DYING: u8 = 13;
 pub const MONSTER_MODE_DEAD: u8 = 14;
 
 pub const MELEE_RANGE_THRESHOLD_WU: i32 = 2 * WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
@@ -83,10 +85,14 @@ impl RoleCache {
 }
 
 pub fn is_monster_alive_and_present(m: &EngineMonster, def: &MonsterDefinition) -> bool {
-    if m.identifier == 0 || m.object.no_shape || m.mode == MONSTER_MODE_DEAD {
+    if m.identifier == 0
+        || m.object.no_shape
+        || m.object.flags & OBJECT_FLAG_NO_SHAPE != 0
+        || matches!(m.mode, MONSTER_MODE_DYING | MONSTER_MODE_DEAD)
+    {
         return false;
     }
-    if (m.object.vitality as i16) <= 0 || m.object.flags & OBJECT_FLAG_DEAD_OR_DYING != 0 {
+    if (m.object.vitality as i16) <= 0 {
         return false;
     }
     if m.flags_8 & MONSTER_FLAG8_NONCOMBATANT != 0 {
@@ -163,6 +169,31 @@ pub fn is_enemy_perceivable(world: &EngineWorld, monster_idx: usize, bot_team: i
     }
     if m.flags_8 & MONSTER_FLAG8_MAGICAL_INVISIBLE_MASK != 0 {
         return false;
+    }
+    if m.object.flags & OBJECT_FLAG_MEDIA_SUBMERGED != 0 {
+        let (cx, cy) = (m.position.0 >> 9, m.position.1 >> 9);
+        if world.cells.width > 0
+            && world.cells.height > 0
+            && cx >= 0
+            && cy >= 0
+            && cx < world.cells.width
+            && cy < world.cells.height
+        {
+            let media_h = world
+                .heights
+                .get(world.cells.cell_index(cx, cy))
+                .map_or(0, |h| i32::from(h.1));
+            let top_bound = world
+                .collections
+                .get(&m.object.collection)
+                .and_then(|hdrs| m.object.bounds(hdrs))
+                .map_or(WORLD_UNITS_PER_CELL, |(_, _, top)| {
+                    i32::from(top).max(WORLD_UNITS_PER_CELL / 2)
+                });
+            if media_h > m.object.z + top_bound {
+                return false;
+            }
+        }
     }
     true
 }

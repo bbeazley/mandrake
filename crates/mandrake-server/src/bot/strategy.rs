@@ -227,7 +227,6 @@ pub fn evaluate_strategic_plan(
             terrain,
             influence,
             primary_threat,
-            total_enemy_value,
             active_enemy_teams,
             rng,
         ),
@@ -238,7 +237,6 @@ pub fn evaluate_strategic_plan(
             terrain,
             influence,
             primary_threat,
-            total_enemy_value,
             active_enemy_teams,
             rng,
         ),
@@ -249,7 +247,6 @@ pub fn evaluate_strategic_plan(
             terrain,
             influence,
             primary_threat,
-            total_enemy_value,
             active_enemy_teams,
             rng,
         ),
@@ -506,14 +503,12 @@ pub fn issue_squad_tactical_orders(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_body_count_posture(
     sim: &Simulation,
     snapshot: &WorldSnapshot,
     terrain: &TerrainGrid,
     influence: &InfluenceGrid,
     primary_threat: (i32, i32),
-    total_enemy_value: i32,
     active_enemy_teams: usize,
     rng: &mut BotRng,
 ) -> StrategicPosture {
@@ -524,8 +519,7 @@ fn evaluate_body_count_posture(
 
     let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
     let outnumbered_ffa = active_enemy_teams >= 2
-        && (snapshot.our_value * 100 < strongest_enemy * 85
-            || snapshot.our_value * 3 < total_enemy_value)
+        && snapshot.our_value * 100 < strongest_enemy * 85
         && rivals_closer_to_each_other_than_us(snapshot);
 
     if outnumbered_ffa {
@@ -562,7 +556,6 @@ fn evaluate_koth_posture(
     terrain: &TerrainGrid,
     influence: &InfluenceGrid,
     primary_threat: (i32, i32),
-    total_enemy_value: i32,
     active_enemy_teams: usize,
     rng: &mut BotRng,
 ) -> StrategicPosture {
@@ -573,7 +566,6 @@ fn evaluate_koth_posture(
             terrain,
             influence,
             primary_threat,
-            total_enemy_value,
             active_enemy_teams,
             rng,
         );
@@ -594,7 +586,6 @@ fn evaluate_lmoth_posture(
     terrain: &TerrainGrid,
     influence: &InfluenceGrid,
     primary_threat: (i32, i32),
-    total_enemy_value: i32,
     active_enemy_teams: usize,
     rng: &mut BotRng,
 ) -> StrategicPosture {
@@ -605,7 +596,6 @@ fn evaluate_lmoth_posture(
             terrain,
             influence,
             primary_threat,
-            total_enemy_value,
             active_enemy_teams,
             rng,
         );
