@@ -1,5 +1,7 @@
+pub mod arena;
 pub mod commands;
 pub mod micro;
+pub mod params;
 pub mod rng;
 pub mod roles;
 pub mod strategy;
@@ -17,20 +19,28 @@ pub use commands::{
     TARGET_FLAG_SPECIAL, encode_attack_location, encode_general, encode_inventory, encode_movement,
     encode_sync_formation, encode_target, is_valid_dedicated_myth2_command, is_valid_formation_id,
 };
-pub use micro::{MicroMemoryState, friendly_fire_score, projected_impact_point};
+pub use micro::{
+    MicroMemoryState, compute_attention_focus, find_best_safe_artillery_target,
+    flight_tracking_key, friendly_fire_score, friendly_fire_score_with_weights,
+    projected_impact_point,
+};
+pub use params::{BotDifficulty, BotParams, ParamSpec, TUNABLE_I32_PARAMS};
 pub use rng::BotRng;
 pub use roles::{
-    MELEE_RANGE_THRESHOLD_WU, MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, RoleCache,
-    UnitProfile, UnitRole, classify_definition, classify_monster, is_enemy_perceivable,
-    is_friendly_controllable, monster_combat_value,
+    MELEE_RANGE_THRESHOLD_WU, MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE,
+    PROJECTILE_FLAG_MEDIA_EXTINGUISHED, RoleCache, UnitProfile, UnitRole, classify_definition,
+    classify_monster, is_enemy_perceivable, is_friendly_controllable,
+    is_high_damage_linear_projectile, is_projectile_extinguished_by_media, monster_combat_value,
 };
 pub use strategy::{
-    EnemyCluster, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL,
-    GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
-    MOVE_HYSTERESIS_WU, StrategicPlan, StrategicPosture,
+    EnemyCluster, EngagementTrade, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS,
+    LMOTH_ENDGAME_TICKS, MOVE_HYSTERESIS_WU, StrategicPlan, StrategicPosture,
+    estimate_engagement_trade,
 };
 pub use terrain::{
     CoarseTile, InfluenceGrid, MediaDepth, TILE_CELLS, TILE_WORLD_UNITS, TerrainGrid,
+    has_clear_ballistic_los, is_point_wet_for_explosives, sample_ground_z,
 };
 
 pub const STRATEGIC_CADENCE_TICKS: u32 = 60;
@@ -70,6 +80,8 @@ impl BotCommand {
 pub struct BotBrain {
     bot_net_id: u8,
     bot_slot: usize,
+    difficulty: BotDifficulty,
+    params: BotParams,
     rng: BotRng,
     roles: RoleCache,
     terrain: Option<TerrainGrid>,
@@ -83,9 +95,48 @@ pub struct BotBrain {
 
 impl BotBrain {
     pub fn new(game_seed: u32, bot_net_id: u8, bot_slot: usize) -> Self {
+        Self::with_difficulty(game_seed, bot_net_id, bot_slot, BotDifficulty::Normal)
+    }
+
+    pub fn with_difficulty(
+        game_seed: u32,
+        bot_net_id: u8,
+        bot_slot: usize,
+        difficulty: BotDifficulty,
+    ) -> Self {
+        Self::new_internal(
+            game_seed,
+            bot_net_id,
+            bot_slot,
+            difficulty,
+            difficulty.params(),
+        )
+    }
+
+    pub fn with_params(game_seed: u32, bot_net_id: u8, bot_slot: usize, params: BotParams) -> Self {
+        let clamped = params.clamped();
+        let difficulty = if clamped == BotParams::EASY {
+            BotDifficulty::Easy
+        } else if clamped == BotParams::HARD {
+            BotDifficulty::Hard
+        } else {
+            BotDifficulty::Normal
+        };
+        Self::new_internal(game_seed, bot_net_id, bot_slot, difficulty, clamped)
+    }
+
+    fn new_internal(
+        game_seed: u32,
+        bot_net_id: u8,
+        bot_slot: usize,
+        difficulty: BotDifficulty,
+        params: BotParams,
+    ) -> Self {
         Self {
             bot_net_id,
             bot_slot,
+            difficulty,
+            params: params.clamped(),
             rng: BotRng::new(game_seed, bot_net_id),
             roles: RoleCache::default(),
             terrain: None,
@@ -104,6 +155,22 @@ impl BotBrain {
 
     pub fn slot(&self) -> usize {
         self.bot_slot
+    }
+
+    pub fn difficulty(&self) -> BotDifficulty {
+        self.difficulty
+    }
+
+    pub fn params(&self) -> &BotParams {
+        &self.params
+    }
+
+    pub fn attention_focus(&self) -> Option<(i32, i32)> {
+        self.micro_memory.focus_pos()
+    }
+
+    pub fn micro_memory(&self) -> &MicroMemoryState {
+        &self.micro_memory
     }
 
     pub fn stagger_offset(&self) -> u32 {
@@ -186,20 +253,29 @@ impl BotBrain {
             return emitted;
         }
 
+        self.micro_memory.sync_active_flights(sim, tick);
+
         let offset = self.stagger_offset();
         if tick < offset {
             return emitted;
         }
         let elapsed = tick - offset;
+        let urgent_flight = self.params.juke_chance_pct > 0
+            && self.remaining_budget() > 0
+            && self.micro_memory.has_newly_matured_flight(
+                sim,
+                tick,
+                self.params.reaction_delay_ticks,
+            );
         let due_strategic =
             self.strategic_plan.is_none() || elapsed.is_multiple_of(STRATEGIC_CADENCE_TICKS);
         let due_squad = elapsed.is_multiple_of(SQUAD_CADENCE_TICKS);
-        let due_micro = elapsed.is_multiple_of(MICRO_CADENCE_TICKS);
+        let due_micro = elapsed.is_multiple_of(MICRO_CADENCE_TICKS) || urgent_flight;
 
         if !due_strategic && !due_squad && !due_micro {
             return emitted;
         }
-        if self.remaining_budget() == 0 && !due_strategic {
+        if self.remaining_budget() == 0 && !due_strategic && !due_micro {
             return emitted;
         }
 
@@ -216,6 +292,7 @@ impl BotBrain {
                 sim,
                 tick,
                 identity.team,
+                &self.params,
                 &snapshot,
                 terrain,
                 &influence,
@@ -223,7 +300,7 @@ impl BotBrain {
             ));
         }
 
-        if due_micro && self.remaining_budget() > 0 {
+        if due_micro {
             let budget = self.remaining_budget();
             let orders = micro::issue_micro_orders(
                 sim,
@@ -231,8 +308,11 @@ impl BotBrain {
                 self.bot_net_id,
                 identity.team,
                 &self.formation_definition,
+                &self.params,
+                terrain,
                 &mut self.roles,
                 &snapshot,
+                &mut self.rng,
                 &mut self.micro_memory,
                 budget,
             );
@@ -244,7 +324,12 @@ impl BotBrain {
             }
         }
 
-        let squad_budget = self.remaining_budget().saturating_sub(1);
+        let max_cap = self.command_cap();
+        let squad_budget = if max_cap >= 3 {
+            self.remaining_budget().saturating_sub(1)
+        } else {
+            self.remaining_budget()
+        };
         if due_squad
             && squad_budget > 0
             && let Some(plan) = self.strategic_plan.as_ref()
@@ -254,11 +339,13 @@ impl BotBrain {
                 tick,
                 self.bot_net_id,
                 &self.formation_definition,
+                &self.params,
                 &mut self.roles,
                 plan,
                 &snapshot,
                 terrain,
                 &influence,
+                &self.micro_memory,
                 &mut self.squad_memory,
                 squad_budget,
             );
@@ -273,6 +360,12 @@ impl BotBrain {
         emitted
     }
 
+    fn command_cap(&self) -> usize {
+        self.params
+            .max_commands_per_second
+            .clamp(1, MAX_COMMANDS_PER_SECOND as i32) as usize
+    }
+
     fn prune_rate_window(&mut self, tick: u32) {
         while let Some(&front) = self.sent_command_ticks.front() {
             if tick.saturating_sub(front) >= RATE_WINDOW_TICKS {
@@ -284,7 +377,8 @@ impl BotBrain {
     }
 
     fn remaining_budget(&self) -> usize {
-        MAX_COMMANDS_PER_SECOND.saturating_sub(self.sent_command_ticks.len())
+        self.command_cap()
+            .saturating_sub(self.sent_command_ticks.len())
     }
 
     fn record_emitted(
@@ -307,13 +401,33 @@ pub struct BotMatchRoster {
 
 impl BotMatchRoster {
     pub fn new(game_seed: u32, bot_net_ids: &[u8]) -> Self {
+        Self::with_difficulty(game_seed, bot_net_ids, BotDifficulty::Normal)
+    }
+
+    pub fn with_difficulty(game_seed: u32, bot_net_ids: &[u8], difficulty: BotDifficulty) -> Self {
         let mut sorted_ids: Vec<u8> = bot_net_ids.to_vec();
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
         let bots = sorted_ids
             .into_iter()
             .enumerate()
-            .map(|(slot, net_id)| BotBrain::new(game_seed, net_id, slot))
+            .map(|(slot, net_id)| BotBrain::with_difficulty(game_seed, net_id, slot, difficulty))
+            .collect();
+        Self {
+            game_seed,
+            bots,
+            terrain: None,
+        }
+    }
+
+    pub fn with_bot_params(game_seed: u32, bot_configs: &[(u8, BotParams)]) -> Self {
+        let mut sorted = bot_configs.to_vec();
+        sorted.sort_by_key(|&(id, _)| id);
+        sorted.dedup_by_key(|(id, _)| *id);
+        let bots = sorted
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (net_id, params))| BotBrain::with_params(game_seed, net_id, slot, params))
             .collect();
         Self {
             game_seed,
@@ -323,7 +437,26 @@ impl BotMatchRoster {
     }
 
     pub fn from_sim(sim: &Simulation, game_seed: u32, bot_net_ids: &[u8]) -> Self {
-        let mut roster = Self::new(game_seed, bot_net_ids);
+        Self::from_sim_with_difficulty(sim, game_seed, bot_net_ids, BotDifficulty::Normal)
+    }
+
+    pub fn from_sim_with_difficulty(
+        sim: &Simulation,
+        game_seed: u32,
+        bot_net_ids: &[u8],
+        difficulty: BotDifficulty,
+    ) -> Self {
+        let mut roster = Self::with_difficulty(game_seed, bot_net_ids, difficulty);
+        roster.terrain = Some(TerrainGrid::from_world(&sim.engine));
+        roster
+    }
+
+    pub fn from_sim_with_bot_params(
+        sim: &Simulation,
+        game_seed: u32,
+        bot_configs: &[(u8, BotParams)],
+    ) -> Self {
+        let mut roster = Self::with_bot_params(game_seed, bot_configs);
         roster.terrain = Some(TerrainGrid::from_world(&sim.engine));
         roster
     }

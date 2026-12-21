@@ -1242,3 +1242,86 @@ fn end_to_end_last_man_on_the_hill_bot_commits_hill_and_replays_cleanly() {
         "bot holding the LMOTH hill at time expiry must win the match"
     );
 }
+
+#[test]
+fn headless_arena_mirrored_bench_nes_micro_train_and_film_replay() {
+    use mandrake_server::bot::arena::{
+        ArenaEnvironment, ArenaMatchSpec, BenchConfig, TrainConfig, run_bot_match_with_env,
+        run_mirrored_benchmark, run_nes_training,
+    };
+    use mandrake_server::bot::{BotDifficulty, BotParams};
+
+    let dir = SynthMatchDir::new("headless-arena");
+    let map_id = FourCC(MESH_THREE_HILLS_ID);
+    let env = ArenaEnvironment::load(&dir.root, None, &[map_id]).expect("load synthetic arena env");
+
+    let spec = ArenaMatchSpec {
+        map: map_id,
+        game_type: GAME_TYPE_BODY_COUNT,
+        seed: 0x1357_9bdf,
+        max_ticks: 600,
+        sides: vec![BotParams::HARD, BotParams::EASY],
+        record_film: true,
+    };
+    let match_a = run_bot_match_with_env(&env, &spec).expect("run headless arena match");
+    let match_b = run_bot_match_with_env(&env, &spec).expect("run deterministic mirror check");
+    assert_eq!(match_a.end_tick, match_b.end_tick);
+    assert_eq!(match_a.winner_side, match_b.winner_side);
+    assert_eq!(match_a.sides, match_b.sides);
+    assert_eq!(match_a.stopped, None);
+    assert_eq!(match_a.out_of_sync, 0);
+    assert!(match_a.end_tick >= 512);
+
+    let film_bytes = match_a.film_bytes.as_ref().expect("recorded .m2rec bytes");
+    let film_path = dir.films.join("arena-headless.m2rec");
+    std::fs::write(&film_path, film_bytes).expect("write arena film");
+    let (recording, replay_sim) = replay_film_from_disk(&film_path, &dir.root);
+    assert_eq!(recording.header.end_tick, match_a.end_tick);
+    assert_eq!(replay_sim.current_tick, match_a.end_tick);
+    assert_eq!(replay_sim.engine_stop, None);
+    assert!(replay_sim.out_of_sync.is_empty());
+
+    let bench = run_mirrored_benchmark(
+        &env,
+        &BenchConfig {
+            maps: vec![map_id],
+            modes: vec![GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL],
+            pairs: 2,
+            seed_base: 1001,
+            max_ticks: 360,
+            threads: 2,
+            candidate: BotDifficulty::Hard.params(),
+            baseline: BotDifficulty::Easy.params(),
+        },
+    )
+    .expect("mirrored benchmark");
+    assert_eq!(bench.total_games, 4);
+    assert_eq!(bench.stops, 0);
+    assert_eq!(bench.out_of_sync, 0);
+
+    let out_toml = dir.root.join("trained_hard.toml");
+    let trained = run_nes_training(
+        &env,
+        &TrainConfig {
+            maps: vec![map_id],
+            modes: vec![GAME_TYPE_BODY_COUNT],
+            generations: 1,
+            population: 4,
+            eval_pairs_per_candidate: 1,
+            validation_pairs: 1,
+            max_ticks: 300,
+            seed: 4242,
+            threads: 2,
+            initial: BotParams::HARD,
+            checkpoint_path: Some(out_toml.clone()),
+        },
+    )
+    .expect("1-gen NES micro-train");
+    assert_eq!(trained.history.len(), 1);
+    assert!(trained.best_params.max_commands_per_second <= 3);
+    assert!(trained.best_params.reaction_delay_ticks >= 9);
+    assert_eq!(trained.final_vs_initial.stops, 0);
+    assert_eq!(trained.final_vs_initial.out_of_sync, 0);
+    let reloaded = BotParams::load_toml(&out_toml).expect("reload trained TOML");
+    assert_eq!(reloaded, trained.best_params);
+}

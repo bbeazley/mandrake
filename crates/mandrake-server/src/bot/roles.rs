@@ -15,6 +15,7 @@ pub const MONSTER_FLAG8_LOCKED_MASK: u32 = 0x0000_4100;
 pub const MONSTER_FLAG8_NONCOMBATANT: u32 = 0x0008_0000;
 pub const OBJECT_FLAG_MEDIA_SUBMERGED: u32 = 0x0000_0080;
 pub const OBJECT_FLAG_NO_SHAPE: u32 = 0x0000_0200;
+pub const PROJECTILE_FLAG_MEDIA_EXTINGUISHED: u32 = 0x0001_0000;
 pub const MONSTER_MODE_DYING: u8 = 13;
 pub const MONSTER_MODE_DEAD: u8 = 14;
 
@@ -22,6 +23,7 @@ pub const MELEE_RANGE_THRESHOLD_WU: i32 = 2 * WORLD_UNITS_PER_CELL + (WORLD_UNIT
 const MIN_SIGNIFICANT_AOE_RADIUS_WU: i32 = WORLD_UNITS_PER_CELL / 2;
 const DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
 const DEFAULT_PROJECTILE_SPEED_WU: i32 = 256;
+const HIGH_DAMAGE_LINEAR_THRESHOLD: i32 = 256;
 const MAX_PROJ_TREE_DEPTH: usize = 4;
 
 const ATTACK_FLAG_SELF_UNTARGETED: u16 = 0x0040;
@@ -45,6 +47,9 @@ pub struct UnitProfile {
     pub blast_radius: i32,
     pub projectile_speed: i32,
     pub unit_weight: i32,
+    pub base_speed: i32,
+    pub attack_recovery_ticks: i32,
+    pub duds_in_water: bool,
     pub self_detonation_untargeted: bool,
     pub heal_untargeted: bool,
 }
@@ -249,6 +254,25 @@ pub fn is_explosive_projectile(catalog: &ProjectileCatalog, proj_tag: FourCC) ->
     }
 }
 
+pub fn is_projectile_extinguished_by_media(catalog: &ProjectileCatalog, proj_tag: FourCC) -> bool {
+    catalog
+        .projectiles
+        .get(&proj_tag)
+        .is_some_and(|p| p.flags & PROJECTILE_FLAG_MEDIA_EXTINGUISHED != 0)
+}
+
+pub fn is_high_damage_linear_projectile(catalog: &ProjectileCatalog, proj_tag: FourCC) -> bool {
+    let Some(proj) = catalog.projectiles.get(&proj_tag) else {
+        return false;
+    };
+    if proj.detonates_at_creation() || !proj.damage.deals_damage() {
+        return false;
+    }
+    let max_dmg =
+        i32::from(proj.damage.damage_lower_bound) + i32::from(proj.damage.damage_delta).max(0);
+    max_dmg >= HIGH_DAMAGE_LINEAR_THRESHOLD
+}
+
 pub fn projectile_heals_or_artifact_heals(
     catalog: &ProjectileCatalog,
     proj_tag: FourCC,
@@ -292,6 +316,11 @@ fn refine_monster_runtime_profile(
     monster_idx: usize,
     mut base: UnitProfile,
 ) -> UnitProfile {
+    if let Some(m) = world.monsters.get(monster_idx)
+        && base.base_speed <= 0
+    {
+        base.base_speed = i32::from(m.speed).max(0);
+    }
     let c = world.combat(monster_idx);
     if c.special >= 0
         && let Some((_, arti_raw)) = world.catalog.artifacts.get(c.special as usize)
@@ -343,11 +372,13 @@ fn classify_from_attacks(
     let mut heal_untargeted = false;
 
     let mut has_explosive = false;
+    let mut explosive_duds_in_water = false;
     let mut max_blast = 0i32;
 
     let mut best_combat_max_range = 0i32;
     let mut best_combat_min_range = 0i32;
     let mut best_proj_speed = 0i32;
+    let mut best_recovery_ticks = 0i32;
     let mut has_non_suicide_ranged = false;
 
     for atk in attacks {
@@ -362,6 +393,9 @@ fn classify_from_attacks(
             .projectile
             .map(|p| inspect_projectile_tree(catalog, p, 0, &mut visited))
             .unwrap_or_default();
+        let media_extinguished = atk
+            .projectile
+            .is_some_and(|p| is_projectile_extinguished_by_media(catalog, p));
 
         let atk_max = i32::from(atk.maximum_range).max(0);
         let atk_min = i32::from(atk.minimum_range).max(0);
@@ -389,6 +423,7 @@ fn classify_from_attacks(
         if atk_max >= best_combat_max_range {
             best_combat_max_range = atk_max;
             best_combat_min_range = atk_min;
+            best_recovery_ticks = i32::from(atk.recovery).max(0);
         }
 
         let speed = i32::from(atk.velocity)
@@ -398,6 +433,7 @@ fn classify_from_attacks(
 
         if traits.is_explosive() {
             has_explosive = true;
+            explosive_duds_in_water |= media_extinguished;
             max_blast = max_blast.max(traits.blast_radius.max(DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU));
         }
     }
@@ -433,6 +469,9 @@ fn classify_from_attacks(
         blast_radius,
         projectile_speed: best_proj_speed.max(DEFAULT_PROJECTILE_SPEED_WU),
         unit_weight,
+        base_speed: i32::from(def.speed).max(0),
+        attack_recovery_ticks: best_recovery_ticks,
+        duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
     }
@@ -613,6 +652,9 @@ fn default_melee_profile() -> UnitProfile {
         blast_radius: 0,
         projectile_speed: DEFAULT_PROJECTILE_SPEED_WU,
         unit_weight: 200,
+        base_speed: 12,
+        attack_recovery_ticks: 15,
+        duds_in_water: false,
         self_detonation_untargeted: false,
         heal_untargeted: false,
     }

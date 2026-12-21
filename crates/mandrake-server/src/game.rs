@@ -104,6 +104,7 @@ pub struct Server {
     pub film_prefix: Option<String>,
     pub room_signal: Option<Arc<RoomSignal>>,
     pub room_invite: Option<RoomInviteInfo>,
+    pub bot_difficulty: crate::bot::BotDifficulty,
     peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
 }
 
@@ -120,7 +121,7 @@ impl RoomInviteInfo {
 }
 
 pub const BOT_WELCOME_CHAT: &str =
-    "AI Bots: type \".bot <num>\" (or \"!bot <num>\") in chat to add bots (.bot 0 to clear).";
+    "AI Bots: type \".bot <num> [easy|normal|hard]\" (or \"!bot ...\") in chat (.bot 0 to clear).";
 
 pub fn format_room_invite_chat(room: &str, public_host: Option<&str>) -> String {
     match public_host.map(str::trim).filter(|h| !h.is_empty()) {
@@ -368,6 +369,7 @@ impl Server {
             film_prefix: None,
             room_signal: None,
             room_invite: None,
+            bot_difficulty: crate::bot::BotDifficulty::Normal,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
         })
     }
@@ -756,6 +758,7 @@ impl Server {
                         host.remove_bot(id);
                     }
                     host.set_bot_evict_cap(None);
+                    self.bot_difficulty = crate::bot::BotDifficulty::Normal;
                 } else {
                     let current_desc = host.lobby().description().clone();
                     crate::owner::reconcile_bots_for_description(
@@ -964,6 +967,7 @@ impl Server {
                     host.remove_bot(bot_id);
                 }
                 host.set_bot_evict_cap(None);
+                self.bot_difficulty = crate::bot::BotDifficulty::Normal;
                 let _ = rule.abort();
                 autohost_start = None;
                 meta_dirty = true;
@@ -1086,7 +1090,12 @@ impl Server {
         let mut net = Net::new(endpoint, clock);
         net.core.map_loaded();
         let bot_ids = net.endpoint().bot_ids();
-        let mut bot_roster = crate::bot::BotMatchRoster::from_sim(&sim, game.seed(), &bot_ids);
+        let mut bot_roster = crate::bot::BotMatchRoster::from_sim_with_difficulty(
+            &sim,
+            game.seed(),
+            &bot_ids,
+            self.bot_difficulty,
+        );
         let mut next_bot_tick = 0u32;
         let mut speed = GameSpeed::new(GameMode::Network, false, NORMAL_INDEX);
         let mut polls_clock = PollClock::new(net.core.elapsed());
@@ -1487,7 +1496,7 @@ impl Server {
     }
 
     fn handle_lobby_bot_chat(
-        &self,
+        &mut self,
         host: &mut mandrake_net::endpoint::Host,
         owner: &Owner,
         from: u8,
@@ -1525,7 +1534,10 @@ impl Server {
         let humans = crate::owner::human_count_on_host(host);
         let max_bots = effective_cap.saturating_sub(humans);
         if arg.is_empty() {
-            let line = format!("Bots: {before} (max {max_bots})");
+            let line = format!(
+                "Bots in lobby: {before} / {max_bots} ({}). Use .bot <num> [easy|normal|hard].",
+                self.bot_difficulty.as_str()
+            );
             host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
             return false;
         }
@@ -1537,10 +1549,66 @@ impl Server {
             );
             return false;
         }
-        let Ok(requested) = arg.parse::<usize>() else {
-            host.chat_as_to(crate::owner::SERVER_NAME, whisper, b"Usage: .bot <count>");
+
+        let tokens: Vec<&str> = arg.split_ascii_whitespace().collect();
+        if tokens.len() == 1
+            && let Some(new_diff) = crate::bot::BotDifficulty::parse(tokens[0])
+        {
+            if !supported {
+                host.chat_as_to(
+                    crate::owner::SERVER_NAME,
+                    whisper,
+                    crate::owner::BOTS_UNSUPPORTED_MODE_LINE,
+                );
+                return false;
+            }
+            self.bot_difficulty = new_diff;
+            let line = format!(
+                "Bot difficulty set to {} ({before} / {max_bots} bots).",
+                self.bot_difficulty.as_str()
+            );
+            host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
             return false;
+        }
+
+        let (requested, requested_diff) = match tokens.as_slice() {
+            [count_str] => match count_str.parse::<usize>() {
+                Ok(n) => (n, None),
+                Err(_) => {
+                    host.chat_as_to(
+                        crate::owner::SERVER_NAME,
+                        whisper,
+                        b"Usage: .bot <num> [easy|normal|hard]",
+                    );
+                    return false;
+                }
+            },
+            [count_str, diff_str] => {
+                match (
+                    count_str.parse::<usize>(),
+                    crate::bot::BotDifficulty::parse(diff_str),
+                ) {
+                    (Ok(n), Some(d)) => (n, Some(d)),
+                    _ => {
+                        host.chat_as_to(
+                            crate::owner::SERVER_NAME,
+                            whisper,
+                            b"Usage: .bot <num> [easy|normal|hard]",
+                        );
+                        return false;
+                    }
+                }
+            }
+            _ => {
+                host.chat_as_to(
+                    crate::owner::SERVER_NAME,
+                    whisper,
+                    b"Usage: .bot <num> [easy|normal|hard]",
+                );
+                return false;
+            }
         };
+
         if requested > 0 && !supported {
             host.chat_as_to(
                 crate::owner::SERVER_NAME,
@@ -1549,6 +1617,12 @@ impl Server {
             );
             return false;
         }
+        let prev_diff = self.bot_difficulty;
+        if let Some(d) = requested_diff {
+            self.bot_difficulty = d;
+        }
+        let diff_changed = self.bot_difficulty != prev_diff;
+
         let target = requested.min(max_bots);
         if target > 0 {
             host.set_bot_evict_cap(Some(1 + effective_cap));
@@ -1572,17 +1646,37 @@ impl Server {
             host.set_bot_evict_cap(Some(1 + effective_cap));
         }
         if requested > max_bots {
-            let line = format!("Bots set to {actual} (clamped to max {max_bots}).");
-            if actual != before {
+            let line = if requested_diff.is_some() {
+                format!(
+                    "Bots set to {actual} ({}, clamped to max {max_bots}).",
+                    self.bot_difficulty.as_str()
+                )
+            } else {
+                format!("Bots set to {actual} (clamped to max {max_bots}).")
+            };
+            if actual != before || diff_changed {
                 host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
             } else {
                 host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
             }
         } else if actual != before {
-            let line = format!("Bots set to {actual}.");
+            let line = if actual == 0 {
+                String::from("Bots set to 0.")
+            } else {
+                format!("Bots set to {actual} ({}).", self.bot_difficulty.as_str())
+            };
+            host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
+        } else if diff_changed {
+            let line = format!(
+                "Bot difficulty set to {} ({actual} / {max_bots} bots).",
+                self.bot_difficulty.as_str()
+            );
             host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
         } else {
-            let line = format!("Bots: {actual} (max {max_bots})");
+            let line = format!(
+                "Bots in lobby: {actual} / {max_bots} ({}). Use .bot <num> [easy|normal|hard].",
+                self.bot_difficulty.as_str()
+            );
             host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
         }
         actual != before
@@ -2351,6 +2445,7 @@ mod tests {
             film_prefix: None,
             room_signal: Some(signal),
             room_invite,
+            bot_difficulty: crate::bot::BotDifficulty::Normal,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
         }
     }

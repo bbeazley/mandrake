@@ -35,8 +35,8 @@ films_dir = "films"
 # and plugins freely in Game Options.
 #
 # Tip: in Myth II lobbies (Body Count, Last Man on the Hill, King of the Hill),
-# type `.bot 3` in lobby chat (or `!bot 3` from original Myth II 1.8.5) to add
-# AI bot opponents, or `.bot 0` to clear them.
+# type `.bot 3` or `.bot 3 hard` in lobby chat (or `!bot 3` from original Myth II
+# 1.8.5) to add AI bot opponents (`easy`, `normal`, or `hard`), or `.bot 0` to clear.
 map = "85gi"
 
 # Game type: 0 = Body Count, 1 = Capture the Flag, 2 = Last Man on the Hill,

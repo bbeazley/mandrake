@@ -324,13 +324,15 @@ validation and one-click `mandrake --play` launch. See [myth3.md](myth3.md).
 (including WebSocket metaserver rooms and game join). JS glue lives in `js/`.
 It runs `mandrake-client` unchanged. See [web.md](web.md).
 
-**mandrake-server**: the dedicated server, WebSocket proxy, and standalone metaserver.
+**mandrake-server**: the dedicated server, WebSocket proxy, standalone metaserver, and headless bot arena.
 - `mandrake-server` binary: a headless host for Myth II, TFL, or Myth III whose own player only
   observes. Runs its own sim from stamped commands, writes one film per game, supports Myth II
-  tactical bot seats controlled from the lobby with `.bot <num>` (`bot`), can auto-register
+  tactical bot seats controlled from the lobby with `.bot <num> [easy|normal|hard]` (`bot`), can auto-register
   Myth II and Myth III lobbies with a metaserver (`metaserver_host`), and optionally manages an
   on-demand multi-room pool (`rooms/{mod,backend,control}`: `RoomManager`, per-IP creation rate limits,
   idle/empty room reaping, loopback control API).
+- `mandrake-bot-arena` binary: multi-threaded headless Myth II bot self-play benchmark (`bench`) and
+  evolutionary parameter trainer (`train`) built on `bot::arena`.
 - `mandrake-metaserver` binary: standalone Myth II / TFL / Myth III metaserver (login + room servers, chat,
   buddy/order lists, game hosting & reverse-connect proxy coordination, scoring, and film uploads).
 - `mandrake-ws-proxy` binary (`proxy/{mod,config,rooms_bridge,session}` + shared `http`): carries

@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 # Headless dedicated server for Myth II, TFL, and Myth III network games ("Server is Observer" host
-# with its own authoritative sim). Binaries: `mandrake-server`, `mandrake-ws-proxy`, and `mandrake-ws-tunnel`.
+# with its own authoritative sim). Binaries: `mandrake-server`, `mandrake-metaserver`,
+# `mandrake-ws-proxy`, `mandrake-ws-tunnel`, and `mandrake-bot-arena`.
 [[bin]]
 name = "mandrake-server"
 path = "src/main.rs"
+
+[[bin]]
+name = "mandrake-bot-arena"
+path = "src/bin/mandrake-bot-arena.rs"
 
 [dependencies]
 mandrake-common.workspace = true

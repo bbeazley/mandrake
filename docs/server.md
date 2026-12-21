@@ -29,7 +29,8 @@ host with **"Server is Observer"** on:
 
 The binaries: `mandrake-server` (the dedicated game server), `mandrake-metaserver` (the standalone
 Myth II / TFL / Myth III metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge,
-and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
+and web site), `mandrake-ws-tunnel` (a test aid), and `mandrake-bot-arena` (the headless Myth II
+bot Elo benchmark and evolutionary parameter trainer). Module map:
 
 | Module | What |
 |-|-|
@@ -42,7 +43,7 @@ and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
-| `mandrake_server::bot` | Myth II dedicated-server tactical bots (`BotMatchRoster`, `BotBrain`, tag-driven unit roles, `4x4` terrain grid, friendly-fire micro) |
+| `mandrake_server::bot` | Myth II dedicated-server tactical bots (`BotMatchRoster`, `BotBrain`, `BotDifficulty`, `BotParams`, ballistic LOS, wet-dud & friendly-fire micro, multi-squad flanking, and headless `arena`) |
 | `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
 | `mandrake_server::rooms` | bounded on-demand multi-room manager (`rooms::{backend, control}`: `RoomManager`, `RoomBackend`, `validate_room_code`), port pool, atomic per-IP rate limiting, reaper, and loopback HTTP control API |
 | `mandrake_server::proxy` | the WebSocket proxy (`proxy::{config, rooms_bridge, session}`), allowlist-only metaserver bridge, trusted reverse-proxy header resolution, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `TrustedProxy`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
@@ -190,12 +191,15 @@ restart in 30 seconds.") and restarts with the same players.
 Myth II lobbies on `mandrake-server` support server-side tactical bot seats without changing the
 1.8.5 wire protocol or `.m2rec` film format:
 
-- **Lobby commands**: `.bot <num>` sets the bot count (clamped to the map's open army capacity),
-  `.bot 0` clears all bots, and bare `.bot` reports the active count and cap. Mandrake desktop and
-  web clients recognize `.bot` in lobby chat and whisper it privately to player 0
-  (`ChatTo::Player(0)`); original 1.8.5 clients can whisper `.bot <num>` to row 0 or send
-  `!bot <num>` in public lobby chat. Each human player joining a Myth II lobby receives a private
-  `Server` welcome line (`game::BOT_WELCOME_CHAT`) with `.bot <num>` / `!bot <num>` instructions.
+- **Lobby commands and difficulty tiers**: `.bot <num> [easy|normal|hard]` sets the bot count
+  (clamped to the map's open army capacity) and optional lobby bot difficulty (`normal` by
+  default), `.bot <easy|normal|hard>` switches difficulty for current and future bots without
+  changing the count, `.bot 0` clears all bots, and bare `.bot` reports the active count, cap, and
+  difficulty. Mandrake desktop and web clients recognize `.bot` in lobby chat and whisper it
+  privately to player 0 (`ChatTo::Player(0)`); original 1.8.5 clients can whisper `.bot ...` to
+  row 0 or send `!bot ...` in public lobby chat. Each human player joining a Myth II lobby
+  receives a private `Server` welcome line (`game::BOT_WELCOME_CHAT`) with `.bot` / `!bot`
+  instructions.
 - **Permissions and human presence**: when a lobby has an owner (`Owner`), only the owner may
   change the bot count (the owner can also click **Boot** on a bot row); in an ownerless autohost
   lobby, any human player may run `.bot <num>` / `!bot <num>`. Autohost still requires at least
@@ -216,17 +220,27 @@ Myth II lobbies on `mandrake-server` support server-side tactical bot seats with
   after postgame with `ready = 1`). `team_locked = 1` disables **Join Team** on bot rows, the host
   ignores `SEAT` requests targeting bots, and `human_sides + bots <= map_army_slots` guarantees each
   bot receives its own solo army at map load.
-- **Sans-IO seats and read-only tactical brain**: each bot is an in-memory `mandrake_net::Joiner` on
-  `Host` (no extra sockets or threads), answering barriers and `0 ms` pings automatically. During
-  active play in `Server::play`, `BotMatchRoster` steps one `BotBrain` per bot against an immutable
+- **Sans-IO seats and parameterized tactical brain**: each bot is an in-memory
+  `mandrake_net::Joiner` on `Host` (no extra sockets or threads), answering barriers and `0 ms`
+  pings automatically. During active play in `Server::play`, `BotMatchRoster` steps one
+  integer-only `BotBrain` per bot (`BotParams::EASY`, `NORMAL`, or `HARD`) against an immutable
   `&Simulation` view with a private `BotRng` (never mutating sim state or drawing from
   `BungieRng`), emits a tick-0 `SyncFormation` followed by staggered (`bot_slot * 5` ticks),
-  rate-limited (`<= 3` commands/s) orders stamped by `Host` and recorded into `.m2rec`:
+  rate-limited (`1/s` Easy, `2/s` Normal, `3/s` Hard) orders stamped by `Host` and recorded into
+  `.m2rec`:
   tag-driven unit classification (`MeleeVanguard`, `RangedDirect`, `ExplosiveArtillery`,
-  `Detonator`, `HealerSupport`), fair perception (ignoring invisible/submerged enemies and
-  staying idle during `planning_time`), a `4x4`-cell terrain/elevation/media influence grid,
-  mode strategy for Body Count / KOTH / LMOTH, and friendly-fire splash gating, focus-fire,
-  hazard evasion, and healer/detonator specials.
+  `Detonator`, `HealerSupport`, including `duds_in_water` for media-extinguished explosives),
+  fair perception (ignoring invisible/submerged enemies and staying idle during `planning_time`),
+  1-cell heightfield ballistic LOS (`has_clear_ballistic_los`) and `4x4`-cell terrain/media
+  influence grids, humanized reaction latency (`reaction_delay_ticks`), a single virtual-camera
+  attention window (`attention_radius_wu`), bounded perpendicular trajectory juking
+  (`juke_chance_pct`), mode and trade postures (`FlankAttack`, `PokeAndScreen`,
+  `HoldHighGround`, KOTH/LMOTH hill control), anti-AoE loose formations, wet-dud and
+  friendly-fire splash gating, shoot-step ranged kiting (`Hard`), and healer/detonator specials.
+- **Headless benchmark and trainer (`mandrake-bot-arena`)**: runs multi-threaded socket-free
+  lockstep `Simulation` matches (`mandrake-bot-arena bench` for mirrored-seed W/L/D, Elo + 95% CI,
+  damage trade, friendly-fire, wet-dud, and projectile dodge rates; `mandrake-bot-arena train` for
+  antithetic rank-weighted diagonal NES optimization within humanization clamps).
 
 ## One lobby and its games (`mandrake_server::game`)
 

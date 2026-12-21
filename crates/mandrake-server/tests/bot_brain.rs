@@ -6,12 +6,14 @@ use mandrake_server::bot::roles::{
     MONSTER_MODE_DEAD, MONSTER_MODE_DYING, OBJECT_FLAG_MEDIA_SUBMERGED, OBJECT_FLAG_NO_SHAPE,
 };
 use mandrake_server::bot::{
-    BotBrain, BotMatchRoster, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL,
+    BotBrain, BotDifficulty, BotMatchRoster, BotParams, FORMATION_LOOSE_LINE,
+    FORMATION_STAGGERED_LINE, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL,
     GAME_TYPE_LAST_MAN_ON_THE_HILL, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP,
     KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS, MAX_COMMANDS_PER_SECOND,
-    MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, MediaDepth, RATE_WINDOW_TICKS,
-    StrategicPosture, TARGET_FLAG_SPECIAL, TerrainGrid, UnitRole, classify_definition,
-    classify_monster, is_enemy_perceivable, is_friendly_controllable,
+    MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, MediaDepth,
+    PROJECTILE_FLAG_MEDIA_EXTINGUISHED, RATE_WINDOW_TICKS, StrategicPosture, TARGET_FLAG_SPECIAL,
+    TerrainGrid, UnitRole, classify_definition, classify_monster, has_clear_ballistic_los,
+    is_enemy_perceivable, is_friendly_controllable, is_point_wet_for_explosives,
     is_valid_dedicated_myth2_command,
 };
 use mandrake_sim::engine_move::{EngineMover, MoveMode, MovementDefinition, distance2d};
@@ -730,8 +732,14 @@ fn fair_perception_ignores_invisible_dead_and_uncontrollable_units() {
     sim.engine.monsters[submerged_enemy].flags &= !MONSTER_FLAG_INVISIBLE;
     assert!(is_enemy_perceivable(&sim.engine, submerged_enemy, 0));
 
-    let tick10 = bot.tick_at(&sim, 10);
-    let targeted = tick10.iter().any(|pkt| match &pkt.payload {
+    let tick10_rate_limited = bot.tick_at(&sim, 10);
+    assert!(
+        tick10_rate_limited.is_empty(),
+        "default Normal bot (2 cmds/sec) must enforce rate limit after tick-0 SyncFormation + Movement"
+    );
+
+    let tick30 = bot.tick_at(&sim, 30);
+    let targeted = tick30.iter().any(|pkt| match &pkt.payload {
         CommandPayload::Target(t) => t.target_ids.contains(&submerged_id),
         _ => false,
     });
@@ -882,7 +890,7 @@ fn friendly_fire_blast_gate_blocks_friendly_splash_and_retargets_safe_backline()
     let (_, backline_archer_id) = spawn_unit(&mut sim, defs.archer, 2, 1, (20, 14), 300, 300);
     spawn_unit(&mut sim, defs.archer, 2, 1, (21, 14), 300, 300);
 
-    let retarget_orders = bot.tick_at(&sim, 10);
+    let retarget_orders = bot.tick_at(&sim, 30);
     let retargeted_backline = retarget_orders.iter().any(|pkt| match &pkt.payload {
         CommandPayload::Target(t) => {
             t.unit_ids.contains(&bomber_id)
@@ -1111,6 +1119,17 @@ fn ranged_focus_fire_hazard_scatter_healer_inventory_heal_and_detonator_burst() 
     let (mut proj_sim, proj_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
     let (_, pw1) = spawn_unit(&mut proj_sim, proj_defs.warrior, 1, 0, (20, 20), 400, 400);
     let (_, pw2) = spawn_unit(&mut proj_sim, proj_defs.warrior, 1, 0, (20, 21), 400, 400);
+    let mut proj_bot = BotBrain::with_params(
+        33,
+        1,
+        0,
+        BotParams {
+            juke_chance_pct: 100,
+            ..BotParams::HARD
+        },
+    );
+    let _ = proj_bot.tick_at(&proj_sim, 0);
+
     let flight_def = std::sync::Arc::clone(&proj_sim.engine.catalog.flights[&proj_defs.bomb_proj]);
     let desc = mandrake_sim::projectiles::LaunchDescriptor {
         flags: 0,
@@ -1123,17 +1142,19 @@ fn ranged_focus_fire_hazard_scatter_healer_inventory_heal_and_detonator_burst() 
     let incoming = FlightProjectile::launch(1, &flight_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
     proj_sim.engine.projectile_records.push(Box::new(incoming));
 
-    let mut proj_bot = BotBrain::new(33, 1, 0);
-    let proj_orders = proj_bot.tick_at(&proj_sim, 0);
-    let scattered_proj = proj_orders.iter().any(|pkt| match &pkt.payload {
-        CommandPayload::General(g) => {
-            g.action == GENERAL_SCATTER && g.unit_ids.contains(&pw1) && g.unit_ids.contains(&pw2)
-        }
+    let proj_first_seen = proj_bot.tick_at(&proj_sim, 10);
+    assert!(
+        proj_first_seen.is_empty(),
+        "reaction_delay_ticks must prevent frame-0 flight projectile dodging"
+    );
+    let proj_orders = proj_bot.tick_at(&proj_sim, 30);
+    let juked_proj = proj_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) => m.unit_ids.contains(&pw1) && m.unit_ids.contains(&pw2),
         _ => false,
     });
     assert!(
-        scattered_proj,
-        "friendly clump must Scatter when an explosive projectile trajectories into them"
+        juked_proj,
+        "friendly clump must juke perpendicular to an explosive projectile after reaction_delay_ticks"
     );
 
     let (mut heal_sim, heal_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
@@ -1179,7 +1200,12 @@ fn ranged_focus_fire_hazard_scatter_healer_inventory_heal_and_detonator_burst() 
     );
 
     let step10 = heal_bot.tick_at(&heal_sim, 10);
-    let heal_target = step10.iter().any(|pkt| match &pkt.payload {
+    assert!(
+        step10.is_empty(),
+        "Normal 2-cmd/sec rate cap must defer third command within the first 30 ticks"
+    );
+    let step30 = heal_bot.tick_at(&heal_sim, 30);
+    let heal_target = step30.iter().any(|pkt| match &pkt.payload {
         CommandPayload::Target(t) => {
             t.flags & TARGET_FLAG_SPECIAL != 0
                 && t.unit_ids == vec![healer_id]
@@ -1189,7 +1215,7 @@ fn ranged_focus_fire_hazard_scatter_healer_inventory_heal_and_detonator_burst() 
     });
     assert!(
         heal_target,
-        "equipped healer must emit special Target (flags=2) on ally below 60% HP: step10={step10:?} game_state={} healer_flags={:#x} carried={} wounded_hp={}",
+        "equipped healer must emit special Target (flags=2) on ally below 60% HP: step30={step30:?} game_state={} healer_flags={:#x} carried={} wounded_hp={}",
         heal_sim.engine.game.state,
         heal_sim.engine.monsters[healer_idx].flags,
         heal_sim.engine.combat(healer_idx).carried,
@@ -1573,5 +1599,584 @@ fn five_player_equal_army_body_count_ffa_advances_instead_of_camping() {
         ),
         "weakened army (<85% of strongest rival) in 5-player FFA should HoldHighGround, got {:?}",
         weakened_plan.posture
+    );
+}
+
+#[test]
+fn difficulty_tiers_enforce_apm_caps_and_humanization_bounds() {
+    assert_eq!(BotBrain::new(1, 1, 0).difficulty(), BotDifficulty::Normal);
+
+    for (diff, expected_cap) in [
+        (BotDifficulty::Easy, 1usize),
+        (BotDifficulty::Normal, 2usize),
+        (BotDifficulty::Hard, 3usize),
+    ] {
+        let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (12, 16), 400, 400);
+        spawn_unit(&mut sim, defs.archer, 1, 0, (10, 16), 300, 300);
+        spawn_unit(&mut sim, defs.bomber, 1, 0, (9, 16), 300, 300);
+        spawn_unit(&mut sim, defs.warrior, 2, 1, (22, 16), 400, 400);
+        spawn_unit(&mut sim, defs.detonator, 2, 1, (20, 16), 200, 200);
+
+        let mut brain = BotBrain::with_difficulty(1234, 1, 0, diff);
+        let mut history = Vec::new();
+        for tick in 0..180u32 {
+            let pkts = brain.tick_at(&sim, tick);
+            for mut pkt in pkts {
+                history.push(tick);
+                pkt.tick = tick + 1;
+                sim.commands_by_tick.entry(tick + 1).or_default().push(pkt);
+            }
+            sim.step_with_commands();
+        }
+        assert!(!history.is_empty(), "{diff} emitted no commands");
+        for start in 0..180u32 {
+            let in_window = history
+                .iter()
+                .filter(|&&t| t >= start && t < start + RATE_WINDOW_TICKS)
+                .count();
+            assert!(
+                in_window <= expected_cap,
+                "{diff} exceeded {expected_cap} commands/sec in [{start}, {}): {in_window}",
+                start + RATE_WINDOW_TICKS
+            );
+        }
+    }
+}
+
+#[test]
+fn airborne_projectile_reaction_delay_prevents_frame_zero_dodging_and_jukes_perpendicularly() {
+    let launch_bottle = |sim: &mut Simulation, bomb_proj: FourCC| {
+        let flight_def = std::sync::Arc::clone(&sim.engine.catalog.flights[&bomb_proj]);
+        let desc = mandrake_sim::projectiles::LaunchDescriptor {
+            flags: 0,
+            position: [
+                15 * WORLD_UNITS_PER_CELL,
+                20 * WORLD_UNITS_PER_CELL + 256,
+                360,
+            ],
+            velocity: [220, 0, -20],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let incoming =
+            FlightProjectile::launch(77, &flight_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+        sim.engine.projectile_records.push(Box::new(incoming));
+    };
+    let make_bottle_scene = || {
+        let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+        for cy in 21..26 {
+            for cx in 18..24 {
+                let idx = (cy * 48 + cx) as usize;
+                sim.engine.cells.flags[idx] = CELL_MEDIA | 0x0066;
+                sim.engine.heights[idx] = (-200, 20);
+            }
+        }
+        let (u_idx, u_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (20, 20), 400, 400);
+        spawn_unit(&mut sim, defs.warrior, 2, 1, (38, 20), 400, 400);
+        (sim, defs.bomb_proj, u_idx, u_id)
+    };
+
+    let (mut easy_sim, bomb_proj, _, easy_uid) = make_bottle_scene();
+    let mut easy_bot = BotBrain::with_difficulty(500, 1, 0, BotDifficulty::Easy);
+    let _ = easy_bot.tick_at(&easy_sim, 0);
+    launch_bottle(&mut easy_sim, bomb_proj);
+    for t in [10u32, 19, 30, 50] {
+        let pkts = easy_bot.tick_at(&easy_sim, t);
+        let juked = pkts.iter().any(|p| match &p.payload {
+            CommandPayload::Movement(m) => {
+                m.unit_ids == vec![easy_uid]
+                    && m.waypoints
+                        .first()
+                        .is_some_and(|wp| (wp.x - (20 * WORLD_UNITS_PER_CELL + 256)).abs() <= 64)
+            }
+            _ => false,
+        });
+        assert!(
+            !juked,
+            "Easy bot must never juke flight projectiles (tick {t})"
+        );
+    }
+
+    let (mut normal_sim, bomb_proj, _, normal_uid) = make_bottle_scene();
+    let mut normal_bot = BotBrain::with_params(
+        501,
+        1,
+        0,
+        BotParams {
+            juke_chance_pct: 100,
+            ..BotParams::NORMAL
+        },
+    );
+    let _ = normal_bot.tick_at(&normal_sim, 0);
+    launch_bottle(&mut normal_sim, bomb_proj);
+    let normal_t10 = normal_bot.tick_at(&normal_sim, 10);
+    assert!(
+        normal_t10.is_empty(),
+        "Normal bot must never dodge on frame 0 when flight first appears"
+    );
+    let normal_t19 = normal_bot.tick_at(&normal_sim, 19);
+    assert!(
+        normal_t19.is_empty(),
+        "Normal bot (reaction_delay_ticks=21) must ignore 9-tick-old flight"
+    );
+    let normal_t31 = normal_bot.tick_at(&normal_sim, 31);
+    assert!(
+        normal_t31.iter().any(
+            |p| matches!(&p.payload, CommandPayload::Movement(m) if m.unit_ids == vec![normal_uid])
+        ),
+        "Normal bot must react once flight age >= 21 ticks"
+    );
+
+    let (mut hard_sim, bomb_proj, u_idx, hard_uid) = make_bottle_scene();
+    let origin = hard_sim.engine.monsters[u_idx].position;
+    let mut hard_bot = BotBrain::with_params(
+        502,
+        1,
+        0,
+        BotParams {
+            juke_chance_pct: 100,
+            ..BotParams::HARD
+        },
+    );
+    let _ = hard_bot.tick_at(&hard_sim, 0);
+    launch_bottle(&mut hard_sim, bomb_proj);
+    let hard_t10 = hard_bot.tick_at(&hard_sim, 10);
+    assert!(hard_t10.is_empty(), "Hard bot must never dodge on frame 0");
+    assert_eq!(hard_bot.micro_memory().first_seen_flight_ticks().len(), 1);
+
+    let hard_t19 = hard_bot.tick_at(&hard_sim, 19);
+    let juke_wp = hard_t19
+        .iter()
+        .find_map(|p| match &p.payload {
+            CommandPayload::Movement(m) if m.unit_ids == vec![hard_uid] => {
+                m.waypoints.first().copied()
+            }
+            _ => None,
+        })
+        .expect("Hard bot (reaction_delay_ticks=9) must juke at tick 19 when flight matures");
+    let dx = juke_wp.x - origin.0;
+    let dy = juke_wp.y - origin.1;
+    assert!(
+        dx.abs() <= 64 && dy.abs() >= 2 * WORLD_UNITS_PER_CELL,
+        "juke vector ({dx}, {dy}) must be perpendicular to incoming +X velocity (220, 0)"
+    );
+    assert!(
+        dy < 0,
+        "perpendicular juke must choose dry -Y side over deep water on +Y side (dy={dy})"
+    );
+
+    hard_sim.engine.projectile_records.clear();
+    let _ = hard_bot.tick_at(&hard_sim, 30);
+    assert!(
+        hard_bot.micro_memory().first_seen_flight_ticks().is_empty(),
+        "expired flight projectiles must be pruned from MicroMemoryState"
+    );
+
+    let mut zero_roll_seen = false;
+    let mut pass_roll_seen = false;
+    for seed in 1..40u32 {
+        let (mut sim_s, bomb_s, _, uid_s) = make_bottle_scene();
+        let mut b = BotBrain::with_params(seed, 1, 0, BotParams::NORMAL);
+        let _ = b.tick_at(&sim_s, 0);
+        launch_bottle(&mut sim_s, bomb_s);
+        let _ = b.tick_at(&sim_s, 10);
+        let r31 = b.tick_at(&sim_s, 31);
+        let j31 = r31.iter().any(|p| match &p.payload {
+            CommandPayload::Movement(m) => {
+                m.unit_ids == vec![uid_s]
+                    && m.waypoints.first().is_some_and(|wp| {
+                        (wp.x - origin.0).abs() <= 64
+                            && (wp.y - origin.1).abs() >= 2 * WORLD_UNITS_PER_CELL
+                    })
+            }
+            _ => false,
+        });
+        if j31 {
+            pass_roll_seen = true;
+        } else {
+            zero_roll_seen = true;
+            let r50 = b.tick_at(&sim_s, 50);
+            let j50 = r50.iter().any(|p| match &p.payload {
+                CommandPayload::Movement(m) => {
+                    m.unit_ids == vec![uid_s]
+                        && m.waypoints.first().is_some_and(|wp| {
+                            (wp.x - origin.0).abs() <= 64
+                                && (wp.y - origin.1).abs() >= 2 * WORLD_UNITS_PER_CELL
+                        })
+                }
+                _ => false,
+            });
+            assert!(
+                !j50,
+                "failed juke roll must be cached per (unit, flight) and not re-rolled later"
+            );
+        }
+    }
+    assert!(
+        zero_roll_seen && pass_roll_seen,
+        "35% Normal juke_chance_pct must deterministically pass some flights and let others hit"
+    );
+}
+
+#[test]
+fn virtual_camera_attention_focus_micros_only_one_active_engagement_at_a_time() {
+    let (mut sim, defs) = build_base_sim(64, 64, &[(1, 0), (2, 1)]);
+    let (_, near_arch_id) = spawn_unit(&mut sim, defs.archer, 1, 0, (8, 8), 300, 300);
+    let (_, near_enemy_id) = spawn_unit(&mut sim, defs.detonator, 2, 1, (14, 8), 200, 200);
+
+    let (_, far_arch_id) = spawn_unit(&mut sim, defs.archer, 1, 0, (52, 52), 300, 300);
+    spawn_unit(&mut sim, defs.detonator, 2, 1, (61, 52), 200, 200);
+
+    let flight_def = std::sync::Arc::clone(&sim.engine.catalog.flights[&defs.bomb_proj]);
+    let desc = mandrake_sim::projectiles::LaunchDescriptor {
+        flags: 0,
+        position: [
+            47 * WORLD_UNITS_PER_CELL,
+            52 * WORLD_UNITS_PER_CELL + 256,
+            360,
+        ],
+        velocity: [220, 0, -20],
+        facing: 0,
+        elevation: 0,
+        owner_object: -1,
+    };
+    let far_bottle =
+        FlightProjectile::launch(88, &flight_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+    sim.engine.projectile_records.push(Box::new(far_bottle));
+
+    let mut bot = BotBrain::with_params(
+        777,
+        1,
+        0,
+        BotParams {
+            juke_chance_pct: 100,
+            ..BotParams::NORMAL
+        },
+    );
+    let t0 = bot.tick_at(&sim, 0);
+    let focus = bot.attention_focus().expect("attention focus computed");
+    assert!(
+        distance2d(
+            focus.0 - 8 * WORLD_UNITS_PER_CELL,
+            focus.1 - 8 * WORLD_UNITS_PER_CELL
+        ) <= 3 * WORLD_UNITS_PER_CELL,
+        "attention focus {focus:?} must lock onto closer active contact at (8, 8)"
+    );
+
+    let mut all_micro = t0;
+    all_micro.extend(bot.tick_at(&sim, 30));
+
+    let focused_near = all_micro.iter().any(|p| match &p.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&near_arch_id)
+                && !t.unit_ids.contains(&far_arch_id)
+                && t.target_ids == vec![near_enemy_id]
+        }
+        _ => false,
+    });
+    assert!(
+        focused_near,
+        "focus-fire must command only friendly units inside attention_radius_wu"
+    );
+
+    let juked_far = all_micro.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids == vec![far_arch_id]
+                && m.waypoints
+                    .first()
+                    .is_some_and(|wp| (wp.y - (52 * WORLD_UNITS_PER_CELL + 256)).abs() >= 1024)
+        }
+        _ => false,
+    });
+    assert!(
+        !juked_far,
+        "projectile juke outside attention_radius_wu must be suppressed by single virtual-camera focus"
+    );
+}
+
+#[test]
+fn ballistic_los_blocks_direct_fire_behind_ridge_and_allows_high_arc_artillery() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    for cy in 0..48 {
+        for cx in 15..18 {
+            sim.engine.heights[(cy * 48 + cx) as usize] = (650, 0);
+        }
+    }
+
+    let shooter = (
+        10 * WORLD_UNITS_PER_CELL + 256,
+        20 * WORLD_UNITS_PER_CELL + 256,
+    );
+    let occluded_enemy = (
+        21 * WORLD_UNITS_PER_CELL + 256,
+        20 * WORLD_UNITS_PER_CELL + 256,
+    );
+    assert!(
+        !has_clear_ballistic_los(&sim.engine, shooter, 0, occluded_enemy, 0, false),
+        "650-WU ridge must block low-arc direct arrow LOS"
+    );
+    assert!(
+        has_clear_ballistic_los(&sim.engine, shooter, 0, occluded_enemy, 0, true),
+        "650-WU ridge at 11 cells must allow high-arc lobbed artillery trajectory"
+    );
+
+    for cy in 0..48 {
+        for cx in 15..18 {
+            sim.engine.heights[(cy * 48 + cx) as usize] = (2200, 0);
+        }
+    }
+    assert!(
+        !has_clear_ballistic_los(&sim.engine, shooter, 0, occluded_enemy, 0, true),
+        "2200-WU canyon wall must block even high-arc artillery"
+    );
+
+    for cy in 0..48 {
+        for cx in 15..18 {
+            sim.engine.heights[(cy * 48 + cx) as usize] = (650, 0);
+        }
+    }
+    let (_, arch_id) = spawn_unit(&mut sim, defs.archer, 1, 0, (10, 20), 300, 300);
+    let (_, hidden_wight_id) = spawn_unit(&mut sim, defs.detonator, 2, 1, (20, 20), 200, 200);
+    let (_, clear_enemy_id) = spawn_unit(&mut sim, defs.warrior, 2, 1, (10, 28), 400, 400);
+
+    let mut bot = BotBrain::with_difficulty(610, 1, 0, BotDifficulty::Hard);
+    let orders = bot.tick_at(&sim, 0);
+    let targeted_clear = orders.iter().any(|p| match &p.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&arch_id)
+                && t.target_ids == vec![clear_enemy_id]
+                && !t.target_ids.contains(&hidden_wight_id)
+        }
+        _ => false,
+    });
+    assert!(
+        targeted_clear,
+        "archer focus-fire must skip ridge-occluded enemy and target visible enemy: {orders:?}"
+    );
+}
+
+#[test]
+fn wet_ground_dud_gate_skips_water_for_media_extinguished_bottles_but_not_waterproof_bombs() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let bottle_proj = FourCC::new(*b"pbtl");
+    register_proj(
+        &mut sim.engine,
+        bottle_proj,
+        PROJECTILE_FLAG_MEDIA_EXTINGUISHED,
+        4,
+        DAMAGE_FLAG_AREA,
+        220,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        256,
+        None,
+        None,
+    );
+    let dwarf_def = add_monster_def(
+        &mut sim.engine,
+        FourCC::new(*b"mdwf"),
+        4,
+        0,
+        0,
+        bottle_proj,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        8 * WORLD_UNITS_PER_CELL as i16,
+        256,
+    );
+    let dwarf_profile = classify_definition(&sim.engine, dwarf_def);
+    assert_eq!(dwarf_profile.role, UnitRole::ExplosiveArtillery);
+    assert!(dwarf_profile.duds_in_water);
+    assert_eq!(dwarf_profile.base_speed, 12);
+    assert_eq!(dwarf_profile.attack_recovery_ticks, 15);
+    assert!(!classify_definition(&sim.engine, defs.bomber).duds_in_water);
+
+    for cy in 18..24 {
+        for cx in 18..24 {
+            let idx = (cy * 48 + cx) as usize;
+            sim.engine.cells.flags[idx] = CELL_MEDIA | 0x0066;
+            sim.engine.heights[idx] = (-30, 10);
+        }
+    }
+    assert!(is_point_wet_for_explosives(
+        &sim.engine,
+        (20 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL)
+    ));
+    assert!(!is_point_wet_for_explosives(
+        &sim.engine,
+        (19 * WORLD_UNITS_PER_CELL, 14 * WORLD_UNITS_PER_CELL)
+    ));
+
+    let (dwarf_idx, dwarf_id) = spawn_unit(&mut sim, dwarf_def, 1, 0, (14, 18), 300, 300);
+    let (wet_enemy_idx, wet_enemy_id) =
+        spawn_unit(&mut sim, defs.detonator, 2, 1, (20, 20), 200, 200);
+    let (_, dry_enemy_id) = spawn_unit(&mut sim, defs.warrior, 2, 1, (19, 14), 400, 400);
+    sim.engine.monsters[dwarf_idx].flags |= 0x0008;
+    sim.engine.combat_mut(dwarf_idx).target = wet_enemy_idx as i16;
+
+    let mut bot = BotBrain::with_difficulty(620, 1, 0, BotDifficulty::Normal);
+    let orders = bot.tick_at(&sim, 0);
+    let retargeted_dry = orders.iter().any(|p| match &p.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&dwarf_id)
+                && t.target_ids == vec![dry_enemy_id]
+                && !t.target_ids.contains(&wet_enemy_id)
+        }
+        _ => false,
+    });
+    assert!(
+        retargeted_dry,
+        "Dwarf with duds_in_water must avoid wet enemy and retarget dry enemy: {orders:?}"
+    );
+}
+
+#[test]
+fn flank_attack_wings_bottle_baiting_scout_loose_aoe_formations_poke_and_screen_and_kiting() {
+    let (mut normal_sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    for dy in 0..5 {
+        spawn_unit(&mut normal_sim, defs.warrior, 1, 0, (10, 18 + dy), 400, 400);
+    }
+    spawn_unit(&mut normal_sim, defs.bomber, 2, 1, (22, 20), 300, 300);
+    spawn_unit(&mut normal_sim, defs.warrior, 2, 1, (21, 20), 400, 400);
+
+    let mut normal_bot = BotBrain::with_difficulty(701, 1, 0, BotDifficulty::Normal);
+    let mut normal_orders = normal_bot.tick_at(&normal_sim, 0);
+    normal_orders.extend(normal_bot.tick_at(&normal_sim, 40));
+    match normal_bot.strategic_plan().unwrap().posture {
+        StrategicPosture::FlankAttack { scout_goal, .. } => {
+            assert_eq!(
+                scout_goal, None,
+                "Normal FlankAttack uses 2-way Center + Flank"
+            );
+        }
+        other => panic!("expected Normal FlankAttack against enemy AoE, got {other:?}"),
+    }
+    let saw_anti_aoe_form = normal_orders.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => {
+            matches!(m.formation, FORMATION_LOOSE_LINE | FORMATION_STAGGERED_LINE)
+        }
+        _ => false,
+    });
+    assert!(
+        saw_anti_aoe_form,
+        "vanguard near enemy AoE must use Loose or Staggered anti-AoE formations"
+    );
+
+    let (mut hard_sim, h_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let fast_scout_def = add_monster_def(
+        &mut hard_sim.engine,
+        FourCC::new(*b"msct"),
+        1,
+        0,
+        0,
+        FourCC::new(*b"pswd"),
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    hard_sim.engine.monster_definitions[fast_scout_def].speed = 32;
+    let (_, scout_uid) = spawn_unit(&mut hard_sim, fast_scout_def, 1, 0, (10, 17), 250, 250);
+    for dy in 0..4 {
+        spawn_unit(&mut hard_sim, h_defs.warrior, 1, 0, (10, 18 + dy), 400, 400);
+    }
+    spawn_unit(&mut hard_sim, h_defs.bomber, 2, 1, (26, 20), 300, 300);
+    spawn_unit(&mut hard_sim, h_defs.warrior, 2, 1, (25, 20), 400, 400);
+
+    let mut hard_bot = BotBrain::with_difficulty(702, 1, 0, BotDifficulty::Hard);
+    let mut hard_orders = hard_bot.tick_at(&hard_sim, 0);
+    hard_orders.extend(hard_bot.tick_at(&hard_sim, 20));
+    hard_orders.extend(hard_bot.tick_at(&hard_sim, 40));
+    match hard_bot.strategic_plan().unwrap().posture {
+        StrategicPosture::FlankAttack { scout_goal, .. } => {
+            assert!(
+                scout_goal.is_some(),
+                "Hard FlankAttack with >=5 vanguard vs AoE must assign a bottle-baiting scout"
+            );
+        }
+        other => panic!("expected Hard 3-way FlankAttack, got {other:?}"),
+    }
+    let scout_solo_move = hard_orders.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => m.unit_ids == vec![scout_uid],
+        _ => false,
+    });
+    assert!(
+        scout_solo_move,
+        "fastest lightest vanguard unit must be split out as the solo scout decoy"
+    );
+
+    let (mut poke_sim, p_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    for cy in 16..28 {
+        for cx in 18..24 {
+            let idx = (cy * 48 + cx) as usize;
+            poke_sim.engine.cells.flags[idx] = CELL_MEDIA | 0x0066;
+            poke_sim.engine.heights[idx] = (-20, 20);
+        }
+        for cx in 24..34 {
+            let idx = (cy * 48 + cx) as usize;
+            poke_sim.engine.heights[idx] = (500, 0);
+        }
+    }
+    spawn_unit(&mut poke_sim, p_defs.warrior, 1, 0, (13, 20), 400, 400);
+    spawn_unit(&mut poke_sim, p_defs.archer, 1, 0, (11, 20), 300, 300);
+    spawn_unit(&mut poke_sim, p_defs.bomber, 2, 1, (26, 20), 400, 400);
+    spawn_unit(&mut poke_sim, p_defs.warrior, 2, 1, (25, 20), 400, 400);
+    spawn_unit(&mut poke_sim, p_defs.warrior, 2, 1, (25, 21), 400, 400);
+
+    let mut poke_bot = BotBrain::with_difficulty(703, 1, 0, BotDifficulty::Hard);
+    let _ = poke_bot.tick_at(&poke_sim, 0);
+    assert!(
+        matches!(
+            poke_bot.strategic_plan().unwrap().posture,
+            StrategicPosture::PokeAndScreen { .. }
+        ),
+        "Hard bot facing uphill + wet crossing into stronger enemy AoE must enter PokeAndScreen, got {:?}",
+        poke_bot.strategic_plan().unwrap().posture
+    );
+
+    let make_kite_scene = || {
+        let (mut k_sim, k_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+        let (_, aid) = spawn_unit(&mut k_sim, k_defs.archer, 1, 0, (20, 20), 300, 300);
+        spawn_unit(&mut k_sim, k_defs.warrior, 2, 1, (22, 20), 400, 400);
+        (k_sim, aid)
+    };
+
+    let (norm_kite_sim, norm_aid) = make_kite_scene();
+    let mut norm_kite_bot = BotBrain::with_difficulty(704, 1, 0, BotDifficulty::Normal);
+    let norm_k_orders = norm_kite_bot.tick_at(&norm_kite_sim, 0);
+    let norm_kited = norm_k_orders.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids == vec![norm_aid]
+                && m.waypoints
+                    .first()
+                    .is_some_and(|wp| wp.x < 19 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(!norm_kited, "Normal bot must have archer kiting disabled");
+
+    let (hard_kite_sim, hard_aid) = make_kite_scene();
+    let mut hard_kite_bot = BotBrain::with_difficulty(705, 1, 0, BotDifficulty::Hard);
+    let hard_k_t0 = hard_kite_bot.tick_at(&hard_kite_sim, 0);
+    let hard_kited_t0 = hard_k_t0.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids == vec![hard_aid]
+                && m.waypoints
+                    .first()
+                    .is_some_and(|wp| wp.x < 19 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(
+        hard_kited_t0,
+        "Hard bot must kite unscreened archer away from closing melee: {hard_k_t0:?}"
+    );
+    let hard_k_t10 = hard_kite_bot.tick_at(&hard_kite_sim, 10);
+    let kited_again_on_cooldown = hard_k_t10.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => m.unit_ids == vec![hard_aid],
+        _ => false,
+    });
+    assert!(
+        !kited_again_on_cooldown,
+        "kite cooldown hysteresis must let archer shoot between retreat steps instead of fleeing endlessly"
     );
 }
