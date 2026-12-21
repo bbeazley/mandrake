@@ -30,7 +30,10 @@ so a diagnostic names the file's own line.
 
 **Which file.** `--conf FILE` picks it: a bare name (`--conf mandrake.modernretro.toml`) is looked
 up beside the executable first (when present) and then in the OS config folder, a path with a folder
-is used as it is, and a named file that doesn't exist is an error. Without `--conf` it is
+is used as it is, and a named file that doesn't exist is an error. When `--conf` is given,
+`user_dirs::init_from_conf` also aligns the portable config directory to that file's parent (so
+`net_profile.toml`, `downloads/`, `logs/`, `crash/`, and launcher `shipped/` presets stay together
+with the chosen config file). Without `--conf` it is
 `mandrake.toml` beside the `mandrake` executable (or beside `Mandrake.app` on macOS) when that
 directory is writable (`conf::default_path`), otherwise `<base>/mandrake/mandrake.toml`
 (`user_dirs::config_dir`, where `<base>` is `$XDG_CONFIG_HOME`, else `$HOME/.config`, else
@@ -41,7 +44,8 @@ read only a file given with `--conf`, so their pictures don't depend on the mach
 as templates: `mandrake.original.toml` and `mandrake.modernretro.toml`.
 
 **What the client writes** goes to the file in use (`conf::set_values`), each value replaced where
-it stands, so the player's comments and order survive: `[interface]` `control_bar` at quit,
+it stands, so the player's comments and order survive: `[interface]` `status_bar_visible` and
+`control_bar` at quit,
 `[display]` `ui_zoom` (Ctrl +/-, also keeping an existing `[display]` `ui_scale` value in sync so it
 does not override the new zoom on the next launch, without inserting `ui_scale` if absent),
 `[display]` `night_brightness` (`[` / `]` hotkeys), and any modified config-backed cvars persisted
@@ -183,7 +187,7 @@ These are the dialog's pop-ups and check boxes (`ControlOptions`).
 | `modern_mouse_controls` | `false` | modern RTS mouse controls: left click/drag selects and band-selects units (and confirms explicit Attack Ground / Special Ability targeting), right click moves or attacks, and right drag sets facing; overrides `right_click` and `left_click_doesnt_gesture` |
 | `tfl_mouse_actions` | `false` | The Fallen Lords' mouse behaviour |
 | `alternate_preset_recall` | `false` | the original game's alternate group-recall behaviour |
-| `reverse_axis`, `use_control_bar_inventory`, `right_click_through_ui`, `tilde_ignores_inventory`, `system_keyboard_layout` (`true`), `alternate_unit_selection` | `false` unless noted | read and kept, but **no client code acts on them yet** |
+| `reverse_axis`, `use_control_bar_inventory`, `right_click_through_ui`, `tilde_ignores_inventory`, `system_keyboard_layout` (`true`), `alternate_unit_selection` | `false` unless noted | Myth II input/control options, wired in `mandrake-client` |
 
 ### Importing Myth II `preferences/input`
 
@@ -480,7 +484,7 @@ write inside the game directory.
 | `hd_sprites` | `true` substitutes a plugin's high-resolution sprite collections (`d256` tags; default off) | `--hd-sprites` |
 | `async_streaming` | `true` (default) decodes terrain detail textures, HD sprites, and Myth III `txst` textures in background worker threads (chunked step fallback on `wasm32`) and schedules budgeted per-frame GPU uploads; `false` forces synchronous load-time/headless uploads. Configurable in launcher Display controls and live console cvar: `stream.enabled` | `--async-streaming` (`on`/`off`) |
 | `stream_budget_mb` | Per-frame GPU upload budget in MiB for async asset streaming (`0.5..=64.0`, default `4.0`). Configurable in launcher Display controls and live console cvar: `stream.budget_mb` | `--stream-budget-mb` |
-| `enhancement_packs` | Explicit list (or single string) of type-6 enhancement packs in precedence order, overriding automatic discovery and ranking (default `[]`: auto-discovers installed packs from `<config_dir>/enhancements/` ahead of `<game_dir>/plugins/`, auto-resolves conflicting detail texture packs against active plugins, and opens packs whenever detail textures, HD sprites, or a `landscape_tag` override is active) | `--enhancement-packs` |
+| `enhancement_packs` | Explicit list (or single string) of type-6 enhancement packs in precedence order, overriding automatic discovery and ranking (default `[]`: auto-discovers installed packs from `<config_dir>/enhancements/` ahead of `<game_dir>/plugins/`, auto-resolves conflicting detail texture packs against active plugins, and opens packs whenever detail textures, HD sprites, or a `landscape_tag` override is active) | `--enhancement-packs`, `--enhancement-pack <NAME>` |
 | `vsync` | `true` waits for the display refresh (default off) | `--vsync` |
 | `ten_bit` | `true` requests a 10-bit surface (`Rgb10a2Unorm`) where offered (default on; browser always 8-bit) | `--ten-bit` |
 | `hdr` | `"auto"` (default), `"on"`, or `"off"`: scRGB HDR surface output (`Rgba16Float`) on Windows HDR displays | `--hdr` |
@@ -502,7 +506,9 @@ write inside the game directory.
 | Invite & room CLI options | Direct invite deep-link and browser room entry (`mandrake_conf::invite_url`): `--open-url <mandrake://...>` (explicit confirmation before resolving over HTTPS and joining), `--room <CODE>` (browser `?room=CODE` launch) | `--open-url`, `--room` |
 | In-game settings console startup | Start with the drop-down settings console (`dev_console/`) already open (`Shift+Backquote` (`~`) toggles interactively; also drawn in `--headless --screenshot` captures) | `--console-open` |
 | `mandrake_conf::PRESET_KEYS` | All 22 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `night_brightness`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `ao`, `detail_textures`, `hd_sprites`, `async_streaming`, `stream_budget_mb`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
-| `[experimental]` `m3_maps_in_myth2` | Off-by-default experimental option (`false`) enabling Myth III multiplayer maps inside Myth II (Mandrake-to-Mandrake only) | `--experimental-m3-maps` |
+| `[experimental]` `m3_maps_in_myth2` | Off-by-default experimental option (`false`) enabling Myth III multiplayer maps inside Myth II (Mandrake-to-Mandrake only) | `--experimental-m3-maps`, `--m3-map <NAME>`, `--m3-balance <NAME>`, `--import-m3-mp-assets <DIR>` |
+| Addons, local tags & TFL CLI options | Runtime plugin/addon/cache flags without separate TOML keys: `--formation-addon <AUTO\|STOCK\|NAME>`, `--camera-addon <AUTO\|STOCK\|NAME>`, `--disabled-plugins <NAME>`, `--no-local` (disable single-player `local/` overrides), `--tfl-15-wire` (strict TFL 1.5 wire compatibility), and TFL sprite-interpolation cache tools (`--tfl-sprite-cache-status`, `--build-tfl-sprite-cache`, `--rebuild-tfl-sprite-cache`, `--clear-tfl-sprite-cache`) | — |
+| Audio export & video capture CLI options | Headless/diagnostic media flags: `--export-menu-music <FILE>`, `--music-index <N>`, `--capture-audio <FILE>`, `--capture-fps <FPS>` | — |
 | `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity (and `[net.tfl]` for TFL, `[net.m3]` for Myth III): name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Stored in `net_profile.toml` (`settings::save_net_settings_to_profile`) | `--net-name` |
 | `[net.metaserver]` / `[net.tfl.metaserver]` / `[net.m3.metaserver]` | Myth II, TFL, and Myth III metaserver settings stored in `net_profile.toml` (`settings::load_metaserver_settings` / `load_tfl_metaserver_settings`, plus `mandrake_conf::read_metaserver_host_overrides_from_dir`): `plugin` (Myth II type-7 metaserver plugin name), `login`, `save_password`, `password` (hex-encoded saved password when `save_password = true`, redacted in `Debug` output), `update_appearance`, `last_room`, `host_override` (optional `host[:port]` override, also editable in `mandrake-launcher` under the Advanced tab; when unset, TFL and Myth III default to `meta.bagrada.net`, and Myth II uses the active metaserver plugin or falls back to `meta.bagrada.net`) | `--metaserver-plugin`, `--metaserver-host` |
 
@@ -528,7 +534,8 @@ In the config folder, `progress.txt` holds the Myth II campaign progress
 holds Myth III campaign progress (imported once from Myth III's `preferences/game`, read-only), and
 TFL progress lives in its own file. On a first Myth II run with no `progress.txt`, progress is
 imported once from the original game's `preferences/game 2`, read-only. Plugin downloads go to
-`<config>/mandrake/downloads/`.
+`<config_dir>/downloads/` (next to the active config file in portable/`--conf` mode, or
+`<config>/mandrake/downloads/` otherwise).
 
 ---
 

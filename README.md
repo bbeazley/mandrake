@@ -56,7 +56,7 @@ Mandrake is **fully portable**: its settings file (`mandrake.toml`), multiplayer
   --conf mandrake.original.toml
   ```
 - **Persistent Multiplayer Profile & Myth II Import:** Multiplayer identity and metaserver settings are stored separately in `net_profile.toml` (written with `0600` permissions on Unix and redacted from debug output) so switching graphics presets never loses your profile. On first run, Mandrake automatically imports existing networking and metaserver settings from Myth II's `preferences/` folder read-only, and `mandrake-launcher`'s Controls tab can import your existing Myth II keybindings and mouse/control options directly from `preferences/input`.
-- **Unified Plugin Presets:** Third-party plugins can carry `*.preset.toml` sidecars (combining `[lighting]`, directional sun & cast shadows, `[fog]`, `[water]`, and `[projectile_lighting]`). Author presets visually in **Mandrake Ballistic**'s live Myth II Preset Studio, sync community presets and inspect active sidecars from `mandrake-launcher`'s Plugins tab, or validate preset files headlessly with `mandrake --check-preset FILE... [--strict]`.
+- **Unified Plugin Presets:** Third-party plugins can carry `*.preset.toml` sidecars or embedded `"mandrake.preset.toml"` `text` tags (combining `[lighting]`, directional sun & cast shadows, `[fog]`, `[water]`, `[projectile_lighting]`, and swap-in `.256` landscape colormaps). Author presets visually in **Mandrake Ballistic**'s live Myth II Preset Studio, sync community presets and inspect active sidecars from `mandrake-launcher`'s Plugins tab, or validate preset files headlessly with `mandrake --check-preset FILE... [--strict]`.
 
 ---
 
@@ -175,6 +175,7 @@ Run `mandrake --help` for the full list. Common flags:
 | `--console-open` | Start with the floating in-game settings console (`~`) open |
 | `--ao off\|low\|high` | Opt-in half-resolution GTAO ambient occlusion on terrain and opaque 3D models (`off` by default) |
 | `--lighting-sun-softness FACTOR` | Directional sun 24-tap PCSS shadow penumbra softness (`0` to `3`, default `1`; `0` for fixed contact PCF) |
+| `--water enhanced\|low\|off` | Water quality: `enhanced` (full FFT waves, reflections, caustics, foam), `low` (lightweight animated surface + shore waves), or `off` (original media) |
 | `--fire enhanced\|off` | Enable HDR fire, explosions, magic/lightning bloom, colored sparks, shockwave ripples, and dynamic light bounce (Myth II & Myth III) |
 | `--night-brightness PCT` | Adjust night-map ambient brightness (`-50` to `+100`) while keeping dynamic lighting and shadows active |
 | `--enhancement-packs PACK,...` | Override type-6 enhancement pack precedence (e.g. detail texture packs) |

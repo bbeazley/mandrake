@@ -17,8 +17,7 @@ build, GPU, present). Give new rendering work its frame time as a share of that,
 
 `crates/mandrake-view` depends only on `mandrake-common`, `mandrake-math`, and `mandrake-tag`, and
 has no wgpu. It holds the geometry, camera and draw-order rules as plain data, so they can be tested
-without a GPU. `mandrake-render` re-exports each module under the same name, so
-`mandrake_render::camera::Camera` is `mandrake_view::camera::Camera`.
+without a GPU. Callers import these modules directly from `mandrake_view::*`.
 
 | Module | Contents |
 |---|---|
@@ -28,7 +27,7 @@ without a GPU. `mandrake-render` re-exports each module under the same name, so
 | `selection` | Selection frames, health and mana bars, and the band rectangle, in screen pixels (`selection_frame_rect`, `vitality_bar`, `selection::state`, `selection::band`) |
 | `view_region` | Which cells and objects are in view this frame (`ViewRegion`, `build_view_region`, `walk_region`) |
 | `media` | Water ("media") behaviour: surface wobble (`MediaWobble`), clipping sprites at the surface, reflection tints |
-| `mesh_pick` | `pick_ground`: the ground point under the cursor, picked as the original does over its sorted triangles (re-exported by `mandrake-render`) |
+| `mesh_pick` | `pick_ground`: the ground point under the cursor, picked as the original does over its sorted triangles |
 | `water` | GPU-free enhanced water data (`bed`, `grid`, `light`, `settings::WaterSettings`, `wind`) |
 | `model_surfaces` | Rules for 3D-model surfaces: category-2 polygons, reflections (`reflection_triangles`), `WorldFrame` conversion |
 | `model` | `ModelVertex`, `TranslucentDrawList` |
@@ -62,13 +61,14 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `InterfacePresenter`, `MenuCanvasGpu` | `interface_present.rs` | Draws an `InterfacePicture` from the dialogs |
 | `DrawInterface`, `InterfaceFrame` | `interface_frame.rs` | The trait a front end's GPU half implements (see [interface.md](interface.md)) |
 | `SceneScaleTarget` | `scene_scale.rs` | Off-screen 3D scene target for `--resolution-scale` (resamples 3D world while keeping HUD/menus native) |
+| `FrameCanvas` | `frame_canvas.rs` | Shared per-frame off-screen canvas/depth target helper |
 | `GrowableGpuBuffer`, `OffscreenTarget` | `gpu_buf.rs` | Limit-checked power-of-two GPU buffer growth (`device.limits()` enforcement, alignment) and unified off-screen colour/interface/depth targets with readback |
 | `ScreenFade` | `screen_fade.rs` | The fade to and from black |
 | `ReflectionEdge` | `reflection_edge.rs` | Mask for `--reflection-soft-edge` |
 | `SceneUniforms` | `uniforms.rs` | The shared uniform block, group 0 binding 0 in every shader |
 | `detail::LandscapeDetail`, `detail::DetailTextures` | `detail.rs` | A plugin's detail textures (`dmap`/`dtex`), plus `allocate_empty` and `upload_layer` for per-layer GPU array streaming |
 | `upload_budget` | `upload_budget.rs` | Priority-bucketed GPU upload scheduler (`UploadPriority`, `UploadBudgetConfig`, `BudgetedUploadQueue`, `StreamingStats`, `DrainReport`, `drain_within_budget`, `drain_all`; defaults `4.0 MiB` / `32` uploads / `0.75 ms` per frame) |
-| `water::WaterShading` | `water/` | Enhanced water (below) |
+| `water::WaterShading`, `water::SharedWaterPipelines` | `water/` | Enhanced and low-tier water (below); `SharedWaterPipelines` caches compiled water pipelines across map loads |
 | `rife46` | `rife46.rs` | GPU compute pipeline for TFL locomotion sprite interpolation (RIFE v4.6) |
 
 `SceneUniforms` holds:
@@ -97,7 +97,8 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `terrain.wgsl` (+ `fog.wgsl`) | `vs_main`/`fs_main`, `vs_detail`/`fs_detail` | Landscape. `software_landscape` reproduces the software renderer's two-pixel filtered spans. Bicubic and sharp modes apply only while the texture is magnified |
 | `occluder.wgsl` | `vs_main`, `vs_tfl_bucket` | Depth only: each landscape triangle at its farthest corner's depth, less a fixed bias, so sprites are hidden by terrain the way the original's are |
 | `model.wgsl` (+ fog) | `vs_main`, `vs_reflection`, `fs_main`, `fs_media_display` | 3D models and their reflections |
-| `billboard.wgsl` (+ fog) | `vs_main`, `vs_interface`, `fs_main`, `fs_interface`, `fs_reflection_soft` | Sprites, the interface's rectangles, reflections |
+| `billboard.wgsl`, `billboard_atlas_single.wgsl`, `billboard_atlas_multi.wgsl` (+ fog) | `vs_main`, `vs_interface`, `fs_main`, `fs_interface`, `fs_reflection_soft` | Sprites (single-atlas and multi-atlas variants), the interface's rectangles, reflections |
+| `media_scatter.wgsl` | | GPU scatter/update helper for dynamic media/water terrain vertices |
 | `fog.wgsl` | `height_fog_factor`, `fog_patch` | The original's depth fog, and the height fog with drifting value-noise patches (a named exception) |
 | `overlay.wgsl` | | HUD and dialog bitmaps |
 | `interface_scale.wgsl` | | Sharp, nearest, linear and Lanczos-2 scaling of the interface layer |
@@ -106,7 +107,7 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire/magic billboards, velocity-stretched embers and sparks, heat-haze and shockwave distortion, color-preserving Dual-Kawase bloom and filmic composite |
 | `point_shadow_depth.wgsl` | | Depth-only shadow-caster shader shared by `PointLightShadowAtlas` and `SunShadowMap` (terrain, models, and alpha-tested billboards) |
 | `gtao.wgsl`, `gtao_blur.wgsl`, `gtao_apply.wgsl` | `fs_main`, `fs_blur_h`, `fs_blur_v` | Half-resolution horizon-based GTAO using `textureLoad` on scene depth + analytical Interleaved Gradient Noise, separable 5-tap depth-aware blur, and full-resolution bilateral upsample composite |
-| `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_refl_half.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl`, `water_fft.wgsl`, `water_ssr.wgsl` | | Enhanced water (3D FFT + Gerstner displaced surface, bed optics & flow-advected precomputed-divergence caustics, 128x128 GPU Stockham choppy FFT cascades, half-resolution SSR + fast heightfield reflection trace, velocity-dipole Kelvin wakes & churn, and stochastic surf/wake/whitecap foam) |
+| `water*.wgsl` (`water.wgsl`, `water_low_{bed,surface,vs_surface}.wgsl`, `water_header_*.wgsl`, `water_{waves,bed,bed_detail,bed_media,column,fetch,fft,grid,light,non_physical,refl_half,ripples,shore,simple,ssr,surface,types,vs_bed,vs_surface,wet,wet_terms,billboard}.wgsl`) | | Split lazy per-stage/header shaders for `--water enhanced` (3D FFT + Gerstner displaced surface, hybrid shore-concentric waves, bed optics & caustics, 128x128 GPU Stockham choppy FFT cascades, half-resolution SSR + heightfield reflections, Kelvin wakes, stochastic foam) and lightweight `--water low` (`water_low_*.wgsl`) |
 | `scene_uniforms.wgsl`, `filter_helpers.wgsl`, `rife46.wgsl` | | Shared uniform/filter includes and RIFE v4.6 sprite interpolation compute shader |
 
 The world is drawn into an **sRGB view** of the surface texture. The terrain shaders convert the
@@ -136,10 +137,12 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
    fog (`fog::MapFog::apply`) and lighting. Then `TerrainRenderer::update_uniforms` runs.
 5. **Water and landscape changes**: `Myth2RenderRig::sync_media` updates the water wobble once per
    local tick, and `update_water_frame` updates `WaterShading` when enhanced water is on.
-6. **Sprites**: static scenery billboards (built once at load), dynamic scenery, units, projectiles
-   and effects. `world_view::myth2::drawn_world` builds a `WorldView` from the sim through the
-   interpolated object history. `world_assembly::myth2_sprites` turns it into
-   `WorldSprites { billboards, order, shadows }`, in the original's draw order.
+6. **Sprites**: static scenery billboards (built at load and updated incrementally per marker via
+   `Myth2RenderRig::refresh_static_scenery`), dynamic scenery, units, projectiles and effects.
+   `world_view::myth2::drawn_world` maintains a persistent `Arc<WorldView>` in `DrawnWorldCache`
+   (using `FxHashMap`/`FxHashSet`) from the sim through the interpolated object history.
+   `world_assembly::myth2_sprites` turns it into `WorldSprites { billboards, order, shadows }`, in
+   the original's draw order.
 7. **Uploads**: changed landscape rectangles (stains, footprints) upload through `LandscapeUpload`
    into a `GrowableGpuBuffer` staging buffer. Billboard instances, category-2/reflection batches,
    translucent models, and (with `--fire enhanced`) fire embers/distortions upload next.
@@ -151,8 +154,13 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
 
 ### World passes (`render_passes::encode_world`)
 
+0. **Shadow passes (when lighting/shadows are active)**: `PointLightShadowAtlas` renders up to 6
+   shadowed dynamic point lights (4-face depth atlas), and `SunShadowMap` renders the directional
+   sun orthographic shadow map before the main world passes.
 1. **Scene pass** (clears colour and depth): category-2 model polygons, then the landscape under
-   the water (`render_terrain_media`, or the enhanced water's `render_bed`).
+   the water (`render_terrain_media`, or the enhanced water's `render_bed`). In Myth II when
+   `can_merge_scene_opaque_pass` holds (no separate category-4 or off-screen water split needed),
+   the scene and opaque passes merge into one render pass to cut pass overhead.
 2. **Category 4**: reflections of sprites and models in water, merged in the original order
    (`category4_steps`) with no depth test. With `--reflection-soft-edge`, the `ReflectionEdge` mask
    is drawn first. With enhanced water, the reflections go into the water's reflection layer and
@@ -171,7 +179,8 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
 6. **Sprite occluder pass** (clears depth): model depth (`render_depth_only`) and the landscape
    occluders.
 7. **Sprite display pass**: billboard runs (split by atlas and team-colour cache), translucent
-   model triangles and interface rectangles, in `SpriteStep` order.
+   model triangles and interface rectangles, in `SpriteStep` order. When `can_merge_sprite_passes`
+   holds in Myth II, the sprite occluder and display passes merge into one render pass.
 
 `PassRule` selects the Myth II or The Fallen Lords variant of these passes.
 
