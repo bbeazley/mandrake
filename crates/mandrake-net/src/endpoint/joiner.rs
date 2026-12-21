@@ -82,7 +82,7 @@ pub struct Joiner {
     lost: bool,
     pub(super) server: bool,
     latencies: Vec<(u16, u16)>,
-    hello_sent: bool,
+    pub(super) hello_sent: bool,
     pub(super) deferred_drops: Vec<u8>,
     owner: bool,
     kind: GameKind,

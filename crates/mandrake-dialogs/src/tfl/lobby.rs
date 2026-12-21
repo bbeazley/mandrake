@@ -1,4 +1,5 @@
 use mandrake_common::FourCC;
+use mandrake_session::chat_commands as dot;
 use mandrake_session::net::{ChatTo, Lobby, LobbyScreen, NetScreen, PlayerData};
 use mandrake_session::{Action, Screen, Text};
 
@@ -7,8 +8,8 @@ use crate::controls::lobby_rows::PlayerRow;
 use crate::core::{Dialog, DialogStack, dialog_flags};
 use crate::resources::Resources;
 use crate::screens::lobby::{
-    LobbyRowsCache, TEAM_ROW, chat_color, selected_player, selected_row, show_game_details,
-    until_nul,
+    LobbyRowsCache, TEAM_ROW, add_replies, chat_color, selected_player, selected_row,
+    show_game_details, until_nul,
 };
 use crate::screens::{OpenScreen, ScreenFrame};
 
@@ -206,6 +207,7 @@ pub(super) struct Open {
     nepi: Option<std::sync::Arc<mandrake_view::interface_bitmap::InterfaceArt>>,
     rows: LobbyRowsCache,
     chat_lines: u64,
+    reply_lines: u64,
     details: Option<mandrake_session::FilmDetails>,
     shown_plugin: u32,
 }
@@ -222,6 +224,7 @@ impl Open {
             nepi: res.art(NEPI),
             rows: LobbyRowsCache::default(),
             chat_lines: 0,
+            reply_lines: 0,
             details: None,
             shown_plugin: lobby.description.field_230,
         }
@@ -253,6 +256,7 @@ impl Open {
             }
         }
         self.chat_lines = lobby.chat.added();
+        add_replies(lobby, dialog, &self.rows.rows, &mut self.reply_lines);
         if lobby.description.field_230 != self.shown_plugin {
             self.shown_plugin = lobby.description.field_230;
             self.nepi = res.art(NEPI);
@@ -339,22 +343,26 @@ fn send_chat(dialog: &mut Dialog, actions: &mut Vec<Action>) {
     if text.is_empty() {
         return;
     }
-    match selected_row(dialog) {
-        None => actions.push(Action::LobbyChat(Text(text))),
-        Some(row) if row & TEAM_ROW != 0 => {
-            let leader = u16::try_from(row & !TEAM_ROW).unwrap_or(u16::MAX);
-            actions.push(Action::LobbyChatTo(ChatTo::Team(leader), Text(text)));
-        }
-        Some(id) => {
-            let to = ChatTo::Player(u16::try_from(id).unwrap_or(u16::MAX));
-            actions.push(Action::LobbyChatTo(to, Text(text)));
-            if let Some(list) = dialog.list_mut(PLAYERS) {
-                list.clear_selection();
+    if let Some(cmd @ dot::DotCommand::Bot(_)) = dot::parse(&text) {
+        actions.push(Action::ChatCommand(cmd));
+    } else {
+        match selected_row(dialog) {
+            None => actions.push(Action::LobbyChat(Text(text))),
+            Some(row) if row & TEAM_ROW != 0 => {
+                let leader = u16::try_from(row & !TEAM_ROW).unwrap_or(u16::MAX);
+                actions.push(Action::LobbyChatTo(ChatTo::Team(leader), Text(text)));
             }
-            if let Some(c) = dialog.control_mut(PLAYERS) {
-                c.item.dirty = true;
+            Some(id) => {
+                let to = ChatTo::Player(u16::try_from(id).unwrap_or(u16::MAX));
+                actions.push(Action::LobbyChatTo(to, Text(text)));
+                if let Some(list) = dialog.list_mut(PLAYERS) {
+                    list.clear_selection();
+                }
+                if let Some(c) = dialog.control_mut(PLAYERS) {
+                    c.item.dirty = true;
+                }
+                dialog.set_enabled(BOOT, false);
             }
-            dialog.set_enabled(BOOT, false);
         }
     }
     dialog.set_edit_text(CHAT_EDIT, b"");

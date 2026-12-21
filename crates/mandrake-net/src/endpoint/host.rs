@@ -237,6 +237,7 @@ pub struct Host {
     lobby: HostLobby,
     server: Server,
     peers: BTreeMap<u8, Peer>,
+    bots: BTreeMap<u8, Joiner>,
     local: Joiner,
     udp_port: u16,
     events: Vec<HostEvent>,
@@ -261,6 +262,15 @@ fn about_server(m: &Message) -> bool {
         Body::PlayerSyncData { id, .. } => *id == host,
         _ => false,
     }
+}
+
+fn is_private_bot_chat(chat: &Chat) -> bool {
+    if chat.words[5] != crate::lobby::chat::PLAYER || chat.words[6] != u16::from(HOST_NET_ID) {
+        return false;
+    }
+    let text = crate::player_data::until_nul(&chat.text);
+    text == b".bot"
+        || (text.starts_with(b".bot") && text.get(4).is_some_and(u8::is_ascii_whitespace))
 }
 
 const DESTINATION_AT: usize = 4;
@@ -479,6 +489,7 @@ impl Host {
             lobby: HostLobby::new_as(kind, mode.tfl_wire, description),
             server: Server::new(kind),
             peers,
+            bots: BTreeMap::new(),
             local,
             udp_port,
             events: Vec::new(),
@@ -570,6 +581,7 @@ impl Host {
 
     pub fn receive(&mut self, id: u8, bytes: &[u8]) {
         if id != HOST_NET_ID
+            && !self.bots.contains_key(&id)
             && let Some(p) = self.peers.get_mut(&id)
             && !p.closing
         {
@@ -580,6 +592,7 @@ impl Host {
     pub fn receive_at(&mut self, id: u8, bytes: &[u8], arrived_ms: u64) {
         self.receive(id, bytes);
         if id != HOST_NET_ID
+            && !self.bots.contains_key(&id)
             && let Some(p) = self.peers.get_mut(&id)
             && !p.closing
         {
@@ -589,20 +602,23 @@ impl Host {
 
     pub fn take_outgoing(&mut self, id: u8) -> Vec<u8> {
         match self.peers.get_mut(&id) {
-            Some(p) if id != HOST_NET_ID => std::mem::take(&mut p.out),
+            Some(p) if id != HOST_NET_ID && !self.bots.contains_key(&id) => {
+                std::mem::take(&mut p.out)
+            }
             _ => Vec::new(),
         }
     }
 
     pub fn peek_outgoing(&self, id: u8) -> &[u8] {
         match self.peers.get(&id) {
-            Some(p) if id != HOST_NET_ID => &p.out,
+            Some(p) if id != HOST_NET_ID && !self.bots.contains_key(&id) => &p.out,
             _ => &[],
         }
     }
 
     pub fn consume_outgoing(&mut self, id: u8, n: usize) {
         if id != HOST_NET_ID
+            && !self.bots.contains_key(&id)
             && let Some(p) = self.peers.get_mut(&id)
         {
             let n = n.min(p.out.len());
@@ -616,6 +632,7 @@ impl Host {
 
     pub fn has_connection(&self, id: u8) -> bool {
         id != HOST_NET_ID
+            && !self.bots.contains_key(&id)
             && self
                 .peers
                 .get(&id)
@@ -623,7 +640,7 @@ impl Host {
     }
 
     pub fn connection_lost(&mut self, id: u8) {
-        if id == HOST_NET_ID {
+        if id == HOST_NET_ID || self.bots.contains_key(&id) {
             return;
         }
         if let Some(p) = self.peers.get_mut(&id)
@@ -639,10 +656,153 @@ impl Host {
         std::mem::take(&mut self.events)
     }
 
+    pub fn set_bot_evict_cap(&mut self, cap: Option<usize>) {
+        self.topology.set_bot_evict_cap(cap);
+    }
+
+    pub fn bot_evict_cap(&self) -> Option<usize> {
+        self.topology.bot_evict_cap()
+    }
+
+    pub fn is_bot(&self, id: u8) -> bool {
+        self.bots.contains_key(&id)
+    }
+
+    pub fn bot_ids(&self) -> Vec<u8> {
+        self.topology.bot_ids()
+    }
+
+    pub fn add_bot(&mut self, name: &[u8], colors: [u16; 8], now_ms: u64) -> Option<u8> {
+        if self.server.is_running() || self.lobby.barrier().is_some() {
+            return None;
+        }
+        let id = self.topology.accept_bot()?;
+        let mut player = PlayerData::new(name, name, colors);
+        player.net_id = i32::from(id);
+        player.team = crate::player_data::NONE;
+        player.team_locked = 1;
+        player.ready = 1;
+        player.metaserver = u8::from(self.topology.on_metaserver());
+        player.metaserver_id = crate::player_data::NONE;
+        player.field_22 = crate::ours::BOT_MARK;
+        match self.kind {
+            GameKind::Tfl => {
+                player.version = crate::player_data::TFL_PLAYER_VERSION;
+                player.build = crate::player_data::TFL_BUILD_NUMBER;
+            }
+            GameKind::Myth3 => {
+                player.version = crate::player_data::M3_PLAYER_VERSION;
+                player.build = crate::player_data::M3_BUILD_NUMBER;
+            }
+            GameKind::Myth2 => {}
+        }
+        let request = JoinRequest {
+            name: name.to_vec(),
+            password: self.topology.password().to_vec(),
+            player,
+        };
+        let mut bot = Joiner::new_with_greeting(self.kind, request, 0, now_ms, false);
+        bot.hello_sent = true;
+        let up = bot.take_outgoing();
+        let mut peer = Peer::new(false, None);
+        peer.splitter.push(&up);
+        self.peers.insert(id, peer);
+        self.bots.insert(id, bot);
+        self.read_peer(id, now_ms);
+        self.drive_bots(now_ms);
+        if self.topology.player(id).is_none() {
+            self.remove(id);
+            return None;
+        }
+        Some(id)
+    }
+
+    pub fn remove_bot(&mut self, id: u8) -> bool {
+        if !self.bots.contains_key(&id) {
+            return false;
+        }
+        self.remove(id);
+        true
+    }
+
+    pub fn send_bot_command(&mut self, bot_id: u8, kind: u8, payload: Vec<u8>) -> bool {
+        let Some(bot) = self.bots.get_mut(&bot_id) else {
+            return false;
+        };
+        bot.send_command(kind, payload)
+    }
+
+    fn drive_bots(&mut self, now_ms: u64) {
+        if self.bots.is_empty() {
+            return;
+        }
+        for pass in 0..4 {
+            let bot_ids: Vec<u8> = self.bots.keys().copied().collect();
+            let mut any_work = false;
+            for id in bot_ids {
+                let down = self
+                    .peers
+                    .get_mut(&id)
+                    .map(|p| std::mem::take(&mut p.out))
+                    .unwrap_or_default();
+                if pass > 0 && down.is_empty() {
+                    continue;
+                }
+                let reply = if let Some(bot) = self.bots.get_mut(&id) {
+                    if !down.is_empty() {
+                        bot.receive(&down);
+                    }
+                    let events = bot.poll(now_ms);
+                    for ev in events {
+                        match ev {
+                            Event::Configuration {
+                                flags: 0,
+                                code: crate::lobby::code::START,
+                                ..
+                            } if !bot.in_game() => {
+                                bot.new_map();
+                            }
+                            Event::BeginSync { .. } => {
+                                let _ = bot.loaded();
+                            }
+                            _ => {}
+                        }
+                    }
+                    bot.take_outgoing()
+                } else {
+                    Vec::new()
+                };
+                if !reply.is_empty() {
+                    any_work = true;
+                    if let Some(peer) = self.peers.get_mut(&id) {
+                        peer.splitter.push(&reply);
+                    }
+                    self.read_peer(id, now_ms);
+                } else if !down.is_empty() {
+                    any_work = true;
+                }
+            }
+            if !any_work {
+                break;
+            }
+        }
+    }
+
     pub fn poll(&mut self, now_ms: u64) -> Vec<Event> {
         let up = self.local.take_outgoing();
         if let Some(p) = self.peers.get_mut(&HOST_NET_ID) {
             p.splitter.push(&up);
+        }
+        let bot_ids: Vec<u8> = self.bots.keys().copied().collect();
+        for id in bot_ids {
+            if let Some(bot) = self.bots.get_mut(&id) {
+                let bot_up = bot.take_outgoing();
+                if !bot_up.is_empty()
+                    && let Some(p) = self.peers.get_mut(&id)
+                {
+                    p.splitter.push(&bot_up);
+                }
+            }
         }
         let ids: Vec<u8> = self.peers.keys().copied().collect();
         for id in ids {
@@ -666,10 +826,13 @@ impl Host {
         }
         self.ping(now_ms);
         self.stream_history(now_ms);
+        self.drive_bots(now_ms);
         let overflowed: Vec<u8> = self
             .peers
             .iter()
-            .filter_map(|(&id, p)| (id != HOST_NET_ID && p.overflowed).then_some(id))
+            .filter_map(|(&id, p)| {
+                (id != HOST_NET_ID && !self.bots.contains_key(&id) && p.overflowed).then_some(id)
+            })
             .collect();
         for id in overflowed {
             self.remove(id);
@@ -694,7 +857,10 @@ impl Host {
     fn drop_unjoined(&mut self, now_ms: u64) {
         let mut late = Vec::new();
         for (&id, p) in self.peers.iter_mut() {
-            if id == HOST_NET_ID || self.topology.player(id).is_some() {
+            if id == HOST_NET_ID
+                || self.bots.contains_key(&id)
+                || self.topology.player(id).is_some()
+            {
                 continue;
             }
             let since = *p.accepted_ms.get_or_insert(now_ms);
@@ -784,6 +950,13 @@ impl Host {
             HOST_NET_ID => match &m.body {
                 Body::PlayerSyncData { value, .. } => self.sync_data(from, *value, now_ms),
                 Body::RequestMoreCommands => self.more_commands(from),
+                Body::Configuration {
+                    code: crate::lobby::code::SEAT,
+                    value,
+                    ..
+                } if self.is_bot(from)
+                    || (*value as i32 >= 0
+                        && u8::try_from(*value as i32).is_ok_and(|t| self.is_bot(t))) => {}
                 Body::Chat(chat) => {
                     if from != HOST_NET_ID {
                         self.events.push(HostEvent::Chat {
@@ -791,7 +964,9 @@ impl Host {
                             chat: chat.clone(),
                         });
                     }
-                    self.queue(HOST_NET_ID, &m);
+                    if !(self.dedicated && from != HOST_NET_ID && is_private_bot_chat(chat)) {
+                        self.queue(HOST_NET_ID, &m);
+                    }
                 }
                 _ => self.queue(HOST_NET_ID, &m),
             },
@@ -879,9 +1054,17 @@ impl Host {
                 self.server
                     .pong(from, sdl_ticks, arrived.map_or(now_ms, |at| at.min(now_ms)))
             }
-            Body::Configuration { code, value, .. } if joined => self
-                .events
-                .push(HostEvent::ConfigurationRequest { from, code, value }),
+            Body::Configuration { code, value, .. } if joined => {
+                if code == crate::lobby::code::SEAT
+                    && (self.is_bot(from)
+                        || (value as i32 >= 0
+                            && u8::try_from(value as i32).is_ok_and(|t| self.is_bot(t))))
+                {
+                    return;
+                }
+                self.events
+                    .push(HostEvent::ConfigurationRequest { from, code, value });
+            }
             Body::PlayerSyncData { value, .. } if joined => self.sync_data(from, value, now_ms),
             Body::SavedGameProgress { tick } if joined => self.progress.set(from, tick),
             Body::Ours(ours) if joined && from != HOST_NET_ID => {
@@ -901,11 +1084,31 @@ impl Host {
             .filter(|id| !self.lobby.arrived().contains(id))
             .count();
         let sim_players = self.midgame.sim_players();
-        let checked = self.topology.join_request_with(from, body, |record| {
+        let check_myth2_version =
+            (self.dedicated || !self.bots.is_empty()) && self.kind == GameKind::Myth2;
+        let validated = self.topology.validate_join_request(from, body, |record| {
+            if check_myth2_version
+                && !crate::lobby::VERSION_RANGE.contains(&u32::from(record.version))
+            {
+                return Err(Denial::Version);
+            }
             if !in_play {
                 return Ok(());
             }
             midgame::check_join(record, gameplay, not_arrived, sim_players).map_err(Denial::Midgame)
+        });
+        let checked = validated.and_then(|(name, data)| {
+            let is_new_human = from != HOST_NET_ID && !self.bots.contains_key(&from);
+            if is_new_human
+                && self.topology.active_seat_count() + 1 > self.topology.effective_limit()
+            {
+                if let Some(&evicted) = self.bots.keys().next_back() {
+                    self.remove_bot(evicted);
+                } else {
+                    return Err(Denial::Full);
+                }
+            }
+            Ok(self.topology.commit_join(from, name, data))
         });
         match checked {
             Ok(out) => {
@@ -982,8 +1185,9 @@ impl Host {
     }
 
     fn queue_encoded(&mut self, to: u8, bytes: &[u8]) {
+        let is_virtual = to == HOST_NET_ID || self.bots.contains_key(&to);
         if let Some(p) = self.peers.get_mut(&to) {
-            if to != HOST_NET_ID && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES {
+            if !is_virtual && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES {
                 p.overflowed = true;
                 return;
             }
@@ -1021,7 +1225,8 @@ impl Host {
     }
 
     fn remove(&mut self, id: u8) {
-        if self.peers.remove(&id).is_none() {
+        let was_bot = self.bots.remove(&id).is_some();
+        if self.peers.remove(&id).is_none() && !was_bot {
             return;
         }
         self.server_hidden_from.remove(&id);
@@ -1042,9 +1247,10 @@ impl Host {
         if self.server_hidden_from.contains(&to) && about_server(m) {
             return;
         }
+        let is_virtual = to == HOST_NET_ID || self.bots.contains_key(&to);
         let bytes = self.kind().encode(m);
         if let (Some(p), Ok(bytes)) = (self.peers.get_mut(&to), bytes) {
-            if to != HOST_NET_ID && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES {
+            if !is_virtual && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES {
                 p.overflowed = true;
                 return;
             }
@@ -1067,9 +1273,9 @@ impl Host {
             if hidden && self.server_hidden_from.contains(&to) {
                 continue;
             }
+            let is_virtual = to == HOST_NET_ID || self.bots.contains_key(&to);
             if let Some(p) = self.peers.get_mut(&to) {
-                if to != HOST_NET_ID && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES
-                {
+                if !is_virtual && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES {
                     p.overflowed = true;
                     continue;
                 }
@@ -1193,7 +1399,18 @@ impl Host {
         } else {
             record.flags &= !FLAG_NO_TEAM_CHANGE;
         }
-        self.host_records(vec![record]);
+        let mut records = vec![record];
+        for id in self.bot_ids() {
+            if let Some(p) = self.topology.player(id) {
+                let mut r = p.data.clone();
+                r.net_id = i32::from(id);
+                r.ready = 1;
+                r.team = crate::player_data::NONE;
+                r.team_locked = 1;
+                records.push(r);
+            }
+        }
+        self.host_records(records);
     }
 
     pub fn clear_ready(&mut self) {

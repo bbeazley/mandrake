@@ -9,10 +9,10 @@ use mandrake_common::game_options::COOPERATIVE;
 use mandrake_common::{FourCC, NativeVfs};
 use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
-use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
+use mandrake_net::game_description::{FLAG_CLOSED, FLAG_PASSWORD, GameDescription};
 use mandrake_net::game_kind::GameKind;
-use mandrake_net::lobby::code;
-use mandrake_net::ours::Ours;
+use mandrake_net::lobby::{ChatTo, chat as lobby_chat, code};
+use mandrake_net::ours::{Ours, is_bot_record};
 use mandrake_net::player_data::{JoinRequest, PlayerData};
 use mandrake_rec::Recording;
 use mandrake_rec::writer::NewGameData;
@@ -46,6 +46,42 @@ const LATENCY_LOG: Duration = Duration::from_secs(10);
 const STOP_END_WAIT: Duration = Duration::from_millis(500);
 const STOP_FORCED_END_WAIT: Duration = Duration::from_secs(5);
 const STOP_FORCED_END_KIND: i16 = 2;
+
+const BOT_NAMES: [&[u8]; 15] = [
+    b"[Bot] Mauriac",
+    b"[Bot] Rabican",
+    b"[Bot] Turgeis",
+    b"[Bot] Cruniac",
+    b"[Bot] Skrael",
+    b"[Bot] Murdoch",
+    b"[Bot] Mayer",
+    b"[Bot] Durak",
+    b"[Bot] Alric",
+    b"[Bot] Shiver",
+    b"[Bot] Connacht",
+    b"[Bot] Damas",
+    b"[Bot] Myrdred",
+    b"[Bot] Balor",
+    b"[Bot] Mazzarin",
+];
+
+const BOT_COLORS: [[u16; 8]; 15] = [
+    [0xd800, 0x2400, 0x2400, 0, 0xf000, 0xc800, 0x3000, 0],
+    [0x2000, 0x5800, 0xd800, 0, 0xd800, 0xd800, 0xe800, 0],
+    [0x2400, 0xa800, 0x3400, 0, 0xe000, 0xd000, 0x6000, 0],
+    [0xe800, 0xb800, 0x1800, 0, 0x3800, 0x2800, 0x1800, 0],
+    [0x8800, 0x2800, 0xc800, 0, 0xe000, 0xc000, 0xf800, 0],
+    [0x1800, 0xb800, 0xb800, 0, 0x1000, 0x3800, 0x4800, 0],
+    [0xe800, 0x6800, 0x1800, 0, 0x4000, 0x2000, 0x1000, 0],
+    [0x9800, 0x9800, 0xa800, 0, 0x3000, 0x3000, 0x4000, 0],
+    [0x6800, 0xb800, 0x2000, 0, 0x2800, 0x4800, 0x1000, 0],
+    [0xc800, 0x3000, 0x8800, 0, 0xf800, 0xc800, 0xe000, 0],
+    [0x4800, 0x8800, 0xe800, 0, 0x1800, 0x2800, 0x5800, 0],
+    [0xa800, 0x6800, 0x3000, 0, 0xe800, 0xd000, 0xa000, 0],
+    [0x3800, 0x3800, 0x4800, 0, 0xc800, 0x2800, 0x2800, 0],
+    [0xb800, 0x1800, 0x1800, 0, 0x2000, 0x2000, 0x2000, 0],
+    [0xd800, 0xd800, 0xc000, 0, 0x2800, 0x5800, 0x9800, 0],
+];
 
 pub struct Server {
     pub config: Config,
@@ -709,6 +745,26 @@ impl Server {
         }
         let mut autohost_start: Option<(Vec<i32>, Instant, bool)> = None;
         let mut latencies_logged = Instant::now();
+        {
+            let host = endpoint.as_host_mut().expect("a host");
+            if !carry.start_now {
+                if crate::owner::human_count_on_host(host) == 0 && !host.bot_ids().is_empty() {
+                    for id in host.bot_ids() {
+                        host.remove_bot(id);
+                    }
+                    host.set_bot_evict_cap(None);
+                } else {
+                    let current_desc = host.lobby().description().clone();
+                    crate::owner::reconcile_bots_for_description(
+                        host,
+                        &self.game_dir,
+                        &current_desc,
+                        self.m3_in_m2_catalog.as_deref(),
+                        false,
+                    );
+                }
+            }
+        }
         let desc = endpoint
             .as_host()
             .expect("a host")
@@ -891,8 +947,35 @@ impl Server {
                             meta_dirty = true;
                         }
                     }
+                    HostEvent::Chat { from, ref chat } => {
+                        if !started
+                            && autohost_start.is_none()
+                            && let Some(arg) = parse_bot_chat_command(chat)
+                        {
+                            if self.handle_lobby_bot_chat(host, owner, from, &arg, now) {
+                                meta_dirty = true;
+                            }
+                        } else {
+                            log_host_event("", &e, None);
+                        }
+                    }
                     other => log_host_event("", &other, None),
                 }
+            }
+            if !started
+                && crate::owner::human_count_on_host(host) == 0
+                && !host.bot_ids().is_empty()
+            {
+                for bot_id in host.bot_ids() {
+                    host.remove_bot(bot_id);
+                }
+                host.set_bot_evict_cap(None);
+                let _ = rule.abort();
+                autohost_start = None;
+                meta_dirty = true;
+            }
+            if host.bot_ids().is_empty() && host.bot_evict_cap().is_some() {
+                host.set_bot_evict_cap(None);
             }
             let line_passed_on = autohost_start
                 .as_ref()
@@ -921,6 +1004,7 @@ impl Server {
                         id: i32::from(p.id),
                         team: p.data.team,
                         ready: autohost::counts_ready(self.config.kind, p.data.ready),
+                        bot: is_bot_record(&p.data),
                     })
                     .collect();
                 for action in rule.poll(now, &seats, 0, cooperative) {
@@ -1355,6 +1439,147 @@ impl Server {
             }
         }
     }
+
+    fn handle_lobby_bot_chat(
+        &self,
+        host: &mut mandrake_net::endpoint::Host,
+        owner: &Owner,
+        from: u8,
+        arg: &str,
+        now_ms: u64,
+    ) -> bool {
+        let is_human = host
+            .topology()
+            .player(from)
+            .is_some_and(|p| p.id != 0 && !is_bot_record(&p.data));
+        if !is_human {
+            return false;
+        }
+        let whisper = ChatTo::Player(u16::from(from));
+        if self.config.kind != GameKind::Myth2 {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                crate::owner::BOTS_MYTH2_ONLY_LINE,
+            );
+            return false;
+        }
+        let desc = host.lobby().description().clone();
+        let before = host.bot_ids().len();
+        let supported = crate::owner::bots_mode_supported(&desc);
+        let effective_cap = if supported {
+            crate::owner::effective_playable_cap(
+                &self.game_dir,
+                &desc,
+                self.m3_in_m2_catalog.as_deref(),
+            )
+        } else {
+            0
+        };
+        let humans = crate::owner::human_count_on_host(host);
+        let max_bots = effective_cap.saturating_sub(humans);
+        if arg.is_empty() {
+            let line = format!("Bots: {before} (max {max_bots})");
+            host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
+            return false;
+        }
+        if owner.id().is_some() && !owner.is(from) {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                crate::owner::BOTS_OWNER_ONLY_LINE,
+            );
+            return false;
+        }
+        let Ok(requested) = arg.parse::<usize>() else {
+            host.chat_as_to(crate::owner::SERVER_NAME, whisper, b"Usage: .bot <count>");
+            return false;
+        };
+        if requested > 0 && !supported {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                crate::owner::BOTS_UNSUPPORTED_MODE_LINE,
+            );
+            return false;
+        }
+        let target = requested.min(max_bots);
+        if target > 0 {
+            host.set_bot_evict_cap(Some(1 + effective_cap));
+        }
+        while host.bot_ids().len() < target {
+            let (name, colors) = next_bot_appearance(host);
+            if host.add_bot(name, colors, now_ms).is_none() {
+                break;
+            }
+        }
+        while host.bot_ids().len() > target {
+            let Some(&id) = host.bot_ids().last() else {
+                break;
+            };
+            host.remove_bot(id);
+        }
+        let actual = host.bot_ids().len();
+        if actual == 0 {
+            host.set_bot_evict_cap(None);
+        } else {
+            host.set_bot_evict_cap(Some(1 + effective_cap));
+        }
+        if requested > max_bots {
+            let line = format!("Bots set to {actual} (clamped to max {max_bots}).");
+            if actual != before {
+                host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
+            } else {
+                host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
+            }
+        } else if actual != before {
+            let line = format!("Bots set to {actual}.");
+            host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
+        } else {
+            let line = format!("Bots: {actual} (max {max_bots})");
+            host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
+        }
+        actual != before
+    }
+}
+
+fn next_bot_appearance(host: &mandrake_net::endpoint::Host) -> (&'static [u8], [u16; 8]) {
+    for (idx, &candidate) in BOT_NAMES.iter().enumerate() {
+        let taken = host.topology().joined().any(|p| {
+            mandrake_net::player_data::until_nul(&p.data.appearance.name) == candidate
+                || p.name.as_slice() == candidate
+        });
+        if !taken {
+            return (candidate, BOT_COLORS[idx]);
+        }
+    }
+    let idx = host.bot_ids().len() % BOT_NAMES.len();
+    (BOT_NAMES[idx], BOT_COLORS[idx])
+}
+
+fn parse_bot_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
+    let mode = chat.words[5];
+    let target = chat.words[6];
+    let to_server = mode == lobby_chat::PLAYER && target == 0;
+    let to_all = mode == lobby_chat::ALL;
+    if !to_server && !to_all {
+        return None;
+    }
+    let raw = mandrake_net::player_data::until_nul(&chat.text);
+    let start = raw.iter().position(|b| !b.is_ascii_whitespace())?;
+    let trimmed = &raw[start..];
+    if !trimmed.starts_with(b".bot") && !trimmed.starts_with(b"!bot") {
+        return None;
+    }
+    let rest = &trimmed[4..];
+    if !rest.is_empty() && !rest[0].is_ascii_whitespace() {
+        return None;
+    }
+    let arg_bytes = rest.trim_ascii();
+    if arg_bytes.is_empty() {
+        return Some(String::new());
+    }
+    Some(std::str::from_utf8(arg_bytes).unwrap_or("\x7f").to_owned())
 }
 
 impl GameResult {
@@ -1587,27 +1812,38 @@ impl Postgame for Myth2Postgame<'_> {
     }
 }
 
-fn metaserver_game_snapshot(
+pub fn metaserver_game_snapshot(
     host: &mandrake_net::endpoint::Host,
     owner: &Owner,
     policy: &Policy,
 ) -> (GameDescription, bool) {
     let mut desc = host.lobby().description().clone();
-    let count = host.topology().joined().count().max(1);
-    desc.player_count = count.min(u8::MAX as usize) as u8;
+    let non_bot_count = host
+        .topology()
+        .joined()
+        .filter(|p| !is_bot_record(&p.data))
+        .count()
+        .max(1);
+    desc.player_count = non_bot_count.min(u8::MAX as usize) as u8;
     if owner.has_password(policy) {
         desc.flags |= FLAG_PASSWORD;
     } else {
         desc.flags &= !FLAG_PASSWORD;
     }
-    let locked = !host.topology().accepting();
+    let has_open_or_replaceable_seat = non_bot_count < host.topology().effective_limit();
+    let locked = !host.topology().accepting() || !has_open_or_replaceable_seat;
+    if locked {
+        desc.flags |= FLAG_CLOSED;
+    } else {
+        desc.flags &= !FLAG_CLOSED;
+    }
     (desc, locked)
 }
 
-fn metaserver_player_ids(host: &mandrake_net::endpoint::Host) -> Vec<u32> {
+pub fn metaserver_player_ids(host: &mandrake_net::endpoint::Host) -> Vec<u32> {
     host.topology()
         .joined()
-        .filter(|p| p.data.metaserver != 0 && p.data.metaserver_id > 0)
+        .filter(|p| !is_bot_record(&p.data) && p.data.metaserver != 0 && p.data.metaserver_id > 0)
         .map(|p| p.data.metaserver_id as u32)
         .collect()
 }
@@ -1621,16 +1857,16 @@ pub(crate) trait Postgame {
     fn endpoint_mut(&mut self) -> &mut Endpoint;
 }
 
-pub(crate) fn human_player_count(endpoint: &Endpoint) -> usize {
+pub fn human_player_count(endpoint: &Endpoint) -> usize {
     endpoint
         .as_host()
-        .map_or(0, |h| h.topology().joined().filter(|p| p.id != 0).count())
+        .map_or(0, crate::owner::human_count_on_host)
 }
 
-pub(crate) fn alone(endpoint: &Endpoint) -> bool {
+pub fn alone(endpoint: &Endpoint) -> bool {
     endpoint
         .as_host()
-        .is_some_and(|h| h.topology().joined().all(|p| p.id == 0))
+        .is_some_and(|h| crate::owner::human_count_on_host(h) == 0)
 }
 
 pub(crate) fn run_postgame(
@@ -1691,10 +1927,23 @@ fn postgame_autohost(net: &mut impl Postgame, owner: &mut Owner, wait: Duration)
                 .chat_as(autohost::NAME, AUTOHOST_RESTART_LINE);
         }
         for e in net.poll() {
-            if let HostEvent::PlayerLeft { id, .. } = e {
-                owner.left(id);
+            match e {
+                HostEvent::PlayerLeft { id, .. } => {
+                    owner.left(id);
+                    log_host_event("", &e, None);
+                }
+                HostEvent::Chat { from, ref chat } if parse_bot_chat_command(chat).is_some() => {
+                    net.endpoint_mut()
+                        .as_host_mut()
+                        .expect("a host")
+                        .chat_as_to(
+                            crate::owner::SERVER_NAME,
+                            ChatTo::Player(u16::from(from)),
+                            b"Bots can only be changed in the lobby.",
+                        );
+                }
+                other => log_host_event("", &other, None),
             }
-            log_host_event("", &e, None);
         }
         if alone(net.endpoint()) {
             info!("game: every player has left endi");
@@ -1740,6 +1989,16 @@ fn postgame_with_owner(net: &mut impl Postgame, owner: &mut Owner) -> bool {
                         info!("game: the owner left endi: the game ends for everyone");
                         return false;
                     }
+                }
+                HostEvent::Chat { from, ref chat } if parse_bot_chat_command(chat).is_some() => {
+                    net.endpoint_mut()
+                        .as_host_mut()
+                        .expect("a host")
+                        .chat_as_to(
+                            crate::owner::SERVER_NAME,
+                            ChatTo::Player(u16::from(from)),
+                            b"Bots can only be changed in the lobby.",
+                        );
                 }
                 other => log_host_event("", &other, None),
             }

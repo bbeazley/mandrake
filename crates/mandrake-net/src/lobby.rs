@@ -548,6 +548,7 @@ impl HostLobby {
     }
 
     pub fn reopen(&mut self) -> Message {
+        self.started = false;
         let d = &mut self.description;
         d.parameters.options |= game_options::CARRY_VETERANS;
         if let Some(plugins) = self.lobby_plugins.take() {
@@ -644,7 +645,11 @@ pub fn restart_records(players: &[Player]) -> Vec<PlayerData> {
         .iter()
         .map(|p| {
             let mut r = record(p);
-            if r.field_1d == 0 {
+            if crate::ours::is_bot_record(&r) {
+                r.ready = 1;
+                r.team = NONE;
+                r.team_locked = 1;
+            } else if r.field_1d == 0 {
                 r.ready = 0;
             }
             r
@@ -660,6 +665,13 @@ pub fn team_request(players: &[Player], from: u16, target: i32) -> Vec<PlayerDat
     let Some(me) = find(players, i32::from(from)) else {
         return Vec::new();
     };
+    if crate::ours::is_bot_record(&me.data) {
+        return Vec::new();
+    }
+    if target != NONE && find(players, target).is_some_and(|p| crate::ours::is_bot_record(&p.data))
+    {
+        return Vec::new();
+    }
     let mut me = record(me);
     let mut out = Vec::new();
     if target == NONE {
@@ -801,7 +813,9 @@ pub fn team_button(players: &[Player], local: u16, chosen: Option<i32>, teams: b
     if me.team == NONE {
         let open = chosen.and_then(|id| find(players, id)).is_some_and(|p| {
             let r = record(p);
-            (r.team == NONE || r.team == r.net_id) && r.team_locked == 0
+            !crate::ours::is_bot_record(&r)
+                && (r.team == NONE || r.team == r.net_id)
+                && r.team_locked == 0
         });
         return TeamButton {
             enabled: open && !fixed,

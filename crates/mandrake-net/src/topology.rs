@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::endpoint::Event;
 use crate::player_data::{JoinRequest, PlayerData};
@@ -247,6 +247,8 @@ pub enum Denial {
     PasswordMissing,
     PasswordWrong,
     RecordSize,
+    Version,
+    Full,
     NotOnMetaserver,
     MetaserverOnly,
     Midgame(Vec<u8>),
@@ -271,6 +273,8 @@ impl Denial {
             Denial::Malformed | Denial::RecordSize => b"The join request could not be read.",
             Denial::PasswordMissing => b"This game requires a password.",
             Denial::PasswordWrong => b"The password is incorrect.",
+            Denial::Version => b"Game versions don't match.",
+            Denial::Full => b"The game is full.",
             Denial::NotOnMetaserver => b"Game is not hosted on a metaserver.",
             Denial::MetaserverOnly => b"Game only accepting players via metaserver",
             Denial::Midgame(reason) => reason,
@@ -291,11 +295,15 @@ pub struct HostPlayer {
     pub joined: Option<Player>,
 }
 
+const MAX_PENDING_UNJOINED: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct HostTopology {
     players: BTreeMap<u8, HostPlayer>,
+    bots: BTreeSet<u8>,
     next_id: u8,
     max_players: usize,
+    bot_evict_cap: Option<usize>,
     password: Vec<u8>,
     accepting: bool,
     on_metaserver: bool,
@@ -315,8 +323,10 @@ impl HostTopology {
     ) -> HostTopology {
         let mut t = HostTopology {
             players: BTreeMap::new(),
+            bots: BTreeSet::new(),
             next_id: 1,
             max_players: max_players.clamp(1, crate::game_description::MAX_PLAYERS),
+            bot_evict_cap: None,
             password,
             accepting: true,
             on_metaserver,
@@ -351,6 +361,64 @@ impl HostTopology {
         self.max_players = max_players.clamp(1, crate::game_description::MAX_PLAYERS);
     }
 
+    pub fn set_bot_evict_cap(&mut self, cap: Option<usize>) {
+        self.bot_evict_cap = cap.map(|c| c.clamp(1, crate::game_description::MAX_PLAYERS));
+    }
+
+    pub fn bot_evict_cap(&self) -> Option<usize> {
+        self.bot_evict_cap
+    }
+
+    pub fn bot_limit(&self) -> usize {
+        self.bot_evict_cap
+            .unwrap_or(self.max_players)
+            .min(self.max_players)
+    }
+
+    pub fn effective_limit(&self) -> usize {
+        if self.bots.is_empty() {
+            self.max_players
+        } else {
+            self.bot_limit()
+        }
+    }
+
+    pub fn is_bot(&self, id: u8) -> bool {
+        self.bots.contains(&id)
+    }
+
+    pub fn bot_ids(&self) -> Vec<u8> {
+        self.bots
+            .iter()
+            .copied()
+            .filter(|&id| self.player(id).is_some())
+            .collect()
+    }
+
+    pub fn non_bot_joined_count(&self) -> usize {
+        self.players
+            .iter()
+            .filter(|(id, p)| {
+                **id == HOST_NET_ID || (p.joined.is_some() && !self.bots.contains(id))
+            })
+            .count()
+    }
+
+    pub fn active_seat_count(&self) -> usize {
+        self.non_bot_joined_count() + self.bots.len()
+    }
+
+    fn pending_unjoined_count(&self) -> usize {
+        self.players
+            .iter()
+            .filter(|(id, p)| **id != HOST_NET_ID && p.joined.is_none() && !self.bots.contains(id))
+            .count()
+    }
+
+    pub fn password(&self) -> &[u8] {
+        &self.password
+    }
+
     pub fn joined(&self) -> impl Iterator<Item = &Player> {
         self.players.values().filter_map(|p| p.joined.as_ref())
     }
@@ -372,11 +440,30 @@ impl HostTopology {
     }
 
     pub fn accept(&mut self) -> Option<u8> {
-        if !self.accepting || self.players.len() + 1 > self.max_players {
+        if !self.accepting {
+            return None;
+        }
+        if self.bots.is_empty() {
+            if self.players.len() + 1 > self.max_players {
+                return None;
+            }
+        } else if self.non_bot_joined_count() + 1 > self.effective_limit()
+            || self.pending_unjoined_count() >= MAX_PENDING_UNJOINED
+        {
             return None;
         }
         let id = self.next_id()?;
         self.players.insert(id, HostPlayer { id, joined: None });
+        Some(id)
+    }
+
+    pub(crate) fn accept_bot(&mut self) -> Option<u8> {
+        if self.active_seat_count() + 1 > self.bot_limit() {
+            return None;
+        }
+        let id = self.next_id()?;
+        self.players.insert(id, HostPlayer { id, joined: None });
+        self.bots.insert(id);
         Some(id)
     }
 
@@ -395,12 +482,12 @@ impl HostTopology {
         self.join_request_with(id, body, |_| Ok(()))
     }
 
-    pub fn join_request_with(
-        &mut self,
+    pub(crate) fn validate_join_request(
+        &self,
         id: u8,
         body: &Body,
         check: impl FnOnce(&PlayerData) -> Result<(), Denial>,
-    ) -> Result<Vec<Outgoing>, Denial> {
+    ) -> Result<(Vec<u8>, PlayerData), Denial> {
         let deny = Err;
         if !self.players.contains_key(&id) {
             return deny(Denial::Malformed);
@@ -436,6 +523,10 @@ impl HostTopology {
         check(&data)?;
         let mut name = name.clone();
         name.truncate(0x1f);
+        Ok((name, data))
+    }
+
+    pub(crate) fn commit_join(&mut self, id: u8, name: Vec<u8>, data: PlayerData) -> Vec<Outgoing> {
         self.players.get_mut(&id).unwrap().joined = Some(Player {
             id: u16::from(id),
             name,
@@ -446,6 +537,29 @@ impl HostTopology {
             out.push(self.new_player(id, other));
             out.push(self.new_player(other, id));
         }
+        out
+    }
+
+    pub fn join_request_with(
+        &mut self,
+        id: u8,
+        body: &Body,
+        check: impl FnOnce(&PlayerData) -> Result<(), Denial>,
+    ) -> Result<Vec<Outgoing>, Denial> {
+        let (name, data) = self.validate_join_request(id, body, check)?;
+        let mut out = Vec::new();
+        let is_new_human = id != HOST_NET_ID
+            && !self.bots.contains(&id)
+            && self.players.get(&id).is_some_and(|p| p.joined.is_none());
+        if is_new_human && self.active_seat_count() + 1 > self.effective_limit() {
+            if let Some(&evicted) = self.bots.iter().next_back() {
+                let (_, removed) = self.remove(evicted);
+                out.extend(removed);
+            } else {
+                return Err(Denial::Full);
+            }
+        }
+        out.extend(self.commit_join(id, name, data));
         Ok(out)
     }
 
@@ -467,7 +581,15 @@ impl HostTopology {
     }
 
     pub fn player_changed(&mut self, id: u8, player_data: &[u8]) -> Option<Vec<Outgoing>> {
-        let data = PlayerData::read(player_data).ok()?;
+        let mut data = PlayerData::read(player_data).ok()?;
+        if self.bots.contains(&id) {
+            data.ready = 1;
+            data.team = crate::player_data::NONE;
+            data.team_locked = 1;
+            data.field_22 = crate::ours::BOT_MARK;
+        } else if data.team >= 0 && u8::try_from(data.team).is_ok_and(|t| self.bots.contains(&t)) {
+            return None;
+        }
         self.players.get_mut(&id)?.joined.as_mut()?.data = data;
         Some(
             self.joined_ids()
@@ -479,6 +601,9 @@ impl HostTopology {
 
     pub fn team_ended(&mut self, by: u8, id: u8, player_data: &[u8]) -> Option<Vec<Outgoing>> {
         const NO_TEAM: i32 = -1;
+        if self.bots.contains(&by) || self.bots.contains(&id) {
+            return None;
+        }
         let sent = PlayerData::read(player_data).ok()?;
         self.player(by)?;
         let data = &mut self.players.get_mut(&id)?.joined.as_mut()?.data;
@@ -497,6 +622,7 @@ impl HostTopology {
     }
 
     pub fn remove(&mut self, id: u8) -> (Option<Player>, Vec<Outgoing>) {
+        self.bots.remove(&id);
         let Some(p) = self.players.remove(&id) else {
             return (None, Vec::new());
         };

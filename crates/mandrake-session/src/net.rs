@@ -601,7 +601,9 @@ impl Lobby {
                 .and_then(|id| self.player_by_wire_id(id))
                 .is_some_and(|p| {
                     let pid = i32::from(u16::try_from(p.net_id).unwrap_or(u16::MAX));
-                    (p.team == -1 || p.team == pid) && p.team_locked == 0
+                    !mandrake_net::ours::is_bot_record(p)
+                        && (p.team == -1 || p.team == pid)
+                        && p.team_locked == 0
                 });
             return mandrake_net::lobby::TeamButton {
                 enabled: open && !fixed,
