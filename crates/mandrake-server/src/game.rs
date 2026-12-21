@@ -119,6 +119,9 @@ impl RoomInviteInfo {
     }
 }
 
+pub const BOT_WELCOME_CHAT: &str =
+    "AI Bots: type \".bot <num>\" (or \"!bot <num>\") in chat to add bots (.bot 0 to clear).";
+
 pub fn format_room_invite_chat(room: &str, public_host: Option<&str>) -> String {
     match public_host.map(str::trim).filter(|h| !h.is_empty()) {
         Some(host) => format!("Room \"{room}\" - invite friends: https://{host}/join/{room}"),
@@ -923,17 +926,8 @@ impl Server {
                     }
                     HostEvent::Joined { id, .. } => {
                         meta_dirty = true;
-                        if !started
-                            && id != 0
-                            && let Some(invite) = &self.room_invite
-                        {
-                            let line = invite.chat_line();
-                            info!("lobby: room invite to player {id}: {line}");
-                            host.chat_as_to(
-                                crate::owner::SERVER_NAME,
-                                mandrake_net::lobby::ChatTo::Player(u16::from(id)),
-                                line.as_bytes(),
-                            );
+                        if !started {
+                            self.send_lobby_welcome(host, id);
                         }
                         log_host_event("", &e, None);
                     }
@@ -1474,6 +1468,21 @@ impl Server {
                 warn!("game: could not write film {}: {e}", path.display());
                 None
             }
+        }
+    }
+
+    fn send_lobby_welcome(&self, host: &mut mandrake_net::endpoint::Host, id: u8) {
+        if id == 0 || host.is_bot(id) {
+            return;
+        }
+        let to = ChatTo::Player(u16::from(id));
+        if let Some(invite) = &self.room_invite {
+            let line = invite.chat_line();
+            info!("lobby: room invite to player {id}: {line}");
+            host.chat_as_to(crate::owner::SERVER_NAME, to, line.as_bytes());
+        }
+        if self.config.kind == GameKind::Myth2 {
+            host.chat_as_to(crate::owner::SERVER_NAME, to, BOT_WELCOME_CHAT.as_bytes());
         }
     }
 
@@ -2387,12 +2396,14 @@ mod tests {
 
     fn pump_until_chat(
         endpoints: &mut [&mut Endpoint],
+        expected_counts: &[usize],
         clock: Instant,
-        wait_without_chat: Duration,
+        settle_wait: Duration,
     ) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+        assert_eq!(endpoints.len(), expected_counts.len());
         let mut seen_description = vec![false; endpoints.len()];
         let mut chats = vec![Vec::new(); endpoints.len()];
-        let mut desc_at: Option<Instant> = None;
+        let mut satisfied_at: Option<Instant> = None;
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             for (i, ep) in endpoints.iter_mut().enumerate() {
@@ -2407,10 +2418,13 @@ mod tests {
                     }
                 }
             }
-            if seen_description.iter().all(|&s| s) {
-                let first_desc = *desc_at.get_or_insert_with(Instant::now);
-                if chats.iter().all(|c| !c.is_empty()) || first_desc.elapsed() >= wait_without_chat
-                {
+            let counts_met = chats
+                .iter()
+                .zip(expected_counts.iter())
+                .all(|(c, &want)| c.len() >= want);
+            if seen_description.iter().all(|&s| s) && counts_met {
+                let since = *satisfied_at.get_or_insert_with(Instant::now);
+                if since.elapsed() >= settle_wait {
                     break;
                 }
             }
@@ -2427,30 +2441,32 @@ mod tests {
         };
         let expected =
             b"Room \"dwarves42\" - invite friends: https://play.example.com/join/dwarves42";
+        let expected_lines = vec![
+            (crate::owner::SERVER_NAME.to_vec(), expected.to_vec()),
+            (
+                crate::owner::SERVER_NAME.to_vec(),
+                BOT_WELCOME_CHAT.as_bytes().to_vec(),
+            ),
+        ];
         let (addr, signal, handle) = spawn_test_lobby(Some(invite));
         let clock = Instant::now();
 
         let mut alric = Endpoint::join(addr, test_join_request(b"Alric"), 0).unwrap();
-        let chats_1 = pump_until_chat(&mut [&mut alric], clock, Duration::from_millis(300));
-        assert_eq!(
-            chats_1[0],
-            vec![(crate::owner::SERVER_NAME.to_vec(), expected.to_vec())]
-        );
+        let chats_1 = pump_until_chat(&mut [&mut alric], &[2], clock, Duration::from_millis(40));
+        assert_eq!(chats_1[0], expected_lines);
 
         let mut balin = Endpoint::join(addr, test_join_request(b"Balin"), 0).unwrap();
         let chats_2 = pump_until_chat(
             &mut [&mut alric, &mut balin],
+            &[0, 2],
             clock,
-            Duration::from_millis(300),
+            Duration::from_millis(80),
         );
         assert!(
             chats_2[0].is_empty(),
-            "existing player should not receive duplicate room invite when another player joins"
+            "existing player should not receive duplicate welcome chat when another player joins"
         );
-        assert_eq!(
-            chats_2[1],
-            vec![(crate::owner::SERVER_NAME.to_vec(), expected.to_vec())]
-        );
+        assert_eq!(chats_2[1], expected_lines);
 
         signal.stop.store(true, Ordering::Release);
         alric.leave();
@@ -2470,10 +2486,16 @@ mod tests {
         let clock = Instant::now();
 
         let mut alric = Endpoint::join(addr, test_join_request(b"Alric"), 0).unwrap();
-        let chats = pump_until_chat(&mut [&mut alric], clock, Duration::from_millis(300));
+        let chats = pump_until_chat(&mut [&mut alric], &[2], clock, Duration::from_millis(40));
         assert_eq!(
             chats[0],
-            vec![(crate::owner::SERVER_NAME.to_vec(), expected.to_vec())]
+            vec![
+                (crate::owner::SERVER_NAME.to_vec(), expected.to_vec()),
+                (
+                    crate::owner::SERVER_NAME.to_vec(),
+                    BOT_WELCOME_CHAT.as_bytes().to_vec(),
+                ),
+            ]
         );
 
         signal.stop.store(true, Ordering::Release);
@@ -2487,16 +2509,144 @@ mod tests {
         let clock = Instant::now();
 
         let mut alric = Endpoint::join(addr, test_join_request(b"Alric"), 0).unwrap();
-        let chats = pump_until_chat(&mut [&mut alric], clock, Duration::from_millis(120));
-        assert!(
-            chats[0].is_empty(),
-            "single-room mode must not send room invite chat: {:?}",
-            chats[0]
+        let chats = pump_until_chat(&mut [&mut alric], &[1], clock, Duration::from_millis(120));
+        assert_eq!(
+            chats[0],
+            vec![(
+                crate::owner::SERVER_NAME.to_vec(),
+                BOT_WELCOME_CHAT.as_bytes().to_vec(),
+            )],
+            "single-room Myth II mode must send only BOT_WELCOME_CHAT without a room invite"
         );
 
         signal.stop.store(true, Ordering::Release);
         alric.leave();
         assert!(handle.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn non_myth2_lobbies_and_bot_seats_do_not_receive_bot_welcome_chat() {
+        fn collect_for_kind(
+            kind_toml: &str,
+            kind: GameKind,
+            room_invite: Option<RoomInviteInfo>,
+            expected_count: usize,
+        ) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let signal = Arc::new(RoomSignal::default());
+            let mut server = test_server(room_invite, Arc::clone(&signal));
+            let mut cfg = Config::parse(
+                &format!("game_kind = {kind_toml:?}\ndata_dir = \".\"\n"),
+                Path::new("/"),
+            )
+            .unwrap();
+            cfg.plugins.allow_peer_uploads = false;
+            server.description = cfg.description().unwrap();
+            server.config = cfg;
+            let handle = std::thread::spawn(move || {
+                server.host_one(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    Some(Duration::from_secs(5)),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !signal.ready.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let addr = SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                signal.bound_port.load(Ordering::Acquire),
+            ));
+            let clock = Instant::now();
+            let mut req = test_join_request(b"Joiner");
+            match kind {
+                GameKind::Tfl => {
+                    req.player.version = mandrake_net::player_data::TFL_PLAYER_VERSION;
+                    req.player.build = mandrake_net::player_data::TFL_BUILD_NUMBER;
+                }
+                GameKind::Myth3 => {
+                    req.player.version = mandrake_net::player_data::M3_PLAYER_VERSION;
+                    req.player.build = mandrake_net::player_data::M3_BUILD_NUMBER;
+                }
+                GameKind::Myth2 => {}
+            }
+            let mut joiner = Endpoint::join_as(kind, addr, req, 0).unwrap();
+            let mut chats = pump_until_chat(
+                &mut [&mut joiner],
+                &[expected_count],
+                clock,
+                Duration::from_millis(120),
+            );
+            signal.stop.store(true, Ordering::Release);
+            joiner.leave();
+            assert!(handle.join().unwrap().is_ok());
+            chats.remove(0)
+        }
+
+        assert!(
+            collect_for_kind("tfl", GameKind::Tfl, None, 0).is_empty(),
+            "TFL lobby must not send BOT_WELCOME_CHAT"
+        );
+        let m3_invite = RoomInviteInfo {
+            room: "wolfage".to_owned(),
+            public_host: Some("play.example.com".to_owned()),
+        };
+        assert_eq!(
+            collect_for_kind("myth3", GameKind::Myth3, Some(m3_invite), 1),
+            vec![(
+                crate::owner::SERVER_NAME.to_vec(),
+                b"Room \"wolfage\" - invite friends: https://play.example.com/join/wolfage"
+                    .to_vec(),
+            )],
+            "Myth III lobby must not append BOT_WELCOME_CHAT"
+        );
+
+        let signal = Arc::new(RoomSignal::default());
+        let server = test_server(
+            Some(RoomInviteInfo {
+                room: "botcheck".to_owned(),
+                public_host: Some("play.example.com".to_owned()),
+            }),
+            signal,
+        );
+        let mut server_player = PlayerData::new(b"Server", b"Server", [0; 8]);
+        server_player.field_22 = mandrake_net::ours::SERVER_MARK;
+        let mut host = mandrake_net::endpoint::Host::new(
+            HostOptions {
+                player: JoinRequest {
+                    name: b"Server".to_vec(),
+                    password: Vec::new(),
+                    player: server_player,
+                },
+                password: Vec::new(),
+                description: server.description.clone(),
+            },
+            0xa635,
+            0,
+        );
+        let _ = host.poll(0);
+        host.set_bot_evict_cap(Some(4));
+        let bot_id = host.add_bot(BOT_NAMES[0], BOT_COLORS[0], 10).unwrap();
+        assert!(host.is_bot(bot_id));
+        let bot_events = host.take_events();
+        assert!(
+            bot_events
+                .iter()
+                .any(|e| matches!(e, HostEvent::Joined { id, .. } if *id == bot_id)),
+            "add_bot emits HostEvent::Joined for the virtual bot seat"
+        );
+        for e in bot_events {
+            if let HostEvent::Joined { id, .. } = e {
+                server.send_lobby_welcome(&mut host, id);
+            }
+        }
+        let host_local_events = host.poll(20);
+        assert!(
+            !host_local_events
+                .iter()
+                .any(|ev| matches!(ev, Event::Chat { .. })),
+            "bot seats must never be whispered room_invite or BOT_WELCOME_CHAT: {host_local_events:?}"
+        );
     }
 
     #[test]

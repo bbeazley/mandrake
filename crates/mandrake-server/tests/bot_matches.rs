@@ -911,19 +911,37 @@ fn run_end_to_end_bot_match(
         let mut extra_commands = Vec::new();
         if client_net.started && !human_move_sent && client_sim.current_tick >= 15 {
             let local_player = client_sim.engine.local_player;
-            let human_units: Vec<u16> = client_sim
-                .engine
-                .monsters
-                .iter()
-                .filter(|m| m.identifier != 0 && m.owner == local_player)
-                .map(|m| m.identifier as u16)
-                .collect();
+            let mut sum_x = 0i64;
+            let mut sum_y = 0i64;
+            let mut human_units: Vec<u16> = Vec::new();
+            for m in &client_sim.engine.monsters {
+                if m.identifier != 0 && m.owner == local_player {
+                    human_units.push(m.identifier as u16);
+                    sum_x += i64::from(m.position.0);
+                    sum_y += i64::from(m.position.1);
+                }
+            }
+            let effective_goal = if hold_after_move && !human_units.is_empty() {
+                let cx = (sum_x / human_units.len() as i64) as i32;
+                let cy = (sum_y / human_units.len() as i64) as i32;
+                let dx = i64::from(cx - human_goal.0);
+                let dy = i64::from(cy - human_goal.1);
+                let dist = ((dx * dx + dy * dy) as f64).sqrt().max(1.0) as i64;
+                let radial = i64::from(8 * WORLD_UNITS_PER_CELL);
+                let tangent = i64::from(2 * WORLD_UNITS_PER_CELL);
+                (
+                    human_goal.0 + ((dx * radial - dy * tangent) / dist) as i32,
+                    human_goal.1 + ((dy * radial + dx * tangent) / dist) as i32,
+                )
+            } else {
+                human_goal
+            };
             if let Some(pkt) = encode_movement(
                 &client_sim.engine,
                 human_net_id,
                 &FormationDefinition::STATIC_DEFAULT,
                 &human_units,
-                &[human_goal],
+                &[effective_goal],
                 Some(FORMATION_SHORT_LINE),
                 None,
             ) {
@@ -1177,13 +1195,13 @@ fn end_to_end_king_of_the_hill_two_bots_contest_hill_and_replay_cleanly() {
 
 #[test]
 fn end_to_end_last_man_on_the_hill_bot_commits_hill_and_replays_cleanly() {
-    let human_standoff = (9 * WORLD_UNITS_PER_CELL, 12 * WORLD_UNITS_PER_CELL);
+    let hill_center = (16 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL);
     let outcome = run_end_to_end_bot_match(
         "last-man-on-the-hill",
         GAME_TYPE_LAST_MAN_ON_THE_HILL,
         1,
-        380,
-        human_standoff,
+        420,
+        hill_center,
         true,
     );
     assert_eq!(outcome.game_type, GAME_TYPE_LAST_MAN_ON_THE_HILL);

@@ -34,7 +34,7 @@ and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
 | Module | What |
 |-|-|
 | `mandrake_server::config` | the server's TOML file (`Config`, `GameConfig`, `MetaserverHostConfig`) |
-| `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite announcements (`RoomInviteInfo`, `format_room_invite_chat`), the tick loop, films |
+| `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite and Myth II bot welcome whispers (`RoomInviteInfo`, `format_room_invite_chat`, `BOT_WELCOME_CHAT`), the tick loop, films |
 | `mandrake_server::tfl_game` | TFL dedicated-server map checks, films, and campaign progression |
 | `mandrake_server::m3_game` | Myth III dedicated-server map checks, films, and `M3Sim` match hosting |
 | `mandrake_server::match_loop` | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
@@ -176,7 +176,8 @@ Myth II lobbies on `mandrake-server` support server-side tactical bot seats with
   `.bot 0` clears all bots, and bare `.bot` reports the active count and cap. Mandrake desktop and
   web clients recognize `.bot` in lobby chat and whisper it privately to player 0
   (`ChatTo::Player(0)`); original 1.8.5 clients can whisper `.bot <num>` to row 0 or send
-  `!bot <num>` in public lobby chat.
+  `!bot <num>` in public lobby chat. Each human player joining a Myth II lobby receives a private
+  `Server` welcome line (`game::BOT_WELCOME_CHAT`) with `.bot <num>` / `!bot <num>` instructions.
 - **Permissions and human presence**: when a lobby has an owner (`Owner`), only the owner may
   change the bot count (the owner can also click **Boot** on a bot row); in an ownerless autohost
   lobby, any human player may run `.bot <num>` / `!bot <num>`. Autohost still requires at least
@@ -219,11 +220,11 @@ Myth II lobbies on `mandrake-server` support server-side tactical bot seats with
    carrying `SERVER_MARK`, which also turns on the host's hardening, see networking.md). The loop
    polls the endpoint, handles `HostEvent`s (Hello, the owner's requests, its Start, its leaving),
    runs the autohost rule when there is no owner, logs latencies every 10 s, and waits for
-   arrivals (`Endpoint::wait`, 5 ms at most). When `Server::room_invite` is configured (set by
-   `ServerRoomBackend::spawn_room` from the room code and optional `[rooms] public_host`), each
-   joining player receives a lobby chat line (`format_room_invite_chat`) showing the room's
-   `https://<public_host>/join/<room>` invite link or room code fallback across native, web, and
-   original 1.8.5 clients.
+   arrivals (`Endpoint::wait`, 5 ms at most). When a human player joins the lobby (never player 0
+   or a virtual bot seat), the server whispers the room's `https://<public_host>/join/<room>`
+   invite link or room code fallback (`format_room_invite_chat`) if `Server::room_invite` is
+   configured, followed in Myth II lobbies by `BOT_WELCOME_CHAT` explaining `.bot <num>` /
+   `!bot <num>` across native, web, and original 1.8.5 clients.
 2. **Start with the map loaded first.** Before the Start goes out, the server takes the new-game
    data the Start will give (`Host::start_preview`), loads the map and the sim from it
    (`game::start_sim_with`), and only then sends the Start (`Host::start`) with the same seeds. A

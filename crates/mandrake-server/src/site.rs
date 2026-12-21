@@ -1411,6 +1411,10 @@ pub fn render_join_page(
     user-select: all;
     overflow-wrap: anywhere;
   }}
+  code.inline {{
+    display: inline;
+    user-select: text;
+  }}
 </style>
 </head>
 <body>
@@ -1424,6 +1428,10 @@ pub fn render_join_page(
   <p class="note">{status_note}</p>
   <a class="btn btn-primary" href="{browser_href}">Play in Browser (WebGPU)</a>
   <a class="btn btn-secondary" href="{deep_esc}">Open in Mandrake Desktop</a>
+  <div class="box">
+    <div class="box-label">Multiplayer AI Bots</div>
+    Tip: type <code class="inline">.bot &lt;num&gt;</code> in lobby chat to add AI bots (<code class="inline">.bot 0</code> to clear).
+  </div>
   <div class="box">
     <div class="box-label">Direct TCP/IP (Desktop or Original 1.8.5)</div>
     <code>{tcp_esc}</code>
@@ -2556,6 +2564,8 @@ mod tests {
         assert!(html.contains("href=\"/?room=dwarves42\""));
         assert!(html.contains("href=\"mandrake://join/example.com/dwarves42\""));
         assert!(html.contains("example.com:3453"));
+        assert!(html.contains(".bot &lt;num&gt;"));
+        assert!(html.contains("add AI bots"));
         assert!(!html.contains("<tag>"));
         assert!(html.contains("&lt;tag&gt;"));
 
