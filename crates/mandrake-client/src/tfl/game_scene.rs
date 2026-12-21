@@ -516,7 +516,7 @@ impl GameView {
     pub(super) fn new_with_tags(
         args: &Args,
         view: &ViewSettings,
-        map: TflMap,
+        mut map: TflMap,
         replay: Option<TflReplay>,
         tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
     ) -> Self {
@@ -583,7 +583,7 @@ impl GameView {
             ),
             None => info!("TFL: no mesh tag read; the camera has no edges"),
         }
-        let look = super::scene::TflLook::new(args, &map, view, false);
+        let look = super::scene::TflLook::new(args, &mut map, view, false);
         let telemetry_mode = match mode {
             0 => "film_replay",
             NETWORK_GAME_MODE => {

@@ -2292,3 +2292,193 @@ fn viewport_billboards_depth_sort_per_camera_and_project_only_titles_resolve() {
         );
     }
 }
+
+#[test]
+fn preset_studio_strict_validates_and_roundtrips_landscape_swaps_neutral_shading_and_sun_softness()
+{
+    let mac_tag = decode_fourcc_mac_roman(FourCC([b'w', b't', 0xbf, b'1']));
+    let src = format!(
+        r#"schema_version = 1
+plugin = "Riverbed & Unlit Pack"
+
+[meta]
+author = "Studio Author"
+notes = "Preserved header comment check"
+
+[lighting]
+neutral_landscape_shading = false
+sun_softness = 1.150
+
+[lighting.map.01tf]
+landscape_tag = "ul01"
+neutral_landscape_shading = true
+sun_elevation = 18.000
+sun_azimuth = -120.000
+sun_color = [1.000, 0.800, 0.550]
+sun_intensity = 0.850
+sun_shadow_strength = 0.650
+sun_softness = 1.650
+
+[water.map.01tf]
+landscape_file = "colormaps/01tf_riverbed.256"
+physical = true
+turbidity = 0.800
+
+[water.tfl.map."03di"]
+landscape_tag = "{mac_tag}"
+
+[projectile_lighting.proj.arrw]
+enabled = true
+intensity = 1.1
+"#
+    );
+
+    let strict_rep = validate_preset_toml_strict(&src, "studio_landscape.preset.toml");
+    assert!(strict_rep.is_valid_strict(), "{:?}", strict_rep.diagnostics);
+
+    let (mut state, load_rep) = M2PresetState::from_preset_toml(
+        &src,
+        "studio_landscape.preset.toml",
+        Some(FourCC(*b"01tf")),
+    )
+    .expect("parse preset with landscape overrides");
+    assert!(load_rep.is_valid_strict(), "{:?}", load_rep.diagnostics);
+    assert!(
+        !state.lighting_enabled,
+        "unlit sun + landscape swap must keep lighting_enabled false"
+    );
+    assert_eq!(state.lighting_landscape_tag.as_deref(), Some("ul01"));
+    assert_eq!(state.lighting_landscape_file, None);
+    assert_eq!(state.neutral_landscape_shading, Some(true));
+    assert_eq!(state.default_neutral_landscape_shading, Some(false));
+    assert_eq!(state.sun_softness, Some(1.65));
+    assert_eq!(state.default_sun_softness, Some(1.15));
+    assert_eq!(
+        state.water_landscape_file.as_deref(),
+        Some("colormaps/01tf_riverbed.256")
+    );
+    assert_eq!(state.water_landscape_tag, None);
+
+    let preserved_out = state.to_preset_toml();
+    assert!(
+        validate_preset_toml_strict(&preserved_out, "roundtrip.preset.toml").is_valid_strict(),
+        "{preserved_out}"
+    );
+    assert!(
+        preserved_out.contains("landscape_tag = \"ul01\""),
+        "{preserved_out}"
+    );
+    assert!(
+        preserved_out.contains("neutral_landscape_shading = true"),
+        "{preserved_out}"
+    );
+    assert!(
+        preserved_out.contains("sun_softness = 1.650"),
+        "{preserved_out}"
+    );
+    assert!(
+        preserved_out.contains("landscape_file = \"colormaps/01tf_riverbed.256\""),
+        "{preserved_out}"
+    );
+    assert!(
+        preserved_out.contains("[projectile_lighting.proj.arrw]"),
+        "untouched projectile_lighting table must survive format-preserving save"
+    );
+
+    // Switch lighting from landscape_tag -> landscape_file and disable sun: table must still
+    // survive cleanly with no duplicate landscape_tag + landscape_file keys.
+    state.sun_enabled = false;
+    state.lighting_landscape_tag = None;
+    state.lighting_landscape_file = Some("colormaps/01tf_unlit.256".to_owned());
+    state.water_landscape_file = None;
+    state.water_landscape_tag = Some("wb01".to_owned());
+
+    let switched_out = state.to_preset_toml();
+    let switched_rep = validate_preset_toml_strict(&switched_out, "switched.preset.toml");
+    assert!(
+        switched_rep.is_valid_strict(),
+        "{:?}\n{switched_out}",
+        switched_rep.diagnostics
+    );
+    assert!(
+        switched_out.contains("landscape_file = \"colormaps/01tf_unlit.256\"")
+            && !switched_out.contains("landscape_tag = \"ul01\""),
+        "{switched_out}"
+    );
+    assert!(
+        switched_out.contains("landscape_tag = \"wb01\"")
+            && !switched_out.contains("01tf_riverbed.256"),
+        "{switched_out}"
+    );
+
+    let canonical_out = state.serialize_canonical_toml();
+    let canonical_rep = validate_preset_toml_strict(&canonical_out, "canonical.preset.toml");
+    assert!(
+        canonical_rep.is_valid_strict(),
+        "{:?}\n{canonical_out}",
+        canonical_rep.diagnostics
+    );
+    let (reloaded, _) = M2PresetState::from_preset_toml(
+        &canonical_out,
+        "canonical.preset.toml",
+        Some(FourCC(*b"01tf")),
+    )
+    .expect("reload canonical preset");
+    assert!(!reloaded.lighting_enabled);
+    assert_eq!(
+        reloaded.lighting_landscape_file.as_deref(),
+        Some("colormaps/01tf_unlit.256")
+    );
+    assert_eq!(reloaded.neutral_landscape_shading, Some(true));
+    assert_eq!(reloaded.water_landscape_tag.as_deref(), Some("wb01"));
+
+    for (label, bad_src) in [
+        (
+            "lighting_root_landscape",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting]\nlandscape_tag = \"ul01\"\n",
+        ),
+        (
+            "lighting_default_landscape",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.default]\nlandscape_file = \"a.256\"\n",
+        ),
+        (
+            "water_root_landscape",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nlandscape_tag = \"wt01\"\n",
+        ),
+        (
+            "lighting_both_landscape",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.map.01tf]\nlandscape_tag = \"ul01\"\nlandscape_file = \"a.256\"\n",
+        ),
+        (
+            "water_both_landscape",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.map.01tf]\nlandscape_tag = \"wt01\"\nlandscape_file = \"a.256\"\n",
+        ),
+        (
+            "bad_landscape_tag",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.map.01tf]\nlandscape_tag = \"   \"\n",
+        ),
+        (
+            "bad_landscape_file_traversal",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.map.01tf]\nlandscape_file = \"../escape.256\"\n",
+        ),
+        (
+            "bad_landscape_file_win_device",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.map.01tf]\nlandscape_file = \"sub/LPT1.256\"\n",
+        ),
+        (
+            "bad_neutral_shading_type",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.map.01tf]\nneutral_landscape_shading = 1\n",
+        ),
+        (
+            "bad_sun_softness_range",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.map.01tf]\nsun_softness = 3.5\n",
+        ),
+    ] {
+        let rep = validate_preset_toml_strict(bad_src, label);
+        assert!(
+            !rep.is_valid_strict() && rep.error_count() >= 1,
+            "case `{label}` must fail strict validation: {:?}",
+            rep.diagnostics
+        );
+    }
+}

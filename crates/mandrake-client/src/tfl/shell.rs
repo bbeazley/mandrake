@@ -66,20 +66,20 @@ pub(crate) fn run_tfl(args: &Args, game_dir: &std::path::Path) -> anyhow::Result
     }
     let plugin = resolve_cli_tfl_plugin(game_dir, args);
     let plugin_path = plugin.as_ref().map(|p| p.path.as_path());
-    let map = load_tfl_map_with_plugin(
+    let mut map = load_tfl_map_with_plugin(
         game_dir,
         args.replay.as_deref(),
         args.mesh.as_deref(),
         plugin_path,
     )?;
     if let Some(spec) = args.capture_spec() {
-        return super::headless::capture_tfl_video(&map, game_dir, args, &spec, plugin_path);
+        return super::headless::capture_tfl_video(&mut map, game_dir, args, &spec, plugin_path);
     }
     let Some(out) = args.screenshot.as_deref() else {
         let replay = TflReplay::new_as_with_plugin(game_dir, &map, 0, plugin_path);
         return run_tfl_window(args, map, replay);
     };
-    super::headless::run_tfl_headless(args, game_dir, &map, out, plugin_path)
+    super::headless::run_tfl_headless(args, game_dir, &mut map, out, plugin_path)
 }
 
 pub(crate) fn run_tfl_window(
@@ -2670,6 +2670,8 @@ mod startup_tests {
             mesh,
             mesh_name: "Test TFL Map".to_owned(),
             texture: None,
+            water_color_texture: None,
+            landscape_blend_table: None,
             archive,
             film: None,
             film_bytes: None,

@@ -240,6 +240,7 @@ impl TflScene {
                 &self.terrain_mesh,
                 settings,
                 self.ground.as_ref().map(|g| &g.stains.texels),
+                map.water_color_texture.as_ref(),
             )
         });
     }

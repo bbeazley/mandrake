@@ -232,6 +232,7 @@ pub(crate) struct RigBuildSpec<'a> {
     pub(crate) sun_shadow_strength: Option<f32>,
     pub(crate) water: Option<&'a mandrake_view::water::WaterSettings>,
     pub(crate) terrain_texture: Option<&'a TerrainTexture>,
+    pub(crate) water_color_texture: Option<&'a TerrainTexture>,
     pub(crate) landscape_detail: Option<&'a mandrake_render::detail::LandscapeDetail>,
     pub(crate) detail_textures: bool,
     pub(crate) detail_packs: &'a [Arc<TagArchive>],
@@ -259,6 +260,7 @@ pub(crate) enum RigLandscapeMode<'a> {
     },
     Whole {
         texture: Option<&'a TerrainTexture>,
+        water_color_texture: Option<&'a TerrainTexture>,
         water_settings: Option<&'a mandrake_view::water::WaterSettings>,
         edits: &'a [corpse::LandscapeEdit],
     },
@@ -1207,15 +1209,16 @@ impl Myth2RenderRig {
                         return None;
                     }
                     if let Some(water) = water.as_mut() {
-                        let painted = bed.as_ref().map(|_| {
-                            crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index)
-                        });
-                        water.set_landscape(
-                            &queue,
-                            spec.mesh_tag,
+                        let map_rgba = resolve_water_map_rgba(
+                            spec.water_color_texture,
+                            bed.as_ref(),
+                            original,
                             &texels,
-                            painted.as_deref().unwrap_or(&rgba),
+                            &rgba,
+                            &spec.mesh_tag.landscape_shading,
+                            &overlays,
                         );
+                        water.set_landscape(&queue, spec.mesh_tag, &texels, &map_rgba);
                     }
                     let texture = terrain_renderer.create_landscape_texture(
                         &device,
@@ -2075,6 +2078,7 @@ impl Myth2RenderRig {
                         }
                         RigLandscapeMode::Whole {
                             texture,
+                            water_color_texture,
                             water_settings,
                             edits,
                         } => {
@@ -2126,19 +2130,16 @@ impl Myth2RenderRig {
                                     .collect();
                                 let rgba = texels.rgba(&overlays);
                                 if let Some(water) = water.as_mut() {
-                                    let painted = bed.as_ref().map(|_| {
-                                        crate::water_bed::painted_rgba(
-                                            &rgba,
-                                            &texels,
-                                            &original.color_index,
-                                        )
-                                    });
-                                    water.set_landscape(
-                                        queue,
-                                        mesh_tag,
+                                    let map_rgba = resolve_water_map_rgba(
+                                        water_color_texture,
+                                        bed.as_ref(),
+                                        original,
                                         &texels,
-                                        painted.as_deref().unwrap_or(&rgba),
+                                        &rgba,
+                                        &mesh_tag.landscape_shading,
+                                        &overlays,
                                     );
+                                    water.set_landscape(queue, mesh_tag, &texels, &map_rgba);
                                 }
                                 let gpu_tex = terrain_ref.create_landscape_texture(
                                     device,
@@ -2297,6 +2298,7 @@ impl Myth2RenderRig {
     pub(crate) fn reset_landscape_for_rewind(
         &mut self,
         terrain_texture: Option<&TerrainTexture>,
+        water_color_texture: Option<&TerrainTexture>,
         water_settings: Option<&mandrake_view::water::WaterSettings>,
         mesh_tag: &MeshTag,
     ) {
@@ -2324,15 +2326,16 @@ impl Myth2RenderRig {
                 .collect();
             let rgba = texels.rgba_tracking(&overlays);
             if let Some(water) = self.water.as_mut() {
-                let painted = bed
-                    .as_ref()
-                    .map(|_| crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index));
-                water.set_landscape(
-                    &self.queue,
-                    mesh_tag,
+                let map_rgba = resolve_water_map_rgba(
+                    water_color_texture,
+                    bed.as_ref(),
+                    original,
                     &texels,
-                    painted.as_deref().unwrap_or(&rgba),
+                    &rgba,
+                    &mesh_tag.landscape_shading,
+                    &overlays,
                 );
+                water.set_landscape(&self.queue, mesh_tag, &texels, &map_rgba);
             }
             let texture = self.terrain_renderer.create_landscape_texture(
                 &self.device,
@@ -2387,6 +2390,31 @@ impl Myth2RenderRig {
             skip,
         }
     }
+}
+
+pub(crate) fn resolve_water_map_rgba<'a>(
+    water_color_texture: Option<&TerrainTexture>,
+    bed: Option<&TerrainTexture>,
+    original: &TerrainTexture,
+    texels: &LandscapeTexels,
+    rgba: &'a [u8],
+    shading: &mandrake_tag::LandscapeShading,
+    overlays: &[ShadeOverlay<'_>],
+) -> std::borrow::Cow<'a, [u8]> {
+    if let Some(wtex) = water_color_texture
+        .filter(|wtex| (wtex.width, wtex.height) == (texels.width, texels.height))
+    {
+        let stock_texels = LandscapeTexels::new(wtex, shading);
+        return std::borrow::Cow::Owned(stock_texels.rgba(overlays));
+    }
+    if bed.is_some() {
+        return std::borrow::Cow::Owned(crate::water_bed::painted_rgba(
+            rgba,
+            texels,
+            &original.color_index,
+        ));
+    }
+    std::borrow::Cow::Borrowed(rgba)
 }
 
 fn repainted_water_bed(
@@ -2956,6 +2984,7 @@ mod tests {
                 sun_shadow_strength: None,
                 water: None,
                 terrain_texture: None,
+                water_color_texture: None,
                 landscape_detail: None,
                 detail_textures: false,
                 detail_packs: &[],

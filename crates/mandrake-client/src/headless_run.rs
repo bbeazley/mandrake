@@ -36,6 +36,8 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         mesh_name,
         mesh_data,
         terrain_texture,
+        water_color_texture,
+        water_landscape_swapped,
         landscape_detail,
         hd_sprite_packs,
         archive,
@@ -709,6 +711,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
             args.conf.as_deref(),
             mesh_tag.mesh_id.as_str(),
             &presets.water,
+            water_landscape_swapped,
         )
     };
     if let Some(settings) = water_settings.as_mut() {
@@ -749,7 +752,11 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     render_headless_frame(
         &mesh_tag,
         &connectors,
-        (terrain_texture.as_ref(), landscape_detail.as_deref()),
+        (
+            terrain_texture.as_ref(),
+            water_color_texture.as_ref(),
+            landscape_detail.as_deref(),
+        ),
         &archive,
         large_archive.as_ref(),
         &mut sim,
@@ -809,15 +816,17 @@ pub(crate) fn headless_water_settings_with_presets(
     conf: Option<&std::path::Path>,
     mesh_id: &str,
     water_presets: &[crate::water_config::WaterPresetLayer],
+    water_landscape_swapped: bool,
 ) -> Option<mandrake_view::water::WaterSettings> {
     view.water_on_with_presets(crate::fog_config::Game::Myth2, mesh_id, water_presets)
         .then(|| {
-            crate::water_config::load_with_presets(
+            crate::water_config::load_with_presets_and_swap(
                 conf,
                 true,
                 crate::fog_config::Game::Myth2,
                 mesh_id,
                 water_presets,
+                water_landscape_swapped,
             )
         })
 }

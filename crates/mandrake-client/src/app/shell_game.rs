@@ -441,9 +441,19 @@ fn level_args(base: &Args, game: &GameStart) -> Args {
                 base.enhancement_pack_selection(),
                 crate::args::EnhancementPackSelection::None
             ) {
-                for (name, _) in
-                    crate::map_load::enhancement_packs(&base.archive, &base.plugin, false)
-                {
+                let conf_path = crate::conf::to_read(base.conf.as_deref(), base.is_headless());
+                let cfg_dir = crate::conf::presets::sidecar_config_dir(
+                    base.conf.as_deref(),
+                    conf_path.as_deref(),
+                    base.is_headless(),
+                );
+                for (name, _) in crate::map_load::enhancement_packs_with_config_dir(
+                    &base.archive,
+                    cfg_dir.as_deref(),
+                    &base.plugin,
+                    &[],
+                    false,
+                ) {
                     if !args
                         .enhancement_packs
                         .iter()

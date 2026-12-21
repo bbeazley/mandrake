@@ -105,6 +105,7 @@ impl TflWater {
         terrain_mesh: &mandrake_render::TerrainMesh,
         settings: &WaterSettings,
         texels: Option<&mandrake_view::landscape::LandscapeTexels>,
+        water_color_texture: Option<&mandrake_tag::collection::TerrainTexture>,
     ) -> Option<Self> {
         if !has_water(cells) {
             info!("TFL --water enhanced: no water on {}", map.mesh_name);
@@ -136,7 +137,13 @@ impl TflWater {
             shading.update_terrain(gpu.device, gpu.queue, &mesh, terrain_mesh);
         }
         if let Some(texels) = texels {
-            shading.set_landscape(gpu.queue, &mesh, texels, &texels.rgba(&[]));
+            let map_rgba = match water_color_texture
+                .filter(|wtex| (wtex.width, wtex.height) == (texels.width, texels.height))
+            {
+                Some(wtex) => crate::tfl::tfl_landscape_texels(wtex).rgba(&[]),
+                None => texels.rgba(&[]),
+            };
+            shading.set_landscape(gpu.queue, &mesh, texels, &map_rgba);
         }
         info!(
             "TFL --water enhanced on {}: wobble {:?}",

@@ -189,7 +189,11 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
   with `--async-streaming on`, `DetailTextures::allocate_empty` stages the array texture and
   `AssetStreamer` decodes/uploads one layer at a time before attaching to `TerrainRenderer`);
 - the static scenery billboards and static torch lights (`lighting::extract_static_torch_lights`);
-- the shaded landscape texels with static shadows;
+- the shaded landscape texels with static shadows (resolving optional swap-in `.256` landscape
+  colormaps via `landscape_override::resolve_effective_landscape` in precedence order `[water.map.*]`
+  when enhanced water is active, `[lighting.map.*]` when `--lighting` is not `off`, then stock
+  `mesh.landscape_tag` while keeping `mesh.landscape_tag` intact for `dmap` lookup and applying
+  optional `neutral_landscape_shading` grayscale desaturation to `mesh.landscape_shading`);
 - the enhanced water (and its river bed if on) and `FireShading` (if `--fire enhanced`).
 
 When `--async-streaming` is disabled (`off`) or in `--headless` / screenshot runs, pending
@@ -340,7 +344,11 @@ when the water is the original's: a textured, wobbling surface with reflections.
 - **The river bed repaint** (`water::bed::repaint_water_paint`, `crates/mandrake-client/src/water_bed.rs`).
   The original maps paint their water into the colour map. At load, the painted water is replaced
   by patches of the map's own dry ground. Only the map's own colour indices are used, so no new art
-  is involved. The result is cached on disk.
+  is involved. The result is cached on disk. When `[water.map.<mesh>]` (or `[water.tfl.map.<mesh>]`)
+  swaps in an authored riverbed `.256` via `landscape_tag` or `landscape_file`, `river_bed` defaults
+  to `false` (unless explicitly enabled in that map's water table) while the stock `mesh.landscape_tag`
+  `TerrainTexture` is retained as `water_color_texture` so `WaterShading::set_landscape` still samples
+  the map's original painted water hue for `color_mode = "map"` (including after replay rewinds).
 - **The surface.** Wet water surface triangles are adaptively subdivided and displaced in 3D by
   choppy FFT wind waves, fetch- and depth-gated 3-wave 3D Gerstner open-water swells, interactive
   ripples, and the original wobble (scaled by `swell` and tapered cleanly to zero at dry banks):

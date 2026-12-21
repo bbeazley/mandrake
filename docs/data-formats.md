@@ -539,7 +539,11 @@ wraps).
 **`stli` / `text`** (`stli::StringListTag::from_bytes`): either an offset table (`u16` or `u32`
 count, offsets, NUL-terminated strings) or plain text split on CR, LF or NUL. For the engine's
 exact splitting (any run of NUL/LF/CR ends a string, so empty lines are not strings), use
-`mesh_links::string_list_lines`.
+`mesh_links::string_list_lines`. Active Myth II plugins and TFL `.gor` plugins may also include an
+optional `text` tag named `"mandrake.preset.toml"` (bounded to `256 KiB` before reading, sliced at
+the first NUL via `mesh_links::text_bytes`, decoded as UTF-8 with Mac Roman fallback, and
+CR/CRLF-normalized) to ship unified lighting/fog/water/projectile-lighting presets inside the
+read-only archive (`mandrake_client::conf::presets`).
 
 **`font`** (`font::FontTag`): a 64-byte definition: `u32` flags, `i16` ascent, descent, leading,
 `i32` glyph count `0x0c`, glyph data offset and size `0x10`/`0x14`, four style font FourCCs at
@@ -603,10 +607,12 @@ Other lists:
 - `tag_files::dialog_tag_files(game_dir, interface)`: the menus' list, `engine_tag_files` with no
   plugins, then the interface plugin (type 5, e.g. `tag_files::INTERFACE_800X600` or any installed
   type-5 plugin chosen via `[interface] menu_art` / `--menu-art`). The interface plugin must never
-  join the list the simulation reads. Type-6 enhancement packs (detail textures `dmap`/`dtex` and
-  high-resolution `d256` sprites) are also resolved client-side only (`map_load::enhancement_packs_for_plugins`
-  auto-ranks packs against active plugins to resolve conflicting detail packs, or honours explicit
-  `--enhancement-packs` / `[display] enhancement_packs`).
+  join the list the simulation reads. Type-6 enhancement packs (detail textures `dmap`/`dtex`,
+  high-resolution `d256` sprites, and optional swap-in `.256` landscape colormaps referenced by
+  `landscape_tag`) are also resolved client-side only from `<config_dir>/enhancements/` ahead of
+  `<game>/plugins/` so the game folder can remain completely read-only
+  (`map_load::enhancement_packs_with_config_dir` auto-ranks packs against active plugins to resolve
+  conflicting detail packs, or honours explicit `--enhancement-packs` / `[display] enhancement_packs`).
 - `mandrake_tag::engine_interface_tag_files`: `engine_tag_files` with the international files in front
   if missing.
 - `tag_files::order_engine_tag_files`: the same ordering over names and 128-byte headers instead

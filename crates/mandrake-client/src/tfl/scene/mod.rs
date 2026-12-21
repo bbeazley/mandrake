@@ -37,8 +37,8 @@ use weather::TflWeather;
 
 pub(crate) use cull::tfl_region;
 #[cfg(all(test, feature = "slow-tests"))]
-pub(super) use ground::{TFL_FOOTPRINT_SHADE, tag_blend_table};
-pub(crate) use ground::{TflStains, tfl_landscape_texels};
+pub(super) use ground::TFL_FOOTPRINT_SHADE;
+pub(crate) use ground::{TflStains, tag_blend_table, tfl_landscape_texels};
 pub(crate) use look::TflLook;
 
 pub(super) const LOCAL_TEAM: i16 = 0;

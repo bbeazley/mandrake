@@ -150,6 +150,7 @@ impl ClientApp {
                 sun_shadow_strength: self.lighting.sun.map(|s| s.shadow_strength),
                 water: self.water.as_ref(),
                 terrain_texture: self.terrain_texture.as_ref(),
+                water_color_texture: self.water_color_texture.as_ref(),
                 landscape_detail: self.landscape_detail.as_deref(),
                 detail_textures: self.detail_textures,
                 detail_packs: &detail_packs,
@@ -176,6 +177,7 @@ impl ClientApp {
         };
         if self.replay_theater.is_none() {
             self.terrain_texture = None;
+            self.water_color_texture = None;
         }
         drop(interface_collection);
         drop(detail_packs);

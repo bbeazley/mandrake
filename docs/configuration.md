@@ -69,11 +69,16 @@ for authoring, strict-validating, preserving untouched sections on sidecar re-ex
 `*.preset.toml` files in `mandrake`. Sidecars are discovered from:
 
 1. `<config_dir>/presets/synced/*.toml` (community presets synced by `mandrake-launcher`),
-2. plugin-bundled sidecars (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+2. embedded `text` tags named `"mandrake.preset.toml"` inside active Myth II plugin monoliths
+   (`plugins/`, `<config_dir>/downloads/`, and browser `game_vfs()`) and active TFL `.gor` plugins
+   (checked `<= 256 KiB` before reading, sliced at the first NUL byte, decoded as UTF-8 with Mac
+   Roman fallback, and normalized from `\r\n` / Classic Mac `\r` to `\n`; `landscape_file` is
+   ignored with a warning inside embedded tags),
+3. plugin-bundled sidecars (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
    `plugins/presets/*.toml`, `plugins/lighting/*.toml`, plus `<tfl_dir>/tags/plugins/` and its
    `presets/` and `lighting/` subdirectories for TFL `.gor` plugins, watched live alongside
    `mandrake.toml`), and
-3. user local sidecars (`<config_dir>/presets/*.toml`, `<config_dir>/lighting/*.toml`),
+4. user local sidecars (`<config_dir>/presets/*.toml`, `<config_dir>/lighting/*.toml`),
 
 layered between shipped defaults and the user's `mandrake.toml` (with CLI flags winning over all
 layers). Presets scope to active plugins by plugin name and/or archive checksum (`ActivePlugin`),
@@ -268,6 +273,14 @@ preset sidecar, or `mandrake.toml`) stays unlit unless `--lighting-darkness` or
 | `sun_intensity` | Directional sunlight boost on lit surfaces (`0.0..=3.0`, default `0.0`) | — |
 | `sun_shadow_strength` | Cast orthographic sun shadow darkening (`0.0..=1.0`, default `0.0`; sun pass stays inactive unless `sun_intensity > 0` or `sun_shadow_strength > 0`) | — |
 | `sun_softness` | Contact-hardening PCSS penumbra softness (`0.0..=3.0`, default `1.0`; `0.0` uses fixed-radius contact PCF) | `--lighting-sun-softness` |
+| `neutral_landscape_shading` | `bool` (`false` by default; allowed in `[lighting]`, `[lighting.default]`, `[lighting.map.<mesh>]`, and `[lighting.tfl.map.<mesh>]`): when `true` and `--lighting` is not `off`, desaturates `mesh_tag.landscape_shading.dark_color` and `light_color` to grayscale luminance while preserving `dark_weight`, `light_weight`, `transition`, and `fog` | — |
+| `landscape_tag` | Map tables only (`[lighting.map.<mesh>]`, `[lighting.tfl.map.<mesh>]`): 4-character lossless Mac Roman `.256` tag ID replacing the map's landscape colormap when `--lighting` is not `off` (searched in active Type-6 enhancement packs, active plugin/base archives, and model/large archives; mutually exclusive with `landscape_file` in the same table, while higher layers replace lower layers) | — |
+| `landscape_file` | Map tables only (`[lighting.map.<mesh>]`, `[lighting.tfl.map.<mesh>]`): safe `/` relative path (resolved inside the declaring TOML file's directory, `<= 32 MiB`, loose `.256` tag file or raw `.256` payload) replacing the map's landscape colormap when `--lighting` is not `off` | — |
+
+A `[lighting.map.<mesh>]` or `[lighting.tfl.map.<mesh>]` table that only sets `landscape_tag` /
+`landscape_file` and/or `neutral_landscape_shading` (with `darkness`, `ambient_color`,
+`light_intensity`, `sun_*`, and CLI lighting flags unset) leaves `MapLighting.enabled` `false` so
+daytime maps can swap to an unlit `.256` colormap without triggering night-map ambient darkening.
 
 Shipped per-map tables: Myth II `cr01` (Salvation), `19it` (The Summoner), `20sc` (A Murder of
 Crows), `11an` (Through the Ermine), `85tl`/`85tn` (Tarn), and `sg10` (Culture Shock); TFL `03di`
@@ -379,7 +392,9 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 **Bed and shore**
 | Key | Default | Meaning |
 |---|---|---|
-| `river_bed` | `true` | Repaint the painted water in the colour map as a bed of the map's own dry ground (cached on disk, see below) |
+| `river_bed` | `true` (`false` when `[water.map.<mesh>]` swaps the landscape) | Repaint the painted water in the colour map as a bed of the map's own dry ground (cached on disk, see below; automatically defaults to `false` when `[water.map.<mesh>]` / `[water.tfl.map.<mesh>]` supplies an active swapped `.256` unless `river_bed` is explicitly set in that map table) |
+| `landscape_tag` | unset | Map tables only (`[water.map.<mesh>]`, `[water.tfl.map.<mesh>]`): 4-character lossless Mac Roman `.256` tag ID supplying an alternate landscape colormap (such as an unpainted riverbed) when enhanced water is active on that map; takes precedence over `[lighting]`'s landscape override while keeping `mesh.landscape_tag` unchanged for `dmap` detail textures and retaining the stock `.256` for `color_mode = "map"` water tint |
+| `landscape_file` | unset | Map tables only (`[water.map.<mesh>]`, `[water.tfl.map.<mesh>]`): safe `/` relative path inside the declaring TOML file's directory (`<= 32 MiB`, loose `.256` tag file or raw `.256` payload) supplying an alternate landscape colormap when enhanced water is active (mutually exclusive with `landscape_tag` in the same table) |
 | `wet_sand` | `true` | Darken the terrain just above the waterline and give it some sheen |
 | `wet_height` | `0.1` | Height of the wet band, cells |
 | `wet_darken` | `0.35` | Darkening at the waterline (0 none, 1 black) |
@@ -457,7 +472,7 @@ write inside the game directory.
 | `hd_sprites` | `true` substitutes a plugin's high-resolution sprite collections (`d256` tags; default off) | `--hd-sprites` |
 | `async_streaming` | `true` (default) decodes terrain detail textures, HD sprites, and Myth III `txst` textures in background worker threads (chunked step fallback on `wasm32`) and schedules budgeted per-frame GPU uploads; `false` forces synchronous load-time/headless uploads. Configurable in launcher Display controls and live console cvar: `stream.enabled` | `--async-streaming` (`on`/`off`) |
 | `stream_budget_mb` | Per-frame GPU upload budget in MiB for async asset streaming (`0.5..=64.0`, default `4.0`). Configurable in launcher Display controls and live console cvar: `stream.budget_mb` | `--stream-budget-mb` |
-| `enhancement_packs` | Explicit list (or single string) of type-6 enhancement packs in precedence order, overriding automatic discovery and ranking (default `[]`: auto-discovers installed packs and auto-resolves conflicting detail texture packs against active plugins) | `--enhancement-packs` |
+| `enhancement_packs` | Explicit list (or single string) of type-6 enhancement packs in precedence order, overriding automatic discovery and ranking (default `[]`: auto-discovers installed packs from `<config_dir>/enhancements/` ahead of `<game_dir>/plugins/`, auto-resolves conflicting detail texture packs against active plugins, and opens packs whenever detail textures, HD sprites, or a `landscape_tag` override is active) | `--enhancement-packs` |
 | `vsync` | `true` waits for the display refresh (default off) | `--vsync` |
 | `ten_bit` | `true` requests a 10-bit surface (`Rgb10a2Unorm`) where offered (default on; browser always 8-bit) | `--ten-bit` |
 | `hdr` | `"auto"` (default), `"on"`, or `"off"`: scRGB HDR surface output (`Rgba16Float`) on Windows HDR displays | `--hdr` |
