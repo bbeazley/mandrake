@@ -1091,6 +1091,9 @@ impl Server {
         }
         let mut net = Net::new(endpoint, clock);
         net.core.map_loaded();
+        let bot_ids = net.endpoint().bot_ids();
+        let mut bot_roster = crate::bot::BotMatchRoster::from_sim(&sim, game.seed(), &bot_ids);
+        let mut next_bot_tick = 0u32;
         let mut speed = GameSpeed::new(GameMode::Network, false, NORMAL_INDEX);
         let mut polls_clock = PollClock::new(net.core.elapsed());
         let mut film: Option<PathBuf> = None;
@@ -1112,6 +1115,16 @@ impl Server {
             if net.poll(&mut sim, owner) {
                 info!("game: begins");
                 polls_clock = PollClock::new(net.core.elapsed());
+                if net.step_bots_for_tick(
+                    &mut bot_roster,
+                    &mut next_bot_tick,
+                    &sim,
+                    phase,
+                    self.stop_at_tick,
+                    self.room_should_stop(),
+                ) {
+                    let _ = net.poll(&mut sim, owner);
+                }
             }
             if let Some(kind) = net.force_end.take() {
                 net.owner_force_end(&mut sim, owner, kind, stop.why.is_some());
@@ -1129,12 +1142,36 @@ impl Server {
                 },
                 polls,
             );
+            let mut bot_sent = false;
             while frame.next_body(&mut SimNet(&mut sim)) {
+                if net.step_bots_for_tick(
+                    &mut bot_roster,
+                    &mut next_bot_tick,
+                    &sim,
+                    phase,
+                    self.stop_at_tick,
+                    self.room_should_stop(),
+                ) {
+                    bot_sent = true;
+                }
                 log_tick_commands(&sim);
                 sim.step();
+                if net.step_bots_for_tick(
+                    &mut bot_roster,
+                    &mut next_bot_tick,
+                    &sim,
+                    phase,
+                    self.stop_at_tick,
+                    self.room_should_stop(),
+                ) {
+                    bot_sent = true;
+                }
             }
             let step = frame.step;
             net.after_batch(&mut sim, step);
+            if bot_sent {
+                let _ = net.poll(&mut sim, owner);
+            }
             self.update_room_players(&net.core.endpoint);
             if let Some(meta) = &mut self.metaserver {
                 if let Some(cmds) = sim.recorded_commands.as_deref() {
@@ -1755,6 +1792,39 @@ impl Net {
                 self.gate.starvations()
             );
         }
+    }
+
+    fn step_bots_for_tick(
+        &mut self,
+        bot_roster: &mut crate::bot::BotMatchRoster,
+        next_bot_tick: &mut u32,
+        sim: &Simulation,
+        phase: PlayPhase,
+        stop_at_tick: Option<u32>,
+        room_stopped: bool,
+    ) -> bool {
+        if bot_roster.is_empty()
+            || !self.core.started
+            || phase != PlayPhase::Active
+            || self.owner_left
+            || room_stopped
+            || alone(self.endpoint())
+            || sim.ticks_stopped()
+            || sim.engine.game.game_over
+            || sim.engine_stop.is_some()
+            || stop_at_tick.is_some_and(|t| sim.current_tick >= t)
+            || sim.current_tick < *next_bot_tick
+        {
+            return false;
+        }
+        *next_bot_tick = sim.current_tick + 1;
+        let mut sent = false;
+        for (bot_net_id, kind, payload) in bot_roster.tick_wire(sim) {
+            sent |= self
+                .endpoint_mut()
+                .send_bot_command(bot_net_id, kind, payload);
+        }
+        sent
     }
 }
 

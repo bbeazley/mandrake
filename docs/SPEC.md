@@ -25,7 +25,7 @@ Engine:
 - [films.md](films.md): `mandrake-rec`. The film format, recording, replay.
 - [session.md](session.md): `mandrake-session`. Game setup, saves, campaign flow, the menu state machine, metaserver session & scoring core.
 - [networking.md](networking.md): `mandrake-net`. The wire protocol compatible with 1.8.5, metaserver wire protocol (Myth II, TFL, & Myth III), lobby, orders, drops, reverse-connect.
-- [server.md](server.md): `mandrake-server`. The dedicated server (Myth II, TFL, Myth III), dedicated-host metaserver auto-registration, standalone `mandrake-metaserver`, the WebSocket proxy & metaserver bridge, Docker.
+- [server.md](server.md): `mandrake-server`. The dedicated server (Myth II, TFL, Myth III, including Myth II tactical bots), dedicated-host metaserver auto-registration, standalone `mandrake-metaserver`, the WebSocket proxy & metaserver bridge, Docker.
 - [tfl.md](tfl.md): `mandrake-tfl-sim`. *Myth: The Fallen Lords* and what it shares with Myth II.
 - [myth3.md](myth3.md): `mandrake-m3-sim`, `mandrake-m3-render`, and `mandrake-ballistic`. *Myth III: The
   Wolf Age* (1.3.1) formats, runtime plugins/`local/` overrides, skeletal models, simulation,
@@ -326,7 +326,8 @@ It runs `mandrake-client` unchanged. See [web.md](web.md).
 
 **mandrake-server**: the dedicated server, WebSocket proxy, and standalone metaserver.
 - `mandrake-server` binary: a headless host for Myth II, TFL, or Myth III whose own player only
-  observes. Runs its own sim from stamped commands, writes one film per game, can auto-register
+  observes. Runs its own sim from stamped commands, writes one film per game, supports Myth II
+  tactical bot seats controlled from the lobby with `.bot <num>` (`bot`), can auto-register
   Myth II and Myth III lobbies with a metaserver (`metaserver_host`), and optionally manages an
   on-demand multi-room pool (`rooms/{mod,backend,control}`: `RoomManager`, per-IP creation rate limits,
   idle/empty room reaping, loopback control API).

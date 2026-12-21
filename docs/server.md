@@ -6,8 +6,8 @@ standalone Myth II / TFL / Myth III metaserver (`mandrake-metaserver`), a WebSoc
 site (`mandrake-ws-proxy`, including an allowlist-only WebSocket metaserver bridge), and the
 `docker/` folder that packages the server and web client as one container. This file covers the
 server's game loop, its config file, who starts a game (the owner, or the autohost rule),
-dedicated-host metaserver auto-registration, the standalone metaserver, the proxy and the site, and
-how to build and run the container. The network and metaserver protocols are in
+dedicated-server bots, dedicated-host metaserver auto-registration, the standalone metaserver, the
+proxy and the site, and how to build and run the container. The network and metaserver protocols are in
 [networking.md](networking.md); the web client the site serves is in [web.md](web.md); the client's
 own settings files are in [configuration.md](configuration.md).
 
@@ -42,6 +42,7 @@ and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
+| `mandrake_server::bot` | Myth II dedicated-server tactical bots (`BotMatchRoster`, `BotBrain`, tag-driven unit roles, `4x4` terrain grid, friendly-fire micro) |
 | `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
 | `mandrake_server::rooms` | bounded on-demand multi-room manager (`rooms::{backend, control}`: `RoomManager`, `RoomBackend`, `validate_room_code`), port pool, atomic per-IP rate limiting, reaper, and loopback HTTP control API |
 | `mandrake_server::proxy` | the WebSocket proxy (`proxy::{config, rooms_bridge, session}`), allowlist-only metaserver bridge, trusted reverse-proxy header resolution, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `TrustedProxy`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
@@ -165,6 +166,48 @@ after the lobby opened, the server's own player left out:
 
 After a game with no owner the postgame waits `game::AUTOHOST_RESTART` (30 s, saying "Game will
 restart in 30 seconds.") and restarts with the same players.
+
+## Dedicated-server bots (`mandrake_server::bot`)
+
+Myth II lobbies on `mandrake-server` support server-side tactical bot seats without changing the
+1.8.5 wire protocol or `.m2rec` film format:
+
+- **Lobby commands**: `.bot <num>` sets the bot count (clamped to the map's open army capacity),
+  `.bot 0` clears all bots, and bare `.bot` reports the active count and cap. Mandrake desktop and
+  web clients recognize `.bot` in lobby chat and whisper it privately to player 0
+  (`ChatTo::Player(0)`); original 1.8.5 clients can whisper `.bot <num>` to row 0 or send
+  `!bot <num>` in public lobby chat.
+- **Permissions and human presence**: when a lobby has an owner (`Owner`), only the owner may
+  change the bot count (the owner can also click **Boot** on a bot row); in an ownerless autohost
+  lobby, any human player may run `.bot <num>` / `!bot <num>`. Autohost still requires at least
+  one ready human player to start, a lobby with zero humans clears all bots (and reports `0` active
+  players to `RoomManager`), and a running match deserted by all humans ends normally.
+- **Supported Myth II modes**: non-cooperative Myth II games in **Body Count** (`0`), **Last Man on
+  the Hill** (`2`), and **King of the Hill** (`9`). Switching to another mode or enabling Co-op
+  removes existing bots with a lobby chat notice.
+- **Map capacity and post-auth eviction**: `owner::map_army_slots` parses the map's `MeshTag` unit
+  palettes and `MeshMapActions` reserved teams so playable seats are capped at
+  `min(map_army_slots, max_players - 1)` and `max_bots = effective_cap - human_players`. While
+  replaceable bot seats exist, the host stays open and unlocked on the metaserver
+  (`metaserver_game_snapshot`, excluding bots from `player_count` and `metaserver_player_ids`); a
+  bot is evicted only after a joining human's `JoinRequest` passes password, gameplay-version, and
+  metaserver checks.
+- **Solo-army team isolation**: every bot `PlayerData` record carries `mandrake_net::ours::BOT_MARK`
+  with `team = -1`, `team_locked = 1`, and `ready = 1` (surviving bots return to the reopened lobby
+  after postgame with `ready = 1`). `team_locked = 1` disables **Join Team** on bot rows, the host
+  ignores `SEAT` requests targeting bots, and `human_sides + bots <= map_army_slots` guarantees each
+  bot receives its own solo army at map load.
+- **Sans-IO seats and read-only tactical brain**: each bot is an in-memory `mandrake_net::Joiner` on
+  `Host` (no extra sockets or threads), answering barriers and `0 ms` pings automatically. During
+  active play in `Server::play`, `BotMatchRoster` steps one `BotBrain` per bot against an immutable
+  `&Simulation` view with a private `BotRng` (never mutating sim state or drawing from
+  `BungieRng`), emits a tick-0 `SyncFormation` followed by staggered (`bot_slot * 5` ticks),
+  rate-limited (`<= 3` commands/s) orders stamped by `Host` and recorded into `.m2rec`:
+  tag-driven unit classification (`MeleeVanguard`, `RangedDirect`, `ExplosiveArtillery`,
+  `Detonator`, `HealerSupport`), fair perception (ignoring invisible/submerged enemies and
+  staying idle during `planning_time`), a `4x4`-cell terrain/elevation/media influence grid,
+  mode strategy for Body Count / KOTH / LMOTH, and friendly-fire splash gating, focus-fire,
+  hazard evasion, and healer/detonator specials.
 
 ## One lobby and its games (`mandrake_server::game`)
 
@@ -545,6 +588,10 @@ cargo test -p mandrake-server --lib     # config parsing and errors, autohost ru
 cargo test -p mandrake-server --test ws_join   # an mandrake_net Joiner through the proxy over a WebSocket to
                                          # a loopback host: join, Ready, start barrier, a command
                                          # stamped back, and the host's leaving closes it
+cargo test -p mandrake-server --test lobby_bots --test bot_brain --test bot_matches
+                                         # .bot lobby permissions, map_army_slots clamping, post-auth
+                                         # eviction, tag-driven tactical brain, and 600+ tick lockstep
+                                         # matches + .m2rec film replay across modes 0, 2, and 9
 cargo clippy -p mandrake-server --all-targets -- -D warnings
 ```
 
