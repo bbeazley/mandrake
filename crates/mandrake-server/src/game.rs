@@ -121,7 +121,19 @@ impl RoomInviteInfo {
 }
 
 pub const BOT_WELCOME_CHAT: &str =
-    "AI Bots: type \".bot <num> [easy|normal|hard]\" (or \"!bot ...\") in chat (.bot 0 to clear).";
+    "AI Bots: type \".bot <num> (easy/normal/hard)\" (or \"!bot ...\") in chat (.bot 0 to clear).";
+pub const BOT_USAGE_CHAT: &str = "Usage: .bot <num> (easy/normal/hard)";
+
+fn format_bot_status_chat(
+    count: usize,
+    max_bots: usize,
+    diff: crate::bot::BotDifficulty,
+) -> String {
+    format!(
+        "Bots in lobby: {count} / {max_bots} ({}). Use .bot <num> (easy/normal/hard).",
+        diff.as_str()
+    )
+}
 
 pub fn format_room_invite_chat(room: &str, public_host: Option<&str>) -> String {
     match public_host.map(str::trim).filter(|h| !h.is_empty()) {
@@ -1510,6 +1522,7 @@ impl Server {
         if !is_human {
             return false;
         }
+        info!("lobby: bot command from player {from}: {arg:?}");
         let whisper = ChatTo::Player(u16::from(from));
         if self.config.kind != GameKind::Myth2 {
             host.chat_as_to(
@@ -1533,11 +1546,9 @@ impl Server {
         };
         let humans = crate::owner::human_count_on_host(host);
         let max_bots = effective_cap.saturating_sub(humans);
-        if arg.is_empty() {
-            let line = format!(
-                "Bots in lobby: {before} / {max_bots} ({}). Use .bot <num> [easy|normal|hard].",
-                self.bot_difficulty.as_str()
-            );
+        let tokens: Vec<&str> = arg.split_whitespace().collect();
+        if tokens.is_empty() || (tokens.len() == 1 && is_bot_help_token(tokens[0])) {
+            let line = format_bot_status_chat(before, max_bots, self.bot_difficulty);
             host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
             return false;
         }
@@ -1550,7 +1561,6 @@ impl Server {
             return false;
         }
 
-        let tokens: Vec<&str> = arg.split_ascii_whitespace().collect();
         if tokens.len() == 1
             && let Some(new_diff) = crate::bot::BotDifficulty::parse(tokens[0])
         {
@@ -1571,45 +1581,63 @@ impl Server {
             return false;
         }
 
-        let (requested, requested_diff) = match tokens.as_slice() {
-            [count_str] => match count_str.parse::<usize>() {
-                Ok(n) => (n, None),
-                Err(_) => {
+        let (count_arg, requested_diff) = match tokens.as_slice() {
+            [single] => match BotCountArg::parse(single) {
+                Some(c) => (c, None),
+                None => {
                     host.chat_as_to(
                         crate::owner::SERVER_NAME,
                         whisper,
-                        b"Usage: .bot <num> [easy|normal|hard]",
+                        BOT_USAGE_CHAT.as_bytes(),
                     );
                     return false;
                 }
             },
-            [count_str, diff_str] => {
-                match (
-                    count_str.parse::<usize>(),
-                    crate::bot::BotDifficulty::parse(diff_str),
+            [first, second] => {
+                if let (Some(c), Some(d)) = (
+                    BotCountArg::parse(first),
+                    crate::bot::BotDifficulty::parse(second),
                 ) {
-                    (Ok(n), Some(d)) => (n, Some(d)),
-                    _ => {
-                        host.chat_as_to(
-                            crate::owner::SERVER_NAME,
-                            whisper,
-                            b"Usage: .bot <num> [easy|normal|hard]",
-                        );
-                        return false;
-                    }
+                    (c, Some(d))
+                } else if let (Some(d), Some(c)) = (
+                    crate::bot::BotDifficulty::parse(first),
+                    BotCountArg::parse(second),
+                ) {
+                    (c, Some(d))
+                } else {
+                    host.chat_as_to(
+                        crate::owner::SERVER_NAME,
+                        whisper,
+                        BOT_USAGE_CHAT.as_bytes(),
+                    );
+                    return false;
                 }
             }
             _ => {
                 host.chat_as_to(
                     crate::owner::SERVER_NAME,
                     whisper,
-                    b"Usage: .bot <num> [easy|normal|hard]",
+                    BOT_USAGE_CHAT.as_bytes(),
                 );
                 return false;
             }
         };
 
-        if requested > 0 && !supported {
+        let (requested, wants_bots) = match count_arg {
+            BotCountArg::Exact(n) => (n, n > 0),
+            BotCountArg::Max => (max_bots, true),
+            BotCountArg::Clear => (0, false),
+            BotCountArg::Add(delta) => {
+                let n = before.saturating_add(delta);
+                (n, n > 0 || delta > 0)
+            }
+            BotCountArg::Sub(delta) => {
+                let n = before.saturating_sub(delta);
+                (n, n > 0)
+            }
+        };
+
+        if (wants_bots || requested_diff.is_some()) && !supported {
             host.chat_as_to(
                 crate::owner::SERVER_NAME,
                 whisper,
@@ -1673,14 +1701,97 @@ impl Server {
             );
             host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
         } else {
-            let line = format!(
-                "Bots in lobby: {actual} / {max_bots} ({}). Use .bot <num> [easy|normal|hard].",
-                self.bot_difficulty.as_str()
-            );
+            let line = format_bot_status_chat(actual, max_bots, self.bot_difficulty);
             host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
         }
         actual != before
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotCountArg {
+    Exact(usize),
+    Max,
+    Clear,
+    Add(usize),
+    Sub(usize),
+}
+
+impl BotCountArg {
+    fn parse(raw: &str) -> Option<Self> {
+        let cleaned = raw.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',')
+        });
+        if cleaned.is_empty() {
+            return None;
+        }
+        if let Some(rest) = cleaned.strip_prefix('+') {
+            if rest.is_empty() {
+                return Some(Self::Add(1));
+            }
+            if rest.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(delta) = rest.parse::<usize>()
+            {
+                return Some(Self::Add(delta));
+            }
+            return None;
+        }
+        if let Some(rest) = cleaned.strip_prefix('-') {
+            if rest.is_empty() {
+                return Some(Self::Sub(1));
+            }
+            if rest.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(delta) = rest.parse::<usize>()
+            {
+                return Some(Self::Sub(delta));
+            }
+            return None;
+        }
+        if cleaned.eq_ignore_ascii_case("max")
+            || cleaned.eq_ignore_ascii_case("fill")
+            || cleaned.eq_ignore_ascii_case("full")
+        {
+            return Some(Self::Max);
+        }
+        if cleaned.eq_ignore_ascii_case("clear")
+            || cleaned.eq_ignore_ascii_case("off")
+            || cleaned.eq_ignore_ascii_case("none")
+        {
+            return Some(Self::Clear);
+        }
+        if cleaned.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = cleaned.parse::<usize>()
+        {
+            return Some(Self::Exact(n));
+        }
+        None
+    }
+}
+
+fn is_bot_help_token(raw: &str) -> bool {
+    let cleaned = raw.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.')
+    });
+    cleaned == "?" || cleaned.eq_ignore_ascii_case("help")
+}
+
+fn strip_myth2_font_codes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let a = bytes[i];
+        let b = bytes.get(i + 1).copied().unwrap_or(0);
+        if a == b'|' && b != 0 && b != b'\r' {
+            i += 2;
+            if b == b'|' {
+                out.push(b'|');
+            }
+            continue;
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
 }
 
 fn next_bot_appearance(host: &mandrake_net::endpoint::Host) -> (&'static [u8], [u16; 8]) {
@@ -1706,20 +1817,20 @@ fn parse_bot_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
         return None;
     }
     let raw = mandrake_net::player_data::until_nul(&chat.text);
-    let start = raw.iter().position(|b| !b.is_ascii_whitespace())?;
-    let trimmed = &raw[start..];
-    if !trimmed.starts_with(b".bot") && !trimmed.starts_with(b"!bot") {
+    let cleaned = strip_myth2_font_codes(raw);
+    let decoded = mandrake_rec::mac_roman::decode(&cleaned);
+    let trimmed = decoded.trim();
+    let prefix = trimmed.get(..4)?;
+    if !prefix.eq_ignore_ascii_case(".bot") && !prefix.eq_ignore_ascii_case("!bot") {
         return None;
     }
     let rest = &trimmed[4..];
-    if !rest.is_empty() && !rest[0].is_ascii_whitespace() {
+    if let Some(first) = rest.chars().next()
+        && !first.is_whitespace()
+    {
         return None;
     }
-    let arg_bytes = rest.trim_ascii();
-    if arg_bytes.is_empty() {
-        return Some(String::new());
-    }
-    Some(std::str::from_utf8(arg_bytes).unwrap_or("\x7f").to_owned())
+    Some(rest.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 impl GameResult {
@@ -2413,6 +2524,102 @@ mod tests {
             format_room_invite_chat("dwarves42", Some("   ")),
             "Room \"dwarves42\" - share room code \"dwarves42\" (/join/dwarves42)"
         );
+    }
+
+    #[test]
+    fn server_chat_lines_have_no_pipe_escapes_or_square_brackets() {
+        use mandrake_tag::font::{CharClass, STYLE_PLAIN, TextCursor, TextLocale};
+
+        let locale = TextLocale::from_stli_bytes(b"0\r...\r\r \r\r");
+        let lines = [
+            BOT_WELCOME_CHAT.to_owned(),
+            BOT_USAGE_CHAT.to_owned(),
+            format_bot_status_chat(0, 3, crate::bot::BotDifficulty::Normal),
+            format_room_invite_chat("dwarves42", Some("play.example.com")),
+            format_room_invite_chat("dwarves42", None),
+            String::from_utf8(AUTOHOST_RESTART_LINE.to_vec()).unwrap(),
+            String::from_utf8(crate::owner::BOTS_MYTH2_ONLY_LINE.to_vec()).unwrap(),
+            String::from_utf8(crate::owner::BOTS_OWNER_ONLY_LINE.to_vec()).unwrap(),
+            String::from_utf8(crate::owner::BOTS_UNSUPPORTED_MODE_LINE.to_vec()).unwrap(),
+            String::from_utf8(crate::owner::BOTS_REMOVED_MODE_LINE.to_vec()).unwrap(),
+        ];
+        for line in &lines {
+            assert!(!line.contains('|'), "unescaped pipe in server chat: {line}");
+            assert!(
+                !line.contains('[') && !line.contains(']'),
+                "square bracket in server chat: {line}"
+            );
+            let mut cursor = TextCursor::new(line.as_bytes(), STYLE_PLAIN);
+            let mut rendered = Vec::new();
+            while matches!(
+                cursor.advance(&locale),
+                CharClass::Char | CharClass::Break | CharClass::Return
+            ) {
+                rendered.push(cursor.ch as u8);
+            }
+            assert_eq!(rendered, line.as_bytes(), "TextCursor altered {line:?}");
+        }
+    }
+
+    #[test]
+    fn parse_bot_chat_command_handles_mac_roman_nbsp_and_font_codes() {
+        let make_chat = |mode: u16, target: u16, text: &[u8]| mandrake_net::wire::Chat {
+            name: [0; 32],
+            words: [0, 0, 0, 0, 0, mode, target, 0],
+            text: text.to_vec(),
+        };
+
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 0, b".bot\xca2\xcahard")),
+            Some(String::from("2 hard"))
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(
+                lobby_chat::ALL,
+                0,
+                b"\xca!BOT\xcahard\xca3\xca\0"
+            )),
+            Some(String::from("hard 3"))
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 0, b"|i.bot |b2|p hard")),
+            Some(String::from("2 hard"))
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 0, b".bot\xca")),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 0, b".bots 2")),
+            None
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 2, b".bot 2")),
+            None
+        );
+    }
+
+    #[test]
+    fn bot_count_arg_parses_numbers_keywords_deltas_and_brackets() {
+        assert_eq!(BotCountArg::parse("0"), Some(BotCountArg::Exact(0)));
+        assert_eq!(BotCountArg::parse("3"), Some(BotCountArg::Exact(3)));
+        assert_eq!(BotCountArg::parse("<2>"), Some(BotCountArg::Exact(2)));
+        assert_eq!(BotCountArg::parse("(4),"), Some(BotCountArg::Exact(4)));
+        for kw in ["max", "MAX", "fill", "full", "<max>"] {
+            assert_eq!(BotCountArg::parse(kw), Some(BotCountArg::Max), "{kw}");
+        }
+        for kw in ["clear", "CLEAR", "off", "none", "(off)"] {
+            assert_eq!(BotCountArg::parse(kw), Some(BotCountArg::Clear), "{kw}");
+        }
+        assert_eq!(BotCountArg::parse("+"), Some(BotCountArg::Add(1)));
+        assert_eq!(BotCountArg::parse("+1"), Some(BotCountArg::Add(1)));
+        assert_eq!(BotCountArg::parse("<+2>"), Some(BotCountArg::Add(2)));
+        assert_eq!(BotCountArg::parse("-"), Some(BotCountArg::Sub(1)));
+        assert_eq!(BotCountArg::parse("-1"), Some(BotCountArg::Sub(1)));
+        assert_eq!(BotCountArg::parse("(-3)"), Some(BotCountArg::Sub(3)));
+        for bad in ["", "<>", "++1", "--1", "+-1", "1.5", "hard", "medium"] {
+            assert_eq!(BotCountArg::parse(bad), None, "{bad}");
+        }
     }
 
     fn test_server(room_invite: Option<RoomInviteInfo>, signal: Arc<RoomSignal>) -> Server {

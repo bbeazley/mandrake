@@ -332,7 +332,7 @@ It runs `mandrake-client` unchanged. See [web.md](web.md).
 **mandrake-server**: the dedicated server, WebSocket proxy, standalone metaserver, and headless bot arena.
 - `mandrake-server` binary: a headless host for Myth II, TFL, or Myth III whose own player only
   observes. Runs its own sim from stamped commands, writes one film per game, supports Myth II
-  tactical bot seats controlled from the lobby with `.bot <num> [easy|normal|hard]` (`bot`), can auto-register
+  tactical bot seats controlled from the lobby with `.bot <num> (easy/normal/hard)` (`bot`), can auto-register
   Myth II and Myth III lobbies with a metaserver (`metaserver_host`), and optionally manages an
   on-demand multi-room pool (`rooms/{mod,backend,control}`: `RoomManager`, per-IP creation rate limits,
   idle/empty room reaping, loopback control API).

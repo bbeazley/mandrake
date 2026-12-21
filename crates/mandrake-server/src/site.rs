@@ -1430,7 +1430,7 @@ pub fn render_join_page(
   <a class="btn btn-secondary" href="{deep_esc}">Open in Mandrake Desktop</a>
   <div class="box">
     <div class="box-label">Multiplayer AI Bots</div>
-    Tip: type <code class="inline">.bot &lt;num&gt; [easy|normal|hard]</code> in lobby chat to add AI bots (<code class="inline">.bot 0</code> to clear).
+    Tip: type <code class="inline">.bot &lt;num&gt; (easy/normal/hard)</code> in lobby chat to add AI bots (<code class="inline">.bot 0</code> to clear).
   </div>
   <div class="box">
     <div class="box-label">Direct TCP/IP (Desktop or Original 1.8.5)</div>
@@ -2564,7 +2564,7 @@ mod tests {
         assert!(html.contains("href=\"/?room=dwarves42\""));
         assert!(html.contains("href=\"mandrake://join/example.com/dwarves42\""));
         assert!(html.contains("example.com:3453"));
-        assert!(html.contains(".bot &lt;num&gt; [easy|normal|hard]"));
+        assert!(html.contains(".bot &lt;num&gt; (easy/normal/hard)"));
         assert!(html.contains("add AI bots"));
         assert!(!html.contains("<tag>"));
         assert!(html.contains("&lt;tag&gt;"));

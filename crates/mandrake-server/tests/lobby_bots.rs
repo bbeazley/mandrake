@@ -602,8 +602,9 @@ fn owner_vs_non_owner_vs_autohost_permissions_and_private_whisper_isolation() {
     let status = wait_for_chat_matching(&mut guest, clock, |t| t.starts_with("Bots in lobby:"));
     assert_eq!(
         status,
-        "Bots in lobby: 0 / 2 (normal). Use .bot <num> [easy|normal|hard]."
+        "Bots in lobby: 0 / 2 (normal). Use .bot <num> (easy/normal/hard)."
     );
+    assert!(!status.contains('|'));
 
     assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
     guest.flush();
@@ -1375,7 +1376,23 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
     let initial = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Bots in lobby:"));
     assert_eq!(
         initial,
-        "Bots in lobby: 0 / 2 (normal). Use .bot <num> [easy|normal|hard]."
+        "Bots in lobby: 0 / 2 (normal). Use .bot <num> (easy/normal/hard)."
+    );
+
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".bot help"));
+    guest.flush();
+    let guest_help = wait_for_chat_matching(&mut guest, clock, |t| t.starts_with("Bots in lobby:"));
+    assert_eq!(
+        guest_help,
+        "Bots in lobby: 0 / 2 (normal). Use .bot <num> (easy/normal/hard)."
+    );
+
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".bot ?"));
+    guest.flush();
+    let guest_q = wait_for_chat_matching(&mut guest, clock, |t| t.starts_with("Bots in lobby:"));
+    assert_eq!(
+        guest_q,
+        "Bots in lobby: 0 / 2 (normal). Use .bot <num> (easy/normal/hard)."
     );
 
     assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".bot hard"));
@@ -1397,7 +1414,7 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
         wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Bots in lobby:"));
     assert_eq!(
         hard_status,
-        "Bots in lobby: 2 / 2 (hard). Use .bot <num> [easy|normal|hard]."
+        "Bots in lobby: 2 / 2 (hard). Use .bot <num> (easy/normal/hard)."
     );
 
     assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot EASY"));
@@ -1422,12 +1439,14 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
     for invalid in [
         &b".bot nightmare"[..],
         &b".bot 2 nightmare"[..],
+        &b".bot nightmare 2"[..],
         &b".bot 1 hard extra"[..],
     ] {
         assert!(owner.joiner_mut().chat(ChatTo::Player(0), invalid));
         owner.flush();
         let usage = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Usage:"));
-        assert_eq!(usage, "Usage: .bot <num> [easy|normal|hard]");
+        assert_eq!(usage, "Usage: .bot <num> (easy/normal/hard)");
+        assert!(!usage.contains('|'));
     }
 
     assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 0"));
@@ -1439,5 +1458,107 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
     signal.stop.store(true, Ordering::Release);
     owner.leave();
     guest.leave();
+    assert!(handle.join().unwrap().is_ok());
+}
+
+#[test]
+fn forgiving_bot_syntax_accepts_reversed_order_aliases_deltas_and_mac_roman_nbsp() {
+    use mandrake_server::game::{BOT_USAGE_CHAT, BOT_WELCOME_CHAT};
+
+    assert!(!BOT_WELCOME_CHAT.contains('|'));
+    assert!(!BOT_USAGE_CHAT.contains('|'));
+    assert!(BOT_WELCOME_CHAT.contains("(easy/normal/hard)"));
+
+    let dir = SynthGameDir::new("forgiving-syntax");
+    let server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
+    let (addr, signal, handle) = spawn_lobby_server(server, Duration::from_secs(10));
+    let clock = Instant::now();
+
+    let mut owner = Endpoint::join(addr, join_request(b"Owner", b""), 0).unwrap();
+    let mut joined = false;
+    let mut described = false;
+    let mut owned = false;
+    let mut welcome_lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !(joined && described && owned && !welcome_lines.is_empty())
+    {
+        for ev in owner.poll(clock.elapsed().as_millis() as u64) {
+            match ev {
+                Event::Joined { .. } => joined = true,
+                Event::Description(_) => described = true,
+                Event::Owner => owned = true,
+                Event::Chat { chat, .. } => {
+                    let s = String::from_utf8_lossy(&chat.text).into_owned();
+                    assert!(!s.contains('|'), "server chat contained pipe: {s}");
+                    welcome_lines.push(s);
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert_eq!(welcome_lines, vec![BOT_WELCOME_CHAT.to_owned()]);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot hard 3"));
+    owner.flush();
+    let msg = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 3 (hard).");
+    assert!(!msg.contains('|'));
+    wait_for_bot_count(&mut owner, clock, 3);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot -1"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 2 (hard).");
+    wait_for_bot_count(&mut owner, clock, 2);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot medium 1"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 1 (normal).");
+    wait_for_bot_count(&mut owner, clock, 1);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot +1"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 2 (normal).");
+    wait_for_bot_count(&mut owner, clock, 2);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot max vet"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 3 (hard).");
+    wait_for_bot_count(&mut owner, clock, 3);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot clear"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 0.");
+    wait_for_bot_count(&mut owner, clock, 0);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot <2> (e)"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 2 (easy).");
+    wait_for_bot_count(&mut owner, clock, 2);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot off"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 0.");
+    wait_for_bot_count(&mut owner, clock, 0);
+
+    assert!(
+        owner
+            .joiner_mut()
+            .chat(ChatTo::Player(0), b".bot\xca2\xcahard")
+    );
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 2 (hard).");
+    wait_for_bot_count(&mut owner, clock, 2);
+
+    assert!(
+        owner
+            .joiner_mut()
+            .chat(ChatTo::All, b"!bot\xcamedium\xcafill")
+    );
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 3 (normal).");
+    wait_for_bot_count(&mut owner, clock, 3);
+
+    signal.stop.store(true, Ordering::Release);
+    owner.leave();
     assert!(handle.join().unwrap().is_ok());
 }

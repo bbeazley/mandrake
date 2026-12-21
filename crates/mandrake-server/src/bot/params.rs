@@ -23,12 +23,24 @@ impl BotDifficulty {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("easy") {
+        let cleaned = raw.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.')
+        });
+        if cleaned.eq_ignore_ascii_case("easy") || cleaned.eq_ignore_ascii_case("e") {
             Some(Self::Easy)
-        } else if trimmed.eq_ignore_ascii_case("normal") {
+        } else if cleaned.eq_ignore_ascii_case("normal")
+            || cleaned.eq_ignore_ascii_case("norm")
+            || cleaned.eq_ignore_ascii_case("medium")
+            || cleaned.eq_ignore_ascii_case("med")
+            || cleaned.eq_ignore_ascii_case("n")
+            || cleaned.eq_ignore_ascii_case("m")
+        {
             Some(Self::Normal)
-        } else if trimmed.eq_ignore_ascii_case("hard") {
+        } else if cleaned.eq_ignore_ascii_case("hard")
+            || cleaned.eq_ignore_ascii_case("veteran")
+            || cleaned.eq_ignore_ascii_case("vet")
+            || cleaned.eq_ignore_ascii_case("h")
+        {
             Some(Self::Hard)
         } else {
             None
@@ -747,11 +759,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn difficulty_parsing_is_case_insensitive() {
-        assert_eq!(BotDifficulty::parse("easy"), Some(BotDifficulty::Easy));
-        assert_eq!(BotDifficulty::parse("NORMAL"), Some(BotDifficulty::Normal));
-        assert_eq!(BotDifficulty::parse("Hard"), Some(BotDifficulty::Hard));
-        assert_eq!(BotDifficulty::parse("insane"), None);
+    fn difficulty_parsing_is_case_insensitive_with_aliases_and_brackets() {
+        for raw in ["easy", "EASY", "e", "E", "(easy)", "[e]", "<easy>,"] {
+            assert_eq!(
+                BotDifficulty::parse(raw),
+                Some(BotDifficulty::Easy),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "normal", "NORMAL", "norm", "medium", "MEDIUM", "med", "n", "m", "(medium)", "[norm]",
+            "<med>.",
+        ] {
+            assert_eq!(
+                BotDifficulty::parse(raw),
+                Some(BotDifficulty::Normal),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "hard", "Hard", "veteran", "VETERAN", "vet", "h", "H", "(hard)", "[vet]", "<H>,",
+        ] {
+            assert_eq!(
+                BotDifficulty::parse(raw),
+                Some(BotDifficulty::Hard),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "",
+            "()",
+            "<>",
+            "insane",
+            "nightmare",
+            "easy/normal/hard",
+            "2",
+        ] {
+            assert_eq!(BotDifficulty::parse(raw), None, "{raw}");
+        }
         assert_eq!(BotDifficulty::default(), BotDifficulty::Normal);
     }
 

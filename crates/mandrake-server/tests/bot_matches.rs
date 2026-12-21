@@ -641,6 +641,7 @@ fn wait_owner_ready_in_lobby(ep: &mut Endpoint, clock: Instant) {
     let mut joined = false;
     let mut described = false;
     let mut owned = false;
+    let mut saw_welcome = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         for ev in ep.poll(clock.elapsed().as_millis() as u64) {
@@ -648,16 +649,29 @@ fn wait_owner_ready_in_lobby(ep: &mut Endpoint, clock: Instant) {
                 Event::Joined { .. } => joined = true,
                 Event::Description(_) => described = true,
                 Event::Owner => owned = true,
+                Event::Chat { chat, .. } => {
+                    assert!(
+                        !chat.text.contains(&b'|'),
+                        "server lobby chat must not contain Myth II pipe escape bytes: {:?}",
+                        String::from_utf8_lossy(&chat.text)
+                    );
+                    if chat.text == mandrake_server::game::BOT_WELCOME_CHAT.as_bytes() {
+                        assert!(
+                            mandrake_server::game::BOT_WELCOME_CHAT.contains("(easy/normal/hard)")
+                        );
+                        saw_welcome = true;
+                    }
+                }
                 _ => {}
             }
         }
-        if joined && described && owned {
+        if joined && described && owned && saw_welcome {
             return;
         }
         std::thread::sleep(Duration::from_millis(4));
     }
     panic!(
-        "human client did not complete lobby handshake (joined={joined}, described={described}, owned={owned})"
+        "human client did not complete lobby handshake (joined={joined}, described={described}, owned={owned}, saw_welcome={saw_welcome})"
     );
 }
 

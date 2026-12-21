@@ -197,14 +197,16 @@ restart in 30 seconds.") and restarts with the same players.
 Myth II lobbies on `mandrake-server` support server-side tactical bot seats without changing the
 1.8.5 wire protocol or `.m2rec` film format:
 
-- **Lobby commands and difficulty tiers**: `.bot <num> [easy|normal|hard]` sets the bot count
-  (clamped to the map's open army capacity) and optional lobby bot difficulty (`normal` by
-  default), `.bot <easy|normal|hard>` switches difficulty for current and future bots without
-  changing the count, `.bot 0` clears all bots, and bare `.bot` reports the active count, cap, and
-  difficulty. Mandrake desktop and web clients recognize `.bot` in lobby chat and whisper it
-  privately to player 0 (`ChatTo::Player(0)`); original 1.8.5 clients can whisper `.bot ...` to
-  row 0 or send `!bot ...` in public lobby chat. Each human player joining a Myth II lobby
-  receives a private `Server` welcome line (`game::BOT_WELCOME_CHAT`) with `.bot` / `!bot`
+- **Lobby commands and difficulty tiers**: `.bot <num> (easy/normal/hard)` (or reversed
+  `.bot <difficulty> <num>`) sets the bot count (clamped to the map's open army capacity, also
+  accepting `max`/`fill`, `clear`/`off`, and relative `+N`/`-N`) and optional lobby bot difficulty
+  (`normal` by default; aliases `medium`/`norm` and `vet`/`veteran` are also accepted),
+  `.bot (easy/normal/hard)` switches difficulty for current and future bots without changing the
+  count, `.bot 0` clears all bots, and bare `.bot` (or `.bot help` / `.bot ?`) reports the active
+  count, cap, and difficulty. Mandrake desktop and web clients recognize `.bot` in lobby chat and
+  whisper it privately to player 0 (`ChatTo::Player(0)`); original 1.8.5 clients can whisper
+  `.bot ...` to row 0 or send `!bot ...` in public lobby chat. Each human player joining a Myth II
+  lobby receives a private `Server` welcome line (`game::BOT_WELCOME_CHAT`) with `.bot` / `!bot`
   instructions.
 - **Permissions and human presence**: when a lobby has an owner (`Owner`), only the owner may
   change the bot count (the owner can also click **Boot** on a bot row); in an ownerless autohost
