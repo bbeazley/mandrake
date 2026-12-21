@@ -219,27 +219,29 @@ pub(crate) fn tfl_plugins_dir(args: &crate::args::Args) -> PathBuf {
 }
 
 pub(crate) fn resolve_ci_subdir(base: &Path, name: &str) -> PathBuf {
-    let exact = base.join(name);
-    if exact.is_dir() {
-        return exact;
-    }
     if let Ok(entries) = std::fs::read_dir(base) {
         let mut matches: Vec<PathBuf> = entries
             .filter_map(Result::ok)
-            .filter(|e| e.path().is_dir())
             .filter(|e| {
                 e.file_name()
                     .to_str()
                     .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                    && e.path().is_dir()
             })
             .map(|e| e.path())
             .collect();
+        if let Some(exact) = matches
+            .iter()
+            .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(name))
+        {
+            return exact.clone();
+        }
         matches.sort();
         if let Some(found) = matches.into_iter().next() {
             return found;
         }
     }
-    exact
+    base.join(name)
 }
 
 pub(crate) fn plugin_sidecar_dirs(active_game: Game, plugins_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -3247,6 +3249,28 @@ landscape_tag = "tw03"
                 .and_then(|l| l.darkness),
             Some(0.52)
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_ci_subdir_preserves_on_disk_casing_prefers_exact_and_falls_back() {
+        let root = unique_tmp("resolve-ci-subdir");
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(
+            resolve_ci_subdir(&root, "enhancements"),
+            root.join("enhancements")
+        );
+
+        let mixed = root.join("Enhancements");
+        std::fs::create_dir(&mixed).unwrap();
+        assert_eq!(resolve_ci_subdir(&root, "enhancements"), mixed);
+
+        let exact = root.join("enhancements");
+        if std::fs::create_dir(&exact).is_ok() {
+            assert_eq!(resolve_ci_subdir(&root, "enhancements"), exact);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
