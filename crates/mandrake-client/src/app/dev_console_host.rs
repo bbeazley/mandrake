@@ -270,6 +270,17 @@ impl DevConsoleHost for ClientApp {
                         self.mesh_tag.mesh_id.as_str(),
                         self.water_preset_has_map,
                     );
+                let want_low = self.console_view_water == Some(crate::args::Water::Low);
+                if want_enabled
+                    && let Some(gpu) = self.gpu_state.as_mut()
+                    && let Some(w) = gpu.rig.water.as_ref()
+                    && w.is_low_quality() != want_low
+                {
+                    gpu.rig.set_water_enabled(true);
+                    return Ok(Some(
+                        "water quality change takes effect on next map load".to_owned(),
+                    ));
+                }
                 let live_ok = self
                     .gpu_state
                     .as_mut()

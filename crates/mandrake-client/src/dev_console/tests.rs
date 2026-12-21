@@ -1201,6 +1201,44 @@ fn water_mode_auto_volume_150_tfl_controls_table_and_registry_revision() {
     assert!(enh_toml.contains("water = \"enhanced\"\n"), "{enh_toml}");
     assert!(enh_toml.contains("water_maps = []\n"), "{enh_toml}");
 
+    console.execute("render.water low-auto", &mut host);
+    let (low_auto_toml, _) = console.registry.patch_toml_text(&enh_toml).unwrap();
+    assert!(
+        low_auto_toml.contains("water = \"low\"\n"),
+        "{low_auto_toml}"
+    );
+    assert!(
+        low_auto_toml.contains("water_maps = [\"85tl\", \"85tn\", \"cust\"]\n"),
+        "{low_auto_toml}"
+    );
+
+    console.execute("render.water low", &mut host);
+    let (low_toml, _) = console.registry.patch_toml_text(&low_auto_toml).unwrap();
+    assert!(low_toml.contains("water = \"low\"\n"), "{low_toml}");
+    assert!(low_toml.contains("water_maps = []\n"), "{low_toml}");
+
+    assert_eq!(
+        crate::dev_console::host_common::water_mode_to_cvar(Some(crate::args::Water::Low), &[],),
+        "low"
+    );
+    assert_eq!(
+        crate::dev_console::host_common::water_mode_to_cvar(
+            Some(crate::args::Water::Low),
+            &["85tl".to_owned()],
+        ),
+        "low-auto"
+    );
+    let (parsed_low, parsed_low_maps) =
+        crate::dev_console::host_common::parse_water_mode_cvar("low", &["85tl".to_owned()])
+            .unwrap();
+    assert_eq!(parsed_low, Some(crate::args::Water::Low));
+    assert!(parsed_low_maps.is_empty());
+    let (parsed_low_auto, parsed_low_auto_maps) =
+        crate::dev_console::host_common::parse_water_mode_cvar("low-auto", &["85tl".to_owned()])
+            .unwrap();
+    assert_eq!(parsed_low_auto, Some(crate::args::Water::Low));
+    assert_eq!(parsed_low_auto_maps, vec!["85tl".to_owned()]);
+
     console
         .registry
         .set_controls_options_table(&["tfl", "controls", "options"]);

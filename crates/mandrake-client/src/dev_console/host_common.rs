@@ -86,6 +86,8 @@ pub(crate) fn water_mode_to_cvar(water: Option<Water>, water_maps: &[String]) ->
     match water {
         Some(Water::Enhanced) if water_maps.is_empty() => "enhanced",
         Some(Water::Enhanced) => "auto",
+        Some(Water::Low) if water_maps.is_empty() => "low",
+        Some(Water::Low) => "low-auto",
         Some(Water::Off) | None => "off",
     }
 }
@@ -94,17 +96,19 @@ pub(crate) fn parse_water_mode_cvar(
     mode: &str,
     default_auto_maps: &[String],
 ) -> Result<(Option<Water>, Vec<String>), String> {
+    let auto_maps = || {
+        if default_auto_maps.is_empty() {
+            mandrake_conf::shipped_water_map_ids()
+        } else {
+            default_auto_maps.to_vec()
+        }
+    };
     match mode {
         "enhanced" => Ok((Some(Water::Enhanced), Vec::new())),
+        "low" => Ok((Some(Water::Low), Vec::new())),
         "off" => Ok((Some(Water::Off), Vec::new())),
-        "auto" => {
-            let maps = if default_auto_maps.is_empty() {
-                mandrake_conf::shipped_water_map_ids()
-            } else {
-                default_auto_maps.to_vec()
-            };
-            Ok((Some(Water::Enhanced), maps))
-        }
+        "auto" => Ok((Some(Water::Enhanced), auto_maps())),
+        "low-auto" => Ok((Some(Water::Low), auto_maps())),
         _ => Err(format!("invalid water mode '{mode}'")),
     }
 }

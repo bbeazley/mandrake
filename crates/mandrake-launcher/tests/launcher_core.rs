@@ -1109,12 +1109,45 @@ turbidity = 1.2
         vec!["00tm", "85tl", "85tn"]
     );
 
+    let mut low_demo = loaded.preferences.clone();
+    low_demo.enhanced_water = EnhancedWaterPref::LowDemoMaps;
+    let saved_low_demo = store
+        .save_custom_preferences("water-test", &low_demo)
+        .expect("save low demo maps");
+    assert!(saved_low_demo.contains("water = \"low\""));
+    assert_eq!(
+        extract_display_water_maps(&saved_low_demo),
+        vec!["85tc", "85tk", "85tl", "85tn"]
+    );
+    let after_low_add = store
+        .save_custom_per_map("water-test", per_map_with_cr01)
+        .expect("save per-map under low demo");
+    assert_eq!(
+        extract_display_water_maps(&after_low_add),
+        vec!["85tc", "85tk", "85tl", "85tn", "cr01"]
+    );
+    let after_low_remove = store
+        .save_custom_per_map("water-test", "")
+        .expect("remove per-map under low demo");
+    assert_eq!(
+        extract_display_water_maps(&after_low_remove),
+        vec!["85tc", "85tk", "85tl", "85tn"]
+    );
+
     let mut all_maps = loaded.preferences.clone();
     all_maps.enhanced_water = EnhancedWaterPref::AllMaps;
     let saved_all = store
         .save_custom_preferences("water-test", &all_maps)
         .expect("save all maps");
     assert!(extract_display_water_maps(&saved_all).is_empty());
+
+    let mut low_all = loaded.preferences.clone();
+    low_all.enhanced_water = EnhancedWaterPref::LowAllMaps;
+    let saved_low_all = store
+        .save_custom_preferences("water-test", &low_all)
+        .expect("save low all maps");
+    assert!(saved_low_all.contains("water = \"low\""));
+    assert!(extract_display_water_maps(&saved_low_all).is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

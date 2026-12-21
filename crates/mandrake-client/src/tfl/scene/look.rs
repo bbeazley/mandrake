@@ -470,6 +470,9 @@ impl TflLook {
                 &mut settings,
                 lighting.as_ref().and_then(|l| l.sun),
             );
+            if view.water == Some(crate::args::Water::Low) {
+                settings.apply_low_quality();
+            }
             settings
         });
         let projectile_lighting = if extras.lighting

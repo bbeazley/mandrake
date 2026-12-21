@@ -113,6 +113,35 @@ pub(super) const FS_NON_PHYSICAL_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_non_physical.wgsl"),
 );
 
+pub(super) const VS_LOW_SURFACE_SHADER_SRC: &str = concat!(
+    include_str!("../../shaders/water_header_scene.wgsl"),
+    include_str!("../../shaders/water_header_vertex.wgsl"),
+    include_str!("../../shaders/water_types.wgsl"),
+    include_str!("../../shaders/water_grid.wgsl"),
+    include_str!("../../shaders/water_low_vs_surface.wgsl"),
+);
+
+pub(super) const FS_LOW_SURFACE_SHADER_SRC: &str = concat!(
+    include_str!("../../shaders/water_header_scene.wgsl"),
+    include_str!("../../shaders/water_header_sun.wgsl"),
+    include_str!("../../shaders/water_header_sampler.wgsl"),
+    include_str!("../../shaders/fog.wgsl"),
+    include_str!("../../shaders/water_types.wgsl"),
+    include_str!("../../shaders/water_grid.wgsl"),
+    include_str!("../../shaders/water_low_surface.wgsl"),
+);
+
+pub(super) const FS_LOW_BED_UNDER_SHADER_SRC: &str = concat!(
+    include_str!("../../shaders/scene_uniforms.wgsl"),
+    include_str!("../../shaders/filter_helpers.wgsl"),
+    include_str!("../../shaders/terrain.wgsl"),
+    include_str!("../../shaders/fog.wgsl"),
+    include_str!("../../shaders/water_types.wgsl"),
+    include_str!("../../shaders/water_bed_detail.wgsl"),
+    include_str!("../../shaders/water_grid.wgsl"),
+    include_str!("../../shaders/water_low_bed.wgsl"),
+);
+
 pub(super) struct SharedWaterShaders {
     pub(super) device: wgpu::Device,
     pub(super) water_layout: wgpu::BindGroupLayout,
@@ -129,6 +158,9 @@ pub(super) struct SharedWaterShaders {
     fs_wet: OnceLock<wgpu::ShaderModule>,
     fs_refl_half: OnceLock<wgpu::ShaderModule>,
     fs_non_physical: OnceLock<wgpu::ShaderModule>,
+    vs_low_surface: OnceLock<wgpu::ShaderModule>,
+    fs_low_surface: OnceLock<wgpu::ShaderModule>,
+    fs_low_bed_under: OnceLock<wgpu::ShaderModule>,
     category4: OnceLock<wgpu::ShaderModule>,
 }
 
@@ -161,6 +193,9 @@ impl SharedWaterShaders {
             fs_wet: OnceLock::new(),
             fs_refl_half: OnceLock::new(),
             fs_non_physical: OnceLock::new(),
+            vs_low_surface: OnceLock::new(),
+            fs_low_surface: OnceLock::new(),
+            fs_low_bed_under: OnceLock::new(),
             category4: OnceLock::new(),
         }
     }
@@ -231,6 +266,27 @@ impl SharedWaterShaders {
         })
     }
 
+    pub(super) fn vs_low_surface(&self) -> &wgpu::ShaderModule {
+        self.vs_low_surface.get_or_init(|| {
+            self.compile("Water Low Surface Vertex WGSL", VS_LOW_SURFACE_SHADER_SRC)
+        })
+    }
+
+    pub(super) fn fs_low_surface(&self) -> &wgpu::ShaderModule {
+        self.fs_low_surface.get_or_init(|| {
+            self.compile("Water Low Surface Fragment WGSL", FS_LOW_SURFACE_SHADER_SRC)
+        })
+    }
+
+    pub(super) fn fs_low_bed_under(&self) -> &wgpu::ShaderModule {
+        self.fs_low_bed_under.get_or_init(|| {
+            self.compile(
+                "Water Low Bed Under Fragment WGSL",
+                FS_LOW_BED_UNDER_SHADER_SRC,
+            )
+        })
+    }
+
     pub(super) fn category4(&self) -> &wgpu::ShaderModule {
         self.category4
             .get_or_init(|| self.compile("Water Category 4 WGSL", WaterCategory4::SHADER_SRC))
@@ -261,6 +317,11 @@ pub(super) struct CachedWaterPipelines {
     bed_under: OnceLock<wgpu::RenderPipeline>,
     bed_under_detail: OnceLock<wgpu::RenderPipeline>,
     surface_depth: OnceLock<wgpu::RenderPipeline>,
+    low_keep: OnceLock<wgpu::RenderPipeline>,
+    low_surface: OnceLock<wgpu::RenderPipeline>,
+    low_bed_under: OnceLock<wgpu::RenderPipeline>,
+    low_bed_under_detail: OnceLock<wgpu::RenderPipeline>,
+    low_surface_depth: OnceLock<wgpu::RenderPipeline>,
     refl_half: OnceLock<wgpu::RenderPipeline>,
     wet: OnceLock<wgpu::RenderPipeline>,
 }
@@ -288,6 +349,11 @@ impl CachedWaterPipelines {
             bed_under: OnceLock::new(),
             bed_under_detail: OnceLock::new(),
             surface_depth: OnceLock::new(),
+            low_keep: OnceLock::new(),
+            low_surface: OnceLock::new(),
+            low_bed_under: OnceLock::new(),
+            low_bed_under_detail: OnceLock::new(),
+            low_surface_depth: OnceLock::new(),
             refl_half: OnceLock::new(),
             wet: OnceLock::new(),
         }
@@ -414,7 +480,7 @@ impl CachedWaterPipelines {
                     depth_write_enabled: Some(write),
                     depth_compare: Some(compare),
                     stencil: wgpu::StencilState::default(),
-                    bias: if vertex == "vs_surface" {
+                    bias: if matches!(vertex, "vs_surface" | "vs_low_surface") {
                         wgpu::DepthBiasState {
                             constant: SURFACE_DEPTH_BIAS,
                             slope_scale: 2.0,
@@ -647,6 +713,111 @@ impl CachedWaterPipelines {
         })
     }
 
+    pub(super) fn low_keep(&self) -> &wgpu::RenderPipeline {
+        self.low_keep.get_or_init(|| {
+            self.build_pipeline(
+                "Water Low Reflection Keep Pipeline",
+                self.key.display_format,
+                self.shaders.vs_low_surface(),
+                "vs_low_surface",
+                self.shaders.fs_low_surface(),
+                "fs_low_keep",
+                wgpu::ColorWrites::ALL,
+                &[],
+                Self::scale_blend(),
+                false,
+                wgpu::CompareFunction::Less,
+                false,
+            )
+        })
+    }
+
+    pub(super) fn low_surface(&self) -> &wgpu::RenderPipeline {
+        self.low_surface.get_or_init(|| {
+            self.build_pipeline(
+                "Water Low Surface Pipeline",
+                self.key.display_format,
+                self.shaders.vs_low_surface(),
+                "vs_low_surface",
+                self.shaders.fs_low_surface(),
+                "fs_low_surface",
+                wgpu::ColorWrites::ALL,
+                &[],
+                Self::under_blend(),
+                false,
+                wgpu::CompareFunction::Less,
+                false,
+            )
+        })
+    }
+
+    pub(super) fn low_bed_under(&self) -> &wgpu::RenderPipeline {
+        self.low_bed_under.get_or_init(|| {
+            let dither_consts: &[(&str, f64)] = if crate::is_ten_bit(self.key.display_format) {
+                &[("WATER_DITHER_LEVELS", 1023.0)]
+            } else {
+                &[]
+            };
+            self.build_pipeline(
+                "Water Low Bed Under Pipeline",
+                self.key.display_format,
+                self.shaders.vs_bed(),
+                "vs_bed",
+                self.shaders.fs_low_bed_under(),
+                "fs_low_bed_under",
+                wgpu::ColorWrites::ALL,
+                dither_consts,
+                Self::under_blend(),
+                false,
+                wgpu::CompareFunction::LessEqual,
+                false,
+            )
+        })
+    }
+
+    pub(super) fn low_bed_under_detail(&self) -> &wgpu::RenderPipeline {
+        self.low_bed_under_detail.get_or_init(|| {
+            let dither_consts: &[(&str, f64)] = if crate::is_ten_bit(self.key.display_format) {
+                &[("WATER_DITHER_LEVELS", 1023.0)]
+            } else {
+                &[]
+            };
+            self.build_pipeline(
+                "Water Low Bed Under Detail Pipeline",
+                self.key.display_format,
+                self.shaders.vs_bed(),
+                "vs_bed_detail",
+                self.shaders.fs_low_bed_under(),
+                "fs_low_bed_under_detail",
+                wgpu::ColorWrites::ALL,
+                dither_consts,
+                Self::under_blend(),
+                false,
+                wgpu::CompareFunction::LessEqual,
+                true,
+            )
+        })
+    }
+
+    pub(super) fn low_surface_depth(&self) -> &wgpu::RenderPipeline {
+        self.low_surface_depth.get_or_init(|| {
+            self.build_pipeline(
+                "Water Low Surface Depth Pipeline",
+                self.key.target_format,
+                self.shaders.vs_low_surface(),
+                "vs_low_surface",
+                self.shaders.fs_simple(),
+                "fs_depth_only",
+                wgpu::ColorWrites::empty(),
+                &[],
+                wgpu::BlendState::REPLACE,
+                true,
+                wgpu::CompareFunction::Less,
+                false,
+            )
+        })
+    }
+
     pub(super) fn wet(&self) -> &wgpu::RenderPipeline {
         self.wet.get_or_init(|| {
             self.build_pipeline(
@@ -724,7 +895,32 @@ impl CachedWaterPipelines {
 
     #[cfg(test)]
     pub(super) fn is_detail_compiled(&self) -> bool {
-        self.bed_media_detail.get().is_some() || self.bed_under_detail.get().is_some()
+        self.bed_media_detail.get().is_some()
+            || self.bed_under_detail.get().is_some()
+            || self.low_bed_under_detail.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_high_surface_compiled(&self) -> bool {
+        self.surface.get().is_some()
+            || self.surface_depth.get().is_some()
+            || self.shaders.fs_surface.get().is_some()
+            || self.shaders.vs_surface.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_high_bed_under_compiled(&self) -> bool {
+        self.bed_under.get().is_some()
+            || self.bed_under_detail.get().is_some()
+            || self.shaders.fs_bed_under.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_low_compiled(&self) -> bool {
+        self.low_keep.get().is_some()
+            && self.low_surface.get().is_some()
+            && self.low_bed_under.get().is_some()
+            && self.low_surface_depth.get().is_some()
     }
 
     #[cfg(test)]
@@ -862,5 +1058,16 @@ impl SharedWaterPipelines {
     #[cfg(test)]
     pub(super) fn is_ripple_compiled(&self) -> bool {
         self.inner.ripple.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_category4_compiled(&self) -> bool {
+        self.inner.shaders.category4.get().is_some()
+            || !self
+                .inner
+                .category4_sets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
 }

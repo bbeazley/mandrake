@@ -758,6 +758,7 @@ pub fn init_session_from_args(args: &crate::args::Args) {
     let render_flags = RenderFlags {
         water: Some(match args.water {
             Some(crate::args::Water::Enhanced) => "enhanced".to_owned(),
+            Some(crate::args::Water::Low) => "low".to_owned(),
             Some(crate::args::Water::Off) | None => "off".to_owned(),
         }),
         fire: Some(match args.fire.unwrap_or_default() {

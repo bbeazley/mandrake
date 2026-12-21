@@ -301,6 +301,9 @@ impl ClientApp {
             }
             app.water_explicit_light = settings.light_direction.is_some();
             crate::water_config::align_with_sun(&mut settings, app.lighting.sun);
+            if view.water == Some(crate::args::Water::Low) {
+                settings.apply_low_quality();
+            }
             settings
         });
         app.fire_enhanced = view.fire == crate::args::Fire::Enhanced;

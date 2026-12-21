@@ -327,11 +327,18 @@ sidecars, user local sidecars, shipped plugin overrides, user base, user plugin 
 
 ## Enhanced water (`[water]`)
 
-Module `water_config.rs` merges the table into `mandrake_render::water::WaterSettings`. It applies only
-with `--water enhanced` (or `[display]` `water = "enhanced"`), and `--water-maps 85tl,...` limits
-that to the listed meshes; `[water.map.<mesh>]` (Myth II) and `[water.tfl.map.<mesh>]` (TFL) tables
-set keys for one map (in `mandrake.toml` or unified plugin preset sidecars). See [rendering.md](rendering.md#enhanced-water) for
-what each stage draws. All lengths are in cells (512 world units) unless they say metres.
+Module `water_config.rs` merges the table into `mandrake_render::water::WaterSettings`. It applies
+with `--water enhanced` or `--water low` (or `[display]` `water = "enhanced"` / `water = "low"`),
+and `--water-maps 85tl,...` limits that to the listed meshes; `[water.map.<mesh>]` (Myth II) and
+`[water.tfl.map.<mesh>]` (TFL) tables set keys for one map (in `mandrake.toml` or unified plugin
+preset sidecars). In the Launcher's *Enhanced Water* dropdown, `Off`, `Low (Configured Maps)`,
+`Low (All Maps)`, `Enhanced (Configured Maps)`, and `Enhanced (All Maps)` round-trip `[display]`
+`water` and `water_maps`; in the in-game console, `render.water` accepts `off`, `low`, `low-auto`,
+`enhanced`, and `auto`. `--water low` calls `WaterSettings::apply_low_quality()` after loading the
+map's water preset, preserving map optical/color/absorption/flow/shore-alignment/sun-lighting keys
+while disabling offscreen FFT, SSR, PDE ripples, mesh subdivision, wet sand, refraction, bed blur,
+caustics, and foam for integrated GPUs and older PCs. See [rendering.md](rendering.md#enhanced-water)
+for what each stage draws. All lengths are in cells (512 world units) unless they say metres.
 
 **Colour**
 | Key | Default | Meaning |

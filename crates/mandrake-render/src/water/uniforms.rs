@@ -296,7 +296,7 @@ pub(super) fn build_uniforms(
             } else {
                 0.0
             },
-            if settings.wind_ripples && settings.shore_waves.is_finite() {
+            if (settings.wind_ripples || settings.low_quality) && settings.shore_waves.is_finite() {
                 settings.shore_waves.clamp(0.0, 1.0)
             } else {
                 0.0

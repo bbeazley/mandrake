@@ -614,8 +614,10 @@ impl eframe::App for LauncherApp {
 fn enhanced_water_label(pref: EnhancedWaterPref) -> &'static str {
     match pref {
         EnhancedWaterPref::Off => "Off",
-        EnhancedWaterPref::DemoMaps => "Configured Maps Only",
-        EnhancedWaterPref::AllMaps => "All Maps",
+        EnhancedWaterPref::LowDemoMaps => "Low (Configured Maps)",
+        EnhancedWaterPref::LowAllMaps => "Low (All Maps)",
+        EnhancedWaterPref::DemoMaps => "Enhanced (Configured Maps)",
+        EnhancedWaterPref::AllMaps => "Enhanced (All Maps)",
     }
 }
 

@@ -34,6 +34,7 @@ use bytemuck::{Pod, Zeroable};
 
 pub struct WaterShading {
     pipelines: std::sync::Arc<CachedWaterPipelines>,
+    low_quality: bool,
     physical: bool,
     wet_enabled: bool,
     ssr_enabled: bool,
@@ -44,6 +45,7 @@ pub struct WaterShading {
     bindings: Box<WaterBindings>,
     cached_surface_draw: Box<std::sync::Mutex<Option<CachedSurfaceDraw>>>,
     layer: Option<wgpu::Texture>,
+    dummy_layer_texture: Option<wgpu::Texture>,
     submerged_texture: Option<wgpu::Texture>,
     submerged_height_texture: Option<wgpu::Texture>,
     category4: Option<std::sync::Arc<CachedWaterCategory4>>,
@@ -84,6 +86,9 @@ pub struct WaterShading {
 impl Drop for WaterShading {
     fn drop(&mut self) {
         if let Some(tex) = &self.layer {
+            tex.destroy();
+        }
+        if let Some(tex) = &self.dummy_layer_texture {
             tex.destroy();
         }
         if let Some(tex) = &self.submerged_texture {
@@ -226,11 +231,20 @@ impl WaterShading {
         } else {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
         };
+        let low_quality = settings.low_quality;
+        let offscreen_layers = settings.physical && !low_quality;
+        let ssr_enabled = offscreen_layers && settings.ssr && settings.ssr_strength > 0.0;
+        let wet_enabled = !low_quality && (settings.wet_sand || settings.physical);
+        let (fast_w, fast_h) = if ssr_enabled {
+            (w.max(1), h.max(1))
+        } else {
+            (1, 1)
+        };
         let floor_fast_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Water Fast Bilinear Floor Heights"),
             size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
+                width: fast_w,
+                height: fast_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -271,7 +285,7 @@ impl WaterShading {
         let wobble = surface.wobble;
         let mut uniforms = initial(mesh, cell_size, &wobble, settings, display_format);
         let floor_view = floor_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let ripples = if settings.ripples {
+        let ripples = if !low_quality && settings.ripples {
             crate::water::ripples::RippleField::new_with_shared(
                 device,
                 queue,
@@ -328,7 +342,7 @@ impl WaterShading {
                 usize::from(mesh.cell_width).max(1) * usize::from(mesh.cell_height).max(1) * 4
             ],
         );
-        let (fft, fft_view) = if settings.wind_ripples {
+        let (fft, fft_view) = if !low_quality && settings.wind_ripples {
             let fft = Box::new(crate::water::fft::FftWaves::new_with_shared(
                 device,
                 crate::water::fft::FftSettings {
@@ -388,7 +402,7 @@ impl WaterShading {
             view_formats: &[],
         });
         let fetch_view = fetch.create_view(&wgpu::TextureViewDescriptor::default());
-        let shelter = (settings.shelter && settings.wind_ripples)
+        let shelter = (!low_quality && settings.shelter && settings.wind_ripples)
             .then(|| ShelterMap::new(&info, (w, h), settings.meters_per_cell));
         let coverage = coverage(&info, (w as usize, h as usize), mesh);
         let flow = flow_field(&info, (w as usize, h as usize), mesh);
@@ -465,8 +479,6 @@ impl WaterShading {
         let map_colors_view = map_colors.create_view(&wgpu::TextureViewDescriptor::default());
         let cell_light_view = cell_light.create_view(&wgpu::TextureViewDescriptor::default());
         let ssr = Box::new(WaterSsr::new_with_shared(device, queue, shared.ssr()));
-        let ssr_enabled = settings.physical && settings.ssr && settings.ssr_strength > 0.0;
-        let wet_enabled = settings.wet_sand || settings.physical;
         let layer = reflection_layer_texture(device, display_format, (1, 1));
         let submerged = reflection_layer_texture(device, display_format, (1, 1));
         let submerged_height = reflection_layer_texture(device, SUBMERGED_HEIGHT_FORMAT, (1, 1));
@@ -497,11 +509,16 @@ impl WaterShading {
         let bind_groups = bindings.groups(device);
         let refl_half_bind_groups = bindings.refl_half_groups(device);
         let pipelines = shared.water_pipelines(terrain, display_format);
-        let category4 = settings
-            .physical
+        let category4 = offscreen_layers
             .then(|| shared.category4_pipelines(billboards, terrain.config.depth_format));
+        let (active_layer, dummy_layer_texture) = if offscreen_layers {
+            (Some(layer), None)
+        } else {
+            (None, Some(layer))
+        };
         let water = Self {
             pipelines,
+            low_quality,
             physical: settings.physical,
             wet_enabled,
             ssr_enabled,
@@ -511,7 +528,8 @@ impl WaterShading {
             refl_half_bind_groups,
             bindings,
             cached_surface_draw: Box::new(std::sync::Mutex::new(None)),
-            layer: settings.physical.then_some(layer),
+            layer: active_layer,
+            dummy_layer_texture,
             submerged_texture: Some(submerged),
             submerged_height_texture: Some(submerged_height),
             category4,
@@ -528,7 +546,7 @@ impl WaterShading {
                 f64::from(settings.gust_scale.max(1e-3)),
                 [0.0; 2],
             ),
-            wind: settings.wind_ripples.then(|| {
+            wind: (settings.wind_ripples || low_quality).then(|| {
                 let shore_waves = if settings.shore_waves.is_finite() {
                     settings.shore_waves.clamp(0.0, 1.0)
                 } else {
@@ -571,6 +589,20 @@ impl WaterShading {
     }
 
     pub fn prewarm(&self, detail: bool, soft_edge: bool) {
+        if self.low_quality {
+            if detail {
+                let _ = self.pipelines.bed_media_detail();
+                let _ = self.pipelines.low_bed_under_detail();
+            } else {
+                let _ = self.pipelines.bed_media();
+                let _ = self.pipelines.low_bed_under();
+            }
+            let _ = self.pipelines.bed_dry();
+            let _ = self.pipelines.low_surface_depth();
+            let _ = self.pipelines.low_keep();
+            let _ = self.pipelines.low_surface();
+            return;
+        }
         if detail {
             let _ = self.pipelines.bed_media_detail();
             let _ = self.pipelines.bed_under_detail();
@@ -817,6 +849,11 @@ impl WaterShading {
         grid_size: (u32, u32),
         info: &[[f32; 4]],
     ) {
+        if self.low_quality {
+            self.set_surface_subdiv(queue, 1);
+            self.surface_mesh = None;
+            return;
+        }
         let (verts, indices, subdiv) =
             build_subdivided_surface_mesh(base_vertices, near_indices, grid_size, info);
         self.set_surface_subdiv(queue, subdiv);
@@ -980,21 +1017,34 @@ impl WaterShading {
 
     pub fn requires_rebuild_for(&self, settings: &WaterSettings, cell_size: f32) -> bool {
         let per_cell = settings.meters_per_cell / cell_size.max(1e-4);
-        let want_wet = settings.wet_sand || settings.physical;
-        let want_shelter = settings.shelter && settings.wind_ripples;
+        let want_wet = !settings.low_quality && (settings.wet_sand || settings.physical);
+        let want_wind = settings.wind_ripples || settings.low_quality;
+        let want_fft = !settings.low_quality && settings.wind_ripples;
+        let want_ripples = !settings.low_quality && settings.ripples;
+        let want_shelter = !settings.low_quality && settings.shelter && settings.wind_ripples;
+        let want_ssr = settings.physical
+            && !settings.low_quality
+            && settings.ssr
+            && settings.ssr_strength > 0.0;
+        let has_floor_fast = (
+            self.floor_fast_texture.width(),
+            self.floor_fast_texture.height(),
+        ) == (self.floor_texture.width(), self.floor_texture.height());
         let max_wavelength = std::f32::consts::TAU / self.uniforms.fetch[3].max(1e-6);
-        settings.physical != self.physical
+        settings.low_quality != self.low_quality
+            || settings.physical != self.physical
             || want_wet != self.wet_enabled
-            || settings.wind_ripples != self.wind.is_some()
-            || settings.ripples != self.ripples.is_some()
+            || want_wind != self.wind.is_some()
+            || want_fft != self.fft.is_some()
+            || want_ripples != self.ripples.is_some()
             || want_shelter != self.shelter.is_some()
+            || (want_ssr && !has_floor_fast)
             || settings.color_mode != self.color_mode
             || (settings.color_mode == WaterColorMode::Map
                 && (settings.color_radius - self.color_radius).abs() > 1e-4)
             || (per_cell - self.uniforms.fetch[2]).abs() > 1e-4
-            || (settings.ripple_min_wavelength - self.min_wavelength).abs() > 1e-4
-            || (settings.wind_ripples
-                && (settings.ripple_max_wavelength - max_wavelength).abs() > 1e-3)
+            || (want_fft && (settings.ripple_min_wavelength - self.min_wavelength).abs() > 1e-4)
+            || (want_fft && (settings.ripple_max_wavelength - max_wavelength).abs() > 1e-3)
     }
 
     pub fn update_settings(
@@ -1022,7 +1072,8 @@ impl WaterShading {
         next.falloff[3] = self.uniforms.falloff[3];
         next.swell_wave[3] = self.uniforms.swell_wave[3];
 
-        self.ssr_enabled = settings.physical && settings.ssr && settings.ssr_strength > 0.0;
+        self.ssr_enabled =
+            !self.low_quality && settings.physical && settings.ssr && settings.ssr_strength > 0.0;
         if let Some(fft) = self.fft.as_mut() {
             fft.set_choppiness(settings.choppiness);
         }
@@ -1134,26 +1185,32 @@ impl WaterShading {
                 depth_or_array_layers: 1,
             },
         );
-        let fast_floor = build_floor_fast(w, h, floor);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.floor_fast_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&fast_floor),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 8),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        if (
+            self.floor_fast_texture.width(),
+            self.floor_fast_texture.height(),
+        ) == (w, h)
+        {
+            let fast_floor = build_floor_fast(w, h, floor);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.floor_fast_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&fast_floor),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 8),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let (sw, sh) = smooth_floor_dims(w, h);
         let meters_per_cell = self.uniforms.fetch[2] / self.uniforms.grid[2].max(1.0e-4);
         let smooth = build_smooth_floor_texels(w, h, floor, meters_per_cell);
@@ -1207,22 +1264,7 @@ impl WaterShading {
             }
             let eff_direction =
                 step_ripple_direction(&mut self.ripple_dir_state, seconds, direction);
-            if let Some(fft) = self.fft.as_mut() {
-                match encoder {
-                    Some(enc) => {
-                        fft.encode_update(Some(enc), queue, seconds, u, windiness, eff_direction)
-                    }
-                    None => fft.schedule_update(queue, seconds, u, windiness, eff_direction),
-                }
-            }
-            let k_lo = f64::from(self.uniforms.fetch[3]);
-            let k_hi = std::f64::consts::TAU / f64::from(self.min_wavelength.max(1e-3));
-            let developed = crate::water::fft::developed_peak(u) as f32;
-            let saturation = crate::water::fft::saturation(u, k_lo, k_hi) as f32;
-            let lowest = crate::water::fft::band(crate::water::fft::CASCADES - 1).1 as f32;
-            let k_hi_f32 = k_hi as f32;
             let u_f32 = u as f32;
-            self.uniforms.spectrum = [developed, saturation, lowest, k_hi_f32];
             self.uniforms.fetch[1] = u_f32;
             self.uniforms.falloff[3] = ripple_wind.game_wind_blend(wind);
             if !self.swell_direction_locked {
@@ -1231,31 +1273,48 @@ impl WaterShading {
                     self.swell_direction_locked = true;
                 }
             }
-            let lut_key = [u_f32.to_bits(), developed.to_bits(), saturation.to_bits()];
-            if self.sub_band_key != Some(lut_key) {
-                self.sub_band_key = Some(lut_key);
-                self.uniforms.fft[1] = sub_band_variance(developed, lowest, k_hi_f32, saturation);
-                if self.shelter.is_some() {
-                    let lut = build_sub_band_lut(u_f32, developed, saturation, lowest, k_hi_f32);
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.sub_band_lut,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytemuck::cast_slice(&lut),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some((SUB_BAND_LUT_LEN * 2) as u32),
-                            rows_per_image: Some(1),
-                        },
-                        wgpu::Extent3d {
-                            width: SUB_BAND_LUT_LEN as u32,
-                            height: 1,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+            if let Some(fft) = self.fft.as_mut() {
+                match encoder {
+                    Some(enc) => {
+                        fft.encode_update(Some(enc), queue, seconds, u, windiness, eff_direction)
+                    }
+                    None => fft.schedule_update(queue, seconds, u, windiness, eff_direction),
+                }
+                let k_lo = f64::from(self.uniforms.fetch[3]);
+                let k_hi = std::f64::consts::TAU / f64::from(self.min_wavelength.max(1e-3));
+                let developed = crate::water::fft::developed_peak(u) as f32;
+                let saturation = crate::water::fft::saturation(u, k_lo, k_hi) as f32;
+                let lowest = crate::water::fft::band(crate::water::fft::CASCADES - 1).1 as f32;
+                let k_hi_f32 = k_hi as f32;
+                self.uniforms.spectrum = [developed, saturation, lowest, k_hi_f32];
+                let lut_key = [u_f32.to_bits(), developed.to_bits(), saturation.to_bits()];
+                if self.sub_band_key != Some(lut_key) {
+                    self.sub_band_key = Some(lut_key);
+                    self.uniforms.fft[1] =
+                        sub_band_variance(developed, lowest, k_hi_f32, saturation);
+                    if self.shelter.is_some() {
+                        let lut =
+                            build_sub_band_lut(u_f32, developed, saturation, lowest, k_hi_f32);
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self.sub_band_lut,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            bytemuck::cast_slice(&lut),
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some((SUB_BAND_LUT_LEN * 2) as u32),
+                                rows_per_image: Some(1),
+                            },
+                            wgpu::Extent3d {
+                                width: SUB_BAND_LUT_LEN as u32,
+                                height: 1,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
                 }
             }
             self.uniforms.glint[3] = (seconds % 3600.0) as f32;
@@ -1286,6 +1345,14 @@ impl WaterShading {
 
     pub fn is_physical(&self) -> bool {
         self.physical
+    }
+
+    pub fn is_low_quality(&self) -> bool {
+        self.low_quality
+    }
+
+    pub fn uses_offscreen_layers(&self) -> bool {
+        self.physical && !self.low_quality
     }
 
     pub fn ensure_reflection_layer(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) {
@@ -1340,7 +1407,7 @@ impl WaterShading {
         if let Some(fft) = &self.fft {
             fft.encode_pending(encoder);
         }
-        if !self.physical {
+        if !self.uses_offscreen_layers() {
             return;
         }
         self.ssr.capture(

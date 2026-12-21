@@ -71,7 +71,9 @@ impl WaterShading {
         let Some(lowered) = &self.lowered else {
             return;
         };
-        self.cache_surface_draw(terrain, mesh, texture_bind_group);
+        if !self.low_quality {
+            self.cache_surface_draw(terrain, mesh, texture_bind_group);
+        }
         let draw = Draw {
             terrain,
             mesh,
@@ -114,10 +116,23 @@ impl WaterShading {
         mesh: &'a TerrainMesh,
         texture_bind_group: Option<&'a wgpu::BindGroup>,
     ) {
+        self.render_under_with_category4(pass, terrain, mesh, texture_bind_group, true);
+    }
+
+    pub fn render_under_with_category4<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        terrain: &'a TerrainRenderer,
+        mesh: &'a TerrainMesh,
+        texture_bind_group: Option<&'a wgpu::BindGroup>,
+        has_category4: bool,
+    ) {
         let Some(lowered) = &self.lowered else {
             return;
         };
-        self.cache_surface_draw(terrain, mesh, texture_bind_group);
+        if !self.low_quality {
+            self.cache_surface_draw(terrain, mesh, texture_bind_group);
+        }
         let draw = Draw {
             terrain,
             mesh,
@@ -125,6 +140,34 @@ impl WaterShading {
         };
         let (near_buf, near) = self.near_all_draw(mesh);
         let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
+        let detail = self.detail_bindings(&draw);
+        if self.low_quality {
+            if has_category4 {
+                self.draw(
+                    pass,
+                    self.pipelines.low_keep(),
+                    &draw,
+                    surf_verts,
+                    surf_idx,
+                    surf_range.clone(),
+                );
+            }
+            self.draw(
+                pass,
+                self.pipelines.low_surface(),
+                &draw,
+                surf_verts,
+                surf_idx,
+                surf_range,
+            );
+            let bed_under = if detail.is_some() {
+                self.pipelines.low_bed_under_detail()
+            } else {
+                self.pipelines.low_bed_under()
+            };
+            self.draw_with_detail(pass, bed_under, &draw, lowered, near_buf, near, detail);
+            return;
+        }
         if self.physical {
             self.draw(
                 pass,
@@ -152,7 +195,6 @@ impl WaterShading {
                 surf_range,
             );
         }
-        let detail = self.detail_bindings(&draw);
         let bed_under = if detail.is_some() {
             self.pipelines.bed_under_detail()
         } else {
@@ -200,14 +242,12 @@ impl WaterShading {
             texture_bind_group,
         };
         let (surf_verts, surf_idx, surf_range) = self.surface_draw(mesh);
-        self.draw(
-            pass,
-            self.pipelines.surface_depth(),
-            &draw,
-            surf_verts,
-            surf_idx,
-            surf_range,
-        );
+        let pipeline = if self.low_quality {
+            self.pipelines.low_surface_depth()
+        } else {
+            self.pipelines.surface_depth()
+        };
+        self.draw(pass, pipeline, &draw, surf_verts, surf_idx, surf_range);
     }
 
     pub(super) fn cache_surface_draw(
@@ -366,7 +406,11 @@ impl WaterShading {
             (&sm.vertices, &sm.indices, 0..sm.count)
         } else {
             let (buf, range) = self.near_all_draw(mesh);
-            (&mesh.vertex_buffer, buf, range)
+            (
+                self.lowered.as_ref().unwrap_or(&mesh.vertex_buffer),
+                buf,
+                range,
+            )
         }
     }
 

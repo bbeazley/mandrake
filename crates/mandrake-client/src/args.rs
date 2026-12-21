@@ -8,6 +8,7 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Water {
     Enhanced,
+    Low,
     Off,
 }
 
@@ -1121,8 +1122,11 @@ pub struct Args {
         long,
         value_enum,
         help = "Not parity: how the water is drawn. enhanced: the terrain under the water seen \
-                through it, a surface with wind waves, reflections through the waves and the \
-                sun's glint; off (the default): the engine's look"
+                through it, a surface with 3D wind waves, screen-space & sprite reflections, \
+                caustics, wakes, foam and sun glint; low: lightweight see-through water with \
+                analytical shore/river/open-water wavelets, sky & sprite Fresnel reflections and \
+                sun glint without offscreen FFT/SSR/ripple passes; off (the default): the \
+                engine's look"
     )]
     pub(crate) water: Option<Water>,
 
@@ -1148,9 +1152,9 @@ pub struct Args {
         long,
         value_delimiter = ',',
         value_name = "MESH,...",
-        help = "With --water enhanced: only the maps of these mesh ids (e.g. 85tl) draw it, the \
-                others the engine's water. Without it every map with water does. The web page's \
-                presets use it for the Tarn water demo"
+        help = "With --water enhanced or --water low: only the maps of these mesh ids (e.g. 85tl) \
+                draw it, the others the engine's water. Without it every map with water does. The \
+                web page's presets use it for the Tarn water demo"
     )]
     pub(crate) water_maps: Vec<String>,
 
@@ -1158,9 +1162,9 @@ pub struct Args {
         long,
         value_name = "FACTOR",
         value_parser = parse_water_shore_waves,
-        help = "With --water enhanced: hybrid shore-concentric wave factor from 0 (legacy \
-                uniform planar waves) to 1 (concentric shore-parallel waves, the default); \
-                wins over [water] shore_waves"
+        help = "With --water enhanced or --water low: hybrid shore-concentric wave factor from 0 \
+                (legacy uniform planar waves) to 1 (concentric shore-parallel waves, the \
+                default); wins over [water] shore_waves"
     )]
     pub(crate) water_shore_waves: Option<f32>,
 
@@ -2148,7 +2152,7 @@ pub(crate) fn water_on_with_preset(
     mesh: &str,
     preset_has_map: bool,
 ) -> bool {
-    water == Some(Water::Enhanced)
+    matches!(water, Some(Water::Enhanced | Water::Low))
         && (maps.is_empty() || preset_has_map || maps.iter().any(|m| m == mesh))
 }
 
@@ -2876,6 +2880,17 @@ mod water_maps_tests {
             "the list alone draws nothing"
         );
         assert!(!on(&["--water", "off", "--water-maps", "85tl"], "85tl"));
+        assert!(on(&["--water", "low"], "85tl"));
+        assert!(on(&["--water", "low"], "01bt"));
+        let low_listed = ["--water", "low", "--water-maps", "85tl,85gs"];
+        assert!(on(&low_listed, "85tl") && on(&low_listed, "85gs"));
+        assert!(!on(&low_listed, "01bt"));
+        assert_eq!(
+            Args::try_parse_from(["mandrake", "--water", "low"])
+                .unwrap()
+                .water,
+            Some(Water::Low)
+        );
     }
 
     #[test]

@@ -157,11 +157,12 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
    (`category4_steps`) with no depth test. With `--reflection-soft-edge`, the `ReflectionEdge` mask
    is drawn first. With enhanced water, the reflections go into the water's reflection layer and
    the submerged copies into a second layer.
-3. **Enhanced water only**: when `physical` is active, the dry and wet terrain draws run first and
-   half-resolution `(linear_rgb, ndc_depth)` scene colour/depth is packed (`capture_ssr_scene`),
-   followed by the surface and bed seen from below (`render_under`).
-4. **Opaque**: the water's surface-depth draw (plus dry and wet terrain when `physical` is off),
-   the opaque models, and the dry landscape (`render_terrain_dry`).
+3. **Enhanced water only**: when `WaterShading::uses_offscreen_layers` is active (`physical = true`
+   under `--water enhanced`), the dry and wet terrain draws run first and half-resolution
+   `(linear_rgb, ndc_depth)` scene colour/depth is packed (`capture_ssr_scene`), followed by the
+   surface and bed seen from below (`render_under_with_category4`).
+4. **Opaque**: the water's surface-depth draw (plus dry and wet terrain when `uses_offscreen_layers`
+   is off, including `--water low`), the opaque models, and the dry landscape (`render_terrain_dry`).
 5. **GTAO (optional, `--ao low|high`)**: `GtaoPass` reads opaque scene depth at half resolution,
    applies a separable bilateral depth blur, and darkens terrain crevices and opaque model bases
    (including TFL opaque 3D model surfaces + `category2` bridge depth and M3-in-M2 `"M3-in-M2 Main Pass"`
@@ -329,10 +330,25 @@ and Myth III:
 
 ## Enhanced water
 
-This is `--water enhanced`, and `--water-maps` limits it to the listed meshes. It is off by default,
-when the water is the original's: a textured, wobbling surface with reflections. The module is
-`mandrake_render::water` (`WaterShading`), and the settings are in
+This is `--water enhanced` and `--water low`, and `--water-maps` limits either tier to the listed
+meshes. It is off by default, when the water is the original's: a textured, wobbling surface with
+reflections. The module is `mandrake_render::water` (`WaterShading`), and the settings are in
 [configuration.md](configuration.md#enhanced-water-water).
+
+- **Lightweight tier (`--water low` / `[display]` `water = "low"`).** Built for integrated GPUs and
+  older computers across Myth II and The Fallen Lords (`WaterSettings::apply_low_quality()`). It
+  keeps see-through repainted/swapped riverbeds (`river_bed`, `landscape_tag`, `landscape_file`),
+  smooth Catmull-Rom shoreline contours (`t_smooth_floor.r`), Beer-Lambert depth absorption and
+  map-tinted volume scatter (`low_water_column` in `water_low_bed.wgsl`), analytical animated
+  surface normals combining shore-concentric shoaling wavelets (`t_smooth_floor.gba`), downstream
+  river-corridor wavelets (`t_fetch.ba`), 3-component golden-angle open-water chop, and engine
+  wobble (`water_low_surface.wgsl` and `water_low_vs_surface.wgsl`, using only 2 texture fetches per
+  surface pixel), atmospheric Rayleigh/Mie sky Fresnel reflections, Category-4 mirrored sprite/model
+  Fresnel reflections drawn directly into `targets.interface`, and directional GGX sun specular
+  sheen. It allocates and compiles zero GPU Stockham FFT cascades, zero PDE ripple passes, zero SSR
+  targets/raymarch passes, zero offscreen reflection/submerged targets, zero `3x3` surface mesh
+  subdivision, zero `wet_sand` pass, and zero multi-tap bed blur, refraction shift, caustics,
+  16-light surface shadow loops, or Voronoi foam.
 
 - **The bed.** The landscape under the water is drawn at its real height and seen through the
   surface. Eye rays and submerged wading/media sprites (`t_submerged`) are refracted (Snell's law,

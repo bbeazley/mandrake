@@ -63,6 +63,12 @@ fn water_shaders_translate_to_webgl2_glsl_es_300() {
         ("water_fft", crate::water::fft::SHADER_SRC),
         ("water_ssr", crate::water::ssr::SHADER_SRC),
         ("water_ripples", crate::water::ripples::SHADER_SRC),
+        ("water_low_vs_surface", pipelines::VS_LOW_SURFACE_SHADER_SRC),
+        ("water_low_surface", pipelines::FS_LOW_SURFACE_SHADER_SRC),
+        (
+            "water_low_bed_under",
+            pipelines::FS_LOW_BED_UNDER_SHADER_SRC,
+        ),
     ] {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
@@ -184,6 +190,34 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert_eq!(u_off.swell_wave[2], 1.0);
     assert_eq!(u_off.flow_foam[3], 0.0);
 
+    let mut low = defaults;
+    low.apply_low_quality();
+    assert!(low.low_quality);
+    assert!(!low.ssr);
+    assert!(!low.ripples);
+    assert!(!low.wind_ripples);
+    assert!(!low.caustics);
+    assert!(!low.refraction);
+    assert!(!low.foam);
+    assert!(!low.wet_sand);
+    assert!(!low.gusts);
+    assert!(!low.shelter);
+    assert_eq!(low.bed_blur, 0.0);
+    assert_eq!(low.glint_sparkle, 0.0);
+    assert_eq!(low.shore_swash, 0.0);
+    let u_low = build_uniforms(
+        &mesh,
+        1.0,
+        &wobble,
+        &low,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    assert_eq!(u_low.fft[0], 0.0);
+    assert_eq!(u_low.reflection[0], 0.0);
+    assert_eq!(u_low.optics[0], 0.0);
+    assert_eq!(u_low.flow_foam[2], 0.0);
+    assert!((u_low.flow_foam[3] - 1.0).abs() < 1e-6);
+
     let sun_aligned = WaterSettings {
         light_direction: Some([0.3, 0.8, -0.5]),
         sun_aligned_light: true,
@@ -248,6 +282,34 @@ fn water_detail_entry_points_match_group2_bindings() {
     assert!(!uses_group2("fs_bed_under"));
     assert!(uses_group2("fs_bed_media_detail"));
     assert!(uses_group2("fs_bed_under_detail"));
+
+    let low_bed_mod = naga::front::wgsl::parse_str(pipelines::FS_LOW_BED_UNDER_SHADER_SRC)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                e.emit_to_string(pipelines::FS_LOW_BED_UNDER_SHADER_SRC)
+            )
+        });
+    let low_bed_info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&low_bed_mod)
+    .expect("fs_low_bed_under validates");
+    let low_uses_group2 = |name: &str| -> bool {
+        let (ep_idx, _) = low_bed_mod
+            .entry_points
+            .iter()
+            .enumerate()
+            .find(|(_, ep)| ep.name == name)
+            .unwrap_or_else(|| panic!("missing entry point {name}"));
+        let ep_info = low_bed_info.get_entry_point(ep_idx);
+        low_bed_mod.global_variables.iter().any(|(handle, var)| {
+            !ep_info[handle].is_empty() && var.binding.as_ref().is_some_and(|b| b.group == 2)
+        })
+    };
+    assert!(!low_uses_group2("fs_low_bed_under"));
+    assert!(low_uses_group2("fs_low_bed_under_detail"));
 }
 
 #[test]
@@ -2612,6 +2674,24 @@ fn split_water_stage_shaders_validate_wgsl_webgl2_and_stay_minimal() {
             108,
             2750,
         ),
+        (
+            "vs_low_surface",
+            pipelines::VS_LOW_SURFACE_SHADER_SRC,
+            10,
+            180,
+        ),
+        (
+            "fs_low_surface",
+            pipelines::FS_LOW_SURFACE_SHADER_SRC,
+            22,
+            420,
+        ),
+        (
+            "fs_low_bed_under",
+            pipelines::FS_LOW_BED_UNDER_SHADER_SRC,
+            65,
+            1650,
+        ),
     ];
 
     for &(name, src, max_fns, max_lines) in stages {
@@ -2725,6 +2805,56 @@ fn split_water_stage_shaders_validate_wgsl_webgl2_and_stay_minimal() {
         1,
         "fs_wet must evaluate directional sun shadow visibility once"
     );
+
+    let low_surf_mod = naga::front::wgsl::parse_str(pipelines::FS_LOW_SURFACE_SHADER_SRC).unwrap();
+    for forbidden in [
+        "sun_shadow_visibility",
+        "sun_shadow_visibility_biased",
+        "point_light_shadow_visibility",
+        "eval_terrain_lighting",
+        "catmull_rom",
+        "eval_gerstner_swell",
+    ] {
+        assert!(
+            !low_surf_mod
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(forbidden)),
+            "fs_low_surface must not include {forbidden}"
+        );
+    }
+    let low_surface_file = include_str!("../../shaders/water_low_surface.wgsl");
+    assert_eq!(
+        low_surface_file.matches("textureSample").count()
+            + low_surface_file.matches("textureLoad").count(),
+        2,
+        "water_low_surface.wgsl must perform exactly 2 texture fetches (t_smooth_floor + t_fetch)"
+    );
+    assert!(
+        !low_surface_file.contains("grid_info("),
+        "water_low_surface.wgsl must not perform Rgba32Float grid_info loads"
+    );
+    let low_bed_file = include_str!("../../shaders/water_low_bed.wgsl");
+    assert_eq!(
+        low_bed_file.matches("eval_terrain_lighting(").count(),
+        1,
+        "water_low_bed.wgsl must evaluate terrain lighting once"
+    );
+    assert!(
+        !low_bed_file.contains("normalize(cross("),
+        "water_low_bed.wgsl must use guarded terrain_surface_normal"
+    );
+    for forbidden in [
+        "t_submerged",
+        "blurred_bed",
+        "refraction_shift",
+        "caustic_multiplier",
+    ] {
+        assert!(
+            !low_bed_file.contains(forbidden),
+            "water_low_bed.wgsl must omit {forbidden}"
+        );
+    }
 
     let full_scene =
         naga::front::wgsl::parse_str(include_str!("../../shaders/scene_uniforms.wgsl")).unwrap();
@@ -2886,6 +3016,232 @@ fn shared_water_pipelines_reuses_compiled_instances_and_skips_inactive_variants(
     assert!(shared.is_ssr_compiled());
     assert!(!water_b.pipelines.is_non_physical_compiled());
     assert!(!water_b.pipelines.is_detail_compiled());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn low_quality_water_skips_heavy_shaders_pipelines_offscreen_targets_and_subdivision() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    if is_windows_arm64_warp(&adapter) {
+        return;
+    }
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let shared = SharedWaterPipelines::new(&device);
+    let mut mesh = synthetic_mesh(8, 8, |_, _| -512);
+    mesh.cells[8 + 2].flags = 0x1900;
+    mesh.cells[8 + 2].media_height = 0;
+
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: 64,
+        height: 64,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+    let terrain_mesh = TerrainMesh::from_mesh_tag(&device, &mesh, 1.0, Some(surface), None);
+    let mut settings = WaterSettings::default();
+    settings.apply_low_quality();
+
+    let mut water = WaterShading::new_with_shared(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &settings,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+        Some(&shared),
+    );
+    water.update_terrain(&device, &queue, &mesh, &terrain_mesh);
+    water.ensure_reflection_layer(&device, (320, 240));
+    water.set_wind(&queue, 2.25, Some([9 * 65536, 0, 0]));
+    water.prewarm(false, true);
+
+    assert!(water.is_low_quality());
+    assert!(water.is_physical());
+    assert!(!water.uses_offscreen_layers());
+    assert!(water.reflection_layer().is_none());
+    assert!(water.submerged_layer().is_none());
+    assert!(water.category4.is_none());
+    assert!(water.ripples.is_none());
+    assert!(water.fft.is_none());
+    assert!(water.shelter.is_none());
+    assert!(water.surface_mesh.is_none());
+    assert!((water.uniforms.fft[3] - 1.0).abs() < 1e-6);
+    assert!(water.wind.is_some());
+    assert!((water.uniforms.glint[3] - 2.25).abs() < 1e-5);
+    assert!(water.uniforms.falloff[3] > 0.0);
+    assert_eq!(
+        (
+            water.floor_fast_texture.width(),
+            water.floor_fast_texture.height()
+        ),
+        (1, 1)
+    );
+
+    let color_srgb = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Low Water Test Color"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+    });
+    let srgb_view = color_srgb.create_view(&wgpu::TextureViewDescriptor::default());
+    let disp_view = color_srgb.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        ..Default::default()
+    });
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Low Water Test Depth"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Low Scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &srgb_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        water.render_bed(&mut pass, &terrain, &terrain_mesh, None);
+    }
+    water.capture_ssr_scene(
+        Some(&device),
+        Some(&queue),
+        &mut encoder,
+        Some(&color_srgb),
+        &depth_view,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Low Under"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &disp_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        water.render_under_with_category4(&mut pass, &terrain, &terrain_mesh, None, false);
+        water.render_under_with_category4(&mut pass, &terrain, &terrain_mesh, None, true);
+    }
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Low Opaque"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &srgb_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        water.render_dry(&mut pass, &terrain, &terrain_mesh, None);
+        water.render_wet(&mut pass, &terrain, &terrain_mesh, None);
+        water.render_surface_depth(&mut pass, &terrain, &terrain_mesh, None);
+    }
+    queue.submit(std::iter::once(encoder.finish()));
+
+    assert!(water.pipelines.is_low_compiled());
+    assert!(!shared.is_fft_compiled());
+    assert!(!shared.is_ssr_compiled());
+    assert!(!shared.is_ripple_compiled());
+    assert!(!shared.is_category4_compiled());
+    assert!(!water.pipelines.is_refl_half_compiled());
+    assert!(!water.pipelines.is_wet_compiled());
+    assert!(!water.pipelines.is_high_surface_compiled());
+    assert!(!water.pipelines.is_high_bed_under_compiled());
+    assert!(!water.pipelines.is_non_physical_compiled());
+    assert!(!water.pipelines.is_detail_compiled());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
