@@ -1,0 +1,1416 @@
+use mandrake_common::FourCC;
+use mandrake_rec::{
+    CommandPacket, CommandPayload, CommandType, MOVEMENT_FLAG_MATCHED, WORLD_UNITS_PER_CELL,
+};
+use mandrake_server::bot::{
+    BotBrain, BotMatchRoster, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP,
+    KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS, MAX_COMMANDS_PER_SECOND,
+    MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, MediaDepth, RATE_WINDOW_TICKS,
+    StrategicPosture, TARGET_FLAG_SPECIAL, TerrainGrid, UnitRole, classify_definition,
+    classify_monster, is_enemy_perceivable, is_friendly_controllable,
+    is_valid_dedicated_myth2_command,
+};
+use mandrake_sim::engine_move::{EngineMover, MoveMode, MovementDefinition, distance2d};
+use mandrake_sim::engine_rng::{
+    EngineMonster, EngineObject, EngineProjectile, EngineWorld, MonsterDefinition, MonsterFormation,
+};
+use mandrake_sim::passability::{CELL_MEDIA, MeshCells};
+use mandrake_sim::players::{Player, Team};
+use mandrake_sim::projectiles::{FlightDefinition, FlightProjectile, FlightTerrain};
+use mandrake_sim::statistics::{Statistics, UnitCosts, UnitRow, UnitStatistics};
+use mandrake_sim::{Simulation, UnitEntity};
+use mandrake_tag::object::ObjectDefinition;
+use mandrake_tag::projectile::{
+    DAMAGE_FLAG_AREA, PROJECTILE_DEFINITION_SIZE, PROJECTILE_FLAG_DETONATES_AT_CREATION,
+    PROJECTILE_FLAG_DETONATES_WITHOUT_TARGET, PROJECTILE_GROUP_DEFINITION_SIZE,
+    ProjectileDefinition, ProjectileGroupDefinition,
+};
+use mandrake_tag::{SequenceHeader, SequenceWorldBounds};
+
+const COLL_TAG: FourCC = FourCC::new(*b"ctst");
+const OBJE_TAG: FourCC = FourCC::new(*b"otst");
+
+fn test_sequence(ticks: i16) -> SequenceHeader {
+    SequenceHeader {
+        number_of_views: 1,
+        frames_per_view: 4,
+        ticks_per_frame: ticks,
+        key_frame: 1,
+        world_bounds: SequenceWorldBounds {
+            half_width: 100,
+            bottom: -32,
+            top: 320,
+        },
+        ..SequenceHeader::default()
+    }
+}
+
+fn test_mover(pos: (i32, i32)) -> EngineMover {
+    let def = MovementDefinition {
+        tag: COLL_TAG,
+        per_tick: false,
+        speed: 12,
+        turn_rate: 0x0400,
+        terrain_speed: [0xff; 16],
+        impassable: (1 << 14) | (1 << 15) | (1 << 3),
+        flags: 0,
+        slide_without_nudge: false,
+        walk_half_width: 100,
+        walking_sequence: 0,
+        turning_sequence: -1,
+        walk_ticks_per_frame: 3,
+        turn_ticks_per_frame: 1,
+        field_198_clear: true,
+        run_sequence: -1,
+        run_bonus: 0,
+        field_198_bit4: false,
+        field_198_bit8: false,
+        pathfinding_radius: 72,
+        field_82: 1,
+        field_1b5: 0,
+        class: 0,
+    };
+    let mut mv = EngineMover::new(def, pos.0, pos.1, 0);
+    mv.set_object_scale(0x0100);
+    mv.mode = MoveMode::Idle;
+    mv
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_proj(
+    world: &mut EngineWorld,
+    tag: FourCC,
+    proj_flags: u32,
+    dmg_type: i16,
+    dmg_flags: u16,
+    dmg_base: i16,
+    radius_base: i16,
+    speed: i16,
+    detonation_group: Option<FourCC>,
+    artifact_tag: Option<FourCC>,
+) {
+    let mut raw = vec![0u8; PROJECTILE_DEFINITION_SIZE];
+    raw[0..4].copy_from_slice(&proj_flags.to_be_bytes());
+    raw[0x04..0x08].copy_from_slice(&COLL_TAG.0);
+    raw[0x08..0x0a].copy_from_slice(&0i16.to_be_bytes());
+    raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+    raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+    if let Some(g) = detonation_group {
+        raw[0x10..0x14].copy_from_slice(&g.0);
+    } else {
+        raw[0x10..0x14].fill(0xff);
+    }
+    raw[0x14..0x18].fill(0xff);
+    raw[0x1c..0x20].copy_from_slice(&OBJE_TAG.0);
+    raw[0x20..0x22].copy_from_slice(&speed.to_be_bytes());
+    raw[0x2c..0x2e].copy_from_slice(&0xffffu16.to_be_bytes());
+    if proj_flags & 0x0100_0000 != 0 {
+        raw[0x34..0x38].copy_from_slice(b"ltst");
+    } else {
+        raw[0x34..0x38].fill(0xff);
+    }
+    raw[0x3c..0x44].fill(0xff);
+    raw[0x5c..0x64].fill(0xff);
+
+    raw[0x68..0x6a].copy_from_slice(&dmg_type.to_be_bytes());
+    raw[0x6a..0x6c].copy_from_slice(&dmg_flags.to_be_bytes());
+    raw[0x6c..0x6e].copy_from_slice(&dmg_base.to_be_bytes());
+    raw[0x70..0x72].copy_from_slice(&radius_base.to_be_bytes());
+    raw[0x76..0x78].copy_from_slice(&0x0100i16.to_be_bytes());
+
+    if let Some(arti) = artifact_tag {
+        raw[0x78..0x7c].copy_from_slice(&arti.0);
+    } else {
+        raw[0x78..0x7c].fill(0xff);
+    }
+    raw[0x7c..0x84].fill(0xff);
+
+    let proj_def = ProjectileDefinition::from_bytes(tag, &raw).expect("valid synthetic proj");
+    let obje_def = ObjectDefinition::from_bytes(OBJE_TAG, &[0u8; 0x80]).expect("valid obje");
+    let flight_def = FlightDefinition::new(&proj_def, Default::default(), Default::default());
+    world.catalog.objects.entry(OBJE_TAG).or_insert(obje_def);
+    world.catalog.insert_projectile(tag, proj_def);
+    world
+        .catalog
+        .flights
+        .insert(tag, std::sync::Arc::new(flight_def));
+}
+
+fn register_group(world: &mut EngineWorld, tag: FourCC, sub_proj: FourCC, count_base: i16) {
+    let mut raw = vec![0u8; PROJECTILE_GROUP_DEFINITION_SIZE];
+    raw[0x04..0x06].copy_from_slice(&1i16.to_be_bytes());
+    raw[0x08..0x14].fill(0xff);
+    raw[0x20..0x24].copy_from_slice(&sub_proj.0);
+    raw[0x28..0x2a].copy_from_slice(&count_base.to_be_bytes());
+    raw[0x34..0x36].copy_from_slice(&0xffffu16.to_be_bytes());
+    raw[0x38..0x3c].fill(0xff);
+    let group = ProjectileGroupDefinition::from_bytes(tag, &raw).expect("valid synthetic prgr");
+    world.catalog.groups.insert(tag, group);
+}
+
+fn register_heal_artifact(world: &mut EngineWorld, arti_tag: FourCC, heal_proj: FourCC) -> i16 {
+    let mut raw = vec![0u8; 0xa8];
+    raw[0x00..0x04].copy_from_slice(&1u32.to_be_bytes());
+    raw[0x04..0x08].fill(0xff);
+    raw[0x08..0x0a].copy_from_slice(&4i16.to_be_bytes());
+    raw[0x0a..0x0c].copy_from_slice(&4i16.to_be_bytes());
+    raw[0x1c..0x2c].fill(0xff);
+    let atk_off = 0x54;
+    raw[atk_off..atk_off + 2].copy_from_slice(&0x0080u16.to_be_bytes());
+    raw[atk_off + 4..atk_off + 8].copy_from_slice(&heal_proj.0);
+    raw[atk_off + 0x0a..atk_off + 0x0c]
+        .copy_from_slice(&(2 * WORLD_UNITS_PER_CELL as i16).to_be_bytes());
+    raw[atk_off + 0x0c..atk_off + 0x0e].copy_from_slice(&1u16.to_be_bytes());
+    raw[atk_off + 0x0e..atk_off + 0x10].copy_from_slice(&0i16.to_be_bytes());
+    raw[atk_off + 0x3c..atk_off + 0x3e].copy_from_slice(&0x0001u16.to_be_bytes());
+    let idx = world.catalog.artifacts.len() as i16;
+    world.catalog.artifacts.push((arti_tag, raw));
+    idx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_monster_def(
+    world: &mut EngineWorld,
+    tag: FourCC,
+    cost: i16,
+    atk_flags: u16,
+    atk_flags_3c: u16,
+    proj: FourCC,
+    min_range: i16,
+    max_range: i16,
+    velocity: i16,
+) -> usize {
+    let mut mons = vec![0u8; 0x224];
+    mons[0x00..0x04].copy_from_slice(&0x0020_0000u32.to_be_bytes());
+    for (off, val) in [
+        (0x08, 0i16),
+        (0x0a, 0),
+        (0x0e, 2),
+        (0x10, -1),
+        (0x5a, 72),
+        (0x6e, 10 * WORLD_UNITS_PER_CELL as i16),
+        (0x70, 8 * WORLD_UNITS_PER_CELL as i16),
+        (0x78, 14 * WORLD_UNITS_PER_CELL as i16),
+        (0x7e, 12),
+        (0x82, 1),
+        (0x88, 1),
+        (0x1f6, cost),
+    ] {
+        mons[off..off + 2].copy_from_slice(&val.to_be_bytes());
+    }
+    mons[0x84..0x88].copy_from_slice(&OBJE_TAG.0);
+    for off in [
+        0x3c, 0x18c, 0x194, 0x1a0, 0x1a4, 0x1ac, 0x1e4, 0x1e8, 0x1ec, 0x204, 0x208, 0x20c, 0x210,
+        0x220,
+    ] {
+        mons[off..off + 4].fill(0xff);
+    }
+
+    let o = 0x8c;
+    mons[o..o + 2].copy_from_slice(&atk_flags.to_be_bytes());
+    mons[o + 4..o + 8].copy_from_slice(&proj.0);
+    mons[o + 0x08..o + 0x0a].copy_from_slice(&min_range.to_be_bytes());
+    mons[o + 0x0a..o + 0x0c].copy_from_slice(&max_range.to_be_bytes());
+    mons[o + 0x0c..o + 0x0e].copy_from_slice(&1u16.to_be_bytes());
+    mons[o + 0x0e..o + 0x10].copy_from_slice(&0i16.to_be_bytes());
+    for j in 1..4 {
+        mons[o + 0x0c + 8 * j + 2..o + 0x0c + 8 * j + 4].copy_from_slice(&(-1i16).to_be_bytes());
+    }
+    mons[o + 0x2e..o + 0x30].copy_from_slice(&velocity.to_be_bytes());
+    mons[o + 0x34..o + 0x36].copy_from_slice(&15i16.to_be_bytes());
+    mons[o + 0x3c..o + 0x3e].copy_from_slice(&atk_flags_3c.to_be_bytes());
+
+    let mut def = MonsterDefinition::from_bytes(tag, &mons).expect("valid synthetic mons");
+    def.object_vitality = 400;
+    let idx = world.monster_definitions.len();
+    world.monster_definitions.push(def);
+    idx
+}
+
+struct RoleDefs {
+    warrior: usize,
+    archer: usize,
+    bomber: usize,
+    lightning_mage: usize,
+    pus_thrower: usize,
+    detonator: usize,
+    innate_healer: usize,
+    root_healer: usize,
+    root_proj: FourCC,
+    heal_arti_idx: i16,
+    bomb_proj: FourCC,
+}
+
+fn build_base_sim(cell_w: i32, cell_h: i32, player_net_ids: &[(u8, i8)]) -> (Simulation, RoleDefs) {
+    let mut sim = Simulation::new(0x1234_5678);
+    sim.command_lead = 1;
+    let mut w = EngineWorld::default();
+    w.mode = 1;
+    w.local_player = 0;
+    w.mesh_cells = (cell_w, cell_h);
+    let n = (cell_w * cell_h) as usize;
+    w.cells = MeshCells {
+        width: cell_w,
+        height: cell_h,
+        flags: vec![0x0066; n],
+        models: vec![-1; n],
+    }
+    .into();
+    w.heights = vec![(0, 0); n].into();
+    w.collections.insert(
+        COLL_TAG,
+        vec![test_sequence(3), test_sequence(3), test_sequence(10)],
+    );
+
+    w.players.players.push(Player {
+        flags: 0x41,
+        field_09: 0,
+        team: -1,
+        field_0b: -1,
+        id: 0,
+    });
+
+    let max_team = player_net_ids
+        .iter()
+        .map(|&(_, t)| i32::from(t))
+        .max()
+        .unwrap_or(0);
+    for _ in 0..=max_team {
+        w.players.teams.push(Team {
+            flags: 0,
+            players: 0,
+            player: -1,
+        });
+    }
+    for &(net_id, team) in player_net_ids {
+        let p_idx = w.players.players.len() as i16;
+        w.players.players.push(Player {
+            flags: 0x01,
+            field_09: 0,
+            team,
+            field_0b: team,
+            id: i32::from(net_id),
+        });
+        if team >= 0 {
+            let t = &mut w.players.teams[team as usize];
+            t.players += 1;
+            if t.player == -1 {
+                t.player = p_idx;
+            }
+        }
+    }
+    w.players.occupied_teams = w.players.teams.iter().filter(|t| t.players > 0).count() as i32;
+
+    let sword_proj = FourCC::new(*b"pswd");
+    let arrow_proj = FourCC::new(*b"parw");
+    let arrow_debris_proj = FourCC::new(*b"parf");
+    let arrow_debris_grp = FourCC::new(*b"garw");
+    let bomb_proj = FourCC::new(*b"pbmb");
+    let zap_proj = FourCC::new(*b"pzap");
+    let pus_carrier_proj = FourCC::new(*b"ppus");
+    let pus_glob_proj = FourCC::new(*b"pglb");
+    let pus_grp = FourCC::new(*b"gpus");
+    let burst_proj = FourCC::new(*b"pbrs");
+    let heal_proj = FourCC::new(*b"phlp");
+    let root_proj = FourCC::new(*b"prot");
+    let heal_arti = FourCC::new(*b"ahla");
+
+    register_proj(
+        &mut w,
+        sword_proj,
+        PROJECTILE_FLAG_DETONATES_AT_CREATION,
+        1,
+        0,
+        90,
+        0,
+        0,
+        None,
+        None,
+    );
+    register_proj(&mut w, arrow_debris_proj, 0, -1, 0, 0, 0, 64, None, None);
+    register_group(&mut w, arrow_debris_grp, arrow_debris_proj, 1);
+    register_proj(
+        &mut w,
+        arrow_proj,
+        0,
+        5,
+        0,
+        75,
+        0,
+        320,
+        Some(arrow_debris_grp),
+        None,
+    );
+    register_proj(
+        &mut w,
+        bomb_proj,
+        0,
+        4,
+        DAMAGE_FLAG_AREA,
+        180,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        260,
+        None,
+        None,
+    );
+    register_proj(&mut w, zap_proj, 0x0100_0000, 6, 0, 140, 0, 400, None, None);
+    register_proj(
+        &mut w,
+        pus_glob_proj,
+        0,
+        4,
+        DAMAGE_FLAG_AREA,
+        45,
+        256,
+        120,
+        None,
+        None,
+    );
+    register_group(&mut w, pus_grp, pus_glob_proj, 4);
+    register_proj(
+        &mut w,
+        pus_carrier_proj,
+        0,
+        1,
+        0,
+        20,
+        0,
+        240,
+        Some(pus_grp),
+        None,
+    );
+    register_proj(
+        &mut w,
+        burst_proj,
+        PROJECTILE_FLAG_DETONATES_WITHOUT_TARGET | PROJECTILE_FLAG_DETONATES_AT_CREATION,
+        4,
+        DAMAGE_FLAG_AREA,
+        320,
+        3 * WORLD_UNITS_PER_CELL as i16,
+        0,
+        None,
+        None,
+    );
+    register_proj(
+        &mut w,
+        heal_proj,
+        PROJECTILE_FLAG_DETONATES_AT_CREATION,
+        0,
+        0,
+        -160,
+        0,
+        0,
+        None,
+        None,
+    );
+    let heal_arti_idx = register_heal_artifact(&mut w, heal_arti, heal_proj);
+    register_proj(&mut w, root_proj, 0, -1, 0, 0, 0, 0, None, Some(heal_arti));
+
+    let warrior = add_monster_def(
+        &mut w,
+        FourCC::new(*b"mwrr"),
+        2,
+        0,
+        0,
+        sword_proj,
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    let archer = add_monster_def(
+        &mut w,
+        FourCC::new(*b"marc"),
+        3,
+        0,
+        0,
+        arrow_proj,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        11 * WORLD_UNITS_PER_CELL as i16,
+        320,
+    );
+    let bomber = add_monster_def(
+        &mut w,
+        FourCC::new(*b"mbmb"),
+        4,
+        0,
+        0,
+        bomb_proj,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        8 * WORLD_UNITS_PER_CELL as i16,
+        260,
+    );
+    let lightning_mage = add_monster_def(
+        &mut w,
+        FourCC::new(*b"mlgt"),
+        5,
+        0,
+        0,
+        zap_proj,
+        WORLD_UNITS_PER_CELL as i16,
+        9 * WORLD_UNITS_PER_CELL as i16,
+        400,
+    );
+    let pus_thrower = add_monster_def(
+        &mut w,
+        FourCC::new(*b"mpus"),
+        4,
+        0,
+        0,
+        pus_carrier_proj,
+        WORLD_UNITS_PER_CELL as i16,
+        7 * WORLD_UNITS_PER_CELL as i16,
+        240,
+    );
+    let detonator = add_monster_def(
+        &mut w,
+        FourCC::new(*b"mdet"),
+        2,
+        0x00c0,
+        0,
+        burst_proj,
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    let innate_healer = add_monster_def(
+        &mut w,
+        FourCC::new(*b"mhli"),
+        4,
+        0x0080,
+        0x0001,
+        heal_proj,
+        0,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    let root_healer = add_monster_def(
+        &mut w,
+        FourCC::new(*b"mhlr"),
+        4,
+        0,
+        0,
+        sword_proj,
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+
+    w.statistics = Statistics::new_map(&w.players, &[]);
+    w.game.state = 1;
+    let cells_copy = (*w.cells).clone();
+    sim.set_engine_world(w);
+    sim.engine_terrain = Some(cells_copy);
+    sim.combat.flight.terrain = Some(FlightTerrain::flat(cell_w, cell_h, 0));
+
+    (
+        sim,
+        RoleDefs {
+            warrior,
+            archer,
+            bomber,
+            lightning_mage,
+            pus_thrower,
+            detonator,
+            innate_healer,
+            root_healer,
+            root_proj,
+            heal_arti_idx,
+            bomb_proj,
+        },
+    )
+}
+
+fn spawn_unit(
+    sim: &mut Simulation,
+    def_idx: usize,
+    owner_player_idx: i16,
+    team: i16,
+    pos_cells: (i32, i32),
+    hp: i16,
+    max_hp: i16,
+) -> (usize, u16) {
+    let idx = sim.engine.monsters.len();
+    let identifier = (10_000 + idx) as i16;
+    let pos = (
+        pos_cells.0 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+        pos_cells.1 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+    );
+    let mut object = EngineObject::new(1_000 + idx as i32, COLL_TAG);
+    object.sequence = 0;
+    object.ticks_per_frame = 3;
+    object.scale = 0x0100;
+    object.flags = 0x0440_0410;
+    object.kind = 2;
+    object.owner = owner_player_idx;
+    object.vitality = i32::from(hp);
+    object.max_vitality = i32::from(max_hp);
+
+    sim.engine.monsters.push(EngineMonster {
+        index: idx,
+        identifier,
+        first_draw: 0,
+        definition: def_idx,
+        object,
+        mode: 6,
+        anim_state: 0,
+        speed: 12,
+        position: pos,
+        flags: 0x9002,
+        flags_8: 0,
+        neighbours: 0,
+        impassable: (1 << 14) | (1 << 15) | (1 << 3),
+        ambient: None,
+        unmodelled: None,
+        mirrored: false,
+        team,
+        owner: owner_player_idx,
+        facing: 0,
+        formation: MonsterFormation::default(),
+        cell_link: idx as u64 + 1,
+        flying_height: 0,
+    });
+    sim.engine.combat_mut(idx).inventory_size = 9;
+    sim.engine
+        .movers
+        .resize_with(sim.engine.monsters.len(), || None);
+
+    let uid = u32::from(identifier as u16);
+    let world_pos = sim.command_point_to_world(pos.0, pos.1);
+    let mut entity = UnitEntity::new(
+        uid,
+        sim.engine.monster_definitions[def_idx].tag,
+        team.max(0) as u8,
+        world_pos,
+        UnitEntity::DEFAULT_SPEED,
+        UnitEntity::DEFAULT_SPEED,
+    );
+    entity.engine = Some(test_mover(pos));
+    sim.units.insert(uid, entity);
+    let spawned = vec![sim.engine.monsters[idx].clone()];
+    sim.apply_engine_unit_objects(&spawned);
+
+    let def = &sim.engine.monster_definitions[def_idx];
+    let tag_u32 = u32::from_be_bytes(def.tag.0);
+    if let Some(row_idx) = sim.engine.statistics.find_unit(owner_player_idx, tag_u32) {
+        sim.engine
+            .statistics
+            .adjust_unit_statistics(row_idx as i16, 1, i32::from(hp));
+    } else {
+        sim.engine.statistics.units.push(UnitRow {
+            tag: tag_u32,
+            owner: owner_player_idx,
+            custom: true,
+            mons: 0,
+            mons_tag: tag_u32,
+            costs: Some(UnitCosts {
+                cost: def.ai.word(0x1f6),
+                class: def.field_1b6,
+                max_hit_points: max_hp,
+                flags: def.flags,
+            }),
+            totals: UnitStatistics {
+                total: 1,
+                total_hit_points: i32::from(hp),
+                alive: 1,
+                hit_points_and_damage: i32::from(hp),
+                ..UnitStatistics::default()
+            },
+            deleted: false,
+        });
+    }
+
+    (idx, identifier as u16)
+}
+
+fn give_inventory_item(sim: &mut Simulation, monster_idx: usize, proj_tag: FourCC, charges: i16) {
+    let obj_idx = 5_000 + sim.engine.projectiles.len() as i32;
+    let mut obj = EngineObject::new(obj_idx, COLL_TAG);
+    obj.kind = 4;
+    obj.identifier = (20_000 + sim.engine.projectiles.len()) as i16;
+    obj.charges = charges;
+    sim.engine.projectiles.push(EngineProjectile {
+        marker: 0,
+        identifier: obj.identifier,
+        definition: proj_tag,
+        first_draw: 0,
+        object: obj,
+        position: (0, 0),
+        charge_time: 0,
+        facing: 0,
+        elevation: 0,
+        cell_link: 0,
+    });
+    sim.engine
+        .combat_mut(monster_idx)
+        .inventory
+        .push(obj_idx as i16);
+}
+
+#[test]
+fn classifies_all_five_tag_driven_unit_roles() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+
+    assert_eq!(
+        classify_definition(&sim.engine, defs.warrior).role,
+        UnitRole::MeleeVanguard
+    );
+    assert_eq!(
+        classify_definition(&sim.engine, defs.archer).role,
+        UnitRole::RangedDirect
+    );
+    assert_eq!(
+        classify_definition(&sim.engine, defs.bomber).role,
+        UnitRole::ExplosiveArtillery
+    );
+    assert_eq!(
+        classify_definition(&sim.engine, defs.lightning_mage).role,
+        UnitRole::ExplosiveArtillery
+    );
+    assert_eq!(
+        classify_definition(&sim.engine, defs.pus_thrower).role,
+        UnitRole::ExplosiveArtillery
+    );
+    assert_eq!(
+        classify_definition(&sim.engine, defs.detonator).role,
+        UnitRole::Detonator
+    );
+    assert_eq!(
+        classify_definition(&sim.engine, defs.innate_healer).role,
+        UnitRole::HealerSupport
+    );
+
+    let (root_healer_idx, _) = spawn_unit(&mut sim, defs.root_healer, 1, 0, (10, 10), 400, 400);
+    assert_eq!(
+        classify_monster(&sim.engine, root_healer_idx).role,
+        UnitRole::MeleeVanguard
+    );
+    give_inventory_item(&mut sim, root_healer_idx, defs.root_proj, 4);
+    assert_eq!(
+        classify_monster(&sim.engine, root_healer_idx).role,
+        UnitRole::HealerSupport
+    );
+    let _ = defs.heal_arti_idx;
+}
+
+#[test]
+fn fair_perception_ignores_invisible_dead_and_uncontrollable_units() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (my_arch, _) = spawn_unit(&mut sim, defs.archer, 1, 0, (12, 12), 300, 300);
+    let (unctrl_ally, unctrl_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (13, 12), 400, 400);
+    sim.engine.monsters[unctrl_ally].flags |= MONSTER_FLAG_UNCONTROLLABLE;
+
+    let (submerged_enemy, submerged_id) =
+        spawn_unit(&mut sim, defs.warrior, 2, 1, (16, 12), 400, 400);
+    sim.engine.monsters[submerged_enemy].flags |= MONSTER_FLAG_INVISIBLE;
+
+    let (dead_enemy, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (15, 12), 0, 400);
+    sim.engine.monsters[dead_enemy].mode = 14;
+
+    assert!(is_friendly_controllable(&sim.engine, my_arch, 1, 0));
+    assert!(!is_friendly_controllable(&sim.engine, unctrl_ally, 1, 0));
+    assert!(!is_enemy_perceivable(&sim.engine, submerged_enemy, 0));
+    assert!(!is_enemy_perceivable(&sim.engine, dead_enemy, 0));
+
+    let mut bot = BotBrain::new(42, 1, 0);
+    let tick0 = bot.tick_at(&sim, 0);
+    for pkt in &tick0 {
+        if let CommandPayload::Target(t) = &pkt.payload {
+            assert!(!t.target_ids.contains(&submerged_id));
+        }
+        if let CommandPayload::Movement(m) = &pkt.payload {
+            assert!(!m.unit_ids.contains(&unctrl_id));
+        }
+    }
+    assert!(!tick0.iter().any(|p| p.command_type == CommandType::Target));
+
+    sim.engine.monsters[submerged_enemy].flags &= !MONSTER_FLAG_INVISIBLE;
+    assert!(is_enemy_perceivable(&sim.engine, submerged_enemy, 0));
+
+    let tick10 = bot.tick_at(&sim, 10);
+    let targeted = tick10.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => t.target_ids.contains(&submerged_id),
+        _ => false,
+    });
+    assert!(targeted, "surfaced enemy must be perceived and targeted");
+}
+
+#[test]
+fn planning_time_emits_only_tick_zero_sync_formation_until_active_play() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 10), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (20, 20), 400, 400);
+
+    sim.pre_game = true;
+    sim.engine.game.state = 0;
+
+    let mut bot = BotBrain::new(99, 1, 0);
+    let tick0 = bot.tick_at(&sim, 0);
+    assert_eq!(tick0.len(), 1);
+    assert_eq!(tick0[0].command_type, CommandType::SyncFormation);
+    assert!(is_valid_dedicated_myth2_command(
+        tick0[0].command_type.to_u8(),
+        &tick0[0].raw_payload,
+        sim.engine.players.players.len(),
+    ));
+
+    for t in 1..90 {
+        let orders = bot.tick_at(&sim, t);
+        assert!(
+            orders.is_empty(),
+            "no tactical orders may be emitted during planning_time at tick {t}"
+        );
+    }
+
+    sim.pre_game = false;
+    sim.engine.game.state = 1;
+    let active_orders = bot.tick_at(&sim, 100);
+    assert!(
+        !active_orders.is_empty(),
+        "bot must begin issuing tactical orders once planning_time ends"
+    );
+}
+
+#[test]
+fn terrain_grid_classifies_elevation_passability_and_keeps_artillery_out_of_deep_water() {
+    let (mut sim, defs) = build_base_sim(32, 32, &[(1, 0), (2, 1)]);
+    {
+        for cy in 0..4 {
+            for cx in 0..4 {
+                let idx = (cy * 32 + cx) as usize;
+                sim.engine.cells.flags[idx] = 0x00ee;
+            }
+        }
+        for cy in 8..16 {
+            for cx in 8..16 {
+                let idx = (cy * 32 + cx) as usize;
+                sim.engine.cells.flags[idx] = CELL_MEDIA | 0x0066;
+                sim.engine.heights[idx] = (-180, 20);
+            }
+        }
+        for cy in 0..4 {
+            for cx in 4..8 {
+                let idx = (cy * 32 + cx) as usize;
+                sim.engine.cells.flags[idx] = CELL_MEDIA | 0x0066;
+                sim.engine.heights[idx] = (-20, 20);
+            }
+        }
+        for cy in 8..16 {
+            for cx in 4..8 {
+                let idx = (cy * 32 + cx) as usize;
+                sim.engine.heights[idx] = (450, 0);
+            }
+        }
+    }
+
+    let grid = TerrainGrid::from_world(&sim.engine);
+    let cliff = grid.tile(0, 0).unwrap();
+    assert_eq!(cliff.passable_per_mille, 0);
+    assert!(!cliff.is_walkable());
+
+    let shallow = grid.tile(1, 0).unwrap();
+    assert_eq!(shallow.media, MediaDepth::Shallow);
+
+    let deep = grid.tile(2, 2).unwrap();
+    assert_eq!(deep.media, MediaDepth::Deep);
+
+    let ridge = grid.tile(1, 2).unwrap();
+    assert_eq!(ridge.media, MediaDepth::Dry);
+    assert_eq!(ridge.mean_z, 450);
+
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (13, 12), 400, 400);
+    let (_, bomber_id) = spawn_unit(&mut sim, defs.bomber, 1, 0, (10, 10), 300, 300);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (22, 12), 400, 400);
+
+    let mut bot = BotBrain::new(7, 1, 0);
+    let mut orders = bot.tick_at(&sim, 0);
+    orders.extend(bot.tick_at(&sim, 20));
+    orders.extend(bot.tick_at(&sim, 40));
+    let bomber_move = orders.iter().find_map(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) if m.unit_ids.contains(&bomber_id) => {
+            m.waypoints.first().copied()
+        }
+        _ => None,
+    });
+    let wp = bomber_move.expect("bomber standing in deep water must be ordered to reposition");
+    let dest_tile = grid.tile_at_world(wp.x, wp.y);
+    assert_ne!(
+        dest_tile.media,
+        MediaDepth::Deep,
+        "artillery perch must never sit in deep water"
+    );
+}
+
+#[test]
+fn friendly_fire_blast_gate_blocks_friendly_splash_and_retargets_safe_backline() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (18, 20), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (18, 21), 400, 400);
+    let (bomber_idx, bomber_id) = spawn_unit(&mut sim, defs.bomber, 1, 0, (13, 20), 300, 300);
+    let (clashing_enemy_idx, clashing_enemy_id) =
+        spawn_unit(&mut sim, defs.warrior, 2, 1, (19, 20), 300, 400);
+
+    sim.engine.monsters[bomber_idx].flags |= 0x0008;
+    sim.engine.combat_mut(bomber_idx).target = clashing_enemy_idx as i16;
+
+    let mut bot = BotBrain::new(101, 1, 0);
+    let orders = bot.tick_at(&sim, 0);
+
+    let splashed_melee = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&bomber_id) && t.target_ids.contains(&clashing_enemy_id)
+        }
+        CommandPayload::AttackLocation(_) => true,
+        _ => false,
+    });
+    assert!(
+        !splashed_melee,
+        "friendly-fire blast gate must block bombing an enemy locked with friendly warriors"
+    );
+    let issued_stop = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::General(g) => g.action == GENERAL_STOP && g.unit_ids.contains(&bomber_id),
+        _ => false,
+    });
+    assert!(
+        issued_stop,
+        "engaged explosive unit aiming into friendly melee must be interrupted with Stop"
+    );
+
+    let (_, backline_archer_id) = spawn_unit(&mut sim, defs.archer, 2, 1, (20, 14), 300, 300);
+    spawn_unit(&mut sim, defs.archer, 2, 1, (21, 14), 300, 300);
+
+    let retarget_orders = bot.tick_at(&sim, 10);
+    let retargeted_backline = retarget_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&bomber_id)
+                && t.target_ids.iter().any(|&tid| tid != clashing_enemy_id)
+                && (t.target_ids.contains(&backline_archer_id) || !t.target_ids.is_empty())
+        }
+        _ => false,
+    });
+    assert!(
+        retargeted_backline,
+        "artillery must retarget to unengaged safe enemy backline cluster"
+    );
+}
+
+#[test]
+fn body_count_advances_in_duel_and_holds_high_ground_when_outnumbered_in_ffa() {
+    let (mut duel_sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    duel_sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    spawn_unit(&mut duel_sim, defs.warrior, 1, 0, (10, 10), 400, 400);
+    spawn_unit(&mut duel_sim, defs.warrior, 1, 0, (11, 10), 400, 400);
+    spawn_unit(&mut duel_sim, defs.warrior, 2, 1, (32, 32), 400, 400);
+
+    let mut duel_bot = BotBrain::new(11, 1, 0);
+    let duel_orders = duel_bot.tick_at(&duel_sim, 0);
+    assert!(matches!(
+        duel_bot.strategic_plan().unwrap().posture,
+        StrategicPosture::Advance { .. }
+    ));
+    let matched_move = duel_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) => m.flags & MOVEMENT_FLAG_MATCHED != 0,
+        _ => false,
+    });
+    assert!(
+        matched_move,
+        "1v1 Body Count squad move should emit pre-matched 1.8.5 formation movement"
+    );
+
+    let (mut ffa_sim, ffa_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    ffa_sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    {
+        for cy in 4..12 {
+            for cx in 4..12 {
+                ffa_sim.engine.heights[(cy * 48 + cx) as usize] = (500, 0);
+            }
+        }
+    }
+    spawn_unit(&mut ffa_sim, ffa_defs.warrior, 1, 0, (8, 8), 400, 400);
+    for dx in 0..3 {
+        spawn_unit(
+            &mut ffa_sim,
+            ffa_defs.warrior,
+            2,
+            1,
+            (30 + dx, 28),
+            400,
+            400,
+        );
+        spawn_unit(
+            &mut ffa_sim,
+            ffa_defs.warrior,
+            3,
+            2,
+            (32 + dx, 31),
+            400,
+            400,
+        );
+    }
+
+    let mut ffa_bot = BotBrain::new(12, 1, 0);
+    let _ = ffa_bot.tick_at(&ffa_sim, 0);
+    match ffa_bot.strategic_plan().unwrap().posture {
+        StrategicPosture::HoldHighGround { anchor_pos, .. } => {
+            let brawl_center = (31 * WORLD_UNITS_PER_CELL, 30 * WORLD_UNITS_PER_CELL);
+            assert!(
+                distance2d(anchor_pos.0 - brawl_center.0, anchor_pos.1 - brawl_center.1)
+                    > 10 * WORLD_UNITS_PER_CELL,
+                "outnumbered FFA bot should hold high ground away from the rival brawl"
+            );
+        }
+        other => panic!("expected HoldHighGround in outnumbered 3-team FFA, got {other:?}"),
+    }
+}
+
+#[test]
+fn koth_pushes_ring_continuously_while_lmoth_stages_early_and_commits_in_endgame() {
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+
+    let (mut koth_sim, koth_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    koth_sim.engine.game_type = GAME_TYPE_KING_OF_THE_HILL;
+    koth_sim
+        .engine
+        .flag_data
+        .new_flag(9001, None, -1, -1, 0, 0, hill_pos);
+    let (_, koth_war_id) = spawn_unit(&mut koth_sim, koth_defs.warrior, 1, 0, (10, 24), 400, 400);
+    spawn_unit(&mut koth_sim, koth_defs.warrior, 2, 1, (24, 24), 400, 400);
+    spawn_unit(&mut koth_sim, koth_defs.warrior, 3, 2, (25, 24), 400, 400);
+
+    let mut koth_bot = BotBrain::new(21, 1, 0);
+    let koth_orders = koth_bot.tick_at(&koth_sim, 0);
+    assert!(matches!(
+        koth_bot.strategic_plan().unwrap().posture,
+        StrategicPosture::ControlHill {
+            capture_radius: KOTH_CAPTURE_RADIUS,
+            ..
+        }
+    ));
+    let koth_wp = koth_orders
+        .iter()
+        .find_map(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m) if m.unit_ids.contains(&koth_war_id) => {
+                m.waypoints.first().copied()
+            }
+            _ => None,
+        })
+        .expect("KOTH vanguard must push into the hill ring");
+    assert!(
+        distance2d(koth_wp.x - hill_pos.0, koth_wp.y - hill_pos.1) < KOTH_CAPTURE_RADIUS,
+        "KOTH vanguard destination must lie inside the 0x800 capture ring"
+    );
+
+    let (mut lmoth_sim, lmoth_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    lmoth_sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    lmoth_sim.engine.game.state = 2;
+    lmoth_sim.engine.game.timer = LMOTH_ENDGAME_TICKS + 2_000;
+    lmoth_sim
+        .engine
+        .flag_data
+        .new_flag(9002, None, -1, -1, 0, 0, hill_pos);
+    let (_, lmoth_war_id) =
+        spawn_unit(&mut lmoth_sim, lmoth_defs.warrior, 1, 0, (10, 24), 400, 400);
+    spawn_unit(&mut lmoth_sim, lmoth_defs.warrior, 2, 1, (24, 24), 400, 400);
+    spawn_unit(&mut lmoth_sim, lmoth_defs.warrior, 3, 2, (25, 24), 400, 400);
+
+    let mut lmoth_bot = BotBrain::new(22, 1, 0);
+    let early_orders = lmoth_bot.tick_at(&lmoth_sim, 0);
+    match lmoth_bot.strategic_plan().unwrap().posture {
+        StrategicPosture::StageOutsideHill {
+            stage_pos,
+            capture_radius,
+            ..
+        } => {
+            assert_eq!(capture_radius, LMOTH_CAPTURE_RADIUS);
+            assert!(
+                distance2d(stage_pos.0 - hill_pos.0, stage_pos.1 - hill_pos.1)
+                    > LMOTH_CAPTURE_RADIUS,
+                "early LMOTH staging point must stay outside the 0xa00 multi-team hill brawl"
+            );
+        }
+        other => panic!("expected StageOutsideHill early in LMOTH, got {other:?}"),
+    }
+    assert!(!early_orders.is_empty());
+
+    lmoth_sim.engine.game.timer = LMOTH_ENDGAME_TICKS - 100;
+    let endgame_orders = lmoth_bot.tick_at(&lmoth_sim, 60);
+    assert!(matches!(
+        lmoth_bot.strategic_plan().unwrap().posture,
+        StrategicPosture::CommitHill {
+            capture_radius: LMOTH_CAPTURE_RADIUS,
+            ..
+        }
+    ));
+    let commit_wp = endgame_orders
+        .iter()
+        .find_map(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m) if m.unit_ids.contains(&lmoth_war_id) => {
+                m.waypoints.first().copied()
+            }
+            _ => None,
+        })
+        .expect("endgame LMOTH must commit vanguard into the hill ring");
+    assert!(
+        distance2d(commit_wp.x - hill_pos.0, commit_wp.y - hill_pos.1) < LMOTH_CAPTURE_RADIUS,
+        "endgame LMOTH destination must lie inside the 0xa00 capture ring"
+    );
+}
+
+#[test]
+fn ranged_focus_fire_hazard_scatter_healer_inventory_heal_and_detonator_burst() {
+    let (mut focus_sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, arch1) = spawn_unit(&mut focus_sim, defs.archer, 1, 0, (12, 20), 300, 300);
+    let (_, arch2) = spawn_unit(&mut focus_sim, defs.archer, 1, 0, (12, 21), 300, 300);
+    spawn_unit(&mut focus_sim, defs.warrior, 2, 1, (19, 20), 400, 400);
+    let (_, enemy_wight_id) = spawn_unit(&mut focus_sim, defs.detonator, 2, 1, (20, 21), 200, 200);
+
+    let mut focus_bot = BotBrain::new(31, 1, 0);
+    let focus_orders = focus_bot.tick_at(&focus_sim, 0);
+    let focused_wight = focus_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&arch1)
+                && t.unit_ids.contains(&arch2)
+                && t.target_ids == vec![enemy_wight_id]
+        }
+        _ => false,
+    });
+    assert!(
+        focused_wight,
+        "ranged squad must prioritize incoming enemy Detonator over full-HP melee"
+    );
+
+    let (mut evade_sim, evade_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, w1) = spawn_unit(&mut evade_sim, evade_defs.warrior, 1, 0, (20, 20), 400, 400);
+    let (_, w2) = spawn_unit(&mut evade_sim, evade_defs.warrior, 1, 0, (20, 21), 400, 400);
+    spawn_unit(
+        &mut evade_sim,
+        evade_defs.detonator,
+        2,
+        1,
+        (23, 20),
+        200,
+        200,
+    );
+
+    let mut evade_bot = BotBrain::new(32, 1, 0);
+    let evade_orders = evade_bot.tick_at(&evade_sim, 0);
+    let scattered_wight = evade_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::General(g) => {
+            g.action == GENERAL_SCATTER && g.unit_ids.contains(&w1) && g.unit_ids.contains(&w2)
+        }
+        _ => false,
+    });
+    assert!(
+        scattered_wight,
+        "friendly clump must Scatter when an enemy Detonator closes within 5 cells"
+    );
+
+    let (mut proj_sim, proj_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, pw1) = spawn_unit(&mut proj_sim, proj_defs.warrior, 1, 0, (20, 20), 400, 400);
+    let (_, pw2) = spawn_unit(&mut proj_sim, proj_defs.warrior, 1, 0, (20, 21), 400, 400);
+    let flight_def = std::sync::Arc::clone(&proj_sim.engine.catalog.flights[&proj_defs.bomb_proj]);
+    let desc = mandrake_sim::projectiles::LaunchDescriptor {
+        flags: 0,
+        position: [15 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL, 400],
+        velocity: [220, 20, -30],
+        facing: 0,
+        elevation: 0,
+        owner_object: -1,
+    };
+    let incoming = FlightProjectile::launch(1, &flight_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+    proj_sim.engine.projectile_records.push(Box::new(incoming));
+
+    let mut proj_bot = BotBrain::new(33, 1, 0);
+    let proj_orders = proj_bot.tick_at(&proj_sim, 0);
+    let scattered_proj = proj_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::General(g) => {
+            g.action == GENERAL_SCATTER && g.unit_ids.contains(&pw1) && g.unit_ids.contains(&pw2)
+        }
+        _ => false,
+    });
+    assert!(
+        scattered_proj,
+        "friendly clump must Scatter when an explosive projectile trajectories into them"
+    );
+
+    let (mut heal_sim, heal_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    spawn_unit(&mut heal_sim, heal_defs.warrior, 2, 1, (42, 42), 400, 400);
+    let (_, wounded_id) = spawn_unit(&mut heal_sim, heal_defs.warrior, 1, 0, (16, 16), 140, 400);
+    let (healer_idx, healer_id) = spawn_unit(
+        &mut heal_sim,
+        heal_defs.root_healer,
+        1,
+        0,
+        (14, 16),
+        400,
+        400,
+    );
+    give_inventory_item(&mut heal_sim, healer_idx, heal_defs.root_proj, 3);
+
+    let mut heal_bot = BotBrain::new(34, 1, 0);
+    let step0 = heal_bot.tick_at(&heal_sim, 0);
+    let inv_pkt = step0
+        .iter()
+        .find(|p| p.command_type == CommandType::Inventory)
+        .cloned()
+        .expect("healer with stored root must emit Inventory command to equip it");
+    assert!(is_valid_dedicated_myth2_command(
+        inv_pkt.command_type.to_u8(),
+        &inv_pkt.raw_payload,
+        heal_sim.engine.players.players.len()
+    ));
+
+    let mut stamped_inv = inv_pkt;
+    stamped_inv.tick = heal_sim.current_tick;
+    heal_sim
+        .commands_by_tick
+        .entry(stamped_inv.tick)
+        .or_default()
+        .push(stamped_inv);
+    heal_sim.step_with_commands();
+    assert_eq!(heal_sim.engine_stop, None);
+    assert_ne!(
+        heal_sim.engine.combat(healer_idx).carried,
+        -1,
+        "Simulation must equip the healer's root from the bot's Inventory command"
+    );
+
+    let step10 = heal_bot.tick_at(&heal_sim, 10);
+    let heal_target = step10.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags & TARGET_FLAG_SPECIAL != 0
+                && t.unit_ids == vec![healer_id]
+                && t.target_ids == vec![wounded_id]
+        }
+        _ => false,
+    });
+    assert!(
+        heal_target,
+        "equipped healer must emit special Target (flags=2) on ally below 60% HP: step10={step10:?} game_state={} healer_flags={:#x} carried={} wounded_hp={}",
+        heal_sim.engine.game.state,
+        heal_sim.engine.monsters[healer_idx].flags,
+        heal_sim.engine.combat(healer_idx).carried,
+        heal_sim.engine.monsters[1].object.vitality,
+    );
+
+    let (mut det_sim, det_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, my_wight_id) = spawn_unit(&mut det_sim, det_defs.detonator, 1, 0, (25, 25), 200, 200);
+    spawn_unit(&mut det_sim, det_defs.warrior, 2, 1, (25, 26), 400, 400);
+    spawn_unit(&mut det_sim, det_defs.warrior, 2, 1, (26, 25), 400, 400);
+
+    let mut det_bot = BotBrain::new(35, 1, 0);
+    let det_orders = det_bot.tick_at(&det_sim, 0);
+    let detonated = det_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::General(g) => {
+            g.action == GENERAL_SPECIAL && g.unit_ids == vec![my_wight_id]
+        }
+        _ => false,
+    });
+    assert!(
+        detonated,
+        "friendly Detonator must trigger GENERAL_SPECIAL when adjacent enemy value >= 1.5x cost"
+    );
+}
+
+#[test]
+fn staggered_multi_bot_roster_enforces_apm_cap_zero_sim_rng_perturbation_and_executes_in_sim() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim.engine.game_type = GAME_TYPE_KING_OF_THE_HILL;
+    sim.engine.flag_data.new_flag(
+        9010,
+        None,
+        -1,
+        -1,
+        0,
+        0,
+        (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL),
+    );
+
+    for &(owner, team, base) in &[(1i16, 0i16, (17, 23)), (2, 1, (31, 23)), (3, 2, (24, 31))] {
+        spawn_unit(&mut sim, defs.warrior, owner, team, base, 400, 400);
+        spawn_unit(
+            &mut sim,
+            defs.warrior,
+            owner,
+            team,
+            (base.0 + 1, base.1),
+            400,
+            400,
+        );
+        spawn_unit(
+            &mut sim,
+            defs.archer,
+            owner,
+            team,
+            (base.0, base.1 + 2),
+            300,
+            300,
+        );
+        spawn_unit(
+            &mut sim,
+            defs.bomber,
+            owner,
+            team,
+            (base.0 + 1, base.1 + 2),
+            300,
+            300,
+        );
+    }
+
+    let mut roster = BotMatchRoster::from_sim(&sim, 0x7777_8888, &[3, 1, 2]);
+    let mut mirror_roster = BotMatchRoster::from_sim(&sim, 0x7777_8888, &[1, 2, 3]);
+    assert_eq!(roster.len(), 3);
+    assert_eq!(roster.bots()[0].stagger_offset(), 0);
+    assert_eq!(roster.bots()[1].stagger_offset(), 5);
+    assert_eq!(roster.bots()[2].stagger_offset(), 10);
+
+    let sim_players = sim.engine.players.players.len();
+    let mut per_bot_ticks: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut total_emitted = 0usize;
+
+    for expected_tick in 0..240u32 {
+        assert_eq!(sim.current_tick, expected_tick);
+        let rng_before = sim.rng.state;
+        let draws_before = sim.engine_sites.total();
+
+        let cmds = roster.tick(&sim);
+        let mirror_cmds = mirror_roster.tick(&sim);
+        assert_eq!(
+            cmds, mirror_cmds,
+            "bot roster decisions must be 100% deterministic at tick {expected_tick}"
+        );
+        assert_eq!(
+            sim.rng.state, rng_before,
+            "bot brain must never touch Simulation::rng"
+        );
+        assert_eq!(
+            sim.engine_sites.total(),
+            draws_before,
+            "bot brain must never record engine RNG site draws"
+        );
+
+        for bot_cmd in cmds {
+            total_emitted += 1;
+            let kind = bot_cmd.kind();
+            let payload = bot_cmd.wire_payload();
+            assert!(
+                !payload.is_empty(),
+                "wire command kind {kind} must carry serialized raw_payload"
+            );
+            assert!(
+                is_valid_dedicated_myth2_command(kind, payload, sim_players),
+                "emitted command kind {kind} failed dedicated host wire validation at tick {expected_tick}"
+            );
+
+            let reparsed =
+                CommandPacket::parse(expected_tick + 1, bot_cmd.bot_net_id, kind, payload);
+            assert!(
+                !matches!(reparsed.payload, CommandPayload::Unknown(_)),
+                "emitted command kind {kind} failed CommandPacket::parse"
+            );
+
+            per_bot_ticks[bot_cmd.bot_net_id as usize].push(expected_tick);
+            sim.commands_by_tick
+                .entry(expected_tick + 1)
+                .or_default()
+                .push(reparsed);
+        }
+
+        sim.step_with_commands();
+        assert_eq!(
+            sim.engine_stop, None,
+            "Simulation hit engine_stop after executing bot commands at tick {expected_tick}: {:?}",
+            sim.engine_stop
+        );
+        assert!(
+            sim.out_of_sync.is_empty(),
+            "Simulation reported out_of_sync at tick {expected_tick}: {:?}",
+            sim.out_of_sync
+        );
+    }
+
+    assert!(
+        total_emitted >= 12,
+        "bots should emit multiple tactical orders over 240 ticks: total_emitted={total_emitted} game_state={} per_bot={per_bot_ticks:?}",
+        sim.engine.game.state,
+    );
+
+    for (net_id, history) in per_bot_ticks.iter().enumerate().skip(1) {
+        assert!(!history.is_empty(), "bot {net_id} emitted no commands");
+        for start in 0..240u32 {
+            let in_window = history
+                .iter()
+                .filter(|&&t| t >= start && t < start + RATE_WINDOW_TICKS)
+                .count();
+            assert!(
+                in_window <= MAX_COMMANDS_PER_SECOND,
+                "bot {net_id} exceeded 3 commands/sec in window [{start}, {}): {in_window}",
+                start + RATE_WINDOW_TICKS
+            );
+        }
+    }
+}
+
+#[test]
+fn movement_hysteresis_and_all_wire_encoders_execute_cleanly() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, w1) = spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 10), 400, 400);
+    let (_, w2) = spawn_unit(&mut sim, defs.warrior, 1, 0, (11, 10), 400, 400);
+    let (_, b1) = spawn_unit(&mut sim, defs.bomber, 1, 0, (8, 10), 300, 300);
+    let (e1_idx, e1_id) = spawn_unit(&mut sim, defs.warrior, 2, 1, (30, 30), 400, 400);
+    let (_, e2_id) = spawn_unit(&mut sim, defs.warrior, 2, 1, (31, 30), 400, 400);
+
+    let mut bot = BotBrain::new(55, 1, 0);
+    let t0 = bot.tick_at(&sim, 0);
+    assert!(
+        t0.iter()
+            .any(|p| matches!(&p.payload, CommandPayload::Movement(m) if m.unit_ids.contains(&w1))),
+        "initial squad move must be emitted at tick 0"
+    );
+
+    sim.engine.monsters[e1_idx].position.0 += WORLD_UNITS_PER_CELL / 2;
+    let t60 = bot.tick_at(&sim, 60);
+    let redundant_vanguard_move = t60
+        .iter()
+        .any(|p| matches!(&p.payload, CommandPayload::Movement(m) if m.unit_ids.contains(&w1)));
+    assert!(
+        !redundant_vanguard_move,
+        "goal shift under 2 cells must be suppressed by movement hysteresis"
+    );
+
+    let sim_players = sim.engine.players.players.len();
+    let multi_target =
+        mandrake_server::bot::encode_target(&sim.engine, 1, 0, &[w1, w2], &[e1_id, e2_id])
+            .expect("multi-target packet");
+    assert!(matches!(
+        &multi_target.payload,
+        CommandPayload::Target(t) if t.flags & mandrake_rec::TARGET_FLAG_MATCHED != 0
+    ));
+    assert!(is_valid_dedicated_myth2_command(
+        multi_target.command_type.to_u8(),
+        &multi_target.raw_payload,
+        sim_players
+    ));
+
+    let ground_atk = mandrake_server::bot::encode_attack_location(
+        &sim.engine,
+        1,
+        (14 * WORLD_UNITS_PER_CELL, 10 * WORLD_UNITS_PER_CELL),
+        false,
+        &[b1],
+    )
+    .expect("attack-location packet");
+    assert!(is_valid_dedicated_myth2_command(
+        ground_atk.command_type.to_u8(),
+        &ground_atk.raw_payload,
+        sim_players
+    ));
+
+    for mut pkt in [multi_target, ground_atk] {
+        pkt.tick = sim.current_tick;
+        sim.commands_by_tick.entry(pkt.tick).or_default().push(pkt);
+    }
+    sim.step_with_commands();
+    assert_eq!(sim.engine_stop, None);
+    assert!(sim.out_of_sync.is_empty());
+}

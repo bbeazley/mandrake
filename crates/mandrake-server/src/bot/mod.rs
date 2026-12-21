@@ -1,0 +1,387 @@
+pub mod commands;
+pub mod micro;
+pub mod rng;
+pub mod roles;
+pub mod strategy;
+pub mod terrain;
+
+use std::collections::VecDeque;
+
+use mandrake_rec::CommandPacket;
+use mandrake_sim::Simulation;
+use mandrake_sim::formations::FormationDefinition;
+
+pub use commands::{
+    FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
+    GENERAL_HOLD, GENERAL_RETREAT, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP,
+    TARGET_FLAG_SPECIAL, encode_attack_location, encode_general, encode_inventory, encode_movement,
+    encode_sync_formation, encode_target, is_valid_dedicated_myth2_command, is_valid_formation_id,
+};
+pub use micro::{MicroMemoryState, friendly_fire_score, projected_impact_point};
+pub use rng::BotRng;
+pub use roles::{
+    MELEE_RANGE_THRESHOLD_WU, MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, RoleCache,
+    UnitProfile, UnitRole, classify_definition, classify_monster, is_enemy_perceivable,
+    is_friendly_controllable, monster_combat_value,
+};
+pub use strategy::{
+    EnemyCluster, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL,
+    GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
+    MOVE_HYSTERESIS_WU, StrategicPlan, StrategicPosture,
+};
+pub use terrain::{
+    CoarseTile, InfluenceGrid, MediaDepth, TILE_CELLS, TILE_WORLD_UNITS, TerrainGrid,
+};
+
+pub const STRATEGIC_CADENCE_TICKS: u32 = 60;
+pub const SQUAD_CADENCE_TICKS: u32 = 20;
+pub const MICRO_CADENCE_TICKS: u32 = 10;
+pub const BOT_STAGGER_TICKS: u32 = 5;
+pub const MAX_COMMANDS_PER_SECOND: usize = 3;
+pub const RATE_WINDOW_TICKS: u32 = Simulation::TICKS_PER_SECOND;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotIdentity {
+    pub net_id: u8,
+    pub player_index: i16,
+    pub team: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotCommand {
+    pub bot_net_id: u8,
+    pub packet: CommandPacket,
+}
+
+impl BotCommand {
+    pub fn kind(&self) -> u8 {
+        self.packet.command_type.to_u8()
+    }
+
+    pub fn wire_payload(&self) -> &[u8] {
+        &self.packet.raw_payload
+    }
+
+    pub fn into_wire(self) -> (u8, Vec<u8>) {
+        (self.packet.command_type.to_u8(), self.packet.raw_payload)
+    }
+}
+
+pub struct BotBrain {
+    bot_net_id: u8,
+    bot_slot: usize,
+    rng: BotRng,
+    roles: RoleCache,
+    terrain: Option<TerrainGrid>,
+    formation_definition: FormationDefinition,
+    sync_formation_sent: bool,
+    sent_command_ticks: VecDeque<u32>,
+    strategic_plan: Option<StrategicPlan>,
+    squad_memory: strategy::SquadMemoryState,
+    micro_memory: MicroMemoryState,
+}
+
+impl BotBrain {
+    pub fn new(game_seed: u32, bot_net_id: u8, bot_slot: usize) -> Self {
+        Self {
+            bot_net_id,
+            bot_slot,
+            rng: BotRng::new(game_seed, bot_net_id),
+            roles: RoleCache::default(),
+            terrain: None,
+            formation_definition: FormationDefinition::STATIC_DEFAULT,
+            sync_formation_sent: false,
+            sent_command_ticks: VecDeque::with_capacity(MAX_COMMANDS_PER_SECOND + 1),
+            strategic_plan: None,
+            squad_memory: strategy::SquadMemoryState::default(),
+            micro_memory: MicroMemoryState::default(),
+        }
+    }
+
+    pub fn net_id(&self) -> u8 {
+        self.bot_net_id
+    }
+
+    pub fn slot(&self) -> usize {
+        self.bot_slot
+    }
+
+    pub fn stagger_offset(&self) -> u32 {
+        (self.bot_slot as u32).saturating_mul(BOT_STAGGER_TICKS)
+    }
+
+    pub fn strategic_plan(&self) -> Option<&StrategicPlan> {
+        self.strategic_plan.as_ref()
+    }
+
+    pub fn resolve_identity(&self, sim: &Simulation) -> Option<BotIdentity> {
+        let target_id = i32::from(self.bot_net_id);
+        let player_index = sim
+            .engine
+            .players
+            .players
+            .iter()
+            .position(|pl| pl.id == target_id)?;
+        let team = i16::from(sim.engine.players.players[player_index].team);
+        Some(BotIdentity {
+            net_id: self.bot_net_id,
+            player_index: player_index as i16,
+            team,
+        })
+    }
+
+    pub fn tick(&mut self, sim: &Simulation) -> Vec<CommandPacket> {
+        self.tick_at(sim, sim.current_tick)
+    }
+
+    pub fn tick_wire(&mut self, sim: &Simulation) -> Vec<(u8, Vec<u8>)> {
+        self.tick(sim)
+            .into_iter()
+            .map(|pkt| (pkt.command_type.to_u8(), pkt.raw_payload))
+            .collect()
+    }
+
+    pub fn tick_at(&mut self, sim: &Simulation, tick: u32) -> Vec<CommandPacket> {
+        let need_rebuild = self
+            .terrain
+            .as_ref()
+            .is_none_or(|g| !g.matches_world(&sim.engine));
+        if need_rebuild {
+            self.terrain = Some(TerrainGrid::from_world(&sim.engine));
+        }
+        let shared = self.terrain.take().expect("initialized terrain grid");
+        let packets = self.tick_with_terrain(sim, tick, &shared);
+        self.terrain = Some(shared);
+        packets
+    }
+
+    pub fn tick_with_terrain(
+        &mut self,
+        sim: &Simulation,
+        tick: u32,
+        terrain: &TerrainGrid,
+    ) -> Vec<CommandPacket> {
+        if sim.engine.game.game_over || sim.engine.game.state == 5 {
+            return Vec::new();
+        }
+        let Some(identity) = self.resolve_identity(sim) else {
+            return Vec::new();
+        };
+        if identity.team < 0 {
+            return Vec::new();
+        }
+
+        self.prune_rate_window(tick);
+        let mut emitted = Vec::new();
+
+        if !self.sync_formation_sent && self.remaining_budget() > 0 {
+            let def = commands::sanitize_formation_definition(sim.engine.formation_definition);
+            self.formation_definition = def;
+            self.sync_formation_sent = true;
+            let pkt = encode_sync_formation(self.bot_net_id, def);
+            self.record_emitted(tick, &mut emitted, pkt);
+        }
+
+        if sim.pre_game || sim.engine.game.state == 0 {
+            return emitted;
+        }
+
+        let offset = self.stagger_offset();
+        if tick < offset {
+            return emitted;
+        }
+        let elapsed = tick - offset;
+        let due_strategic =
+            self.strategic_plan.is_none() || elapsed.is_multiple_of(STRATEGIC_CADENCE_TICKS);
+        let due_squad = elapsed.is_multiple_of(SQUAD_CADENCE_TICKS);
+        let due_micro = elapsed.is_multiple_of(MICRO_CADENCE_TICKS);
+
+        if !due_strategic && !due_squad && !due_micro {
+            return emitted;
+        }
+        if self.remaining_budget() == 0 && !due_strategic {
+            return emitted;
+        }
+
+        let snapshot = strategy::build_world_snapshot(
+            sim,
+            &mut self.roles,
+            identity.player_index,
+            identity.team,
+        );
+        let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+
+        if due_strategic {
+            self.strategic_plan = Some(strategy::evaluate_strategic_plan(
+                sim,
+                tick,
+                identity.team,
+                &snapshot,
+                terrain,
+                &influence,
+                &mut self.rng,
+            ));
+        }
+
+        if due_micro && self.remaining_budget() > 0 {
+            let budget = self.remaining_budget();
+            let orders = micro::issue_micro_orders(
+                sim,
+                tick,
+                self.bot_net_id,
+                identity.team,
+                &self.formation_definition,
+                &mut self.roles,
+                &snapshot,
+                &mut self.micro_memory,
+                budget,
+            );
+            for pkt in orders {
+                if self.remaining_budget() == 0 {
+                    break;
+                }
+                self.record_emitted(tick, &mut emitted, pkt);
+            }
+        }
+
+        let squad_budget = self.remaining_budget().saturating_sub(1);
+        if due_squad
+            && squad_budget > 0
+            && let Some(plan) = self.strategic_plan.as_ref()
+        {
+            let orders = strategy::issue_squad_tactical_orders(
+                sim,
+                tick,
+                self.bot_net_id,
+                &self.formation_definition,
+                &mut self.roles,
+                plan,
+                &snapshot,
+                terrain,
+                &influence,
+                &mut self.squad_memory,
+                squad_budget,
+            );
+            for pkt in orders {
+                if self.remaining_budget() == 0 {
+                    break;
+                }
+                self.record_emitted(tick, &mut emitted, pkt);
+            }
+        }
+
+        emitted
+    }
+
+    fn prune_rate_window(&mut self, tick: u32) {
+        while let Some(&front) = self.sent_command_ticks.front() {
+            if tick.saturating_sub(front) >= RATE_WINDOW_TICKS {
+                self.sent_command_ticks.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remaining_budget(&self) -> usize {
+        MAX_COMMANDS_PER_SECOND.saturating_sub(self.sent_command_ticks.len())
+    }
+
+    fn record_emitted(
+        &mut self,
+        tick: u32,
+        emitted: &mut Vec<CommandPacket>,
+        mut pkt: CommandPacket,
+    ) {
+        pkt.tick = tick;
+        self.sent_command_ticks.push_back(tick);
+        emitted.push(pkt);
+    }
+}
+
+pub struct BotMatchRoster {
+    game_seed: u32,
+    bots: Vec<BotBrain>,
+    terrain: Option<TerrainGrid>,
+}
+
+impl BotMatchRoster {
+    pub fn new(game_seed: u32, bot_net_ids: &[u8]) -> Self {
+        let mut sorted_ids: Vec<u8> = bot_net_ids.to_vec();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let bots = sorted_ids
+            .into_iter()
+            .enumerate()
+            .map(|(slot, net_id)| BotBrain::new(game_seed, net_id, slot))
+            .collect();
+        Self {
+            game_seed,
+            bots,
+            terrain: None,
+        }
+    }
+
+    pub fn from_sim(sim: &Simulation, game_seed: u32, bot_net_ids: &[u8]) -> Self {
+        let mut roster = Self::new(game_seed, bot_net_ids);
+        roster.terrain = Some(TerrainGrid::from_world(&sim.engine));
+        roster
+    }
+
+    pub fn game_seed(&self) -> u32 {
+        self.game_seed
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bots.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.bots.len()
+    }
+
+    pub fn bots(&self) -> &[BotBrain] {
+        &self.bots
+    }
+
+    pub fn terrain(&self) -> Option<&TerrainGrid> {
+        self.terrain.as_ref()
+    }
+
+    pub fn tick(&mut self, sim: &Simulation) -> Vec<BotCommand> {
+        self.tick_at(sim, sim.current_tick)
+    }
+
+    pub fn tick_at(&mut self, sim: &Simulation, tick: u32) -> Vec<BotCommand> {
+        if self.bots.is_empty() {
+            return Vec::new();
+        }
+        let need_rebuild = self
+            .terrain
+            .as_ref()
+            .is_none_or(|g| !g.matches_world(&sim.engine));
+        if need_rebuild {
+            self.terrain = Some(TerrainGrid::from_world(&sim.engine));
+        }
+        let terrain = self.terrain.as_ref().expect("initialized terrain grid");
+        let mut out = Vec::new();
+        for bot in &mut self.bots {
+            let bot_net_id = bot.net_id();
+            for packet in bot.tick_with_terrain(sim, tick, terrain) {
+                out.push(BotCommand { bot_net_id, packet });
+            }
+        }
+        out
+    }
+
+    pub fn tick_wire(&mut self, sim: &Simulation) -> Vec<(u8, u8, Vec<u8>)> {
+        self.tick(sim)
+            .into_iter()
+            .map(|cmd| {
+                let net_id = cmd.bot_net_id;
+                let (kind, raw) = cmd.into_wire();
+                (net_id, kind, raw)
+            })
+            .collect()
+    }
+}
