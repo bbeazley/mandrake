@@ -802,6 +802,7 @@ fn preset_toml_export_sidecar_preservation_strict_validation_and_launch_args() {
     water_preset.water.swell_height = 0.28;
     water_preset.water.swell_wavelength = 14.5;
     water_preset.water.swell_steepness = 0.58;
+    water_preset.water.shore_waves = 0.72;
 
     let mut night = M2PresetState::night_preset(FourCC(*b"00tm"), "Test Plugin");
     night.checksums = vec![0x1234_abcd];
@@ -835,6 +836,7 @@ fn preset_toml_export_sidecar_preservation_strict_validation_and_launch_args() {
         assert!((parsed.water.swell_height - preset.water.swell_height).abs() < 1e-3);
         assert!((parsed.water.swell_wavelength - preset.water.swell_wavelength).abs() < 1e-3);
         assert!((parsed.water.swell_steepness - preset.water.swell_steepness).abs() < 1e-3);
+        assert!((parsed.water.shore_waves - preset.water.shore_waves).abs() < 1e-3);
         assert!((parsed.sun_elevation - preset.sun_elevation).abs() < 1e-3);
     }
 
@@ -1539,6 +1541,7 @@ choppiness = 1.32
 swell_height = 0.24
 swell_wavelength = 14.0
 swell_steepness = 0.55
+shore_waves = 0.80
 gusts = true
 gust_scale = 14.0
 gust_strength = 0.55
@@ -1634,6 +1637,10 @@ wet_distance = 1.80
     );
     assert!(
         roundtripped.contains("swell_steepness = 0.550"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("shore_waves = 0.800"),
         "{roundtripped}"
     );
     assert!(roundtripped.contains("ssr = true"), "{roundtripped}");
@@ -2111,6 +2118,14 @@ intensity = 0.9
         (
             "high_swell_steepness",
             "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nswell_steepness = 1.2\n",
+        ),
+        (
+            "neg_shore_waves",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nshore_waves = -0.1\n",
+        ),
+        (
+            "high_shore_waves",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water]\nshore_waves = 1.3\n",
         ),
     ] {
         let rep = validate_preset_toml_strict(bad_src, label);

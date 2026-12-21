@@ -490,6 +490,13 @@ impl CvarRegistry {
             bounds: CvarBounds::FloatRange { min: 0.0, max: 1.0 },
             toml_key: Some(CvarTomlKey::direct(&["water"], "swell_steepness")),
         });
+        r.register(CvarMeta {
+            name: "water.shore_waves",
+            description: "Hybrid shore-concentric wave alignment (1 = shore-parallel concentric waves, 0 = legacy planar)",
+            default: CvarValue::Float(1.0),
+            bounds: CvarBounds::FloatRange { min: 0.0, max: 1.0 },
+            toml_key: Some(CvarTomlKey::direct(&["water"], "shore_waves")),
+        });
 
         r.register(CvarMeta {
             name: "audio.volume",

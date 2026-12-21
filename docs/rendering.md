@@ -357,13 +357,18 @@ when the water is the original's: a textured, wobbling surface with reflections.
     splashes and explosions (`water::ripples::RippleField`,
     `crates/mandrake-client/src/water_ripples_input.rs`), shedding V-shaped propagating wakes and
     diffused, decaying churn trails;
-  - wind waves and 3D open-water swell: three incommensurate `128x128` GPU Stockham 2D IFFT cascades
-    (`43.0`, `9.7`, and `2.1` m) of a Tessendorf spectrum driven by the game's wind and a prevailing
-    calm-breeze travel direction (`water::fft::FftWaves`, `RippleWind::with_calm_breeze`), packing
-    slopes, heights, horizontal choppy displacements (`choppiness`), crest-folding Jacobians, and
-    physical slope divergence across 8 mip levels without compute shaders, paired with a 3-component
-    trochoidal 3D Gerstner swell (`swell_height`, `swell_wavelength`, `swell_steepness`) that rolls
-    across deep, high-fetch lakes while shoaling to zero in streams, sheltered coves, and shorelines;
+  - wind waves and hybrid shore-concentric 3D swell: three incommensurate `128x128` GPU Stockham 2D
+    IFFT cascades (`43.0`, `9.7`, and `2.1` m) of a Tessendorf spectrum driven by the game's wind
+    (`water::fft::FftWaves`, `RippleWind::with_calm_breeze`, isotropic in calm when
+    `shore_waves = 1.0`), packing slopes, heights, horizontal choppy displacements (`choppiness`),
+    crest-folding Jacobians, and physical slope divergence across 8 mip levels without compute
+    shaders, paired with a hybrid shore-concentric + wind-driven 3-component trochoidal 3D Gerstner
+    swell (`swell_height`, `swell_wavelength`, `swell_steepness`, `shore_waves`) and shoaling
+    coastal/downstream surface-normal wavelets built from multi-scale smoothed Euclidean shore
+    distance packed into `t_smooth_floor.gba` (`water::grid::shore_wave_field`), so wave crests
+    align parallel to every shoreline and 360° around islands, shoal inward onto beaches, taper
+    smoothly across lake medial centers, and travel downstream in river corridors (`shore_waves = 0`
+    restores legacy uniform planar travel);
   - channel flow advection: a smooth, downstream-oriented 2D flow vector packed into the `.ba`
     channels of `t_fetch` (`water::grid::flow_field`, parting around islands and in-water
     `model_index` piers while passing unobstructed beneath overhead bridge spans), driving

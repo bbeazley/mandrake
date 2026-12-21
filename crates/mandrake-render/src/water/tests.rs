@@ -137,6 +137,7 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!((defaults.swell_height - 0.16).abs() < 1e-6);
     assert!((defaults.swell_wavelength - 11.5).abs() < 1e-6);
     assert!((defaults.swell_steepness - 0.45).abs() < 1e-6);
+    assert!((defaults.shore_waves - 1.0).abs() < 1e-6);
     assert!(defaults.foam);
     assert!((defaults.foam_strength - 1.0).abs() < 1e-6);
     assert!(defaults.flow);
@@ -158,6 +159,7 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert!((u0.flow_foam[0] - 0.35 / defaults.meters_per_cell).abs() < 1e-6);
     assert!((u0.flow_foam[1] - 0.35).abs() < 1e-6);
     assert!((u0.flow_foam[2] - 1.0).abs() < 1e-6);
+    assert!((u0.flow_foam[3] - 1.0).abs() < 1e-6);
     assert!((u0.swell_wave[0] - 0.16).abs() < 1e-6);
     assert!((u0.swell_wave[1] - 11.5).abs() < 1e-6);
     assert!((u0.swell_wave[2] - 0.45).abs() < 1e-6);
@@ -180,6 +182,7 @@ fn water_uniforms_size_matches_wgsl_and_live_updates_phase1_optics() {
     assert_eq!(u_off.swell_wave[0], 0.0);
     assert_eq!(u_off.swell_wave[1], 2.0);
     assert_eq!(u_off.swell_wave[2], 1.0);
+    assert_eq!(u_off.flow_foam[3], 0.0);
 
     let sun_aligned = WaterSettings {
         light_direction: Some([0.3, 0.8, -0.5]),
@@ -879,7 +882,7 @@ fn update_floor_updates_smooth_floor_texture() {
             water.smooth_floor_texture.width(),
             water.smooth_floor_texture.height(),
         );
-        let padded_bpr = (sw * 2).div_ceil(256) * 256;
+        let padded_bpr = (sw * 8).div_ceil(256) * 256;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Smooth Floor Readback"),
             size: u64::from(padded_bpr * sh),
@@ -1208,6 +1211,7 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
         swell_height: 0.34,
         swell_wavelength: 18.0,
         swell_steepness: 0.62,
+        shore_waves: 0.35,
         ..shelter_off
     };
     assert!(!water_off.requires_rebuild_for(&live_next, 1.0));
@@ -1217,6 +1221,8 @@ fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
     assert_eq!(water_off.uniforms.flow_foam[0], 0.0);
     assert_eq!(water_off.uniforms.flow_foam[1], 0.0);
     assert!((water_off.uniforms.flow_foam[2] - 1.35).abs() < 1e-6);
+    assert!((water_off.uniforms.flow_foam[3] - 0.35).abs() < 1e-6);
+    assert!((water_off.uniforms.falloff[3] - 1.0).abs() < 1e-6);
     assert!((water_off.uniforms.swell_wave[0] - 0.34).abs() < 1e-6);
     assert!((water_off.uniforms.swell_wave[1] - 18.0).abs() < 1e-6);
     assert!((water_off.uniforms.swell_wave[2] - 0.62).abs() < 1e-6);
@@ -3040,6 +3046,120 @@ fn set_wind_locks_swell_direction_and_slew_limits_ripple_reversals() {
     assert_eq!(
         water.uniforms.swell_wave[3].to_bits(),
         locked_theta.to_bits()
+    );
+}
+
+#[test]
+fn shore_concentric_smooth_floor_packing_onshore_propagation_and_island_continuity() {
+    let (cw, ch) = (32u16, 32u16);
+    let mut mesh = synthetic_mesh(cw, ch, |c, r| {
+        let dist = ((c as f32 - 16.0).hypot(r as f32 - 16.0)).round() as i16;
+        if dist <= 3 { 1024 } else { -1024 }
+    });
+    for r in 0..usize::from(ch) {
+        for c in 0..usize::from(cw) {
+            if (c as f32 - 16.0).hypot(r as f32 - 16.0) > 3.2 {
+                let cell = &mut mesh.cells[r * usize::from(cw) + c];
+                cell.flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+                cell.media_height = 0;
+            }
+        }
+    }
+    let (w, h, info) = grid_info(&mesh, 0);
+    let catmull = upsample_smooth_floor(w, h, &info);
+    let packed = build_smooth_floor_texels(w, h, &info, 1.589);
+    let (sw, sh) = smooth_floor_dims(w, h);
+    assert_eq!(packed.len(), (sw * sh) as usize);
+    for (px, &cat) in packed.iter().zip(&catmull) {
+        assert_eq!(px[0], cat, "channel .r must match Catmull-Rom upsample");
+    }
+
+    let texel_at = |c: usize, r: usize| -> [f32; 4] {
+        let px = packed[(r * 4) * (sw as usize) + (c * 4)];
+        px.map(f16_to_f32_test)
+    };
+    let west = texel_at(10, 16);
+    let east = texel_at(22, 16);
+    assert!(west[1] > 2.5 && east[1] > 2.5, "{west:?} {east:?}");
+    assert!(
+        west[2] < -0.5 && east[2] > 0.5,
+        "west/east of island must point inward in render x: west={west:?}, east={east:?}"
+    );
+
+    let eval_shore_y = |pos_m: [f32; 2], d_m: f32, shore_vec: [f32; 2], t: f32| -> f32 {
+        let tau = std::f32::consts::TAU;
+        let g = 9.81_f32;
+        let l0 = 11.5_f32;
+        let mag = shore_vec[0].hypot(shore_vec[1]);
+        if mag <= 1.0e-4 {
+            return 0.0;
+        }
+        let onshore = [shore_vec[0] / mag, shore_vec[1] / mag];
+        let tang = [-onshore[1], onshore[0]];
+        let exp_s = (-d_m.max(0.0) / 7.0).exp();
+        let phi_d = d_m + 4.55 * (1.0 - exp_s);
+        let eta = 1.10 * (0.085 * pos_m[0] + 0.063 * pos_m[1]).sin()
+            + 0.70 * (-0.113 * pos_m[0] + 0.097 * pos_m[1]).sin();
+        let shore_pos = [
+            onshore[0] * (-phi_d + 0.35 * eta) + tang[0] * (0.55 * eta),
+            onshore[1] * (-phi_d + 0.35 * eta) + tang[1] * (0.55 * eta),
+        ];
+        let theta_s = onshore[1].atan2(onshore[0]);
+        let mut dy = 0.0_f32;
+        for (wl, ang, wt) in [
+            (l0, theta_s, 0.55_f32),
+            (l0 * 0.63, theta_s + 0.22, 0.30),
+            (l0 * 0.41, theta_s - 0.25, 0.22),
+        ] {
+            let d = [ang.cos(), ang.sin()];
+            let k = tau / wl;
+            let omega = (g * k).sqrt();
+            let pt = (t * (omega / tau)).fract() * tau;
+            let phi = k * (d[0] * shore_pos[0] + d[1] * shore_pos[1]) - pt;
+            dy += 0.16 * mag * wt * phi.sin();
+        }
+        dy
+    };
+
+    // Verify zero seam across the +/-PI atan2 branch cut on a circle around an island.
+    let eps = 1.0e-4_f32;
+    for base_ang in [std::f32::consts::PI, 0.0, std::f32::consts::FRAC_PI_2] {
+        let a_minus = base_ang - eps;
+        let a_plus = base_ang + eps;
+        let p_minus = [-8.0 * a_minus.cos(), -8.0 * a_minus.sin()];
+        let p_plus = [-8.0 * a_plus.cos(), -8.0 * a_plus.sin()];
+        let sv_minus = [a_minus.cos(), a_minus.sin()];
+        let sv_plus = [a_plus.cos(), a_plus.sin()];
+        let y_minus = eval_shore_y(p_minus, 6.0, sv_minus, 17.3);
+        let y_plus = eval_shore_y(p_plus, 6.0, sv_plus, 17.3);
+        assert!(
+            (y_minus - y_plus).abs() < 5.0e-4,
+            "360-deg island traversal must have zero branch-cut seam at {base_ang}: {y_minus} vs {y_plus}"
+        );
+    }
+
+    // Verify primary crest travels onshore (toward smaller d_m) as time advances.
+    let k0 = std::f32::consts::TAU / 11.5_f32;
+    let c0 = (9.81_f32 / k0).sqrt();
+    let find_peak_d = |t: f32| -> f32 {
+        let mut best = (f32::NEG_INFINITY, 0.0_f32);
+        for step in 0..=400 {
+            let d_m = 2.0 + (step as f32) * 0.02;
+            let phi_d = d_m + 4.55 * (1.0 - (-d_m / 7.0).exp());
+            let pt = (t * ((9.81_f32 * k0).sqrt() / std::f32::consts::TAU)).fract()
+                * std::f32::consts::TAU;
+            let h = (-k0 * phi_d - pt).sin();
+            if h > best.0 {
+                best = (h, d_m);
+            }
+        }
+        best.1
+    };
+    let d_t0 = find_peak_d(0.2);
+    let d_t1 = find_peak_d(0.4);
+    assert!(
+        d_t1 < d_t0 && (d_t0 - d_t1) > 0.2 * c0 * 0.2,
+        "wave crest must propagate onshore toward smaller d_m: d(0.2)={d_t0}, d(0.4)={d_t1}"
     );
 }
 

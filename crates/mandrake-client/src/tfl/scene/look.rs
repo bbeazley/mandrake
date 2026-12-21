@@ -462,6 +462,9 @@ impl TflLook {
                 &presets.water,
                 water_landscape_swapped,
             );
+            if let Some(shore_waves) = view.water_shore_waves {
+                settings.shore_waves = shore_waves;
+            }
             water_explicit_light = settings.light_direction.is_some();
             crate::water_config::align_with_sun(
                 &mut settings,

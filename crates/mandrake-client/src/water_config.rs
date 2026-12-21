@@ -104,6 +104,7 @@ impl WaterTablePatch {
                     "swell_height" => settings.swell_height = v,
                     "swell_wavelength" => settings.swell_wavelength = v,
                     "swell_steepness" => settings.swell_steepness = v,
+                    "shore_waves" => settings.shore_waves = v,
                     "gust_scale" => settings.gust_scale = v,
                     "gust_strength" => settings.gust_strength = v,
                     "gust_speed" => settings.gust_speed = v,
@@ -256,6 +257,7 @@ fn water_float_key(key: &str) -> Option<&'static str> {
         "swell_height" => Some("swell_height"),
         "swell_wavelength" => Some("swell_wavelength"),
         "swell_steepness" => Some("swell_steepness"),
+        "shore_waves" => Some("shore_waves"),
         "gust_scale" => Some("gust_scale"),
         "gust_strength" => Some("gust_strength"),
         "gust_speed" => Some("gust_speed"),
@@ -417,7 +419,7 @@ fn parse_water_entry(
                         let valid = match k {
                             "swell_height" => v >= 0.0,
                             "swell_wavelength" => v >= 2.0,
-                            "swell_steepness" => (0.0..=1.0).contains(&v),
+                            "swell_steepness" | "shore_waves" => (0.0..=1.0).contains(&v),
                             _ => true,
                         };
                         if valid {
@@ -877,7 +879,7 @@ mod tests {
         let mut custom = WaterSettings::default();
         merge_in(
             &mut custom,
-            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\nswell_height = 0.32\nswell_wavelength = 15.5\nswell_steepness = 0.62\nfoam = false\nfoam_strength = 1.35\nflow = false\nflow_speed = 0.55\n",
+            "caustics = false\ncaustics_strength = 0.85\nsubsurface_scattering = 0.72\nssr = false\nssr_strength = 1.25\nchoppiness = 1.40\nswell_height = 0.32\nswell_wavelength = 15.5\nswell_steepness = 0.62\nshore_waves = 0.35\nfoam = false\nfoam_strength = 1.35\nflow = false\nflow_speed = 0.55\n",
             "test.toml",
             Game::Myth2,
             None,
@@ -891,13 +893,14 @@ mod tests {
         assert!((custom.swell_height - 0.32).abs() < 1e-6);
         assert!((custom.swell_wavelength - 15.5).abs() < 1e-6);
         assert!((custom.swell_steepness - 0.62).abs() < 1e-6);
+        assert!((custom.shore_waves - 0.35).abs() < 1e-6);
         assert!(!custom.foam);
         assert!((custom.foam_strength - 1.35).abs() < 1e-6);
         assert!(!custom.flow);
         assert!((custom.flow_speed - 0.55).abs() < 1e-6);
 
         let bad_doc = toml_edit::Document::parse(
-            "swell_height = -0.1\nswell_wavelength = 1.2\nswell_steepness = 1.4\n".to_owned(),
+            "swell_height = -0.1\nswell_wavelength = 1.2\nswell_steepness = 1.4\nshore_waves = -0.2\n".to_owned(),
         )
         .expect("valid toml");
         let mut bad_diags = Vec::new();
@@ -910,7 +913,7 @@ mod tests {
                 bad_diags.push(m);
             },
         );
-        assert_eq!(bad_diags.len(), 3, "{bad_diags:?}");
+        assert_eq!(bad_diags.len(), 4, "{bad_diags:?}");
         let mut unchanged = WaterSettings::default();
         bad_layer.apply_for(&mut unchanged, Game::Myth2, None);
         assert_eq!(unchanged, WaterSettings::default());

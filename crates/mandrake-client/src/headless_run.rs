@@ -820,13 +820,17 @@ pub(crate) fn headless_water_settings_with_presets(
 ) -> Option<mandrake_view::water::WaterSettings> {
     view.water_on_with_presets(crate::fog_config::Game::Myth2, mesh_id, water_presets)
         .then(|| {
-            crate::water_config::load_with_presets_and_swap(
+            let mut settings = crate::water_config::load_with_presets_and_swap(
                 conf,
                 true,
                 crate::fog_config::Game::Myth2,
                 mesh_id,
                 water_presets,
                 water_landscape_swapped,
-            )
+            );
+            if let Some(shore_waves) = view.water_shore_waves {
+                settings.shore_waves = shore_waves;
+            }
+            settings
         })
 }

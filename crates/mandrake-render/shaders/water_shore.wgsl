@@ -14,28 +14,47 @@ fn eval_gerstner_swell_unshoaled_y(world_xz: vec2<f32>, fetch_r: f32) -> f32 {
     }
     let per_cell = max(water.fetch.z, 0.2);
     let pos_m = world_xz * per_cell;
-    let fetch_m = select(
-        120.0,
-        max(exp2(fetch_r * FETCH_LOG2_MAX) - 1.0, 0.05),
-        water.fetch.x >= 0.5,
-    );
-    let amp_u = water.swell_wave.x * smoothstep(10.0, 58.0, fetch_m);
-    if (amp_u <= 1.0e-4) {
+    let shore_cfg = clamp(water.flow_foam.w, 0.0, 1.0);
+    var sf = vec4<f32>(0.0);
+    if (shore_cfg > 1.0e-4) {
+        sf = smooth_floor_sample(water_grid(vec3<f32>(world_xz.x, 0.0, world_xz.y)));
+    }
+    let wind_blend = clamp(water.falloff.w, 0.0, 1.0);
+    let open_gate = mix(1.0, wind_blend * smoothstep(8.0, 34.0, max(sf.y, 0.0)), shore_cfg);
+    let fetch_m = select(120.0, max(exp2(fetch_r * FETCH_LOG2_MAX) - 1.0, 0.05), water.fetch.x >= 0.5);
+    let amp_open_u = water.swell_wave.x * smoothstep(10.0, 58.0, fetch_m) * open_gate;
+    let theta_base = water.swell_wave.w;
+    let shore_mag = length(sf.zw);
+    let onshore_dir = sf.zw / max(shore_mag, 1.0e-4);
+    let wind_dot = dot(vec2<f32>(cos(theta_base), sin(theta_base)), onshore_dir);
+    let wind_exp = mix(1.0, 0.55 + 0.45 * clamp(0.5 + 0.5 * wind_dot, 0.0, 1.0), wind_blend);
+    let amp_shore_u = water.swell_wave.x * (shore_cfg * shore_mag * wind_exp);
+    if (amp_open_u + amp_shore_u <= 1.0e-4) {
         return 0.0;
     }
     let l0 = max(water.swell_wave.y, 2.0);
-    let theta_base = water.swell_wave.w;
     let t = water.glint.w;
-    let d0 = vec2<f32>(cos(theta_base), sin(theta_base));
-    let k0 = WATER_TAU / l0;
-    let phi0 = k0 * dot(d0, pos_m) - fract(t * (sqrt(WATER_G * k0) / WATER_TAU)) * WATER_TAU;
-    let d1 = vec2<f32>(cos(theta_base + 0.34), sin(theta_base + 0.34));
-    let k1 = WATER_TAU / (l0 * 0.63);
-    let phi1 = k1 * dot(d1, pos_m) - fract(t * (sqrt(WATER_G * k1) / WATER_TAU)) * WATER_TAU;
-    let d2 = vec2<f32>(cos(theta_base - 0.42), sin(theta_base - 0.42));
-    let k2 = WATER_TAU / (l0 * 0.41);
-    let phi2 = k2 * dot(d2, pos_m) - fract(t * (sqrt(WATER_G * k2) / WATER_TAU)) * WATER_TAU;
-    return amp_u * (0.55 * sin(phi0) + 0.30 * sin(phi1) + 0.22 * sin(phi2));
+    let k = vec3<f32>(WATER_TAU / l0, WATER_TAU / (l0 * 0.63), WATER_TAU / (l0 * 0.41));
+    let pt = fract(vec3<f32>(t) * (sqrt(vec3<f32>(WATER_G) * k) / WATER_TAU)) * WATER_TAU;
+    var out_y = 0.0;
+    if (amp_open_u > 1.0e-4) {
+        let p0 = k.x * dot(vec2<f32>(cos(theta_base), sin(theta_base)), pos_m) - pt.x;
+        let p1 = k.y * dot(vec2<f32>(cos(theta_base + 0.34), sin(theta_base + 0.34)), pos_m) - pt.y;
+        let p2 = k.z * dot(vec2<f32>(cos(theta_base - 0.42), sin(theta_base - 0.42)), pos_m) - pt.z;
+        out_y += amp_open_u * (0.55 * sin(p0) + 0.30 * sin(p1) + 0.22 * sin(p2));
+    }
+    if (amp_shore_u > 1.0e-4) {
+        let exp_s = exp(-max(sf.y, 0.0) / 7.0);
+        let phi_d = sf.y + 4.55 * (1.0 - exp_s);
+        let eta = 1.10 * sin(0.085 * pos_m.x + 0.063 * pos_m.y) + 0.70 * sin(-0.113 * pos_m.x + 0.097 * pos_m.y);
+        let sp = onshore_dir * (-phi_d + 0.35 * eta) + vec2<f32>(-onshore_dir.y, onshore_dir.x) * (0.55 * eta);
+        let ts = atan2(onshore_dir.y, onshore_dir.x);
+        let s0 = k.x * dot(vec2<f32>(cos(ts), sin(ts)), sp) - pt.x;
+        let s1 = k.y * dot(vec2<f32>(cos(ts + 0.22), sin(ts + 0.22)), sp) - pt.y;
+        let s2 = k.z * dot(vec2<f32>(cos(ts - 0.25), sin(ts - 0.25)), sp) - pt.z;
+        out_y += amp_shore_u * (0.55 * sin(s0) + 0.30 * sin(s1) + 0.22 * sin(s2));
+    }
+    return out_y;
 }
 
 fn swash_from_ripple(turns: f32, waves: f32, ripple_h: f32) -> f32 {

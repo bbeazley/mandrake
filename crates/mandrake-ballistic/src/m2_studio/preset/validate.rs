@@ -666,7 +666,9 @@ fn validate_water_key(
         "light_direction" => toml_triple(v).is_some(),
         "swell_height" => finite_toml_number(v).is_some_and(|n| n >= 0.0),
         "swell_wavelength" => finite_toml_number(v).is_some_and(|n| n >= 2.0),
-        "swell_steepness" => finite_toml_number(v).is_some_and(|n| (0.0..=1.0).contains(&n)),
+        "swell_steepness" | "shore_waves" => {
+            finite_toml_number(v).is_some_and(|n| (0.0..=1.0).contains(&n))
+        }
         k if is_known_water_float_key(k) => finite_toml_number(v).is_some(),
         other => {
             out.push(PresetDiagnostic {
@@ -954,6 +956,7 @@ fn is_known_water_float_key(key: &str) -> bool {
             | "swell_height"
             | "swell_wavelength"
             | "swell_steepness"
+            | "shore_waves"
             | "gust_scale"
             | "gust_strength"
             | "gust_speed"

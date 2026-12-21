@@ -270,6 +270,17 @@ fn parse_stream_budget_mb(text: &str) -> Result<f32, String> {
     Ok(value)
 }
 
+fn parse_water_shore_waves(text: &str) -> Result<f32, String> {
+    let value: f32 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("{text}: expected a number from 0 to 1"))?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err("shore waves factor must be between 0 and 1".to_owned());
+    }
+    Ok(value)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhancementPackSelection {
     Auto,
@@ -1142,6 +1153,16 @@ pub struct Args {
                 presets use it for the Tarn water demo"
     )]
     pub(crate) water_maps: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "FACTOR",
+        value_parser = parse_water_shore_waves,
+        help = "With --water enhanced: hybrid shore-concentric wave factor from 0 (legacy \
+                uniform planar waves) to 1 (concentric shore-parallel waves, the default); \
+                wins over [water] shore_waves"
+    )]
+    pub(crate) water_shore_waves: Option<f32>,
 
     #[arg(
         long,
@@ -2868,6 +2889,28 @@ mod water_maps_tests {
 
         let off = Args::try_parse_from(["mandrake", "--fire", "off"]).unwrap();
         assert_eq!(off.fire, Some(Fire::Off));
+    }
+
+    #[test]
+    fn water_shore_waves_flag_validates_unit_range() {
+        let def = Args::try_parse_from(["mandrake"]).unwrap();
+        assert_eq!(def.water_shore_waves, None);
+
+        let zero = Args::try_parse_from(["mandrake", "--water-shore-waves", "0"]).unwrap();
+        assert_eq!(zero.water_shore_waves, Some(0.0));
+
+        let mid = Args::try_parse_from(["mandrake", "--water-shore-waves", "0.65"]).unwrap();
+        assert_eq!(mid.water_shore_waves, Some(0.65));
+
+        let one = Args::try_parse_from(["mandrake", "--water-shore-waves", "1.0"]).unwrap();
+        assert_eq!(one.water_shore_waves, Some(1.0));
+
+        for bad in ["-0.1", "1.2", "NaN", "inf", "abc"] {
+            assert!(
+                Args::try_parse_from(["mandrake", "--water-shore-waves", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
 

@@ -252,7 +252,7 @@ impl WaterShading {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R16Float,
+            format: wgpu::TextureFormat::Rgba16Float,
             usage: smooth_floor_usage,
             view_formats: &[],
         });
@@ -529,11 +529,16 @@ impl WaterShading {
                 [0.0; 2],
             ),
             wind: settings.wind_ripples.then(|| {
+                let shore_waves = if settings.shore_waves.is_finite() {
+                    settings.shore_waves.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 mandrake_view::water::wind::RippleWind::with_calm_breeze(
                     settings.meters_per_cell,
                     settings.ripple_calm,
                     settings.ripple_wind_scale,
-                    0.68,
+                    0.68 * (1.0 - shore_waves),
                     32.0_f64.to_radians(),
                 )
             }),
@@ -1014,6 +1019,7 @@ impl WaterShading {
         next.glint[3] = self.uniforms.glint[3];
         next.gust[2] = self.uniforms.gust[2];
         next.gust[3] = self.uniforms.gust[3];
+        next.falloff[3] = self.uniforms.falloff[3];
         next.swell_wave[3] = self.uniforms.swell_wave[3];
 
         self.ssr_enabled = settings.physical && settings.ssr && settings.ssr_strength > 0.0;
@@ -1021,11 +1027,17 @@ impl WaterShading {
             fft.set_choppiness(settings.choppiness);
         }
         if let Some(wind) = self.wind.as_mut() {
+            let shore_waves = if settings.shore_waves.is_finite() {
+                settings.shore_waves.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             wind.set_params(
                 settings.meters_per_cell,
                 settings.ripple_calm,
                 settings.ripple_wind_scale,
             );
+            wind.set_calm_directionality(0.68 * (1.0 - shore_waves));
         }
         if let Some(ripples) = self.ripples.as_mut() {
             ripples.set_params(queue, settings.ripple_strength, settings.ripple_damping);
@@ -1143,7 +1155,8 @@ impl WaterShading {
             },
         );
         let (sw, sh) = smooth_floor_dims(w, h);
-        let smooth = upsample_smooth_floor(w, h, floor);
+        let meters_per_cell = self.uniforms.fetch[2] / self.uniforms.grid[2].max(1.0e-4);
+        let smooth = build_smooth_floor_texels(w, h, floor, meters_per_cell);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.smooth_floor_texture,
@@ -1154,7 +1167,7 @@ impl WaterShading {
             bytemuck::cast_slice(&smooth),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(sw * 2),
+                bytes_per_row: Some(sw * 8),
                 rows_per_image: Some(sh),
             },
             wgpu::Extent3d {
@@ -1211,6 +1224,7 @@ impl WaterShading {
             let u_f32 = u as f32;
             self.uniforms.spectrum = [developed, saturation, lowest, k_hi_f32];
             self.uniforms.fetch[1] = u_f32;
+            self.uniforms.falloff[3] = ripple_wind.game_wind_blend(wind);
             if !self.swell_direction_locked {
                 self.uniforms.swell_wave[3] = direction as f32;
                 if wind.is_some() {
@@ -1684,6 +1698,52 @@ pub(super) fn upsample_smooth_floor(w: u32, h: u32, floor: &[[f32; 4]]) -> Vec<u
                     + wt[3] * horiz[r3 + sx];
                 out_row[sx] = crate::rife46::f32_to_f16(v);
             }
+        }
+    }
+    out
+}
+
+pub(super) fn build_smooth_floor_texels(
+    w: u32,
+    h: u32,
+    floor: &[[f32; 4]],
+    meters_per_cell: f32,
+) -> Vec<[u16; 4]> {
+    let (sw, sh) = smooth_floor_dims(w, h);
+    let (wu, hu, swu, shu) = (w as usize, h as usize, sw as usize, sh as usize);
+    let catmull = upsample_smooth_floor(w, h, floor);
+    if wu < 2 || hu < 2 || floor.len() < wu * hu {
+        return catmull.into_iter().map(|r| [r, 0, 0, 0]).collect();
+    }
+    let shore = shore_wave_field(floor, (wu, hu), meters_per_cell);
+    let mut out = vec![[0u16; 4]; swu * shu];
+    for sy in 0..shu {
+        let r0 = (sy / 4).min(hu - 1);
+        let r1 = (r0 + 1).min(hu - 1);
+        let fy = (sy % 4) as f32 * 0.25;
+        let row0 = &shore[r0 * wu..(r0 + 1) * wu];
+        let row1 = &shore[r1 * wu..(r1 + 1) * wu];
+        let cat_row = &catmull[sy * swu..(sy + 1) * swu];
+        let dst_row = &mut out[sy * swu..(sy + 1) * swu];
+        for sx in 0..swu {
+            let c0 = (sx / 4).min(wu - 1);
+            let c1 = (c0 + 1).min(wu - 1);
+            let fx = (sx % 4) as f32 * 0.25;
+            let s00 = row0[c0];
+            let s10 = row0[c1];
+            let s01 = row1[c0];
+            let s11 = row1[c1];
+            let bilerp = |k: usize| {
+                let top = s00[k] + (s10[k] - s00[k]) * fx;
+                let bot = s01[k] + (s11[k] - s01[k]) * fx;
+                top + (bot - top) * fy
+            };
+            dst_row[sx] = [
+                cat_row[sx],
+                crate::rife46::f32_to_f16(bilerp(0)),
+                crate::rife46::f32_to_f16(bilerp(1)),
+                crate::rife46::f32_to_f16(bilerp(2)),
+            ];
         }
     }
     out

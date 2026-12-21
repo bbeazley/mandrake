@@ -1601,6 +1601,15 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
                 self.shell.args.water_maps = maps;
                 Ok(None)
             }
+            "water.shore_waves" => {
+                let v = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?
+                    .clamp(0.0, 1.0);
+                self.shell.view.water_shore_waves = Some(v);
+                self.shell.args.water_shore_waves = Some(v);
+                Ok(None)
+            }
             "render.fire" => {
                 let mode = value.as_str().ok_or_else(|| "expected string".to_owned())?;
                 let fire = match mode {

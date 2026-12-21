@@ -1455,6 +1455,9 @@ impl Menu {
                 crate::dev_console::cvar::WATER_CHOICES,
             ),
         );
+        if let Some(shore_waves) = host.view.water_shore_waves {
+            r.sync_initial("water.shore_waves", CvarValue::Float(shore_waves));
+        }
         r.sync_initial(
             "render.fire",
             CvarValue::enum_val(

@@ -378,9 +378,10 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `ripple_calm` | `2.8` | Ripple wind with no game wind, m/s |
 | `ripple_min_wavelength` / `ripple_max_wavelength` | `0.03` / `16.0` | Spectrum's soft cuts, metres |
 | `choppiness` | `1.15` | Horizontal Tessendorf wave pinching: sharpens crests into trochoidal ridges and broadens troughs (0 is symmetric linear waves) |
-| `swell_height` | `0.16` | Open-water 3D Gerstner swell amplitude in deep, high-fetch lakes, metres (`0` disables open-water 3D swell; streams and sheltered coves stay calm via fetch and depth shoaling). Live console cvar: `water.swell_height` |
-| `swell_wavelength` | `11.5` | Primary open-water 3D Gerstner swell wavelength, metres (`>= 2.0`). Live console cvar: `water.swell_wavelength` |
+| `swell_height` | `0.16` | 3D Gerstner swell amplitude in metres (`0` disables 3D swell; streams and sheltered coves stay calm via basin/river envelopes and depth shoaling). Live console cvar: `water.swell_height` |
+| `swell_wavelength` | `11.5` | Primary 3D Gerstner swell wavelength, metres (`>= 2.0`). Live console cvar: `water.swell_wavelength` |
 | `swell_steepness` | `0.45` | Trochoidal 3D swell crest pinching and horizontal orbital sway (`0` to `1`). Live console cvar: `water.swell_steepness` |
+| `shore_waves` | `1.0` | Hybrid shore-concentric wave alignment (`0` to `1`): near shorelines and 360° around islands, 3D swells and coastal wavelets align parallel to each shore and shoal inward while river corridors carry downstream current wavelets and calm lakes transition to isotropic chop offshore (`0` restores legacy global planar wave travel). CLI override: `--water-shore-waves <0..1>`; live console cvar: `water.shore_waves` |
 | `gusts` | `true` | Drifting gust patches that scale the ripples |
 | `gust_scale` | `12.0` | Patch size, metres |
 | `gust_strength` | `0.7` | 0 is none, 1 goes from glassy to double |

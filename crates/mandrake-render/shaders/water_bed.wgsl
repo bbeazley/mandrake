@@ -203,8 +203,37 @@ fn water_refraction_normal(
                 wind_xy += t.xy * keep;
             }
         }
-        wind_xy *= gust_at(world);
+        let local = gust_at(world);
+        wind_xy *= local;
         wind_xy += eval_gerstner_swell(world.xz, depth, fetch_r).slope_xz * 0.20;
+        let shore_cfg = clamp(water.flow_foam.w, 0.0, 1.0);
+        if (shore_cfg > 1.0e-4 && depth > 0.0) {
+            let sf = smooth_floor_sample(cr);
+            let shore_mag = length(sf.zw);
+            if (shore_mag > 1.0e-4) {
+                let per_cell = max(water.fetch.z, 0.2);
+                let depth_m = depth * per_cell;
+                let fp_m = footprint * per_cell;
+                let pos_m = world.xz * per_cell;
+                let onshore_dir = sf.zw / shore_mag;
+                let exp_s = exp(-max(sf.y, 0.0) / 7.0);
+                let phi_d = sf.y + 4.55 * (1.0 - exp_s);
+                let dphi_dd = 1.0 + 0.65 * exp_s;
+                let k1 = WATER_TAU / 3.1;
+                let ke1 = fp_m * k1 * dphi_dd;
+                let aa1 = 1.0 / (1.0 + 2.6 * ke1 * ke1);
+                let shoal1 = sqrt(tanh(k1 * max(depth_m, 1.0e-3))) * smoothstep(0.01, 0.12, depth_m);
+                let eta1 = 0.65 * sin(0.21 * pos_m.x + 0.16 * pos_m.y)
+                    + 0.42 * sin(-0.27 * pos_m.x + 0.23 * pos_m.y);
+                let pt1 = fract(water.glint.w * (sqrt(WATER_G * k1) / WATER_TAU)) * WATER_TAU;
+                let phi1 = -k1 * (phi_d - 0.35 * eta1) - pt1;
+                let s1 = sin(phi1);
+                let c1 = cos(phi1);
+                let dh1 = c1 + 0.36 * (2.0 * s1 * c1) + 0.16 * (c1 * c1 - s1 * s1);
+                let gust_mod = 0.58 + 0.42 * clamp(local, 0.0, 1.8);
+                wind_xy += onshore_dir * (0.048 * shore_cfg * shore_mag * shoal1 * aa1 * dphi_dd * gust_mod * dh1);
+            }
+        }
     } else {
         let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
         let wave = cos(WATER_TAU * fract(turns));

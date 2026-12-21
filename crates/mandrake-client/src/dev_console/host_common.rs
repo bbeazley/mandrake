@@ -180,6 +180,7 @@ pub(crate) fn sync_water_swell_cvars(
         CvarValue::Float(w.swell_wavelength),
     );
     r.sync_initial("water.swell_steepness", CvarValue::Float(w.swell_steepness));
+    r.sync_initial("water.shore_waves", CvarValue::Float(w.shore_waves));
 }
 
 pub(crate) fn sync_audio_cvars(

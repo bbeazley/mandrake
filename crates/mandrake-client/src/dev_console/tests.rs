@@ -597,6 +597,7 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     assert!(snippet.contains("swell_height = 0.160"));
     assert!(snippet.contains("swell_wavelength = 11.500"));
     assert!(snippet.contains("swell_steepness = 0.450"));
+    assert!(snippet.contains("shore_waves = 1.000"));
     assert!(snippet.contains("foam = true"));
     assert!(snippet.contains("foam_strength = 1.000"));
     assert!(snippet.contains("flow = true"));
@@ -1592,10 +1593,15 @@ fn water_swell_cvars_validate_bounds_and_patch_toml() {
         console.registry.value("water.swell_steepness"),
         Some(&CvarValue::Float(0.45))
     );
+    assert_eq!(
+        console.registry.value("water.shore_waves"),
+        Some(&CvarValue::Float(1.0))
+    );
 
     console.execute("water.swell_height 0.35", &mut host);
     console.execute("water.swell_wavelength 16.5", &mut host);
     console.execute("water.swell_steepness 0.65", &mut host);
+    console.execute("water.shore_waves 0.25", &mut host);
     assert_eq!(
         console.registry.value("water.swell_height"),
         Some(&CvarValue::Float(0.35))
@@ -1608,6 +1614,10 @@ fn water_swell_cvars_validate_bounds_and_patch_toml() {
         console.registry.value("water.swell_steepness"),
         Some(&CvarValue::Float(0.65))
     );
+    assert_eq!(
+        console.registry.value("water.shore_waves"),
+        Some(&CvarValue::Float(0.25))
+    );
 
     console.execute("water.swell_wavelength 1.0", &mut host);
     assert_eq!(
@@ -1619,12 +1629,23 @@ fn water_swell_cvars_validate_bounds_and_patch_toml() {
         Some(&CvarValue::Float(16.5))
     );
 
+    console.execute("water.shore_waves 1.5", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+    assert_eq!(
+        console.registry.value("water.shore_waves"),
+        Some(&CvarValue::Float(0.25))
+    );
+
     let (patched, keys) = console
         .registry
         .patch_toml_text("[water]\nchoppiness = 1.15\n")
         .expect("patch water swell");
-    assert_eq!(keys.len(), 3);
+    assert_eq!(keys.len(), 4);
     assert!(patched.contains("swell_height = 0.35"), "{patched}");
     assert!(patched.contains("swell_wavelength = 16.50"), "{patched}");
     assert!(patched.contains("swell_steepness = 0.65"), "{patched}");
+    assert!(patched.contains("shore_waves = 0.25"), "{patched}");
 }
