@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::endpoint::Event;
-use crate::player_data::{JoinRequest, PlayerData};
-use crate::wire::{Body, Message, TO_HOST};
+use crate::player_data::{Appearance, JoinRequest, PlayerData, fixed};
+use crate::wire::{Body, Chat, Message, TO_HOST};
 
 pub const JOIN_ANSWER_TIMEOUT_MS: u64 = 5000;
 pub const TFL_JOIN_ANSWER_TIMEOUT_MS: u64 = 15_000;
@@ -297,6 +297,25 @@ pub struct HostPlayer {
 
 const MAX_PENDING_UNJOINED: usize = 8;
 
+/// Who a player is shown as while the game is anonymous.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alias {
+    pub name: Vec<u8>,
+    pub team_name: Vec<u8>,
+    pub colors: [u16; 8],
+    /// Distinct for each alias: clients order the players by caste, and with equal castes by join
+    /// order, which would tell who is who.
+    pub caste: i16,
+    pub coat_of_arms: u16,
+}
+
+/// A player's own name and appearance, kept while they are shown as an alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RealIdentity {
+    name: Vec<u8>,
+    appearance: Appearance,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostTopology {
     players: BTreeMap<u8, HostPlayer>,
@@ -307,6 +326,11 @@ pub struct HostTopology {
     password: Vec<u8>,
     accepting: bool,
     on_metaserver: bool,
+    /// Some while anonymous: everyone, the player too, gets the alias in place of the record, so
+    /// that all sort the players alike. The host's own records are the aliases as well.
+    aliases: Option<Vec<Alias>>,
+    dealt: BTreeMap<u8, usize>,
+    real: BTreeMap<u8, RealIdentity>,
 }
 
 pub type Outgoing = (u8, Message);
@@ -330,6 +354,9 @@ impl HostTopology {
             password,
             accepting: true,
             on_metaserver,
+            aliases: None,
+            dealt: BTreeMap::new(),
+            real: BTreeMap::new(),
         };
         t.players.insert(
             HOST_NET_ID,
@@ -425,6 +452,106 @@ impl HostTopology {
 
     pub fn set_password(&mut self, password: Vec<u8>) {
         self.password = password;
+    }
+
+    pub fn anonymous(&self) -> bool {
+        self.aliases.is_some()
+    }
+
+    /// A player's own name while they are shown as an alias, else their name.
+    pub fn real_name(&self, id: u8) -> Option<&[u8]> {
+        match self.real.get(&id) {
+            Some(real) => Some(crate::player_data::until_nul(&real.appearance.name)),
+            None => self
+                .player(id)
+                .map(|p| crate::player_data::until_nul(&p.data.appearance.name)),
+        }
+    }
+
+    /// Shows everyone as an alias, dealt again in join order, or with None as themselves. What
+    /// comes back tells every player about every other.
+    pub fn set_aliases(&mut self, aliases: Option<Vec<Alias>>) -> Vec<Outgoing> {
+        let aliases = aliases.filter(|a| !a.is_empty());
+        let ids: Vec<u8> = self
+            .joined_ids()
+            .into_iter()
+            .filter(|&id| id != HOST_NET_ID)
+            .collect();
+        for &id in &ids {
+            self.unmask(id);
+        }
+        self.dealt.clear();
+        self.aliases = aliases;
+        for &id in &ids {
+            self.mask(id);
+        }
+        let mut out = Vec::new();
+        for &about in &ids {
+            for to in self.joined_ids() {
+                out.push(self.new_player(to, about));
+            }
+        }
+        out
+    }
+
+    /// Puts the player's own identity back in their record.
+    fn unmask(&mut self, id: u8) {
+        let Some(real) = self.real.remove(&id) else {
+            return;
+        };
+        if let Some(p) = self.players.get_mut(&id).and_then(|p| p.joined.as_mut()) {
+            p.name = real.name;
+            p.data.appearance = real.appearance;
+        }
+    }
+
+    /// Deals the player the first alias nobody has, keeping their own identity.
+    fn mask(&mut self, id: u8) {
+        let Some(aliases) = &self.aliases else {
+            return;
+        };
+        let Some(p) = self.players.get_mut(&id).and_then(|p| p.joined.as_mut()) else {
+            return;
+        };
+        let i = (0..)
+            .find(|i| !self.dealt.values().any(|d| d == i))
+            .unwrap_or(0);
+        self.dealt.insert(id, i);
+        self.real.insert(
+            id,
+            RealIdentity {
+                name: p.name.clone(),
+                appearance: p.data.appearance.clone(),
+            },
+        );
+        disguise(
+            &aliases[i % aliases.len()],
+            i / aliases.len(),
+            &mut p.name,
+            &mut p.data,
+        );
+    }
+
+    /// The alias again, over a record the player sent: what they change is the rest of it.
+    fn remask(&self, id: u8, data: &mut PlayerData) {
+        if let (Some(aliases), Some(&i)) = (&self.aliases, self.dealt.get(&id)) {
+            let mut name = Vec::new();
+            disguise(
+                &aliases[i % aliases.len()],
+                i / aliases.len(),
+                &mut name,
+                data,
+            );
+        }
+    }
+
+    /// Lobby chat goes out under the player's alias.
+    pub fn disguise_chat(&self, from: u8, chat: &mut Chat) {
+        if let (Some(aliases), Some(&i)) = (&self.aliases, self.dealt.get(&from)) {
+            let a = &aliases[i % aliases.len()];
+            chat.name = fixed(&alias_name(a, i / aliases.len()));
+            chat.words[..3].copy_from_slice(&a.colors[..3]);
+        }
     }
 
     pub fn joined_ids(&self) -> Vec<u8> {
@@ -532,6 +659,7 @@ impl HostTopology {
             name,
             data,
         });
+        self.mask(id);
         let mut out = Vec::new();
         for other in self.joined_ids() {
             out.push(self.new_player(id, other));
@@ -589,6 +717,8 @@ impl HostTopology {
             data.field_22 = crate::ours::BOT_MARK;
         } else if data.team >= 0 && u8::try_from(data.team).is_ok_and(|t| self.bots.contains(&t)) {
             return None;
+        } else {
+            self.remask(id, &mut data);
         }
         self.players.get_mut(&id)?.joined.as_mut()?.data = data;
         Some(
@@ -623,6 +753,8 @@ impl HostTopology {
 
     pub fn remove(&mut self, id: u8) -> (Option<Player>, Vec<Outgoing>) {
         self.bots.remove(&id);
+        self.dealt.remove(&id);
+        self.real.remove(&id);
         let Some(p) = self.players.remove(&id) else {
             return (None, Vec::new());
         };
@@ -647,12 +779,164 @@ impl HostTopology {
     }
 }
 
+/// The alias's name, numbered after the first time round the list.
+fn alias_name(a: &Alias, lap: usize) -> Vec<u8> {
+    let mut name = a.name.clone();
+    if lap > 0 {
+        name.extend_from_slice(format!(" {}", lap + 1).as_bytes());
+    }
+    name.truncate(0x1f);
+    name
+}
+
+fn disguise(a: &Alias, lap: usize, name: &mut Vec<u8>, data: &mut PlayerData) {
+    *name = alias_name(a, lap);
+    let ap = &mut data.appearance;
+    // All of each field is written, so nothing of the player's own name is left after the end.
+    ap.name = fixed(name);
+    ap.team_name = fixed(&a.team_name);
+    ap.colors = a.colors;
+    ap.rank = a.caste;
+    ap.field_00 = a.coat_of_arms;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::endpoint::{Event, Joiner};
     use crate::game_kind::GameKind;
     use crate::player_data::{JoinRequest, PlayerData};
     use crate::topology::JoinState;
+    use crate::topology::{Alias, HostTopology, Outgoing};
+    use crate::wire::{Body, Chat};
+
+    fn alias(name: &str, caste: i16) -> Alias {
+        Alias {
+            name: name.as_bytes().to_vec(),
+            team_name: format!("The {name}s").into_bytes(),
+            colors: [1, 2, 3, 0, 4, 5, 6, 0],
+            caste,
+            coat_of_arms: 7,
+        }
+    }
+
+    fn join(t: &mut HostTopology, name: &str) -> (u8, Vec<Outgoing>) {
+        let id = t.accept().unwrap();
+        let mut player = PlayerData::new(name.as_bytes(), b"Real team", [9; 8]);
+        player.appearance.rank = 3;
+        let request = JoinRequest {
+            name: name.as_bytes().to_vec(),
+            password: Vec::new(),
+            player,
+        };
+        let out = t.join_request(id, &request.to_body()).unwrap();
+        (id, out)
+    }
+
+    /// The name and record a NewPlayer message tells about a player.
+    fn told(out: &[Outgoing], to: u8, about: u16) -> Option<(Vec<u8>, PlayerData)> {
+        out.iter().find_map(|(dest, m)| match &m.body {
+            Body::NewPlayer {
+                id,
+                name,
+                player_data,
+                ..
+            } if *dest == to && *id == about => {
+                Some((name.clone(), PlayerData::read(player_data).unwrap()))
+            }
+            _ => None,
+        })
+    }
+
+    fn shown(t: &HostTopology, id: u8) -> String {
+        String::from_utf8(
+            crate::player_data::until_nul(&t.player(id).unwrap().data.appearance.name).to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_anonymous_game_shows_everyone_the_alias() {
+        let mut t = HostTopology::new(8, Vec::new());
+        let (real, _) = join(&mut t, "Alexandra the Real");
+        t.set_aliases(Some(vec![alias("Grim Wight", 11), alias("Pale Ghol", 5)]));
+        assert_eq!(shown(&t, real), "Grim Wight");
+        assert_eq!(t.real_name(real), Some(&b"Alexandra the Real"[..]));
+
+        let (late, out) = join(&mut t, "Bo");
+        for to in [real, late] {
+            let (name, data) = told(&out, to, u16::from(late)).expect("told about the newcomer");
+            assert_eq!(name, b"Pale Ghol", "to {to}");
+            assert_eq!(
+                crate::player_data::until_nul(&data.appearance.name),
+                b"Pale Ghol"
+            );
+            assert_eq!(
+                crate::player_data::until_nul(&data.appearance.team_name),
+                b"The Pale Ghols"
+            );
+            assert_eq!((data.appearance.rank, data.appearance.field_00), (5, 7));
+            assert_eq!(data.appearance.colors, [1, 2, 3, 0, 4, 5, 6, 0]);
+        }
+        // Nothing of the longer real name is left behind the alias's.
+        let (_, data) = told(&out, late, u16::from(real)).unwrap();
+        assert!(
+            data.appearance.name[b"Grim Wight".len()..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // A record the player sends keeps the alias, and what they changed.
+        let mut sent = PlayerData::new(b"Bo", b"Real team", [9; 8]);
+        sent.team = i32::from(real);
+        let out = t.player_changed(late, &sent.to_bytes()).unwrap();
+        let (_, data) = told(&out, real, u16::from(late)).unwrap();
+        assert_eq!(
+            (
+                data.team,
+                crate::player_data::until_nul(&data.appearance.name)
+            ),
+            (i32::from(real), &b"Pale Ghol"[..])
+        );
+
+        let mut chat = Chat {
+            name: crate::player_data::fixed(b"Bo"),
+            words: [9, 9, 9, 0, 1, 2, 0xffff, 0],
+            text: b"hi".to_vec(),
+        };
+        t.disguise_chat(late, &mut chat);
+        assert_eq!(
+            (crate::player_data::until_nul(&chat.name), &chat.words[..4]),
+            (&b"Pale Ghol"[..], &[1, 2, 3, 0][..])
+        );
+
+        let out = t.set_aliases(None);
+        assert!(!t.anonymous());
+        assert_eq!(
+            (shown(&t, real), shown(&t, late)),
+            ("Alexandra the Real".to_owned(), "Bo".to_owned())
+        );
+        let (name, data) = told(&out, late, u16::from(real)).unwrap();
+        assert_eq!(
+            (name, data.appearance.rank),
+            (b"Alexandra the Real".to_vec(), 3)
+        );
+    }
+
+    #[test]
+    fn aliases_go_round_again_numbered_and_free_up_on_leaving() {
+        let mut t = HostTopology::new(8, Vec::new());
+        t.set_aliases(Some(vec![alias("Lone Trow", 1)]));
+        let (a, _) = join(&mut t, "A");
+        let (b, _) = join(&mut t, "B");
+        assert_eq!(
+            (shown(&t, a), shown(&t, b)),
+            ("Lone Trow".to_owned(), "Lone Trow 2".to_owned())
+        );
+        t.remove(a);
+        let (c, _) = join(&mut t, "C");
+        assert_eq!(shown(&t, c), "Lone Trow");
+        assert_eq!(t.real_name(c), Some(&b"C"[..]));
+    }
 
     #[test]
     fn a_tfl_joiner_waits_15_s_for_the_answer() {

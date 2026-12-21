@@ -915,7 +915,7 @@ impl Host {
         }
     }
 
-    fn route(&mut self, from: u8, m: Message, now_ms: u64) {
+    fn route(&mut self, from: u8, mut m: Message, now_ms: u64) {
         if self.dedicated && from != HOST_NET_ID && m.to != TO_HOST && !dedicated_allows(&m) {
             if self.topology.player(from).is_some() {
                 self.events.push(HostEvent::NotRelayed {
@@ -943,6 +943,11 @@ impl Host {
             {
                 return;
             }
+        }
+        if from != HOST_NET_ID
+            && let Body::Chat(chat) = &mut m.body
+        {
+            self.topology.disguise_chat(from, chat);
         }
         match m.to {
             TO_HOST => self.for_host(from, m, now_ms),
@@ -1481,6 +1486,18 @@ impl Host {
 
     pub fn set_password(&mut self, password: Vec<u8>) {
         self.topology.set_password(password);
+    }
+
+    /// Shows the players as these aliases, or with None as themselves: in the lobby only, as
+    /// everyone has to order the players alike when the game starts.
+    pub fn set_aliases(&mut self, aliases: Option<Vec<crate::topology::Alias>>) {
+        let out = self.topology.set_aliases(aliases);
+        self.send_all(out);
+        for id in self.topology.joined_ids() {
+            if id != HOST_NET_ID {
+                self.events.push(HostEvent::PlayerChanged { id });
+            }
+        }
     }
 
     pub fn set_accepting(&mut self, accepting: bool) {

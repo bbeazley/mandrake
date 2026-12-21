@@ -1535,6 +1535,14 @@ impl Server {
             Command::Say { text, player, name } => {
                 say(host, text, *player, name.as_deref())?;
             }
+            Command::Anonymous { aliases } => {
+                let aliases = crate::control::AliasSpec::to_aliases(aliases)?;
+                info!(
+                    "lobby: the controller's anonymous: {}",
+                    aliases.as_ref().map_or(0, Vec::len)
+                );
+                host.set_aliases(aliases);
+            }
             Command::End | Command::Lobby => return Err("no game is running".to_owned()),
             Command::Maps | Command::Start { .. } | Command::Close => {
                 return Err("not now".to_owned());
