@@ -42,6 +42,7 @@ TFL / Myth III bot Elo benchmark and evolutionary parameter trainer). Module map
 | `mandrake_server::metaserver_host` | dedicated-host Myth II and Myth III metaserver auto-registration (`DedicatedMetaserver`), reverse-connect proxy dialing, scoring, and Myth II film uploads |
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
+| `mandrake_server::control` | the control connection of a program that owns the game |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
 | `mandrake_server::bot` | Myth II, TFL, and Myth III dedicated-server tactical bots (`BotWorldView`, `BotCommandEncoder`, `Myth2WorldView`, `TflWorldView`, `M3WorldView`, `BotMatchRoster`, `BotBrain`, `BotDifficulty`, `BotParams`, `TacticalPolicyNet`, ballistic LOS, wet-dud & friendly-fire micro, multi-squad flanking, `.m2rec` behavioral cloning `imitation`, and headless `arena`) |
 | `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
@@ -119,6 +120,7 @@ config file's folder.
 | `[game] cooperative` | | true/false: game option 0x80 |
 | `[game] password` | `""` | the game's password |
 | `[metaserver]` | none | Myth II and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
+| `[control]` | none | Myth II, one server (not with `[rooms]`): `bind`, a loopback address and port where a controlling program connects (see *A controlling program*) |
 | `[rooms]` | `enabled = false` | on-demand multi-room mode (`RoomsConfig`): `enabled`, `max_rooms` (`8`, clamped `1..=64`), `port_start`..=`port_end` (`3453`..=`3460`), `bind_addr` (`0.0.0.0`), `control_bind` (`127.0.0.1:3452`), `allow_non_loopback_control` (`false`), `idle_timeout_secs` (`120`), `empty_reap_secs` (`30`), `create_rate_limit_per_ip` (`5` per 60 s), `public_host` |
 
 `Config::description` builds the first lobby's description: the base (the description file's,
@@ -174,6 +176,39 @@ The owner has the host's controls through extension messages (`Owner::request`):
 the maximum of players). **When the owner leaves, the game ends for everyone**: in the lobby the
 server closes it; in a game it sends the forced end (Rehost), writes the film once that has come
 back stamped, runs the end barrier and leaves.
+
+### A controlling program (`mandrake_server::control`)
+
+With `[control] bind = "127.0.0.1:PORT"` a program on the same machine owns the game, for a server
+run from a web site or a bot. No player becomes the owner, whatever client they use, and the
+autohost rule is off: the game starts when the program says so.
+
+One program at a time connects over TCP. Both sides send JSON objects, one to a line. A command is
+`{"cmd": NAME, ...}`, with an optional `id` that its reply repeats:
+`{"reply": ID, "ok": true, "result": ...}` or `{"reply": ID, "ok": false, "error": WHY}`.
+
+| Command | When | |
+|-|-|-|
+| `state` | always | sends the state again |
+| `maps` | always | the reply has every network map in the game folder: `map` (tag), `name`, `mapset`, `game_types`, `max_teams`, `plugins` |
+| `game` | lobby | changes the game: `name`, `map`, `plugins` (`[{"name", "checksum"?}]`; a new `map` without them has none), `game_type`, `time_limit` and `planning_time` in seconds (0: none), `difficulty`, `max_players`, and true or false for `teams`, `alliances`, `unit_trading`, `veterans`, `show_enemy`, `cooperative`, `deathmatch`, `tfl`, `anti_clump`. What isn't given stays. Checked as an owner's Game Options are; clears every Ready |
+| `start` | lobby | refused while a player isn't ready, unless `drop_unready` is true, which removes them |
+| `lock`, `password` | lobby | `locked`: true or false; `password`: `""` for none |
+| `boot` | always | `player`: their id |
+| `say` | always | `text`; out of the game also `player` (to one) and `name` (whose line it is, "Server" by default) |
+| `end` | game | ends the game with its scores, as the host's Rehost |
+| `lobby` | postgame | takes everyone back to the lobby |
+| `close` | always | ends the server |
+
+The server sends `{"event": "state"}` on connecting and at each change: `phase` (`lobby`,
+`starting`, `game`, `postgame`), `game` (the settings above, with `map_name`), `players` (`id`,
+`name`, `team_name`, `team`, `ready`, and `user_id`, their metaserver account or 0), `locked`,
+`password` and `games`, the number played. `{"event": "chat", "player", "text"}` is a line said to
+everyone, in the lobby, the game or the postgame; whispers and team chat aren't passed on.
+`{"event": "game_end"}` has the `film`, `ticks`, `out_of_sync` and `stopped`.
+
+The game goes on when the program disconnects, and a new connection starts with the state. A
+postgame with no program connected goes back to the lobby after 30 seconds.
 
 ### The autohost rule (`mandrake_server::autohost`)
 

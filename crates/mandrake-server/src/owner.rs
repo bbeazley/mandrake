@@ -229,8 +229,7 @@ impl Owner {
                         (false, false) => "a password",
                     }
                 );
-                self.password = Some(p.clone());
-                host.set_password(p);
+                self.set_password(host, p);
                 true
             }
             other => {
@@ -238,6 +237,11 @@ impl Owner {
                 false
             }
         }
+    }
+
+    pub(crate) fn set_password(&mut self, host: &mut Host, password: Vec<u8>) {
+        self.password = Some(password.clone());
+        host.set_password(password);
     }
 
     pub(crate) fn has_password(&self, policy: &Policy) -> bool {

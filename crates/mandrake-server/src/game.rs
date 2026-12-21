@@ -26,6 +26,7 @@ use tracing::{info, warn};
 
 use crate::autohost::{self, Action, Autohost, Seat};
 use crate::config::Config;
+use crate::control::{self, Command, Control};
 use crate::metaserver_host::DedicatedMetaserver;
 use crate::owner::{Owner, Policy, PolicyKind};
 
@@ -42,6 +43,7 @@ const FORCED_RESTART: i16 = 3;
 pub(crate) const FRAME: Duration = Duration::from_micros(4167);
 const LOBBY_POLL: Duration = Duration::from_millis(5);
 const POSTGAME_POLL: Duration = Duration::from_millis(10);
+const PASSWORD_MAX: usize = 31;
 const LATENCY_LOG: Duration = Duration::from_secs(10);
 const STOP_END_WAIT: Duration = Duration::from_millis(500);
 const STOP_FORCED_END_WAIT: Duration = Duration::from_secs(5);
@@ -105,6 +107,8 @@ pub struct Server {
     pub room_signal: Option<Arc<RoomSignal>>,
     pub room_invite: Option<RoomInviteInfo>,
     pub bot_difficulty: crate::bot::BotDifficulty,
+    /// The program that owns the game in place of a player.
+    pub control: Option<Control>,
     peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
 }
 
@@ -382,6 +386,7 @@ impl Server {
             room_signal: None,
             room_invite: None,
             bot_difficulty: crate::bot::BotDifficulty::Normal,
+            control: None,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
         })
     }
@@ -888,7 +893,10 @@ impl Server {
                         from,
                         ours: Ours::Hello { version },
                     } => {
-                        let in_lobby = !started && autohost_start.is_none() && !self.ownerless;
+                        let in_lobby = !started
+                            && autohost_start.is_none()
+                            && !self.ownerless
+                            && self.control.is_none();
                         owner.hello(host, from, version, in_lobby, self.config.kind);
                         if owner.id().is_some()
                             && let Some(Action::Say(text)) = rule.abort()
@@ -966,6 +974,9 @@ impl Server {
                             }
                         } else {
                             log_host_event("", &e, None);
+                            if let Some(control) = &self.control {
+                                lobby_chat(control, from, chat);
+                            }
                         }
                     }
                     other => log_host_event("", &other, None),
@@ -987,6 +998,65 @@ impl Server {
             if host.bot_ids().is_empty() && host.bot_evict_cap().is_some() {
                 host.set_bot_evict_cap(None);
             }
+            while let Some(request) = self.control.as_mut().and_then(Control::next_request) {
+                let result = match &request.command {
+                    Command::Start { drop_unready } if !started => {
+                        match unready_players(host, self.config.kind) {
+                            ids if !ids.is_empty() && !drop_unready => {
+                                Err(format!("players {ids:?} aren't ready"))
+                            }
+                            ids => {
+                                for id in ids {
+                                    info!("lobby: player {id} isn't ready: removed");
+                                    host.kick(id);
+                                }
+                                match self.start_loaded(host, vets) {
+                                    Ok(loaded) => {
+                                        info!("lobby: the controller's Start");
+                                        preloaded = loaded;
+                                        started = true;
+                                        Ok(serde_json::Value::Null)
+                                    }
+                                    Err(why) => {
+                                        warn!("lobby: the controller's Start refused: {why}");
+                                        Err(why)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Command::Close if !started => {
+                        if let Some(control) = &mut self.control {
+                            control.closed = true;
+                            control.reply(&request, Ok(serde_json::Value::Null));
+                        }
+                        return Ok(LobbyEnd::Shutdown);
+                    }
+                    _ if started => Err("the game is starting".to_owned()),
+                    command => {
+                        let changed = matches!(
+                            command,
+                            Command::Game(_) | Command::Lock { .. } | Command::Password { .. }
+                        );
+                        let result = self.lobby_command(host, owner, command);
+                        if changed && result.is_ok() {
+                            meta_dirty = true;
+                            plugins_dirty = true;
+                        }
+                        result
+                    }
+                };
+                if let Some(control) = &self.control {
+                    control.reply(&request, result);
+                }
+            }
+            let password = !self.config.game.password.is_empty();
+            if let Some(control) = &mut self.control {
+                let phase = if started { "starting" } else { "lobby" };
+                control.update(meta_dirty, || {
+                    control::state(host, phase, self.games, password)
+                });
+            }
             let line_passed_on = autohost_start
                 .as_ref()
                 .is_some_and(|(_, said, back)| *back || said.elapsed() >= AUTOHOST_LINE_WAIT);
@@ -1006,7 +1076,11 @@ impl Server {
                         rule = Autohost::new(clock.elapsed().as_millis() as u64);
                     }
                 }
-            } else if owner.id().is_none() && !started && autohost_start.is_none() {
+            } else if owner.id().is_none()
+                && !started
+                && autohost_start.is_none()
+                && self.control.is_none()
+            {
                 let seats: Vec<Seat> = host
                     .topology()
                     .joined()
@@ -1115,6 +1189,8 @@ impl Server {
         let mut phase = PlayPhase::Active;
         let mut stop = Stop::default();
         let mut owner_notified = false;
+        let mut close = false;
+        let password = !self.config.game.password.is_empty();
         let make_result = |sim: &Simulation,
                            film: Option<PathBuf>,
                            owner_left: bool,
@@ -1143,6 +1219,37 @@ impl Server {
             }
             if let Some(kind) = net.force_end.take() {
                 net.owner_force_end(&mut sim, owner, kind, stop.why.is_some());
+            }
+            if let Some(control) = &mut self.control {
+                for (player, text) in net.said.drain(..) {
+                    control.chat(player, &text);
+                }
+                while let Some(request) = control.next_request() {
+                    let result = match &request.command {
+                        Command::State => {
+                            control.resend();
+                            Ok(serde_json::Value::Null)
+                        }
+                        Command::Say {
+                            text, player: None, ..
+                        } => net.say(text),
+                        Command::Boot { player } => net.boot(*player),
+                        Command::End => net
+                            .controller_end(&mut sim)
+                            .then_some(serde_json::Value::Null)
+                            .ok_or_else(|| "the game can't be ended now".to_owned()),
+                        Command::Close => {
+                            close = true;
+                            control.closed = true;
+                            Ok(serde_json::Value::Null)
+                        }
+                        _ => Err("not in a game".to_owned()),
+                    };
+                    control.reply(&request, result);
+                }
+                control.update(false, || {
+                    control::state(net.host(), "game", self.games, password)
+                });
             }
             let polls = if net.core.started {
                 polls_clock.polls(net.core.elapsed())
@@ -1194,7 +1301,7 @@ impl Server {
                 }
                 meta.poll(None, false);
             }
-            if self.room_should_stop() && stop.why.is_none() {
+            if (close || self.room_should_stop()) && stop.why.is_none() {
                 stop.why = Some("room stopped".to_owned());
                 let end = sim.current_tick;
                 film = self.write_film(&game, &mut sim, end);
@@ -1331,8 +1438,22 @@ impl Server {
                         metaserver: self.metaserver.as_mut(),
                         room_signal: self.room_signal.as_deref(),
                     };
-                    (
-                        run_postgame(
+                    if let Some(control) = &mut self.control {
+                        control.event(serde_json::json!({
+                            "event": "game_end",
+                            "film": result.film,
+                            "ticks": result.end_tick,
+                            "out_of_sync": result.out_of_sync,
+                            "stopped": result.stopped,
+                        }));
+                    }
+                    let restart = match &mut self.control {
+                        Some(control) if more && !alone(post.endpoint()) => {
+                            postgame_with_controller(
+                                &mut post, control, owner, self.games, password,
+                            )
+                        }
+                        _ => run_postgame(
                             &mut post,
                             owner,
                             owner_left,
@@ -1340,8 +1461,8 @@ impl Server {
                             self.games,
                             self.autohost_restart,
                         ),
-                        false,
-                    )
+                    };
+                    (restart, false)
                 };
                 self.table = sim.monster_initializers();
                 if restart {
@@ -1362,6 +1483,64 @@ impl Server {
                 net.core.endpoint.wait(rest);
             }
         }
+    }
+
+    fn set_password_flag(&mut self) {
+        if self.config.game.password.is_empty() {
+            self.description.flags &= !FLAG_PASSWORD;
+        } else {
+            self.description.flags |= FLAG_PASSWORD;
+        }
+    }
+
+    fn lobby_command(
+        &mut self,
+        host: &mut mandrake_net::endpoint::Host,
+        owner: &mut Owner,
+        command: &Command,
+    ) -> Result<serde_json::Value, String> {
+        match command {
+            Command::State => {
+                if let Some(control) = &mut self.control {
+                    control.resend();
+                }
+            }
+            Command::Game(change) => {
+                let mut d = change.apply(host.lobby().description(), &self.game_dir)?;
+                d.map_name = crate::owner::check_description_with_name(&self.game_dir, &d)?;
+                info!(
+                    "lobby: the controller's game: map {:?}, type {}, time limit {}",
+                    String::from_utf8_lossy(&d.parameters.mesh),
+                    d.parameters.game_type,
+                    d.parameters.time_limit
+                );
+                self.description = d;
+                self.set_password_flag();
+                host.set_options(self.description.clone());
+            }
+            Command::Boot { player } => {
+                boot(host, *player)?;
+            }
+            Command::Lock { locked } => host.set_accepting(!locked),
+            Command::Password { password } => {
+                if !password.is_ascii() || password.len() > PASSWORD_MAX {
+                    return Err(format!(
+                        "password: at most {PASSWORD_MAX} characters, ASCII only"
+                    ));
+                }
+                self.config.game.password.clone_from(password);
+                self.set_password_flag();
+                owner.set_password(host, password.clone().into_bytes());
+            }
+            Command::Say { text, player, name } => {
+                say(host, text, *player, name.as_deref())?;
+            }
+            Command::End | Command::Lobby => return Err("no game is running".to_owned()),
+            Command::Maps | Command::Start { .. } | Command::Close => {
+                return Err("not now".to_owned());
+            }
+        }
+        Ok(serde_json::Value::Null)
     }
 
     fn start_loaded(
@@ -1842,6 +2021,21 @@ impl GameResult {
     }
 }
 
+fn unready_players(host: &mandrake_net::endpoint::Host, kind: GameKind) -> Vec<u8> {
+    host.topology()
+        .joined()
+        .filter(|p| p.id != 0 && !autohost::counts_ready(kind, p.data.ready))
+        .map(|p| p.id as u8)
+        .collect()
+}
+
+/// Passes on what a player says to everyone; whispers and team chat stay the players' own.
+fn lobby_chat(control: &Control, from: u8, chat: &mandrake_net::wire::Chat) {
+    if chat.words[5] == mandrake_net::lobby::chat::ALL {
+        control.chat(from, &chat.text);
+    }
+}
+
 fn refuse_start(
     host: &mut mandrake_net::endpoint::Host,
     owner: &Owner,
@@ -1900,6 +2094,7 @@ struct Net {
     forced_end_stamped: Option<Instant>,
     forced_end_tick: Option<u32>,
     force_end: Option<i16>,
+    said: Vec<(u8, Vec<u8>)>,
 }
 
 impl Net {
@@ -1911,7 +2106,37 @@ impl Net {
             forced_end_stamped: None,
             forced_end_tick: None,
             force_end: None,
+            said: Vec::new(),
         }
+    }
+
+    /// Says a line to everyone in the running game, as its host's own player does.
+    fn say(&mut self, text: &str) -> Result<serde_json::Value, String> {
+        let mut payload = 0u16.to_be_bytes().to_vec();
+        payload.extend(control::chat_text(text));
+        payload.push(0);
+        let sent = self.core.started
+            && self
+                .core
+                .endpoint
+                .joiner_mut()
+                .send_command(mandrake_rec::CommandType::Chat.to_u8(), payload);
+        sent.then_some(serde_json::Value::Null)
+            .ok_or_else(|| "the game isn't running".to_owned())
+    }
+
+    fn boot(&mut self, id: u8) -> Result<serde_json::Value, String> {
+        boot(self.host(), id)
+    }
+
+    fn controller_end(&mut self, sim: &mut Simulation) -> bool {
+        let queued =
+            self.core.started && !sim.engine.game.game_over && sim.force_network_endgame(2);
+        info!(
+            "game: the controller's forced end at tick {} (queued: {queued})",
+            sim.current_tick
+        );
+        queued
     }
 
     fn host_events(&mut self, owner: &mut Owner, tick: Option<u32>) {
@@ -1968,7 +2193,14 @@ impl Net {
     fn poll(&mut self, sim: &mut Simulation, owner: &mut Owner) -> bool {
         let (forced_stamped, forced_tick) =
             (&mut self.forced_end_stamped, &mut self.forced_end_tick);
+        let said = &mut self.said;
         let (news, events) = self.core.poll_events(Some(&mut SimNet(sim)), |c| {
+            if c.kind == mandrake_rec::CommandType::Chat.to_u8()
+                && c.player != 0
+                && let [0, 0, text @ ..] = c.payload.as_slice()
+            {
+                said.push((c.player, text.to_vec()));
+            }
             if c.kind == mandrake_sim::net_game::FORCED_ENDGAME {
                 info!(
                     "game: forced end from player {} stamped tick {}",
@@ -2239,6 +2471,105 @@ fn postgame_autohost(net: &mut impl Postgame, owner: &mut Owner, wait: Duration)
         .restart_game();
     net.endpoint_mut().flush();
     true
+}
+
+fn boot(host: &mut mandrake_net::endpoint::Host, id: u8) -> Result<serde_json::Value, String> {
+    if id == 0 || host.topology().player(id).is_none() {
+        return Err(format!("no player {id}"));
+    }
+    info!("the controller boots player {id}");
+    host.boot(id);
+    Ok(serde_json::Value::Null)
+}
+
+/// Everyone waits in the postgame for the controller's Lobby; without a controller they go back
+/// to the lobby as an ownerless game's players do.
+fn postgame_with_controller(
+    net: &mut impl Postgame,
+    control: &mut Control,
+    owner: &mut Owner,
+    games: u32,
+    password: bool,
+) -> bool {
+    info!("game: endi: waiting for the controller");
+    let began = Instant::now();
+    loop {
+        if net.should_stop() {
+            return false;
+        }
+        for e in net.poll() {
+            match e {
+                HostEvent::PlayerLeft { id, .. } => {
+                    owner.left(id);
+                    log_host_event("", &e, None);
+                }
+                HostEvent::Chat { from, ref chat } => lobby_chat(control, from, chat),
+                other => log_host_event("", &other, None),
+            }
+        }
+        if alone(net.endpoint()) {
+            info!("game: every player has left endi");
+            return false;
+        }
+        let host = net.endpoint_mut().as_host_mut().expect("a host");
+        let mut back = began.elapsed()
+            >= if control.connected() {
+                OWNER_POSTGAME
+            } else {
+                AUTOHOST_RESTART
+            };
+        while let Some(request) = control.next_request() {
+            let result = match &request.command {
+                Command::Lobby => {
+                    back = true;
+                    Ok(serde_json::Value::Null)
+                }
+                Command::State => {
+                    control.resend();
+                    Ok(serde_json::Value::Null)
+                }
+                Command::Say { text, player, name } => say(host, text, *player, name.as_deref()),
+                Command::Boot { player } => boot(host, *player),
+                Command::Close => {
+                    control.closed = true;
+                    control.reply(&request, Ok(serde_json::Value::Null));
+                    return false;
+                }
+                _ => Err("not in the postgame".to_owned()),
+            };
+            control.reply(&request, result);
+        }
+        control.update(false, || control::state(host, "postgame", games, password));
+        if back {
+            info!("game: everyone back to the lobby");
+            host.restart_game();
+            net.endpoint_mut().flush();
+            return true;
+        }
+        net.endpoint_mut().wait(POSTGAME_POLL);
+    }
+}
+
+fn say(
+    host: &mut mandrake_net::endpoint::Host,
+    text: &str,
+    player: Option<u8>,
+    name: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let to = match player {
+        None => mandrake_net::lobby::ChatTo::All,
+        Some(id) if id != 0 && host.topology().player(id).is_some() => {
+            mandrake_net::lobby::ChatTo::Player(u16::from(id))
+        }
+        Some(id) => return Err(format!("no player {id}")),
+    };
+    let name = name.map(control::chat_text);
+    host.chat_as_to(
+        name.as_deref().unwrap_or(crate::owner::SERVER_NAME),
+        to,
+        &control::chat_text(text),
+    );
+    Ok(serde_json::Value::Null)
 }
 
 fn postgame_with_owner(net: &mut impl Postgame, owner: &mut Owner) -> bool {
@@ -2650,6 +2981,7 @@ mod tests {
             room_signal: Some(signal),
             room_invite,
             bot_difficulty: crate::bot::BotDifficulty::Normal,
+            control: None,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
         }
     }
@@ -2730,6 +3062,143 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         chats
+    }
+
+    struct Controller {
+        lines: std::io::BufReader<std::net::TcpStream>,
+        seen: Vec<serde_json::Value>,
+    }
+
+    impl Controller {
+        fn send(&mut self, line: &str) {
+            use std::io::Write;
+            writeln!(self.lines.get_mut(), "{line}").unwrap();
+        }
+
+        /// The next message `wanted` takes, pumping `players` meanwhile.
+        fn wait(
+            &mut self,
+            players: &mut [&mut Endpoint],
+            clock: Instant,
+            wanted: impl Fn(&serde_json::Value) -> bool,
+        ) -> serde_json::Value {
+            use std::io::BufRead;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut line = String::new();
+            while Instant::now() < deadline {
+                for p in players.iter_mut() {
+                    p.poll(clock.elapsed().as_millis() as u64);
+                    p.flush();
+                }
+                if self.lines.read_line(&mut line).is_ok() && line.ends_with('\n') {
+                    let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    line.clear();
+                    self.seen.push(value.clone());
+                    if wanted(&value) {
+                        return value;
+                    }
+                }
+            }
+            panic!("not told in time; told {:#?}", self.seen);
+        }
+
+        fn ask(
+            &mut self,
+            players: &mut [&mut Endpoint],
+            clock: Instant,
+            line: &str,
+        ) -> serde_json::Value {
+            self.send(line);
+            self.wait(players, clock, |v| v.get("reply").is_some())
+        }
+    }
+
+    #[test]
+    fn a_controller_owns_the_game() {
+        let signal = Arc::new(RoomSignal::default());
+        let mut server = test_server(None, Arc::clone(&signal));
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let control_at = listener.local_addr().unwrap();
+        server.control = Some(Control::listen(listener, PathBuf::from(".")).unwrap());
+        let handle = std::thread::spawn(move || {
+            let hosted = server.host_one(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None);
+            (hosted, server.control.unwrap().closed)
+        });
+        while !signal.ready.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let addr = SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            signal.bound_port.load(Ordering::Acquire),
+        ));
+        let stream = std::net::TcpStream::connect(control_at).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut c = Controller {
+            lines: std::io::BufReader::new(stream),
+            seen: Vec::new(),
+        };
+        let clock = Instant::now();
+        let first = c.wait(&mut [], clock, |v| v["event"] == "state");
+        assert_eq!(first["phase"], "lobby");
+        assert_eq!(first["players"], serde_json::json!([]));
+
+        let mut a = Endpoint::join(addr, test_join_request(b"Alice"), 0).unwrap();
+        let state = c.wait(&mut [&mut a], clock, |v| {
+            v["players"].as_array().is_some_and(|p| p.len() == 1)
+        });
+        assert_eq!(state["players"][0]["name"], "Alice");
+        assert_eq!(state["players"][0]["ready"], false);
+        let id = state["players"][0]["id"].as_u64().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !a
+            .joiner_mut()
+            .chat(mandrake_net::lobby::ChatTo::Player(0), b"a whisper")
+        {
+            assert!(Instant::now() < deadline, "Alice isn't in the lobby");
+            a.poll(clock.elapsed().as_millis() as u64);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        a.joiner_mut()
+            .chat(mandrake_net::lobby::ChatTo::All, b".skip");
+        let said = c.wait(&mut [&mut a], clock, |v| v["event"] == "chat");
+        assert_eq!(said["text"], ".skip", "whispers aren't passed on");
+        assert_eq!(said["player"], id);
+
+        let r = c.ask(&mut [&mut a], clock, r#"{"cmd":"start","id":7}"#);
+        assert_eq!(r["reply"], 7);
+        assert_eq!(r["ok"], false, "a player isn't ready");
+        let r = c.ask(&mut [&mut a], clock, r#"{"cmd":"game","map":"none"}"#);
+        assert_eq!(r["ok"], false, "the map isn't there");
+        let r = c.ask(&mut [&mut a], clock, r#"{"cmd":"dance"}"#);
+        assert_eq!(r["ok"], false);
+        let r = c.ask(&mut [&mut a], clock, r#"{"cmd":"end"}"#);
+        assert_eq!(r["ok"], false, "no game runs");
+
+        let r = c.ask(&mut [&mut a], clock, r#"{"cmd":"lock","locked":true}"#);
+        assert_eq!(r["ok"], true);
+        c.wait(&mut [&mut a], clock, |v| v["locked"] == true);
+        c.ask(
+            &mut [&mut a],
+            clock,
+            r#"{"cmd":"password","password":"secret"}"#,
+        );
+        c.wait(&mut [&mut a], clock, |v| v["password"] == true);
+        let r = c.ask(
+            &mut [&mut a],
+            clock,
+            &format!(r#"{{"cmd":"boot","player":{id}}}"#),
+        );
+        assert_eq!(r["ok"], true);
+        c.wait(&mut [&mut a], clock, |v| {
+            v["players"].as_array().is_some_and(Vec::is_empty)
+        });
+        let r = c.ask(&mut [], clock, r#"{"cmd":"close"}"#);
+        assert_eq!(r["ok"], true);
+        let (hosted, closed) = handle.join().unwrap();
+        assert!(hosted.is_ok() && closed);
     }
 
     #[test]

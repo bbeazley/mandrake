@@ -1846,6 +1846,8 @@ dependencies = [
  "mandrake-sim",
  "mandrake-tag",
  "mandrake-tfl-sim",
+ "serde",
+ "serde_json",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
