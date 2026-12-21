@@ -56,6 +56,82 @@ pub enum Command {
     End,
     Lobby,
     Close,
+    /// Shows the players as these aliases, dealt in join order, or with none as themselves.
+    Anonymous {
+        #[serde(default)]
+        aliases: Option<Vec<AliasSpec>>,
+    },
+}
+
+/// An alias for anonymous games. Colours are 0xRRGGBB.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasSpec {
+    pub name: String,
+    #[serde(default)]
+    pub team: String,
+    #[serde(default)]
+    pub primary: u32,
+    #[serde(default)]
+    pub secondary: u32,
+    #[serde(default = "no_caste")]
+    pub caste: i16,
+    #[serde(default)]
+    pub coat_of_arms: u16,
+}
+
+fn no_caste() -> i16 {
+    -1
+}
+
+const MAX_ALIASES: usize = 64;
+const ALIAS_NAME_MAX: usize = 31;
+
+impl AliasSpec {
+    /// The aliases as the lobby uses them; None turns them off.
+    pub fn to_aliases(
+        specs: &Option<Vec<AliasSpec>>,
+    ) -> Result<Option<Vec<mandrake_net::topology::Alias>>, String> {
+        let Some(specs) = specs else {
+            return Ok(None);
+        };
+        if specs.is_empty() || specs.len() > MAX_ALIASES {
+            return Err(format!(
+                "aliases: 1 to {MAX_ALIASES}, or none to show players as themselves"
+            ));
+        }
+        let text = |s: &str, what: &str| {
+            let b = mac_roman::encode(s);
+            if b.len() > ALIAS_NAME_MAX || b.contains(&0) {
+                return Err(format!(
+                    "{what}: at most {ALIAS_NAME_MAX} characters of Mac Roman"
+                ));
+            }
+            Ok(b)
+        };
+        let color = |rgb: u32| {
+            let c = |shift: u32| ((rgb >> shift) & 0xff) as u16 * 0x101;
+            [c(16), c(8), c(0), 0]
+        };
+        specs
+            .iter()
+            .map(|a| {
+                let name = text(&a.name, "alias name")?;
+                if name.is_empty() {
+                    return Err("alias name: empty".to_owned());
+                }
+                let (p, q) = (color(a.primary), color(a.secondary));
+                Ok(mandrake_net::topology::Alias {
+                    name,
+                    team_name: text(&a.team, "alias team")?,
+                    colors: [p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]],
+                    caste: a.caste,
+                    coat_of_arms: a.coat_of_arms,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map(Some)
+    }
 }
 
 /// The owner's Game Options; what isn't given stays as it is.
@@ -294,6 +370,7 @@ pub fn state(host: &Host, phase: &str, games: u32, password: bool) -> Value {
             json!({
                 "id": p.id,
                 "name": mac_roman::decode(until_nul(&p.data.appearance.name)),
+                "real_name": mac_roman::decode(host.topology().real_name(p.id as u8).unwrap_or_default()),
                 "team_name": mac_roman::decode(until_nul(&p.data.appearance.team_name)),
                 "team": p.data.team,
                 "ready": p.data.ready != 0,
@@ -308,6 +385,7 @@ pub fn state(host: &Host, phase: &str, games: u32, password: bool) -> Value {
         "game": game,
         "players": players,
         "locked": !host.topology().accepting(),
+        "anonymous": host.topology().anonymous(),
         "password": password,
     })
 }
@@ -485,6 +563,37 @@ pub fn chat_text(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_takes_aliases_or_none() {
+        let c: Command = serde_json::from_str(
+            r#"{"cmd":"anonymous","aliases":[{"name":"Grim Wight","team":"The Grim Wights","primary":16711680,"caste":4}]}"#,
+        )
+        .unwrap();
+        let Command::Anonymous { aliases } = &c else {
+            panic!("{c:?}")
+        };
+        let a = &AliasSpec::to_aliases(aliases).unwrap().unwrap()[0];
+        assert_eq!(
+            (a.name.as_slice(), a.caste, a.coat_of_arms),
+            (&b"Grim Wight"[..], 4, 0)
+        );
+        assert_eq!(a.colors, [0xffff, 0, 0, 0, 0, 0, 0, 0]);
+        let off: Command = serde_json::from_str(r#"{"cmd":"anonymous"}"#).unwrap();
+        assert_eq!(off, Command::Anonymous { aliases: None });
+        for bad in [
+            r#"[]"#,
+            r#"[{"name":""}]"#,
+            r#"[{"name":"a name of more than thirty-one letters"}]"#,
+        ] {
+            let c: Command =
+                serde_json::from_str(&format!(r#"{{"cmd":"anonymous","aliases":{bad}}}"#)).unwrap();
+            let Command::Anonymous { aliases } = &c else {
+                panic!()
+            };
+            assert!(AliasSpec::to_aliases(aliases).is_err(), "{bad}");
+        }
+    }
 
     fn description() -> GameDescription {
         mandrake_session::net::host_description(
