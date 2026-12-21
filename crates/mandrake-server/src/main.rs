@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use mandrake_net::game_kind::GameKind;
 use mandrake_server::config::{Config, ResolvedConfig};
+use mandrake_server::control::Control;
 use mandrake_server::game::Server;
 use mandrake_server::rooms::{RoomManager, ServerRoomBackend, run_control_server};
 use tracing::{info, warn};
@@ -110,6 +111,11 @@ fn main() -> anyhow::Result<()> {
             server.config.port, server.config.name
         );
     }
+    if let Some(bind) = server.config.control {
+        let listener = TcpListener::bind(bind).with_context(|| format!("[control] bind {bind}"))?;
+        info!("mandrake-server: control on {}", listener.local_addr()?);
+        server.control = Some(Control::listen(listener, server.game_dir.clone())?);
+    }
     if let Some(meta) = &server.config.metaserver {
         info!(
             "mandrake-server: metaserver {}:{} room {} (login: {})",
@@ -151,7 +157,7 @@ fn main() -> anyhow::Result<()> {
             stopped += 1;
             info!("mandrake-server: a start refused, the players kept in the lobby: {why}");
         }
-        if lobby.timed_out {
+        if lobby.timed_out || server.control.as_ref().is_some_and(|c| c.closed) {
             break;
         }
     }

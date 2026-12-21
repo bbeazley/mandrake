@@ -1,6 +1,7 @@
 pub mod autohost;
 pub mod bot;
 pub mod config;
+pub mod control;
 pub mod game;
 pub mod http;
 pub mod m3_game;

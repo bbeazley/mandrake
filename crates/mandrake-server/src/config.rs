@@ -108,6 +108,8 @@ pub struct Config {
     pub metaserver: Option<MetaserverHostConfig>,
     pub rooms: RoomsConfig,
     pub plugins: ServerPluginsConfig,
+    /// Where a controlling program connects (`[control] bind`), on this machine only.
+    pub control: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,6 +514,7 @@ impl Config {
                 password: String::new(),
             },
             metaserver: None,
+            control: None,
             rooms: RoomsConfig::default(),
             plugins: ServerPluginsConfig::default(),
         }
@@ -796,6 +799,30 @@ impl Config {
                 ServerPluginsConfig::parse(t)?
             }
         };
+        let control = match root.get("control") {
+            None => None,
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[control] is not a table"))?;
+                let mut keys = TableKeys::new(t);
+                let bind = string(keys.get("bind"), "[control] bind")?
+                    .ok_or_else(|| anyhow!("[control] bind is required"))?;
+                keys.finish("[control]")?;
+                let addr: SocketAddr = bind
+                    .parse()
+                    .map_err(|e| anyhow!("[control] bind {bind:?}: {e}"))?;
+                ensure!(
+                    addr.ip().is_loopback(),
+                    "[control] bind {bind:?}: must be loopback"
+                );
+                Some(addr)
+            }
+        };
+        ensure!(
+            control.is_none() || (kind == GameKind::Myth2 && !rooms.enabled),
+            "[control] is only supported for a single Myth II server (not with [rooms])"
+        );
         root.finish("")?;
         Ok(Config {
             kind,
@@ -819,6 +846,7 @@ impl Config {
             metaserver,
             rooms,
             plugins,
+            control,
         })
     }
 
@@ -1188,6 +1216,18 @@ fn link(_from: &Path, _to: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_is_for_this_machine_and_a_single_myth2_server() {
+        let parse =
+            |rest: &str| Config::parse(&format!("data_dir = \"d\"\n{rest}"), Path::new("/"));
+        let c = parse("[control]\nbind = \"127.0.0.1:4000\"\n").unwrap();
+        assert_eq!(c.control, Some("127.0.0.1:4000".parse().unwrap()));
+        assert_eq!(parse("").unwrap().control, None);
+        assert!(parse("[control]\n").is_err());
+        assert!(parse("[control]\nbind = \"0.0.0.0:4000\"\n").is_err());
+        assert!(parse("[control]\nbind = \"127.0.0.1:4000\"\n[rooms]\nenabled = true\n").is_err());
+    }
 
     #[test]
     fn a_config_reads_with_its_defaults_and_paths() {
