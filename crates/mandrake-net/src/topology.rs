@@ -330,6 +330,9 @@ pub struct HostTopology {
     /// that all sort the players alike. The host's own records are the aliases as well.
     aliases: Option<Vec<Alias>>,
     dealt: BTreeMap<u8, usize>,
+    /// Aliases of players who left, kept from newcomers until the next deal: units of a player
+    /// who dropped out of a game stay under their alias.
+    spent: BTreeSet<usize>,
     real: BTreeMap<u8, RealIdentity>,
 }
 
@@ -356,6 +359,7 @@ impl HostTopology {
             on_metaserver,
             aliases: None,
             dealt: BTreeMap::new(),
+            spent: BTreeSet::new(),
             real: BTreeMap::new(),
         };
         t.players.insert(
@@ -481,6 +485,7 @@ impl HostTopology {
             self.unmask(id);
         }
         self.dealt.clear();
+        self.spent.clear();
         self.aliases = aliases;
         for &id in &ids {
             self.mask(id);
@@ -514,7 +519,7 @@ impl HostTopology {
             return;
         };
         let i = (0..)
-            .find(|i| !self.dealt.values().any(|d| d == i))
+            .find(|i| !self.spent.contains(i) && !self.dealt.values().any(|d| d == i))
             .unwrap_or(0);
         self.dealt.insert(id, i);
         self.real.insert(
@@ -753,7 +758,9 @@ impl HostTopology {
 
     pub fn remove(&mut self, id: u8) -> (Option<Player>, Vec<Outgoing>) {
         self.bots.remove(&id);
-        self.dealt.remove(&id);
+        if let Some(i) = self.dealt.remove(&id) {
+            self.spent.insert(i);
+        }
         self.real.remove(&id);
         let Some(p) = self.players.remove(&id) else {
             return (None, Vec::new());
@@ -923,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn aliases_go_round_again_numbered_and_free_up_on_leaving() {
+    fn aliases_go_round_again_numbered_and_stay_taken_until_the_next_deal() {
         let mut t = HostTopology::new(8, Vec::new());
         t.set_aliases(Some(vec![alias("Lone Trow", 1)]));
         let (a, _) = join(&mut t, "A");
@@ -934,8 +941,13 @@ mod tests {
         );
         t.remove(a);
         let (c, _) = join(&mut t, "C");
-        assert_eq!(shown(&t, c), "Lone Trow");
+        assert_eq!(shown(&t, c), "Lone Trow 3", "A's alias is still A's");
         assert_eq!(t.real_name(c), Some(&b"C"[..]));
+        t.set_aliases(Some(vec![alias("Lone Trow", 1)]));
+        assert_eq!(
+            (shown(&t, b), shown(&t, c)),
+            ("Lone Trow".to_owned(), "Lone Trow 2".to_owned())
+        );
     }
 
     #[test]
