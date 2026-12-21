@@ -38,7 +38,7 @@ bot Elo benchmark and evolutionary parameter trainer). Module map:
 | `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite and Myth II bot welcome whispers (`RoomInviteInfo`, `format_room_invite_chat`, `BOT_WELCOME_CHAT`), the tick loop, films |
 | `mandrake_server::tfl_game` | TFL dedicated-server map checks, films, and campaign progression |
 | `mandrake_server::m3_game` | Myth III dedicated-server map checks, films, and `M3Sim` match hosting |
-| `mandrake_server::match_loop` | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
+| `mandrake_server::match_loop` (private) | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
 | `mandrake_server::metaserver_host` | dedicated-host Myth II and Myth III metaserver auto-registration (`DedicatedMetaserver`), reverse-connect proxy dialing, scoring, and Myth II film uploads |
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
@@ -48,12 +48,14 @@ bot Elo benchmark and evolutionary parameter trainer). Module map:
 | `mandrake_server::rooms` | bounded on-demand multi-room manager (`rooms::{backend, control}`: `RoomManager`, `RoomBackend`, `validate_room_code`), port pool, atomic per-IP rate limiting, reaper, and loopback HTTP control API |
 | `mandrake_server::proxy` | the WebSocket proxy (`proxy::{config, rooms_bridge, session}`), allowlist-only metaserver bridge, trusted reverse-proxy header resolution, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `TrustedProxy`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
 | `mandrake_server::ws` | RFC 6455 framing and handshake, std only |
-| `mandrake_server::site` | the web site on the proxy's port (`SiteConfig`, `site::answer`) |
+| `mandrake_server::site` | the web site on the proxy's port (`SiteConfig`, `site::answer_range`; `site::answer` is a test-only helper) |
 
-The crate uses `mandrake-net` for the protocol, `mandrake-session` for the shared network-game loop,
-default descriptions, and shared metaserver scoring builders, `mandrake-sim`, `mandrake-tfl-sim`,
-and `mandrake-m3-sim` for the three authoritative sims, `mandrake-rec` for films, and `mandrake-tag`
-for game data.
+The crate uses `mandrake-common` for shared types, VFS, and plugin/invite validation,
+`mandrake-conf` for reading `mandrake.toml` game paths during zero-config startup, `mandrake-net`
+for the protocol, `mandrake-session` for the shared network-game loop, default descriptions, and
+shared metaserver scoring builders, `mandrake-sim`, `mandrake-tfl-sim`, and `mandrake-m3-sim` for
+the three authoritative sims, `mandrake-m3-in-m2` for optional experimental Myth III mapsets in
+Myth II, `mandrake-rec` for films, and `mandrake-tag` for game data.
 
 ## `mandrake-server` command line
 
@@ -103,6 +105,10 @@ config file's folder.
 | `films_dir` | `films` | where each game's film goes |
 | `work_dir` | `work` | where a game folder is put together when `plugins_dir` is apart from `data_dir` |
 | `download_url` | `config::DEFAULT_DOWNLOAD_URL` (`http://{host}:8080/plugins/`) | base URL for our clients' plugin downloads; `""` offers none |
+| `experimental_m3_maps` | `false` | Myth II only: enable experimental Myth III multiplayer mapsets in Myth II |
+| `myth3_data` | none | Myth II only: optional Myth III install folder for experimental Myth III mapsets |
+| `m3_maps_dir` | `m3_maps` | Myth II only: folder of Myth III MP `.tag` mapsets and balance overlays (relative to config dir) |
+| `m3_assets_dir` | `m3_assets` | Myth II only: folder of imported Myth III base assets (relative to config dir) |
 | `[plugins]` | `allow_downloads = false`, `allow_peer_uploads = false`, `max_download_mb = 512`, optional `offered_plugins` | server-wide HTTP and peer `M2PT` plugin transfer policy: HTTP `/plugins/<checksum>` & `/api/plugins/<checksum>` remain off unless enabled; single-room and multi-room proxies strictly serve active third-party lobby plugins and never stock or patch archives |
 | `[game] description_file` | none | a type-6 message as it travels, as the base description |
 | `[game] map` | | the map's mesh tag, four characters (required unless the base has one) |
@@ -232,12 +238,13 @@ Myth II lobbies on `mandrake-server` support server-side tactical bot seats with
   `Detonator`, `HealerSupport`, including `duds_in_water` for media-extinguished explosives),
   fair perception (ignoring invisible/submerged enemies and staying idle during `planning_time`),
   1-cell heightfield ballistic LOS (`has_clear_ballistic_los`) and `4x4`-cell terrain/media
-  influence grids, humanized reaction latency (`reaction_delay_ticks`), a single virtual-camera
-  attention window (`attention_radius_wu`), bounded perpendicular trajectory juking
-  (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`, active
-  on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH endgame hill override),
-  mode and trade postures (`FlankAttack`, `PokeAndScreen`, `HoldHighGround`, KOTH/LMOTH hill
-  control), learned 4-class and anti-AoE loose formations, wet-dud and friendly-fire splash
+  (including shallow-water) influence grids, humanized reaction latency (`reaction_delay_ticks`), a
+  single virtual-camera attention window (`attention_radius_wu`), bounded perpendicular trajectory
+  juking (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`,
+  active on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH endgame hill
+  override), mode, outnumbered-FFA, and trade postures (`FlankAttack`, `PokeAndScreen`,
+  `HoldHighGround`, KOTH/LMOTH hill control), learned 4-class and anti-AoE loose formations,
+  wet-dud and friendly-fire splash
   gating, shoot-step ranged kiting (`Hard`), and healer/detonator specials.
 - **Headless benchmark, behavioral cloning, and trainer (`mandrake-bot-arena`)**: runs
   multi-threaded socket-free lockstep `Simulation` matches and `.m2rec` film replays
@@ -329,7 +336,7 @@ Reverse-connect proxy requests from the metaserver (`HostProxyConnect`) are boun
 `MAX_PENDING_PROXY_DIALS` (8) concurrent outbound dials and checked against
 `proxy_target_allowed` (wrapping `mandrake_net::metaserver::is_private_or_special_ip`), rejecting
 private/special IPs unless `allow_private_proxy_connect = true`. Accepted outbound streams attach
-to the host via `Endpoint::accept_outbound_peer`.
+to the host via `Endpoint::accept_outbound_stream`.
 
 ## Standalone metaserver (`mandrake-metaserver`, `mandrake_server::metaserver`)
 
@@ -450,6 +457,12 @@ browser would. With `--once` it exits when the first connection ends.
 | `web_root` | none | the web client's files |
 | `game_dir` | none | its `tags/` served under `/game/tags/` |
 | `plugins_dir` | none | served under `/game/plugins/` |
+| `tfl_dir` | none | TFL game folder whose `tags/` (plus valid `tags/plugins/*.gor` and non-private `tags/Local/`) are served under `/game/tfl/` |
+| `experimental_m3_maps` | `false` | enable experimental Myth III mapset discovery and plugin checksum serving |
+| `serve_m3_maps` | `false` | when `experimental_m3_maps = true`, also list and serve `m3_maps_dir` `.tag`/balance files under `/game/m3_maps/` |
+| `m3_maps_dir` | none | Myth III MP `.tag` mapsets and balance overlays folder for `/game/m3_maps/` and `/plugins/<checksum>` |
+| `m3_assets_dir` | none | optional Myth III base assets folder used when resolving experimental Myth III mapset checksums |
+| `myth3_data` | none | optional Myth III install folder used when resolving experimental Myth III mapset checksums |
 | `downloads_dir` | none | our clients' plugin downloads, `/plugins/<checksum>` and `/api/plugins/<checksum>` |
 | `offered_plugins` | all | only these file names of `downloads_dir` |
 | `allow_downloads` | `false` (`[plugins]` in `proxy.toml`) | opt-in HTTP plugin serving (`[plugins] allow_downloads = true` or `SiteConfig::allow_downloads`) |
@@ -472,6 +485,9 @@ answered by the site (`site::answer_range`) on the same port:
 | `/game/list` | JSON list of every served game file: `path`, `size`, `version` (`site::game_list`) | `no-store` |
 | `/game/tags/<name>` | `game_dir/tags/<name>` | `no-store` |
 | `/game/plugins/<name>` | `plugins_dir/<name>` | `no-store` |
+| `/game/tfl/list` | JSON list of served TFL files (`site::tfl_list`) | `no-store` |
+| `/game/tfl/tags/<name>`, `/game/tfl/tags/plugins/<name>`, `/game/tfl/tags/Local/<group>/<name>` | `tfl_dir/tags/...` (valid `.gor` plugins; excludes private `RECO` group) | `no-store` |
+| `/game/m3_maps/<name>` | `m3_maps_dir/<name>` (`.tag` and balance overlays when `experimental_m3_maps` and `serve_m3_maps` are enabled) | `no-store` |
 | `/plugins/<checksum>` & `/api/plugins/<checksum>` | the active custom plugin matching that 8-hex header checksum (with `X-Plugin-Sha256` and `X-Plugin-Name`) | `no-store` |
 
 The web client downloads the game data through `/game/` once and keeps it in the browser's
@@ -502,6 +518,7 @@ No game data and no plugins are ever in the image: they are mounted read-only at
 | `docker/compose.yaml` | the service, its ports, mounts and hardening |
 | `docker/entrypoint.sh` | the supervisor (installed as `/usr/local/bin/myth2-entrypoint`) |
 | `docker/server.toml` | the image's default server config (`/etc/myth2/server.toml`) |
+| `docker/tfl-server.toml` | the image's default TFL server config (`/etc/myth2/tfl-server.toml`, port 3454) |
 | `docker/proxy.toml` | the image's default proxy config: WebSocket, web client, plugin downloads |
 | `docker/proxy-site.toml` | `proxy.toml` plus the mounted game data served under `/game/` |
 | `docker/third-party-licenses.sh` | writes `THIRD-PARTY-LICENSES` for the image from `Cargo.lock` |

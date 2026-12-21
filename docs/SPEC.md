@@ -31,8 +31,8 @@ Engine:
   Wolf Age* (1.3.1) formats, runtime plugins/`local/` overrides, skeletal models, simulation,
   rendering, dialogs, the map/tag editor, and verification.
 
-- Client:
-  [client.md](client.md): `mandrake-client`. Startup, the game switch, the main loop, input and controls,
+Client:
+- [client.md](client.md): `mandrake-client`. Startup, the game switch, the main loop, input and controls,
   camera, interpolation between ticks, async asset streaming, settings files.
 - [rendering.md](rendering.md): `mandrake-view` and `mandrake-render`. The wgpu passes, shaders, terrain,
   sprites, models, fog, lighting, point-light & directional sun shadows, GTAO ambient occlusion,
@@ -59,8 +59,8 @@ mandrake-math             (none)
 mandrake-tag              -> mandrake-common, mandrake-math
 mandrake-conf             -> mandrake-common, mandrake-tag
 mandrake-rec              -> mandrake-common
-mandrake-smacker          -> mandrake-common
-mandrake-mov              -> mandrake-common
+mandrake-smacker          (none; dev-only: mandrake-common)
+mandrake-mov              (none; dev-only: mandrake-common)
 mandrake-audio            -> mandrake-common, mandrake-math, mandrake-tag
 mandrake-view             -> mandrake-common, mandrake-math, mandrake-tag
 mandrake-net              -> mandrake-common, mandrake-rec
@@ -75,7 +75,7 @@ mandrake-m3-in-m2-render  -> mandrake-common, mandrake-m3-in-m2, mandrake-m3-ren
 mandrake-dialogs          -> mandrake-common, mandrake-math, mandrake-tag, mandrake-view, mandrake-session, mandrake-net
 mandrake-launcher         -> mandrake-common, mandrake-conf, mandrake-session, mandrake-tag, mandrake-m3-in-m2
 mandrake-ballistic        -> mandrake-common, mandrake-m3-in-m2, mandrake-m3-render, mandrake-render, mandrake-tag, mandrake-view
-mandrake-server           -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session
+mandrake-server           -> mandrake-common, mandrake-conf, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session
 mandrake-reports          -> mandrake-common
 mandrake-client           -> mandrake-common, mandrake-conf, mandrake-math, mandrake-tag, mandrake-rec, mandrake-session, mandrake-net,
                              mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-render, mandrake-m3-render,
@@ -94,7 +94,8 @@ The graph keeps some boundaries, so keep them when you change code:
   `mandrake-render` / `mandrake-m3-render` draw them.
 - `mandrake-audio` has no device. It owns the software mixer and `SoundManager`; the client opens the
   output device.
-- `mandrake-smacker` and `mandrake-mov` depend only on `mandrake-common`.
+- `mandrake-smacker` and `mandrake-mov` have no runtime workspace dependencies (`mandrake-common` is
+  dev-only).
 
 ### One paragraph per crate
 
@@ -217,19 +218,21 @@ sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth
 - Renderers: `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `OverlayRenderer`, `FireShading`
   (`--fire enhanced` HDR fire, explosions, color-preserving bloom, embers, and ripples),
   `point_shadow` (shared 4-face point-light shadow atlas for up to 6 shadowed lights),
-  `sun_shadow` (camera-fitted orthographic directional sun shadow map with 9-tap PCF), and
+  `sun_shadow` (camera-fitted orthographic directional sun shadow map with 24-tap PCSS, falling back
+  to 9-tap contact PCF when softness is `0`), and
   `gtao` (`GtaoPass`, half-resolution depth-only ambient occlusion).
 - Interface and targets: `InterfaceScaler`, `InterfacePresenter`, `ScreenFade`, `SceneScaleTarget`,
   `GrowableGpuBuffer` and `OffscreenTarget` (`gpu_buf`), plus `upload_budget` (`BudgetedUploadQueue`,
   `UploadPriority`, `UploadBudgetConfig`, `StreamingStats`) for budgeted per-frame streaming uploads.
 - Shared data: the uniform block `SceneUniforms` (up to `MAX_LIGHTS = 16` point lights, including
-  subtractive negative-intensity lights), the WGSL shaders in `shaders/`, and the enhanced water
-  (`water::WaterShading`: choppy `128x128` GPU Stockham FFT cascades with prevailing calm-breeze
-  travel and configurable fetch/depth-gated 3D Gerstner open-water swells, half-resolution hybrid
-  SSR + fast heightfield reflections, dual-path volume scattering + precomputed slope-divergence
-  caustics, channel flow advection, velocity-dipole Kelvin wakes, and stochastic surf/wake/whitecap
-  foam, with `update_settings` and `requires_rebuild_for` for live parameter editing without
-  reallocating FFT textures).
+  subtractive negative-intensity lights), the WGSL shaders in `shaders/`, and the water renderer
+  (`water::WaterShading`: lightweight `--water low` tier `WaterQuality::Low`, plus `--water enhanced`
+  with choppy `128x128` GPU Stockham FFT cascades, prevailing calm-breeze travel, hybrid
+  shore-concentric waves and configurable fetch/depth-gated 3D Gerstner open-water swells,
+  half-resolution hybrid SSR + fast heightfield reflections, dual-path volume scattering +
+  precomputed slope-divergence caustics, channel flow advection, velocity-dipole Kelvin wakes, and
+  stochastic surf/wake/whitecap foam, with `update_settings` and `requires_rebuild_for` for live
+  parameter editing without reallocating FFT textures).
 
 It re-exports `mandrake-view`'s modules. See [rendering.md](rendering.md).
 
@@ -262,14 +265,14 @@ skeletal scenery, and water passes inside the Myth II render pipeline when enabl
 
 There is no device and no I/O. See [audio.md](audio.md).
 
-**mandrake-smacker**: a pure-Rust Smacker video decoder (SMK2/SMK4) depending only on `mandrake-common`,
-for Myth II and TFL cutscenes: `Smacker`, `Decoder`, `Frame`, audio chunks. See
-[audio.md](audio.md#cutscenes).
+**mandrake-smacker**: a pure-Rust Smacker video decoder (SMK2/SMK4) with no runtime workspace
+dependencies (`mandrake-common` is dev-only), for Myth II and TFL cutscenes: `Smacker`, `Decoder`,
+`Frame`, audio chunks. See [audio.md](audio.md#cutscenes).
 
-**mandrake-mov**: a pure-Rust QuickTime `.mov` / ISO-BMFF cutscene decoder depending only on
-`mandrake-common`, for Myth III and Myth II `.mov` cutscenes: `Mov`, `MovHeader`, `MovDecoder`,
-`container::MovContainer`, `mp4v::VideoDecoder` (MPEG-4 Part 2 Simple Profile), and
-`aac::AudioDecoder` (AAC-LC and PCM). See [audio.md](audio.md#cutscenes).
+**mandrake-mov**: a pure-Rust QuickTime `.mov` / ISO-BMFF cutscene decoder with no runtime workspace
+dependencies (`mandrake-common` is dev-only), for Myth III and Myth II `.mov` cutscenes: `Mov`,
+`MovHeader`, `MovDecoder`, `container::MovContainer`, `mp4v::VideoDecoder` (MPEG-4 Part 2 Simple
+Profile), and `aac::AudioDecoder` (AAC-LC and PCM). See [audio.md](audio.md#cutscenes).
 
 **mandrake-dialogs**: the original game's dialogs.
 - `EngineDialogs` implements `mandrake_session::FrontEnd`. It is built from the game's dialog tags and
@@ -303,6 +306,8 @@ reviewing and submitting opt-in bug/crash reports (`bug_report`, dev-depends on 
 for end-to-end tests), registering per-user `mandrake://` invite URI handlers (`uri_register`), browsing live Bagrada
 Metaserver API v1 multi-title rooms, device-code account linking, room chat/whispers, and companion-mode
 direct Myth II / TFL / Myth III room & game launching (`bagrada_api/`, `app/bagrada_tab.rs`),
+hosting and joining local dedicated servers via the dedicated Server tab and Join Server action
+(`server_host`, `app/server_tab.rs`),
 opening `mandrake-ballistic` (Myth II Studio / Preset Studio & Myth III Editor), and launching
 `mandrake` (including one-off `Join Invite...` multiplayer invite resolution and `Replay Film...`
 saved-film quick-launching without modifying persistent `extra_args`).
