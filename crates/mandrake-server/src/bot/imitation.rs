@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -10,7 +10,7 @@ use mandrake_rec::command::{CommandPayload, MovementCommand, TargetCommand};
 use mandrake_rec::{Recording, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::distance2d;
 use mandrake_sim::engine_rng::GameParameters;
-use mandrake_sim::players::GameSetup;
+use mandrake_sim::players::{GameSetup, Player, PlayerName};
 use mandrake_sim::{MapSource, Simulation};
 use mandrake_tag::tag_files::{
     FOUNDATION_FILES, INTERNATIONAL_FILES, TYPE_PLUGIN, TagFileHead, order_engine_tag_files,
@@ -32,6 +32,7 @@ use crate::bot::strategy::{
     GAME_TYPE_LAST_MAN_ON_THE_HILL, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, build_world_snapshot,
 };
 use crate::bot::terrain::{InfluenceGrid, TerrainGrid, sample_ground_z};
+use crate::bot::trace::{detect_bot_net_ids, extract_player_infos};
 
 const MAX_REPLAY_TICKS: u32 = 60_000;
 const SNAPSHOT_EVERY: u32 = 512;
@@ -536,6 +537,13 @@ fn replay_and_extract_film(
         return FilmOutcome::SkippedStop;
     }
 
+    let fallback_names: Vec<String> = rec.header.players.iter().map(|p| p.name.clone()).collect();
+    let bot_net_ids = collect_bot_net_ids(
+        &sim.engine.players.players,
+        &sim.engine.players.names,
+        &fallback_names,
+    );
+
     let mut syncs = BTreeMap::<u32, Vec<u32>>::new();
     for tc in &rec.tick_commands {
         for c in &tc.commands {
@@ -585,6 +593,14 @@ fn replay_and_extract_film(
             && rec.tick_commands[tc_cursor].tick == t
         {
             for cmd in &rec.tick_commands[tc_cursor].commands {
+                if is_bot_command(
+                    &sim.engine.players.players,
+                    sim.engine.formation_globals.gameplay_version,
+                    &bot_net_ids,
+                    cmd.player_index,
+                ) {
+                    continue;
+                }
                 match &cmd.payload {
                     CommandPayload::Movement(mov) => {
                         extract_movement_command(
@@ -658,6 +674,38 @@ fn replay_and_extract_film(
         movements,
         target_pairs,
     })
+}
+
+fn collect_bot_net_ids(
+    players: &[Player],
+    names: &[PlayerName],
+    fallback_names: &[String],
+) -> BTreeSet<u8> {
+    let infos = extract_player_infos(players, names, fallback_names);
+    detect_bot_net_ids(&infos).into_iter().collect()
+}
+
+fn is_bot_command(
+    players: &[Player],
+    gameplay_version: i32,
+    bot_net_ids: &BTreeSet<u8>,
+    raw_player_index: u8,
+) -> bool {
+    if bot_net_ids.is_empty() || raw_player_index == 0xff {
+        return false;
+    }
+    let net_id = if gameplay_version > game_options::GAMEPLAY_1_8_4 {
+        let id = i32::from(raw_player_index as i8);
+        players
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| u8::try_from(p.id).ok())
+    } else {
+        players
+            .get(usize::from(raw_player_index))
+            .and_then(|p| u8::try_from(p.id).ok())
+    };
+    net_id.is_some_and(|id| bot_net_ids.contains(&id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1742,5 +1790,63 @@ mod tests {
             "expected >=95% val target ranking accuracy, got {:.1}%",
             outcome.val_metrics.target_pair_acc_pct
         );
+    }
+
+    fn encode_player_name(s: &str) -> PlayerName {
+        let mut buf = [0u8; 32];
+        let bytes = s.as_bytes();
+        let len = bytes.len().min(buf.len() - 1);
+        buf[..len].copy_from_slice(&bytes[..len]);
+        buf
+    }
+
+    fn make_player(id: i32, team: i8) -> Player {
+        Player {
+            flags: 0,
+            field_09: 0,
+            team,
+            field_0b: 0,
+            id,
+        }
+    }
+
+    #[test]
+    fn bot_player_commands_are_detected_and_filtered() {
+        let players = vec![
+            make_player(0, 0),
+            make_player(3, 1),
+            make_player(5, 0),
+            make_player(7, 1),
+        ];
+        let names = vec![
+            encode_player_name("Alice"),
+            encode_player_name("[Bot] Alpha"),
+            encode_player_name("BotMaster"),
+            [0u8; 32],
+        ];
+        let fallback_names = vec![
+            "Alice".to_string(),
+            "fallback".to_string(),
+            "BotMaster".to_string(),
+            "[Bot] Beta".to_string(),
+        ];
+
+        let bot_ids = collect_bot_net_ids(&players, &names, &fallback_names);
+        assert_eq!(bot_ids, BTreeSet::from([3u8, 7u8]));
+
+        let v_new = game_options::GAMEPLAY_1_8_4 + 1;
+        assert!(!is_bot_command(&players, v_new, &bot_ids, 0));
+        assert!(is_bot_command(&players, v_new, &bot_ids, 3));
+        assert!(!is_bot_command(&players, v_new, &bot_ids, 5));
+        assert!(is_bot_command(&players, v_new, &bot_ids, 7));
+        assert!(!is_bot_command(&players, v_new, &bot_ids, 1));
+        assert!(!is_bot_command(&players, v_new, &bot_ids, 0xff));
+
+        let v_old = game_options::GAMEPLAY_1_8_4;
+        assert!(!is_bot_command(&players, v_old, &bot_ids, 0));
+        assert!(is_bot_command(&players, v_old, &bot_ids, 1));
+        assert!(!is_bot_command(&players, v_old, &bot_ids, 2));
+        assert!(is_bot_command(&players, v_old, &bot_ids, 3));
+        assert!(!is_bot_command(&players, v_old, &bot_ids, 0xff));
     }
 }

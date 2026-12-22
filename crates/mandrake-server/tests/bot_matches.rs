@@ -1345,12 +1345,32 @@ fn headless_arena_mirrored_bench_nes_micro_train_and_film_replay() {
         ImitationTrainConfig, extract_imitation_dataset, train_imitation_policy,
     };
 
+    let bot_only = extract_imitation_dataset(&dir.root, &dir.films, None, 1)
+        .expect("extract synthetic bot-only film");
+    assert_eq!(bot_only.stats.films_replayed, 1);
+    assert_eq!(
+        bot_only.stats.total_movement_samples, 0,
+        "bot-only film must yield zero imitation Movement samples"
+    );
+
+    let mut human_film_bytes = film_bytes.clone();
+    let mut i = 0;
+    while i + 6 <= human_film_bytes.len() {
+        if &human_film_bytes[i..i + 6] == b"[Bot] " {
+            human_film_bytes[i..i + 6].copy_from_slice(b"Human ");
+            i += 6;
+        } else {
+            i += 1;
+        }
+    }
+    std::fs::write(&film_path, &human_film_bytes).expect("write human-named arena film");
+
     let extracted =
         extract_imitation_dataset(&dir.root, &dir.films, None, 1).expect("extract synthetic film");
     assert_eq!(extracted.stats.films_replayed, 1);
     assert!(
         extracted.stats.total_movement_samples > 0,
-        "recorded bot match film must yield post-planning Movement samples"
+        "recorded human-named match film must yield post-planning Movement samples"
     );
 
     let imitated = train_imitation_policy(
