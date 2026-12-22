@@ -777,7 +777,7 @@ impl Server {
                         host,
                         &self.game_dir,
                         &current_desc,
-                        self.m3_in_m2_catalog.as_deref(),
+                        &policy,
                         false,
                     );
                 }
@@ -1502,7 +1502,7 @@ impl Server {
             info!("lobby: room invite to player {id}: {line}");
             host.chat_as_to(crate::owner::SERVER_NAME, to, line.as_bytes());
         }
-        if self.config.kind == GameKind::Myth2 {
+        if crate::owner::bots_supported_for_kind(self.config.kind) {
             host.chat_as_to(crate::owner::SERVER_NAME, to, BOT_WELCOME_CHAT.as_bytes());
         }
     }
@@ -1524,7 +1524,7 @@ impl Server {
         }
         info!("lobby: bot command from player {from}: {arg:?}");
         let whisper = ChatTo::Player(u16::from(from));
-        if self.config.kind != GameKind::Myth2 {
+        if !crate::owner::bots_supported_for_kind(self.config.kind) {
             host.chat_as_to(
                 crate::owner::SERVER_NAME,
                 whisper,
@@ -1535,12 +1535,9 @@ impl Server {
         let desc = host.lobby().description().clone();
         let before = host.bot_ids().len();
         let supported = crate::owner::bots_mode_supported(&desc);
+        let policy = self.policy();
         let effective_cap = if supported {
-            crate::owner::effective_playable_cap(
-                &self.game_dir,
-                &desc,
-                self.m3_in_m2_catalog.as_deref(),
-            )
+            crate::owner::effective_playable_cap_for_policy(&self.game_dir, &desc, &policy)
         } else {
             0
         };
@@ -2885,9 +2882,13 @@ mod tests {
             chats.remove(0)
         }
 
-        assert!(
-            collect_for_kind("tfl", GameKind::Tfl, None, 0).is_empty(),
-            "TFL lobby must not send BOT_WELCOME_CHAT"
+        assert_eq!(
+            collect_for_kind("tfl", GameKind::Tfl, None, 1),
+            vec![(
+                crate::owner::SERVER_NAME.to_vec(),
+                BOT_WELCOME_CHAT.as_bytes().to_vec(),
+            )],
+            "TFL lobby must send BOT_WELCOME_CHAT"
         );
         let m3_invite = RoomInviteInfo {
             room: "wolfage".to_owned(),

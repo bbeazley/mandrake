@@ -1343,9 +1343,12 @@ fn non_myth2_server_refuses_bots_with_clear_notice() {
     assert!(joiner.joiner_mut().chat(ChatTo::Player(0), b".bot 1"));
     joiner.flush();
     let msg = wait_for_chat_matching(&mut joiner, clock, |t| {
-        t == "Bots are only supported in Myth II."
+        t == "Bots are only supported in Myth II and The Fallen Lords."
     });
-    assert_eq!(msg, "Bots are only supported in Myth II.");
+    assert_eq!(
+        msg,
+        "Bots are only supported in Myth II and The Fallen Lords."
+    );
     assert_eq!(listed_bots(&joiner).len(), 0);
 
     signal.stop.store(true, Ordering::Release);

@@ -9,6 +9,7 @@ pub mod rng;
 pub mod roles;
 pub mod strategy;
 pub mod terrain;
+pub mod tfl;
 pub mod world;
 
 use std::collections::VecDeque;
@@ -52,6 +53,7 @@ pub use terrain::{
     CoarseTile, InfluenceGrid, MediaDepth, TILE_CELLS, TILE_WORLD_UNITS, TerrainGrid,
     has_clear_ballistic_los, is_point_wet_for_explosives, sample_ground_z,
 };
+pub use tfl::TflWorldView;
 pub use world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
     ObjectiveFlagView, ProjectileFlightView, UnitView,

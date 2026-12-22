@@ -14,7 +14,7 @@ use mandrake_tag::{MeshMapActions, MeshTag, TagArchive, engine_tag_files};
 use tracing::{info, warn};
 
 pub const SERVER_NAME: &[u8] = b"Server";
-pub const BOTS_MYTH2_ONLY_LINE: &[u8] = b"Bots are only supported in Myth II.";
+pub const BOTS_MYTH2_ONLY_LINE: &[u8] = b"Bots are only supported in Myth II and The Fallen Lords.";
 pub const BOTS_OWNER_ONLY_LINE: &[u8] = b"Only the game owner can change bots.";
 pub const BOTS_UNSUPPORTED_MODE_LINE: &[u8] =
     b"Bots are only supported in Body Count, Last Man on the Hill, and King of the Hill.";
@@ -178,13 +178,7 @@ impl Owner {
                         d.parameters.max_players
                     );
                     host.set_options(d.clone());
-                    reconcile_bots_for_description(
-                        host,
-                        game_dir,
-                        &d,
-                        policy.m3_in_m2_catalog.as_deref(),
-                        true,
-                    );
+                    reconcile_bots_for_description(host, game_dir, &d, policy, true);
                     true
                 }
                 Err(e) => {
@@ -252,6 +246,10 @@ impl Owner {
     fn password<'a>(&'a self, policy: &'a Policy) -> &'a [u8] {
         self.password.as_deref().unwrap_or(&policy.password)
     }
+}
+
+pub fn bots_supported_for_kind(kind: GameKind) -> bool {
+    matches!(kind, GameKind::Myth2 | GameKind::Tfl)
 }
 
 pub fn bots_mode_supported(d: &GameDescription) -> bool {
@@ -362,14 +360,32 @@ pub fn effective_playable_cap(
     army_slots.min(lobby_playable_cap)
 }
 
+pub fn effective_playable_cap_for_policy(
+    game_dir: &Path,
+    d: &GameDescription,
+    policy: &Policy,
+) -> usize {
+    let lobby_playable_cap = (d.parameters.max_players.max(1) as usize).saturating_sub(1);
+    let army_slots = match policy.kind {
+        PolicyKind::Myth2 => {
+            map_army_slots(game_dir, d, policy.m3_in_m2_catalog.as_deref()).unwrap_or(0)
+        }
+        PolicyKind::Tfl(words) => {
+            crate::tfl_game::map_army_slots(game_dir, words[1], d).unwrap_or(0)
+        }
+        PolicyKind::Myth3(_) => 0,
+    };
+    army_slots.min(lobby_playable_cap)
+}
+
 pub(crate) fn reconcile_bots_for_description(
     host: &mut Host,
     game_dir: &Path,
     d: &GameDescription,
-    m3_catalog: Option<&M3MapsetCatalog>,
+    policy: &Policy,
     announce: bool,
 ) -> bool {
-    if host.kind() != GameKind::Myth2 || !bots_mode_supported(d) {
+    if !bots_supported_for_kind(host.kind()) || !bots_mode_supported(d) {
         let ids = host.bot_ids();
         host.set_bot_evict_cap(None);
         if ids.is_empty() {
@@ -387,7 +403,7 @@ pub(crate) fn reconcile_bots_for_description(
         host.set_bot_evict_cap(None);
         return false;
     }
-    let effective_cap = effective_playable_cap(game_dir, d, m3_catalog);
+    let effective_cap = effective_playable_cap_for_policy(game_dir, d, policy);
     let humans = human_count_on_host(host);
     let max_bots = effective_cap.saturating_sub(humans);
     let before = host.bot_ids().len();
