@@ -1,5 +1,13 @@
 use super::*;
 
+fn write_required_myth2_patches(m2_dir: &Path, dng2: &[u8]) {
+    let plugins = m2_dir.join("plugins");
+    std::fs::create_dir_all(&plugins).expect("create m2 plugins");
+    for patch in mandrake_tag::tag_files::REQUIRED_PATCHES {
+        std::fs::write(plugins.join(patch), dng2).expect("write m2 patch");
+    }
+}
+
 #[test]
 fn menu_art_options_deduplicates_800x600_and_preserves_missing_selection() {
     let installed = vec![
@@ -157,6 +165,7 @@ fn can_play_blocks_only_tfl_while_tfl_sprite_cache_job_is_active() {
 
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
     std::fs::create_dir_all(tfl_dir.join("tags")).expect("create tfl tags");
     std::fs::write(tfl_dir.join("tags/TAGS.GOR"), &gor).expect("write tfl tag");
     std::fs::create_dir_all(m3_dir.join("tags")).expect("create m3 tags");
@@ -283,6 +292,7 @@ fn update_modal_state_transitions_and_play_and_running_guards() {
     dng2[124..128].copy_from_slice(b"dng2");
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
 
     let mut app = LauncherApp::new(dir.clone(), None, None, None);
     app.folders
@@ -1037,6 +1047,7 @@ fn import_myth2_controls_auto_detects_preselects_active_imports_persists_and_pre
     dng2[124..128].copy_from_slice(b"dng2");
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
 
     let prefs_dir = m2_dir.join("Preferences");
     std::fs::create_dir_all(&prefs_dir).expect("create Preferences dir");
@@ -1964,6 +1975,7 @@ fn save_and_play_footer_and_clone_modal_save_custom_preset_and_launch() {
     dng2[124..128].copy_from_slice(b"dng2");
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
 
     let ctx = egui::Context::default();
     LauncherApp::configure_style(&ctx);
@@ -2084,6 +2096,7 @@ fn ballistic_entry_points_and_plugin_notice_forward_data_dirs_theme_and_plugin()
 
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
     std::fs::create_dir_all(m3_dir.join("tags")).expect("create m3 tags");
     std::fs::write(m3_dir.join("tags/small.tag"), &dng2).expect("write m3 tag");
 
@@ -2250,6 +2263,7 @@ fn join_invite_modal_and_replay_film_quick_launch_leave_extra_args_untouched() {
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::create_dir_all(m2_dir.join("recordings")).expect("create m2 recordings");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
     std::fs::create_dir_all(tfl_dir.join("tags/Local/RECO")).expect("create tfl reco");
     std::fs::write(tfl_dir.join("tags/TAGS.GOR"), &gor).expect("write tfl tag");
 
@@ -2439,6 +2453,7 @@ fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_compan
 
     std::fs::create_dir_all(m2_dir.join("tags")).unwrap();
     std::fs::write(m2_dir.join("tags/small install"), &dng2).unwrap();
+    write_required_myth2_patches(&m2_dir, &dng2);
     std::fs::create_dir_all(tfl_dir.join("tags")).unwrap();
     std::fs::write(tfl_dir.join("tags/TAGS.GOR"), &gor).unwrap();
     std::fs::create_dir_all(m3_dir.join("tags")).unwrap();
@@ -3209,6 +3224,7 @@ fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_e
     dng2[0..2].copy_from_slice(&2u16.to_be_bytes());
     dng2[124..128].copy_from_slice(b"dng2");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    write_required_myth2_patches(&m2_dir, &dng2);
 
     let fake_server = dir.join("fake-server.sh");
     std::fs::write(&fake_server, "#!/bin/sh\nsleep 30\n").expect("write fake server");

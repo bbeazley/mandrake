@@ -154,7 +154,60 @@ use crate::app::window::run_window;
 use crate::args::Args;
 use crate::headless_run::run_headless;
 use crate::startup::start_game;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use tracing::info;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompleteGameDataError {
+    pub game_dir: PathBuf,
+    pub missing_patches: Vec<String>,
+    pub missing_plugins: Vec<String>,
+}
+
+impl IncompleteGameDataError {
+    pub fn from_tag_files(game_dir: &Path, files: &mandrake_tag::EngineTagFiles) -> Self {
+        Self {
+            game_dir: game_dir.to_path_buf(),
+            missing_patches: files.missing_patches.clone(),
+            missing_plugins: files.missing_plugins.clone(),
+        }
+    }
+}
+
+impl fmt::Display for IncompleteGameDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.missing_patches.is_empty() {
+            write!(
+                f,
+                "Myth II 1.8.5 is required, but {} is missing required patches: {}.\n\n\
+                 Please install the Myth II 1.8.5 update from Project Magma (projectmagma.net) \
+                 into this folder and try again.",
+                self.game_dir.display(),
+                self.missing_patches.join(", ")
+            )?;
+            if !self.missing_plugins.is_empty() {
+                write!(f, "\nMissing plugins: {}.", self.missing_plugins.join(", "))?;
+            }
+            Ok(())
+        } else if !self.missing_plugins.is_empty() {
+            write!(
+                f,
+                "The Myth II game folder ({}) is missing required plugins: {}.",
+                self.game_dir.display(),
+                self.missing_plugins.join(", ")
+            )
+        } else {
+            write!(
+                f,
+                "The Myth II game folder ({}) has incomplete game data.",
+                self.game_dir.display()
+            )
+        }
+    }
+}
+
+impl std::error::Error for IncompleteGameDataError {}
 
 /// The logger's filter (`main.rs`): `RUST_LOG`'s directives, defaulting to `ERROR` so fatal stop
 /// lines show even when `RUST_LOG` is unset.

@@ -123,11 +123,9 @@ fn build_dialog_resources(
         interface = None;
         files = dialog_tag_files_with_metaserver(game_dir, None, metaserver);
     }
-    anyhow::ensure!(
-        files.complete(),
-        "menus: the tags of {} are incomplete: {files:?}",
-        game_dir.display()
-    );
+    if !files.complete() {
+        return Err(crate::IncompleteGameDataError::from_tag_files(game_dir, &files).into());
+    }
     let game_dir = game_dir.to_path_buf();
     let interface_plugin = interface.map(str::to_owned);
     let metaserver_plugin = metaserver.map(str::to_owned);

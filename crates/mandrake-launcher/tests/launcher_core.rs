@@ -1291,7 +1291,12 @@ fn global_game_folders_caches_validation_with_zero_per_frame_rescans() {
     let m2_dir = base.join("Myth II");
     std::fs::create_dir_all(m2_dir.join("tags")).unwrap();
     let m2_small = m2_dir.join("tags").join("small install");
-    std::fs::write(&m2_small, minimal_dng2_header()).unwrap();
+    let dng2 = minimal_dng2_header();
+    std::fs::write(&m2_small, &dng2).unwrap();
+    std::fs::create_dir_all(m2_dir.join("plugins")).unwrap();
+    for patch in mandrake_tag::tag_files::REQUIRED_PATCHES {
+        std::fs::write(m2_dir.join("plugins").join(patch), &dng2).unwrap();
+    }
 
     let tfl_dir = base.join("Myth_TFL");
     std::fs::create_dir_all(tfl_dir.join("tags")).unwrap();
