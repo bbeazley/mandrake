@@ -40,8 +40,12 @@ const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
 const FF_STOP_COOLDOWN_TICKS: u32 = 10;
 const FOCUS_HYSTERESIS_TICKS: u32 = 20;
 const SCAVENGE_MAX_DIST_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
-const PICKUP_ITEM_RESERVATION_TICKS: u32 = 120;
+const SCAVENGE_ENEMY_CLOSE_RANGE_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
+const PICKUP_ITEM_RESERVATION_TICKS: u32 = 150;
+const PICKUP_ITEM_RETRY_RESERVATION_TICKS: u32 = 360;
 const PICKUP_MOVE_PROTECT_TICKS: u32 = 90;
+const PICKUP_UNIT_COOLDOWN_TICKS: u32 = 180;
+const MAX_PICKUP_ATTEMPTS_PER_ITEM: u8 = 2;
 
 #[derive(Debug, Clone, Copy)]
 struct PickupReservation {
@@ -72,6 +76,9 @@ pub struct MicroMemoryState {
     ff_stop_until: BTreeMap<u16, u32>,
     pickup_until: BTreeMap<(i16, i16), u32>,
     pickup_move_until: BTreeMap<u16, PickupReservation>,
+    pickup_attempts: BTreeMap<(i16, i16), u8>,
+    pickup_unit_tried: BTreeSet<(u16, (i16, i16))>,
+    pickup_unit_cooldown_until: BTreeMap<u16, u32>,
     last_ranged_target: Option<(u16, u32)>,
     last_melee_target: Option<(u16, u32)>,
     first_seen_flight_tick: BTreeMap<i32, u32>,
@@ -3046,6 +3053,14 @@ fn evaluate_untargeted_special<W: BotWorldView + ?Sized>(
     (enemy_count > 0).then_some((enemy_value, enemy_count))
 }
 
+fn pickup_reservation_ticks(attempt: u8) -> u32 {
+    if attempt <= 1 {
+        PICKUP_ITEM_RESERVATION_TICKS
+    } else {
+        PICKUP_ITEM_RETRY_RESERVATION_TICKS
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
     world: &W,
@@ -3061,13 +3076,25 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
     budget_left: usize,
 ) -> Vec<CommandPacket> {
     let items = world.pickable_items();
-    memory.pickup_until.retain(|_, until| tick < *until);
-    memory.pickup_move_until.retain(|_, r| {
-        tick < r.until
-            && items
-                .iter()
-                .any(|it| (it.object_index, it.object_identifier) == r.item_key)
-    });
+    let active_item_keys: BTreeSet<(i16, i16)> = items
+        .iter()
+        .map(|it| (it.object_index, it.object_identifier))
+        .collect();
+    memory
+        .pickup_until
+        .retain(|key, until| tick < *until && active_item_keys.contains(key));
+    memory
+        .pickup_move_until
+        .retain(|_, r| tick < r.until && active_item_keys.contains(&r.item_key));
+    memory
+        .pickup_attempts
+        .retain(|key, _| active_item_keys.contains(key));
+    memory
+        .pickup_unit_tried
+        .retain(|(_, key)| active_item_keys.contains(key));
+    memory
+        .pickup_unit_cooldown_until
+        .retain(|_, until| tick < *until);
 
     if budget_left == 0 || items.is_empty() {
         return Vec::new();
@@ -3090,14 +3117,16 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
     }
 
     let mut enemy_detonators: Vec<(i32, i32)> = Vec::new();
+    let mut enemy_positions: Vec<(i32, i32)> = Vec::new();
     for idx in 0..world.unit_count() {
         let Some(u) = world.unit(idx) else {
             continue;
         };
-        if u.is_enemy_perceivable(world, bot_team)
-            && roles.unit_profile(world, idx).role == UnitRole::Detonator
-        {
-            enemy_detonators.push(u.position);
+        if u.is_enemy_perceivable(world, bot_team) {
+            enemy_positions.push(u.position);
+            if roles.unit_profile(world, idx).role == UnitRole::Detonator {
+                enemy_detonators.push(u.position);
+            }
         }
     }
 
@@ -3117,7 +3146,19 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             || u.has_attack_location_order
             || memory.is_unit_micro_moving(u.id, tick)
             || tick < memory.evasion_until.get(&u.id).copied().unwrap_or(0)
+            || tick
+                < memory
+                    .pickup_unit_cooldown_until
+                    .get(&u.id)
+                    .copied()
+                    .unwrap_or(0)
         {
+            continue;
+        }
+        if enemy_positions.iter().any(|&epos| {
+            distance2d(u.position.0 - epos.0, u.position.1 - epos.1)
+                <= SCAVENGE_ENEMY_CLOSE_RANGE_WU
+        }) {
             continue;
         }
         if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
@@ -3139,6 +3180,11 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 return false;
             }
             let key = (item.object_index, item.object_identifier);
+            if memory.pickup_attempts.get(&key).copied().unwrap_or(0)
+                >= MAX_PICKUP_ATTEMPTS_PER_ITEM
+            {
+                return false;
+            }
             if tick < memory.pickup_until.get(&key).copied().unwrap_or(0) {
                 return false;
             }
@@ -3172,6 +3218,7 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
         if out.len() >= budget_left {
             break;
         }
+        let key = (item.object_index, item.object_identifier);
         let mut best_unit: Option<(i32, usize, u16)> = None;
         for &u_idx in &candidate_units {
             if assigned_units.contains(&u_idx) {
@@ -3180,6 +3227,9 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             let Some(u) = world.unit(u_idx) else {
                 continue;
             };
+            if memory.pickup_unit_tried.contains(&(u.id, key)) {
+                continue;
+            }
             let dist = distance2d(
                 u.position.0 - item.position.0,
                 u.position.1 - item.position.1,
@@ -3207,10 +3257,20 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 &[u_id],
             )
         {
-            let key = (item.object_index, item.object_identifier);
+            let attempts = memory
+                .pickup_attempts
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            memory.pickup_attempts.insert(key, attempts);
+            memory.pickup_unit_tried.insert((u_id, key));
             memory
                 .pickup_until
-                .insert(key, tick + PICKUP_ITEM_RESERVATION_TICKS);
+                .insert(key, tick + pickup_reservation_ticks(attempts));
+            memory
+                .pickup_unit_cooldown_until
+                .insert(u_id, tick + PICKUP_UNIT_COOLDOWN_TICKS);
             memory.pickup_move_until.insert(
                 u_id,
                 PickupReservation {
@@ -3385,4 +3445,370 @@ fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?S
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::roles::default_melee_profile;
+    use crate::bot::strategy::{GAME_TYPE_BODY_COUNT, build_world_snapshot_view};
+    use crate::bot::world::{BotPlayerInfo, CellTerrainSample, ObjectiveFlagView, UnitView};
+    use mandrake_rec::{CommandPayload, CommandType};
+
+    struct PickupTestWorld {
+        units: Vec<UnitView>,
+        items: Vec<PickableItemView>,
+    }
+
+    impl PickupTestWorld {
+        fn unit(slot: usize, id: u16, team: i16, cell: (i32, i32)) -> UnitView {
+            UnitView {
+                slot,
+                id,
+                definition: 0,
+                player_index: team,
+                team,
+                position: (
+                    cell.0 * WORLD_UNITS_PER_CELL + 256,
+                    cell.1 * WORLD_UNITS_PER_CELL + 256,
+                ),
+                z: 0,
+                velocity: (0, 0),
+                facing: 0,
+                health: 220,
+                max_health: 220,
+                alive: true,
+                controllable: true,
+                invisible: false,
+                perceivable_by_enemy: true,
+                submerged: false,
+                in_melee_swing: false,
+                has_target_order: false,
+                target_slot: None,
+                has_attack_location_order: false,
+                attack_location: (0, 0),
+                skip_ranged_squad_move: false,
+                auto_engage_range: 0,
+                is_vip: false,
+                is_prey: false,
+            }
+        }
+
+        fn item(object_index: i16, object_identifier: i16, cell: (i32, i32)) -> PickableItemView {
+            PickableItemView {
+                object_index,
+                object_identifier,
+                position: (
+                    cell.0 * WORLD_UNITS_PER_CELL + 256,
+                    cell.1 * WORLD_UNITS_PER_CELL + 256,
+                ),
+                priority: 800,
+                is_explosive: true,
+            }
+        }
+    }
+
+    impl BotWorldView for PickupTestWorld {
+        fn current_tick(&self) -> u32 {
+            0
+        }
+        fn is_game_over(&self) -> bool {
+            false
+        }
+        fn is_pre_game(&self) -> bool {
+            false
+        }
+        fn game_type(&self) -> i16 {
+            GAME_TYPE_BODY_COUNT
+        }
+        fn game_state(&self) -> i16 {
+            0
+        }
+        fn game_timer(&self) -> i32 {
+            0
+        }
+        fn game_time(&self) -> i32 {
+            9000
+        }
+        fn resolve_player(&self, _net_id: u8) -> Option<BotPlayerInfo> {
+            None
+        }
+        fn teams_are_allied(&self, a: i16, b: i16) -> bool {
+            a == b
+        }
+        fn map_cells(&self) -> (i32, i32) {
+            (48, 48)
+        }
+        fn has_terrain_cells(&self) -> bool {
+            false
+        }
+        fn has_terrain_heights(&self) -> bool {
+            false
+        }
+        fn sample_cell_terrain(&self, _cx: i32, _cy: i32) -> CellTerrainSample {
+            CellTerrainSample::default()
+        }
+        fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
+            0
+        }
+        fn is_point_wet_for_explosives(&self, _pos: (i32, i32)) -> bool {
+            false
+        }
+        fn definition_count(&self) -> usize {
+            1
+        }
+        fn classify_definition(&self, _def_idx: usize) -> UnitProfile {
+            default_melee_profile()
+        }
+        fn unit_count(&self) -> usize {
+            self.units.len()
+        }
+        fn unit(&self, slot: usize) -> Option<UnitView> {
+            self.units.get(slot).copied()
+        }
+        fn flight_count(&self) -> usize {
+            0
+        }
+        fn flight(&self, _index: usize) -> Option<ProjectileFlightView> {
+            None
+        }
+        fn objective_flag_count(&self) -> usize {
+            0
+        }
+        fn objective_flag(&self, _index: usize) -> Option<ObjectiveFlagView> {
+            None
+        }
+        fn pickable_items(&self) -> Vec<PickableItemView> {
+            self.items.clone()
+        }
+        fn can_unit_pick_up(&self, _unit_slot: usize, _item: &PickableItemView) -> bool {
+            true
+        }
+    }
+
+    impl BotCommandEncoder for PickupTestWorld {
+        fn encode_movement(
+            &self,
+            _bot_net_id: u8,
+            _unit_ids: &[u16],
+            _waypoints: &[(i32, i32)],
+            _formation: Option<i16>,
+            _facing: Option<u16>,
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_target(
+            &self,
+            _bot_net_id: u8,
+            _flags: u16,
+            _attacker_ids: &[u16],
+            _target_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_attack_location(
+            &self,
+            _bot_net_id: u8,
+            _point: (i32, i32),
+            _special: bool,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_general(
+            &self,
+            _bot_net_id: u8,
+            _action: u16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_inventory(
+            &self,
+            _bot_net_id: u8,
+            _projectile_definition: i16,
+            _slot: i16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_pick_up(
+            &self,
+            bot_net_id: u8,
+            object_index: i16,
+            object_identifier: i16,
+            unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            let mut raw = Vec::with_capacity(10 + 2 * unit_ids.len());
+            raw.extend_from_slice(&0u16.to_be_bytes());
+            raw.extend_from_slice(&0u16.to_be_bytes());
+            raw.extend_from_slice(&object_index.to_be_bytes());
+            raw.extend_from_slice(&object_identifier.to_be_bytes());
+            raw.extend_from_slice(&(unit_ids.len() as u16).to_be_bytes());
+            for &uid in unit_ids {
+                raw.extend_from_slice(&uid.to_be_bytes());
+            }
+            Some(CommandPacket::parse(
+                0,
+                bot_net_id,
+                CommandType::PickUp.to_u8(),
+                &raw,
+            ))
+        }
+    }
+
+    #[test]
+    fn unit_does_not_retry_same_persistent_ground_item_after_reservation_expires() {
+        let world = PickupTestWorld {
+            units: vec![
+                PickupTestWorld::unit(0, 101, 0, (18, 20)),
+                PickupTestWorld::unit(1, 201, 1, (40, 20)),
+            ],
+            items: vec![PickupTestWorld::item(55, 321, (20, 20))],
+        };
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut memory = MicroMemoryState::default();
+        let focus = world.units[0].position;
+
+        let first = handle_scavenge_pickups(
+            &world,
+            &world,
+            0,
+            1,
+            0,
+            &BotParams::HARD,
+            focus,
+            &mut roles,
+            &snapshot,
+            &mut memory,
+            4,
+        );
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            first[0].payload,
+            CommandPayload::PickUp(ref p)
+                if p.object_index == 55 && p.object_identifier == 321 && p.unit_ids == vec![101]
+        ));
+
+        for tick in [
+            PICKUP_MOVE_PROTECT_TICKS,
+            PICKUP_ITEM_RESERVATION_TICKS,
+            PICKUP_UNIT_COOLDOWN_TICKS,
+            600,
+            1200,
+        ] {
+            let retry = handle_scavenge_pickups(
+                &world,
+                &world,
+                tick,
+                1,
+                0,
+                &BotParams::HARD,
+                focus,
+                &mut roles,
+                &snapshot,
+                &mut memory,
+                4,
+            );
+            assert!(
+                retry.is_empty(),
+                "unit 101 must not retry persistent item (55, 321) at tick {tick}: {retry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_units_stop_after_attempt_cap_on_persistent_ground_items() {
+        let world = PickupTestWorld {
+            units: vec![
+                PickupTestWorld::unit(0, 101, 0, (18, 20)),
+                PickupTestWorld::unit(1, 102, 0, (19, 20)),
+                PickupTestWorld::unit(2, 103, 0, (17, 20)),
+                PickupTestWorld::unit(3, 201, 1, (42, 20)),
+            ],
+            items: vec![
+                PickupTestWorld::item(55, 321, (21, 20)),
+                PickupTestWorld::item(56, 322, (21, 21)),
+                PickupTestWorld::item(57, 323, (21, 19)),
+            ],
+        };
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut memory = MicroMemoryState::default();
+        let focus = world.units[0].position;
+
+        let mut total_orders_per_item: BTreeMap<(i16, i16), usize> = BTreeMap::new();
+        let mut seen_unit_item_pairs: BTreeSet<(u16, (i16, i16))> = BTreeSet::new();
+
+        for tick in (0..=2400).step_by(30) {
+            let cmds = handle_scavenge_pickups(
+                &world,
+                &world,
+                tick,
+                1,
+                0,
+                &BotParams::HARD,
+                focus,
+                &mut roles,
+                &snapshot,
+                &mut memory,
+                4,
+            );
+            for pkt in cmds {
+                let CommandPayload::PickUp(pu) = pkt.payload else {
+                    panic!("expected PickUp packet, got {pkt:?}");
+                };
+                let key = (pu.object_index, pu.object_identifier);
+                let uid = pu.unit_ids[0];
+                assert!(
+                    seen_unit_item_pairs.insert((uid, key)),
+                    "unit {uid} was ordered to pick up {key:?} more than once (tick {tick})"
+                );
+                *total_orders_per_item.entry(key).or_default() += 1;
+            }
+        }
+
+        assert_eq!(total_orders_per_item.len(), 3);
+        for (key, count) in total_orders_per_item {
+            assert_eq!(
+                count,
+                usize::from(MAX_PICKUP_ATTEMPTS_PER_ITEM),
+                "persistent item {key:?} must stop at MAX_PICKUP_ATTEMPTS_PER_ITEM"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_with_enemy_in_close_combat_range_skips_scavenging() {
+        let world = PickupTestWorld {
+            units: vec![
+                PickupTestWorld::unit(0, 101, 0, (18, 20)),
+                PickupTestWorld::unit(1, 201, 1, (22, 20)),
+            ],
+            items: vec![PickupTestWorld::item(55, 321, (16, 20))],
+        };
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut memory = MicroMemoryState::default();
+        let focus = world.units[0].position;
+
+        let cmds = handle_scavenge_pickups(
+            &world,
+            &world,
+            0,
+            1,
+            0,
+            &BotParams::HARD,
+            focus,
+            &mut roles,
+            &snapshot,
+            &mut memory,
+            4,
+        );
+        assert!(
+            cmds.is_empty(),
+            "unit with perceivable enemy within close combat range must not scavenge: {cmds:?}"
+        );
+    }
 }
