@@ -1189,13 +1189,10 @@ impl Myth2Scene {
         );
         let header_chunks = if self.recording_stream.is_active()
             && let Some(game) = game
-            && let Some(menu) = self.menu.as_ref()
+            && self.menu.is_some()
         {
-            self.recording_stream.build_header_chunks(
-                game,
-                &app.sim.carried_initializers,
-                &menu.last_recording_name(),
-            )
+            self.recording_stream
+                .build_header_chunks(game, &app.sim.carried_initializers)
         } else {
             Vec::new()
         };
