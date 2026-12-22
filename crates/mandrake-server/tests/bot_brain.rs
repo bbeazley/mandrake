@@ -6,15 +6,15 @@ use mandrake_server::bot::roles::{
     MONSTER_MODE_DEAD, MONSTER_MODE_DYING, OBJECT_FLAG_MEDIA_SUBMERGED, OBJECT_FLAG_NO_SHAPE,
 };
 use mandrake_server::bot::{
-    BotBrain, BotDifficulty, BotMatchRoster, BotParams, FORMATION_LOOSE_LINE,
-    FORMATION_STAGGERED_LINE, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL,
-    GAME_TYPE_LAST_MAN_ON_THE_HILL, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP,
-    KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS, MAX_COMMANDS_PER_SECOND,
-    MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, MediaDepth,
-    PROJECTILE_FLAG_MEDIA_EXTINGUISHED, RATE_WINDOW_TICKS, StrategicPosture, TARGET_FLAG_SPECIAL,
-    TerrainGrid, UnitRole, classify_definition, classify_monster, has_clear_ballistic_los,
-    is_enemy_perceivable, is_friendly_controllable, is_point_wet_for_explosives,
-    is_valid_dedicated_myth2_command,
+    BotBrain, BotCommandEncoder, BotDifficulty, BotMatchRoster, BotParams, BotWorldView,
+    FORMATION_LOOSE_LINE, FORMATION_STAGGERED_LINE, GAME_TYPE_BODY_COUNT,
+    GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL, GENERAL_SCATTER, GENERAL_SPECIAL,
+    GENERAL_STOP, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
+    MAX_COMMANDS_PER_SECOND, MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, MediaDepth,
+    Myth2WorldView, PROJECTILE_FLAG_MEDIA_EXTINGUISHED, RATE_WINDOW_TICKS, StrategicPosture,
+    TARGET_FLAG_SPECIAL, TerrainGrid, UnitRole, classify_definition, classify_monster,
+    has_clear_ballistic_los, is_enemy_perceivable, is_friendly_controllable,
+    is_point_wet_for_explosives, is_valid_dedicated_myth2_command,
 };
 use mandrake_sim::engine_move::{EngineMover, MoveMode, MovementDefinition, distance2d};
 use mandrake_sim::engine_rng::{
@@ -2694,5 +2694,204 @@ fn squad_orders_maintain_distinct_depth_and_lateral_spacing() {
             && d_vanguard_enemy < d_artillery_enemy
             && d_vanguard_enemy < d_healer_enemy,
         "vanguard must lead in front of ranged, artillery, and healers: v={d_vanguard_enemy} r={d_ranged_enemy} b={d_artillery_enemy} h={d_healer_enemy}"
+    );
+}
+
+#[test]
+fn myth2_pick_up_encoding_validation_and_ghol_scavenging_micro() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+
+    let pus_proj = FourCC::new(*b"ppkt");
+    register_proj(
+        &mut sim.engine,
+        pus_proj,
+        0,
+        1,
+        DAMAGE_FLAG_AREA,
+        90,
+        3 * WORLD_UNITS_PER_CELL as i16,
+        150,
+        None,
+        None,
+    );
+    sim.engine
+        .catalog
+        .projectiles
+        .get_mut(&pus_proj)
+        .unwrap()
+        .raw[0x26..0x28]
+        .copy_from_slice(&7i16.to_be_bytes());
+
+    let ghol_def = add_monster_def(
+        &mut sim.engine,
+        FourCC::new(*b"mghl"),
+        1,
+        0,
+        0,
+        FourCC::new(*b"pswd"),
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    {
+        let raw = &mut sim.engine.monster_definitions[ghol_def].ai.raw;
+        raw[0..4].copy_from_slice(&0u32.to_be_bytes());
+        raw[0x8a..0x8c].copy_from_slice(&7i16.to_be_bytes());
+    }
+    sim.engine.monster_definitions[defs.warrior].ai.raw[0x8a..0x8c]
+        .copy_from_slice(&(-1i16).to_be_bytes());
+
+    let (ghol1_slot, ghol1_id) = spawn_unit(&mut sim, ghol_def, 1, 0, (18, 20), 220, 220);
+    let (ghol2_slot, ghol2_id) = spawn_unit(&mut sim, ghol_def, 1, 0, (19, 20), 220, 220);
+    let (war_slot, _) = spawn_unit(&mut sim, defs.warrior, 1, 0, (17, 20), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (42, 20), 400, 400);
+
+    let pus_pos = (
+        21 * WORLD_UNITS_PER_CELL + 256,
+        20 * WORLD_UNITS_PER_CELL + 256,
+    );
+    let mut pus_obj = EngineObject::new(55, COLL_TAG);
+    pus_obj.identifier = 321;
+    pus_obj.kind = 4;
+    sim.engine.projectiles.push(EngineProjectile {
+        marker: 0,
+        identifier: 321,
+        definition: pus_proj,
+        first_draw: 0,
+        object: pus_obj,
+        position: pus_pos,
+        charge_time: 0,
+        facing: 0,
+        elevation: 0,
+        cell_link: 0,
+    });
+
+    let view = Myth2WorldView::new(&sim);
+    let items = view.pickable_items();
+    assert_eq!(items.len(), 1);
+    let item = items[0];
+    assert_eq!(item.object_index, 55);
+    assert_eq!(item.object_identifier, 321);
+    assert_eq!(item.position, pus_pos);
+    assert!(item.is_explosive);
+    assert!(item.priority >= 700);
+    assert!(view.can_unit_pick_up(ghol1_slot, &item));
+    assert!(view.can_unit_pick_up(ghol2_slot, &item));
+    assert!(!view.can_unit_pick_up(war_slot, &item));
+
+    let pkt = view
+        .encode_pick_up(1, item.object_index, item.object_identifier, &[ghol1_id])
+        .expect("encode_pick_up produces packet");
+    assert_eq!(pkt.command_type, CommandType::PickUp);
+    assert!(is_valid_dedicated_myth2_command(
+        pkt.command_type.to_u8(),
+        &pkt.raw_payload,
+        sim.engine.players.players.len(),
+    ));
+    assert!(matches!(
+        pkt.payload,
+        CommandPayload::PickUp(ref p)
+            if p.flags == 0
+                && p.object_index == 55
+                && p.object_identifier == 321
+                && p.unit_ids == vec![ghol1_id]
+    ));
+
+    let mut bot = BotBrain::with_params(1011, 1, 0, BotParams::NORMAL);
+    let cmds_t0 = bot.tick_at(&sim, 0);
+    let pickups_t0: Vec<_> = cmds_t0
+        .iter()
+        .filter_map(|p| match &p.payload {
+            CommandPayload::PickUp(pu) => Some(pu),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pickups_t0.len(),
+        1,
+        "only one ghol must be ordered to pick up the pus packet: {cmds_t0:?}"
+    );
+    assert_eq!(pickups_t0[0].object_index, 55);
+    assert_eq!(pickups_t0[0].object_identifier, 321);
+    assert_eq!(pickups_t0[0].unit_ids.len(), 1);
+    assert!(
+        pickups_t0[0].unit_ids[0] == ghol1_id || pickups_t0[0].unit_ids[0] == ghol2_id,
+        "pickup unit must be one of the ghols"
+    );
+
+    let cmds_t10 = bot.tick_at(&sim, 10);
+    assert!(
+        cmds_t10
+            .iter()
+            .all(|p| p.command_type != CommandType::PickUp),
+        "reserved pus packet must not trigger duplicate PickUp orders on next micro tick: {cmds_t10:?}"
+    );
+
+    let (mut unsafe_sim, udefs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    register_proj(
+        &mut unsafe_sim.engine,
+        pus_proj,
+        0,
+        1,
+        DAMAGE_FLAG_AREA,
+        90,
+        3 * WORLD_UNITS_PER_CELL as i16,
+        150,
+        None,
+        None,
+    );
+    unsafe_sim
+        .engine
+        .catalog
+        .projectiles
+        .get_mut(&pus_proj)
+        .unwrap()
+        .raw[0x26..0x28]
+        .copy_from_slice(&7i16.to_be_bytes());
+    let ughol_def = add_monster_def(
+        &mut unsafe_sim.engine,
+        FourCC::new(*b"mghl"),
+        1,
+        0,
+        0,
+        FourCC::new(*b"pswd"),
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    {
+        let raw = &mut unsafe_sim.engine.monster_definitions[ughol_def].ai.raw;
+        raw[0..4].copy_from_slice(&0u32.to_be_bytes());
+        raw[0x8a..0x8c].copy_from_slice(&7i16.to_be_bytes());
+    }
+    spawn_unit(&mut unsafe_sim, ughol_def, 1, 0, (14, 20), 220, 220);
+    spawn_unit(&mut unsafe_sim, udefs.warrior, 2, 1, (20, 20), 400, 400);
+    spawn_unit(&mut unsafe_sim, udefs.warrior, 2, 1, (21, 20), 400, 400);
+    spawn_unit(&mut unsafe_sim, udefs.warrior, 2, 1, (20, 21), 400, 400);
+    let mut unsafe_pus_obj = EngineObject::new(56, COLL_TAG);
+    unsafe_pus_obj.identifier = 322;
+    unsafe_pus_obj.kind = 4;
+    unsafe_sim.engine.projectiles.push(EngineProjectile {
+        marker: 0,
+        identifier: 322,
+        definition: pus_proj,
+        first_draw: 0,
+        object: unsafe_pus_obj,
+        position: (
+            20 * WORLD_UNITS_PER_CELL + 256,
+            20 * WORLD_UNITS_PER_CELL + 256,
+        ),
+        charge_time: 0,
+        facing: 0,
+        elevation: 0,
+        cell_link: 0,
+    });
+    let mut unsafe_bot = BotBrain::with_params(1012, 1, 0, BotParams::NORMAL);
+    let unsafe_cmds = unsafe_bot.tick_at(&unsafe_sim, 0);
+    assert!(
+        unsafe_cmds
+            .iter()
+            .all(|p| p.command_type != CommandType::PickUp),
+        "ghol must skip a pus packet surrounded by an overwhelming enemy cluster: {unsafe_cmds:?}"
     );
 }

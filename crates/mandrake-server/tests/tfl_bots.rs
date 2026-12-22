@@ -11,7 +11,7 @@ use mandrake_net::lobby::ChatTo;
 use mandrake_net::ours::{BOT_MARK, is_bot_record};
 use mandrake_net::player_data::{JoinRequest, PlayerData, TFL_BUILD_NUMBER, TFL_PLAYER_VERSION};
 use mandrake_net::tfl::TflWireMode;
-use mandrake_rec::{CommandType, WORLD_UNITS_PER_CELL};
+use mandrake_rec::{CommandPayload, CommandType, WORLD_UNITS_PER_CELL};
 use mandrake_server::bot::{
     BotCommandEncoder, BotDifficulty, BotMatchRoster, BotWorldView, FORMATION_LONG_LINE,
     FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE, GENERAL_HOLD,
@@ -837,4 +837,85 @@ fn tfl_stock15_wire_mode_supports_bot_seats_and_commands() {
     let general_payload = vec![0, 0, 0, 0, 0, 1, 0, 100];
     assert!(host.send_bot_command(bot_id, CommandType::General.to_u8(), general_payload));
     let _ = host.poll(40);
+}
+
+#[test]
+fn tfl_pick_up_encoding_inspection_and_round_trip() {
+    let dir = SynthTflGameDir::new("pickup");
+    let words = mandrake_tag::tag_files::tfl_data_checksums(&dir.root, None).unwrap();
+    let mut desc = mandrake_session::net::tfl_host_description(
+        &mandrake_session::Text(b"TFL PickUp".to_vec()),
+        &mandrake_session::Text::default(),
+        words,
+    );
+    desc.parameters.mesh = *b"4arm";
+    desc.parameters.game_type = 0;
+    desc.parameters.time_limit = 9_000;
+    desc.parameters.planning_time = 0;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 1;
+    let mut p2 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    p2.net_id = 2;
+    p2.field_22 = BOT_MARK;
+    let game = mandrake_net::tfl::new_game(&desc, &[p1, p2], 0).unwrap();
+    let film_bytes = mandrake_server::tfl_game::film(&game, words, b"", 0, &[], &[]);
+    let mut sim = TflSim::network_game(&dir.root, &film_bytes).unwrap();
+
+    let bot_info = TflWorldView::new(&sim)
+        .resolve_player(2)
+        .expect("bot player resolved");
+    let bot_slot = sim
+        .monsters
+        .iter()
+        .position(|m| m.identifier != 0 && m.team == bot_info.team)
+        .expect("bot unit exists");
+    let bot_unit_id = sim.monsters[bot_slot].identifier as u16;
+    let unit_obj = &sim.objects[sim.monsters[bot_slot].object];
+    let item_x = unit_obj.x + WORLD_UNITS_PER_CELL;
+    let item_y = unit_obj.y;
+
+    let mut ground_item = unit_obj.clone();
+    ground_item.kind = 4;
+    ground_item.identifier = 777;
+    ground_item.flags = 0;
+    ground_item.x = item_x;
+    ground_item.y = item_y;
+    ground_item.sleeping = Some(PROJ_BOTTLE);
+    let obj_idx = sim.objects.len() as i16;
+    sim.objects.push(ground_item);
+
+    let view = TflWorldView::new(&sim);
+    let items = view.pickable_items();
+    let found = items
+        .iter()
+        .find(|it| it.object_index == obj_idx && it.object_identifier == 777)
+        .expect("sleeping bottle must be exposed in TflWorldView::pickable_items");
+    assert!(found.is_explosive);
+    assert_eq!(found.position, (item_x, item_y));
+    assert_eq!(
+        view.can_unit_pick_up(bot_slot, found),
+        sim.could_take_object(bot_slot, obj_idx as usize)
+    );
+
+    let mut pkt = view
+        .encode_pick_up(2, obj_idx, 777, &[bot_unit_id])
+        .expect("TFL PickUp packet");
+    assert_eq!(pkt.command_type, CommandType::PickUp);
+    assert!(matches!(
+        pkt.payload,
+        CommandPayload::PickUp(ref p)
+            if p.flags == 0
+                && p.object_index == obj_idx
+                && p.object_identifier == 777
+                && p.unit_ids == vec![bot_unit_id]
+    ));
+
+    let mut net_game = NetGame::new(0, 0);
+    pkt.tick = 0;
+    pkt.player_index = bot_info.player_index as u8;
+    net_game.queue_incoming_command(pkt);
+    net_game
+        .body(&mut sim)
+        .expect("TflSim executes PickUp packet cleanly");
+    assert!(!net_game.out_of_sync_flag);
 }

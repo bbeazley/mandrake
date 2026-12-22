@@ -23,7 +23,8 @@ pub use commands::{
     FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
     GENERAL_HOLD, GENERAL_RETREAT, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP,
     TARGET_FLAG_SPECIAL, encode_attack_location, encode_general, encode_inventory, encode_movement,
-    encode_sync_formation, encode_target, is_valid_dedicated_myth2_command, is_valid_formation_id,
+    encode_pick_up, encode_sync_formation, encode_target, is_valid_dedicated_myth2_command,
+    is_valid_formation_id,
 };
 pub use m3::{M3WorldView, sanitize_m3_formation_definition};
 pub use micro::{
@@ -59,7 +60,7 @@ pub use terrain::{
 pub use tfl::TflWorldView;
 pub use world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, ProjectileFlightView, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitView,
 };
 
 pub const STRATEGIC_CADENCE_TICKS: u32 = 60;

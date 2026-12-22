@@ -18,7 +18,8 @@ use crate::bot::roles::{RoleCache, UnitProfile, UnitRole};
 use crate::bot::strategy::WorldSnapshot;
 use crate::bot::terrain::{MediaDepth, TerrainGrid};
 use crate::bot::world::{
-    BotCommandEncoder, BotWorldView, HealerAction, ProjectileFlightView, unit_centerpoint,
+    BotCommandEncoder, BotWorldView, HealerAction, PickableItemView, ProjectileFlightView,
+    unit_centerpoint,
 };
 
 const DEFAULT_FF_MARGIN_WU: i32 = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
@@ -30,6 +31,16 @@ const SPECIAL_COOLDOWN_TICKS: u32 = 25;
 const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
 const FF_STOP_COOLDOWN_TICKS: u32 = 10;
 const FOCUS_HYSTERESIS_TICKS: u32 = 20;
+const SCAVENGE_MAX_DIST_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
+const PICKUP_ITEM_RESERVATION_TICKS: u32 = 120;
+const PICKUP_MOVE_PROTECT_TICKS: u32 = 90;
+
+#[derive(Debug, Clone, Copy)]
+struct PickupReservation {
+    until: u32,
+    item_key: (i16, i16),
+    position: (i32, i32),
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct MicroMemoryState {
@@ -40,6 +51,8 @@ pub struct MicroMemoryState {
     special_until: BTreeMap<u16, u32>,
     healed_target_until: BTreeMap<u16, u32>,
     ff_stop_until: BTreeMap<u16, u32>,
+    pickup_until: BTreeMap<(i16, i16), u32>,
+    pickup_move_until: BTreeMap<u16, PickupReservation>,
     last_ranged_target: Option<(u16, u32)>,
     last_melee_target: Option<(u16, u32)>,
     first_seen_flight_tick: BTreeMap<i32, u32>,
@@ -90,6 +103,14 @@ impl MicroMemoryState {
     pub fn is_unit_micro_moving(&self, unit_id: u16, tick: u32) -> bool {
         tick < self.evasion_move_until.get(&unit_id).copied().unwrap_or(0)
             || tick < self.kite_move_until.get(&unit_id).copied().unwrap_or(0)
+            || tick < self.pickup_move_until.get(&unit_id).map_or(0, |r| r.until)
+    }
+
+    fn is_unit_picking_up_near(&self, unit_id: u16, pos: (i32, i32), tick: u32) -> bool {
+        self.pickup_move_until.get(&unit_id).is_some_and(|r| {
+            tick < r.until
+                && distance2d(pos.0 - r.position.0, pos.1 - r.position.1) <= WORLD_UNITS_PER_CELL
+        })
     }
 
     pub fn sync_active_flights(&mut self, sim: &Simulation, tick: u32) {
@@ -543,6 +564,22 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
             tick,
             bot_net_id,
             params,
+            roles,
+            snapshot,
+            memory,
+            budget_left - out.len(),
+        ));
+    }
+
+    if out.len() < budget_left {
+        out.extend(handle_scavenge_pickups(
+            world,
+            encoder,
+            tick,
+            bot_net_id,
+            bot_team,
+            params,
+            focus_pos,
             roles,
             snapshot,
             memory,
@@ -1405,8 +1442,10 @@ struct FlightHazard {
     velocity: (i32, i32),
     radius: i32,
     corridor_radius: i32,
+    countdown: i32,
     is_explosive: bool,
     is_stationary_explosive: bool,
+    enemy_owned: bool,
 }
 
 fn point_in_any_hazard(pos: (i32, i32), hazards: &[FlightHazard]) -> bool {
@@ -1479,6 +1518,9 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
                 }
             }
             fh.key = proj.tracking_key;
+            fh.enemy_owned = proj
+                .owner_team
+                .is_some_and(|t| t != bot_team && !world.teams_are_allied(bot_team, t));
             flight_hazards.push(fh);
         }
     }
@@ -1486,6 +1528,12 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
     if point_hazards.is_empty() && flight_hazards.is_empty() {
         return Vec::new();
     }
+
+    let pickable_items = if flight_hazards.iter().any(|fh| fh.is_stationary_explosive) {
+        world.pickable_items()
+    } else {
+        Vec::new()
+    };
 
     let friendly_non_detonators = snapshot
         .friendly_vanguard
@@ -1523,6 +1571,19 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
         for fh in &flight_hazards {
             if locked_in_swordfight && !fh.is_explosive {
                 continue;
+            }
+            if fh.is_stationary_explosive && fh.countdown <= 0 && !fh.enemy_owned {
+                if memory.is_unit_picking_up_near(id, fh.impact, tick) {
+                    continue;
+                }
+                let is_harmless_pickable = pickable_items.iter().any(|item| {
+                    distance2d(item.position.0 - fh.impact.0, item.position.1 - fh.impact.1)
+                        <= WORLD_UNITS_PER_CELL / 2
+                        && world.can_unit_pick_up(f_idx, item)
+                });
+                if is_harmless_pickable {
+                    continue;
+                }
             }
             let in_impact =
                 distance2d(u.position.0 - fh.impact.0, u.position.1 - fh.impact.1) <= fh.radius;
@@ -1759,8 +1820,10 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
             velocity: (0, 0),
             radius: danger_radius,
             corridor_radius: 0,
+            countdown: proj.countdown,
             is_explosive,
             is_stationary_explosive: is_explosive,
+            enemy_owned: false,
         });
     }
 
@@ -1821,8 +1884,10 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
         velocity: (vx, vy),
         radius: danger_radius,
         corridor_radius,
+        countdown: proj.countdown,
         is_explosive,
         is_stationary_explosive: false,
+        enemy_owned: false,
     })
 }
 
@@ -1956,6 +2021,224 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
     }
 
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
+    tick: u32,
+    bot_net_id: u8,
+    bot_team: i16,
+    params: &BotParams,
+    focus_pos: (i32, i32),
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    memory: &mut MicroMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
+    let items = world.pickable_items();
+    memory.pickup_until.retain(|_, until| tick < *until);
+    memory.pickup_move_until.retain(|_, r| {
+        tick < r.until
+            && items
+                .iter()
+                .any(|it| (it.object_index, it.object_identifier) == r.item_key)
+    });
+
+    if budget_left == 0 || items.is_empty() {
+        return Vec::new();
+    }
+
+    let mut active_hazards: Vec<FlightHazard> = Vec::new();
+    for idx in 0..world.flight_count() {
+        let Some(proj) = world.flight(idx) else {
+            continue;
+        };
+        let Some(mut fh) = inspect_flight_hazard(world, &proj) else {
+            continue;
+        };
+        fh.enemy_owned = proj
+            .owner_team
+            .is_some_and(|t| t != bot_team && !world.teams_are_allied(bot_team, t));
+        if !fh.is_stationary_explosive || fh.countdown > 0 || fh.enemy_owned {
+            active_hazards.push(fh);
+        }
+    }
+
+    let mut enemy_detonators: Vec<(i32, i32)> = Vec::new();
+    for idx in 0..world.unit_count() {
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        if u.is_enemy_perceivable(world, bot_team)
+            && roles.unit_profile(world, idx).role == UnitRole::Detonator
+        {
+            enemy_detonators.push(u.position);
+        }
+    }
+
+    let mut candidate_units: Vec<usize> = Vec::new();
+    for &f_idx in snapshot
+        .friendly_vanguard
+        .iter()
+        .chain(snapshot.friendly_ranged.iter())
+        .chain(snapshot.friendly_artillery.iter())
+        .chain(snapshot.friendly_healers.iter())
+    {
+        let Some(u) = world.unit(f_idx) else {
+            continue;
+        };
+        if u.in_melee_swing
+            || u.has_target_order
+            || u.has_attack_location_order
+            || memory.is_unit_micro_moving(u.id, tick)
+            || tick < memory.evasion_until.get(&u.id).copied().unwrap_or(0)
+        {
+            continue;
+        }
+        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+            > params.attention_radius_wu
+        {
+            continue;
+        }
+        candidate_units.push(f_idx);
+    }
+
+    if candidate_units.is_empty() {
+        return Vec::new();
+    }
+
+    let mut safe_items: Vec<PickableItemView> = items
+        .into_iter()
+        .filter(|item| {
+            if item.object_index < 0 || item.object_identifier == 0 {
+                return false;
+            }
+            let key = (item.object_index, item.object_identifier);
+            if tick < memory.pickup_until.get(&key).copied().unwrap_or(0) {
+                return false;
+            }
+            if point_in_any_hazard(item.position, &active_hazards) {
+                return false;
+            }
+            if enemy_detonators.iter().any(|&dpos| {
+                distance2d(dpos.0 - item.position.0, dpos.1 - item.position.1)
+                    <= DETONATOR_EVADE_RADIUS_WU
+            }) {
+                return false;
+            }
+            !is_pickup_surrounded_by_enemies(world, roles, bot_team, item.position)
+        })
+        .collect();
+
+    if safe_items.is_empty() {
+        return Vec::new();
+    }
+
+    safe_items.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.object_index.cmp(&b.object_index))
+    });
+
+    let mut out = Vec::new();
+    let mut assigned_units = BTreeSet::new();
+
+    for item in &safe_items {
+        if out.len() >= budget_left {
+            break;
+        }
+        let mut best_unit: Option<(i32, usize, u16)> = None;
+        for &u_idx in &candidate_units {
+            if assigned_units.contains(&u_idx) {
+                continue;
+            }
+            let Some(u) = world.unit(u_idx) else {
+                continue;
+            };
+            let dist = distance2d(
+                u.position.0 - item.position.0,
+                u.position.1 - item.position.1,
+            );
+            if dist > SCAVENGE_MAX_DIST_WU {
+                continue;
+            }
+            if segment_hits_any_hazard(u.position, item.position, &active_hazards) {
+                continue;
+            }
+            if !world.can_unit_pick_up(u_idx, item) {
+                continue;
+            }
+            let score = item.priority - dist / 8;
+            if best_unit.is_none_or(|(bs, _, _)| score > bs) {
+                best_unit = Some((score, u_idx, u.id));
+            }
+        }
+
+        if let Some((_, u_idx, u_id)) = best_unit
+            && let Some(pkt) = encoder.encode_pick_up(
+                bot_net_id,
+                item.object_index,
+                item.object_identifier,
+                &[u_id],
+            )
+        {
+            let key = (item.object_index, item.object_identifier);
+            memory
+                .pickup_until
+                .insert(key, tick + PICKUP_ITEM_RESERVATION_TICKS);
+            memory.pickup_move_until.insert(
+                u_id,
+                PickupReservation {
+                    until: tick + PICKUP_MOVE_PROTECT_TICKS,
+                    item_key: key,
+                    position: item.position,
+                },
+            );
+            assigned_units.insert(u_idx);
+            out.push(pkt);
+        }
+    }
+
+    out
+}
+
+fn is_pickup_surrounded_by_enemies<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    item_pos: (i32, i32),
+) -> bool {
+    let mut enemy_count = 0i32;
+    let mut close_enemy_count = 0i32;
+    let mut enemy_value = 0i32;
+    let mut ally_value = 0i32;
+
+    for idx in 0..world.unit_count() {
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        let d = distance2d(u.position.0 - item_pos.0, u.position.1 - item_pos.1);
+        if d > 5 * WORLD_UNITS_PER_CELL {
+            continue;
+        }
+        if d <= 4 * WORLD_UNITS_PER_CELL && u.is_enemy_perceivable(world, bot_team) {
+            let p = roles.unit_profile(world, idx);
+            enemy_count += 1;
+            if d <= 2 * WORLD_UNITS_PER_CELL {
+                close_enemy_count += 1;
+            }
+            enemy_value = enemy_value.saturating_add(u.combat_value(&p));
+        } else if u.is_friendly_or_allied_present(world, bot_team) {
+            let p = roles.unit_profile(world, idx);
+            ally_value = ally_value.saturating_add(u.combat_value(&p));
+        }
+    }
+
+    (enemy_count >= 2 && enemy_value > ally_value.saturating_mul(2))
+        || (enemy_count >= 3 && enemy_value > ally_value)
+        || (close_enemy_count >= 1 && enemy_value > ally_value)
 }
 
 #[allow(clippy::too_many_arguments)]

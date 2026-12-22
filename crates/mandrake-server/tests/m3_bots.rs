@@ -19,8 +19,8 @@ use mandrake_net::ours::{BOT_MARK, is_bot_record};
 use mandrake_net::player_data::{JoinRequest, M3_BUILD_NUMBER, M3_PLAYER_VERSION, PlayerData};
 use mandrake_rec::WORLD_UNITS_PER_CELL;
 use mandrake_rec::m3::{
-    M3_WIRE_ATTACK_LOCATION, M3_WIRE_GENERAL, M3_WIRE_MOVEMENT, M3_WIRE_SYNC_FORMATION,
-    M3_WIRE_TARGET, M3Command, decode_m3_command,
+    M3_WIRE_ATTACK_LOCATION, M3_WIRE_GENERAL, M3_WIRE_MOVEMENT, M3_WIRE_PICK_UP,
+    M3_WIRE_SYNC_FORMATION, M3_WIRE_TARGET, M3Command, decode_m3_command,
 };
 use mandrake_server::bot::{
     BotCommandEncoder, BotDifficulty, BotMatchRoster, BotWorldView, FORMATION_LONG_LINE,
@@ -1015,4 +1015,98 @@ fn m3_lobby_bot_commands_reserved_slots_mode_filter_and_eviction() {
     signal_ctf.stop.store(true, Ordering::Release);
     owner_ctf.leave();
     assert!(handle_ctf.join().unwrap().is_ok());
+}
+
+#[test]
+fn m3_pick_up_encoding_inspection_and_round_trip() {
+    let dir = SynthM3GameDir::new("pickup");
+    let checksum = mandrake_session::m3::m3_dir_foundation_checksum(&dir.root);
+    let mut desc = mandrake_session::net::m3_host_description(
+        &mandrake_session::Text(b"M3 PickUp".to_vec()),
+        &mandrake_session::Text::default(),
+        checksum,
+        Some((FourCC(*b"4arm"), b"Four Armies")),
+        PluginList::default(),
+    );
+    desc.parameters.game_type = 0;
+    desc.parameters.time_limit = 9_000;
+    desc.parameters.planning_time = 0;
+
+    let mut server = PlayerData::new(b"Server", b"Server", [0; 8]);
+    server.net_id = 0;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 1;
+    let mut p2 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    p2.net_id = 2;
+    p2.field_22 = BOT_MARK;
+    let header = mandrake_net::m3::new_game(&desc, &[server, p1, p2], 0).unwrap();
+    let archive = mandrake_tag::m3::open_m3_tags(&dir.root).unwrap();
+    let mut sim = M3Sim::new_network(&archive, header).unwrap();
+
+    let bot_info = M3WorldView::new(&sim)
+        .resolve_player(2)
+        .expect("bot player resolved");
+    let bot_slot = sim
+        .monsters
+        .iter()
+        .position(|m| m.alive && m.identifier != 0 && m.team == bot_info.team)
+        .expect("bot unit exists");
+    let bot_unit_id = sim.monsters[bot_slot].identifier as u16;
+    let unit_obj = sim.objects[sim.monsters[bot_slot].object_index].clone();
+    let item_x = unit_obj.x + WORLD_UNITS_PER_CELL;
+    let item_y = unit_obj.y;
+
+    let mut ground_item = unit_obj;
+    ground_item.owner_type = 4;
+    ground_item.dormant_proj_tag = Some(PROJ_BOTTLE);
+    ground_item.active_proj_tag = None;
+    ground_item.identifier = 888;
+    ground_item.flags = 0;
+    ground_item.x = item_x;
+    ground_item.y = item_y;
+    let obj_idx = sim.objects.len() as i16;
+    sim.objects.push(ground_item);
+
+    let view = M3WorldView::new(&sim);
+    let items = view.pickable_items();
+    let found = items
+        .iter()
+        .find(|it| it.object_index == obj_idx && it.object_identifier == 888)
+        .expect("dormant bottle must be exposed in M3WorldView::pickable_items");
+    assert!(found.is_explosive);
+    assert_eq!(found.position, (item_x, item_y));
+    let expected_can_pick_up = mandrake_m3_sim::monsters::monster_could_pick_up_object(
+        &sim.data,
+        &sim.objects,
+        &sim.monsters,
+        bot_slot,
+        obj_idx as usize,
+        sim.objects[obj_idx as usize].generation,
+    );
+    assert_eq!(
+        view.can_unit_pick_up(bot_slot, found),
+        expected_can_pick_up != 0 && expected_can_pick_up != 3
+    );
+
+    let mut pkt = view
+        .encode_pick_up(2, obj_idx, 888, &[bot_unit_id])
+        .expect("M3 PickUp packet");
+    assert_eq!(pkt.command_type.to_u8(), M3_WIRE_PICK_UP);
+    assert!(matches!(
+        decode_m3_command(&pkt),
+        Some(M3Command::PickUp(p))
+            if p.flags == 0
+                && p.object_index == obj_idx
+                && p.object_identifier == 888
+                && p.unit_ids == vec![bot_unit_id]
+    ));
+
+    let mut net_game = NetGame::new(0, 0);
+    pkt.tick = 0;
+    pkt.player_index = bot_info.player_index as u8;
+    net_game.queue_incoming_command(pkt);
+    net_game
+        .body(&mut sim)
+        .expect("M3Sim executes PickUp packet cleanly");
+    assert!(!net_game.out_of_sync_flag);
 }

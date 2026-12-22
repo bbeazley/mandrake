@@ -1,9 +1,12 @@
+use std::collections::BTreeSet;
+
 use mandrake_common::FourCC;
 use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
 use mandrake_sim::Simulation;
 use mandrake_sim::attack_ai::AttackDefinition;
 use mandrake_sim::engine_move::trig_tables;
-use mandrake_sim::engine_rng::{EngineMonster, EngineWorld, MonsterDefinition};
+use mandrake_sim::engine_rng::{EngineMonster, EngineObject, EngineWorld, MonsterDefinition};
+use mandrake_sim::flight::DormantObject;
 use mandrake_sim::formations::FormationDefinition;
 use mandrake_sim::passability::{
     CELL_KILLED, CELL_MEDIA, TERRAIN_FLYING_IMPASSABLE, TERRAIN_WALKING_IMPASSABLE,
@@ -26,7 +29,7 @@ use crate::bot::strategy::GAME_TYPE_BODY_COUNT;
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, ProjectileFlightView, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitView,
 };
 
 pub const MONSTER_FLAG_UNCONTROLLABLE: u32 = 0x1000_0000;
@@ -40,6 +43,7 @@ pub const PROJECTILE_FLAG_MEDIA_EXTINGUISHED: u32 = 0x0001_0000;
 pub const MONSTER_MODE_DYING: u8 = 13;
 pub const MONSTER_MODE_DEAD: u8 = 14;
 
+const OBJECT_FLAG_FORCED_PICKUP: u32 = 0x0010_0000;
 const ATTACK_FLAG_SELF_UNTARGETED: u16 = 0x0040;
 const ATTACK_FLAG_SPECIAL: u16 = 0x0080;
 const ATTACK_FLAG3C_FRIENDLY_SPECIAL: u16 = 0x0001;
@@ -242,6 +246,35 @@ impl BotWorldView for Myth2WorldView<'_> {
             holder_team: flag.team,
         })
     }
+
+    fn pickable_items(&self) -> Vec<PickableItemView> {
+        collect_myth2_pickable_items(
+            &self.sim.engine,
+            &self.sim.combat.flight.flights,
+            &self.sim.combat.flight.dormant,
+        )
+    }
+
+    fn can_unit_pick_up(&self, unit_slot: usize, item: &PickableItemView) -> bool {
+        if unit_slot >= self.sim.engine.monsters.len() {
+            return false;
+        }
+        let primary = self.sim.engine.monster_could_pick_up_object_in(
+            unit_slot,
+            (item.object_index, item.object_identifier),
+            &self.sim.combat.flight.flights,
+            &self.sim.combat.flight.dormant,
+        );
+        if matches!(primary, Ok(bits) if bits != 0 && bits != 3) {
+            return true;
+        }
+        let fallback = self.sim.engine.monster_could_pick_up_object(
+            unit_slot,
+            item.object_index,
+            item.object_identifier,
+        );
+        matches!(fallback, Ok(bits) if bits != 0 && bits != 3)
+    }
 }
 
 impl BotCommandEncoder for Myth2WorldView<'_> {
@@ -314,6 +347,22 @@ impl BotCommandEncoder for Myth2WorldView<'_> {
         unit_ids: &[u16],
     ) -> Option<CommandPacket> {
         commands::encode_inventory(bot_net_id, projectile_definition, slot, unit_ids)
+    }
+
+    fn encode_pick_up(
+        &self,
+        bot_net_id: u8,
+        object_index: i16,
+        object_identifier: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        commands::encode_pick_up(
+            &self.sim.engine,
+            bot_net_id,
+            object_index,
+            object_identifier,
+            unit_ids,
+        )
     }
 }
 
@@ -429,6 +478,24 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
             position: flag.position,
             holder_team: flag.team,
         })
+    }
+
+    fn pickable_items(&self) -> Vec<PickableItemView> {
+        collect_myth2_pickable_items(self.world, &[], &[])
+    }
+
+    fn can_unit_pick_up(&self, unit_slot: usize, item: &PickableItemView) -> bool {
+        if unit_slot >= self.world.monsters.len() {
+            return false;
+        }
+        matches!(
+            self.world.monster_could_pick_up_object(
+                unit_slot,
+                item.object_index,
+                item.object_identifier,
+            ),
+            Ok(bits) if bits != 0 && bits != 3
+        )
     }
 }
 
@@ -1326,4 +1393,123 @@ fn merge_sub_traits(
         dst.has_bouncing_submunitions = true;
     }
     dst.has_bouncing_submunitions |= sub.has_bouncing_submunitions;
+}
+
+fn collect_myth2_pickable_items(
+    world: &EngineWorld,
+    extra_flights: &[Box<FlightProjectile>],
+    extra_dormant: &[DormantObject],
+) -> Vec<PickableItemView> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push_item =
+        |obj: &EngineObject, pos: (i32, i32), def_tag: FourCC, active_countdown: i16| {
+            if let Some(item) =
+                build_myth2_pickable_item(world, obj, pos, def_tag, active_countdown)
+                && seen.insert((item.object_index, item.object_identifier))
+            {
+                out.push(item);
+            }
+        };
+
+    for p in &world.projectiles {
+        push_item(&p.object, p.position, p.definition, 0);
+    }
+    for d in extra_dormant.iter().chain(world.dormant_objects.iter()) {
+        push_item(&d.object, (d.position[0], d.position[1]), d.definition, 0);
+    }
+    for f in extra_flights.iter().chain(world.projectile_records.iter()) {
+        let at_rest = (f.object.shape_flags & OBJECT_AT_REST != 0)
+            || (f.object.vx == 0 && f.object.vy == 0 && f.object.vz == 0);
+        if !at_rest {
+            continue;
+        }
+        if let Some(shape) = f.shape.as_ref() {
+            push_item(shape, (f.object.x, f.object.y), f.definition, f.countdown);
+        }
+    }
+    for s in &world.scenery {
+        if !s.deleted
+            && let Some(def_tag) = s.projectile
+        {
+            push_item(&s.object, s.position, def_tag, 0);
+        }
+    }
+
+    out
+}
+
+fn build_myth2_pickable_item(
+    world: &EngineWorld,
+    obj: &EngineObject,
+    position: (i32, i32),
+    def_tag: FourCC,
+    active_countdown: i16,
+) -> Option<PickableItemView> {
+    if obj.identifier == 0
+        || obj.no_shape
+        || obj.flags & OBJECT_FLAG_NO_SHAPE != 0
+        || obj.flags & OBJECT_FLAG_FORCED_PICKUP != 0
+        || !matches!(obj.kind, 3 | 4)
+    {
+        return None;
+    }
+    let object_index = i16::try_from(obj.index).ok().filter(|&i| i >= 0)?;
+    let (priority, is_explosive) = score_myth2_pickable_projectile(&world.catalog, def_tag)?;
+    if is_explosive && active_countdown > 0 {
+        return None;
+    }
+    Some(PickableItemView {
+        object_index,
+        object_identifier: obj.identifier,
+        position,
+        priority,
+        is_explosive,
+    })
+}
+
+fn score_myth2_pickable_projectile(
+    catalog: &ProjectileCatalog,
+    proj_tag: FourCC,
+) -> Option<(i32, bool)> {
+    let proj = catalog.projectiles.get(&proj_tag)?;
+    let explosive_blast = is_explosive_projectile(catalog, proj_tag);
+    let mut has_artifact = false;
+    let mut has_healing_artifact = false;
+    for tag in [Some(proj_tag), proj.projectile_5c].into_iter().flatten() {
+        if projectile_heals_or_artifact_heals(catalog, tag).is_some() {
+            has_healing_artifact = true;
+            has_artifact = true;
+        } else if let Some(p) = catalog.projectiles.get(&tag)
+            && let Some(arti_bytes) = p.raw.get(0x78..0x7c)
+        {
+            let raw_val =
+                u32::from_be_bytes([arti_bytes[0], arti_bytes[1], arti_bytes[2], arti_bytes[3]]);
+            if raw_val != 0 && raw_val != u32::MAX {
+                let arti_tag =
+                    FourCC::new([arti_bytes[0], arti_bytes[1], arti_bytes[2], arti_bytes[3]]);
+                if catalog.artifacts.iter().any(|(t, _)| *t == arti_tag) {
+                    has_artifact = true;
+                }
+            }
+        }
+    }
+
+    let priority = if has_artifact {
+        if explosive_blast.is_some() {
+            1_000
+        } else if has_healing_artifact {
+            950
+        } else {
+            850
+        }
+    } else if let Some(blast) = explosive_blast {
+        700 + (blast / WORLD_UNITS_PER_CELL).clamp(0, 6) * 50
+    } else if is_high_damage_linear_projectile(catalog, proj_tag) || proj.damage.deals_damage() {
+        400
+    } else {
+        250
+    };
+
+    Some((priority, explosive_blast.is_some()))
 }

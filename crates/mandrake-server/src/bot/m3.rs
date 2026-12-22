@@ -11,13 +11,15 @@ use mandrake_m3_sim::formations::FormationDefinition;
 use mandrake_m3_sim::monsters::{
     ACTION_ACTION_15, ACTION_ACTION_16, ACTION_ATTACKING, ACTION_DEAD, ACTION_DYING, ACTION_MOVING,
     ACTION_TURNING_TO_ATTACK, MONS_FLAG_HAS_TARGET, MONS_FLAG_INACTIVE, MONS_FLAG_UNCONTROLLABLE,
+    monster_could_pick_up_object,
 };
 use mandrake_m3_sim::physics::{
     MeshHeightMode, OBJ_FLAG_AT_REST, OBJ_FLAG_INACTIVE, OBJ_FLAG_SUBMERGED, get_mesh_height,
     mesh_cell,
 };
 use mandrake_rec::m3::{
-    M3_WIRE_ATTACK_LOCATION, M3_WIRE_MOVEMENT, M3_WIRE_TARGET, encode_m3_sync_formation,
+    M3_WIRE_ATTACK_LOCATION, M3_WIRE_MOVEMENT, M3_WIRE_PICK_UP, M3_WIRE_TARGET,
+    encode_m3_sync_formation,
 };
 use mandrake_rec::{CommandPacket, MAX_WAYPOINTS, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::trig_tables;
@@ -31,7 +33,7 @@ use crate::bot::roles::{
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, ProjectileFlightView, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitView,
 };
 
 const M3_MAX_COMMAND_UNITS: usize = 0x7e;
@@ -51,6 +53,8 @@ const M3_DEEP_MEDIA_THRESHOLD_WU: i32 = 96;
 
 const M3_PROJ_FLAG_MEDIA_EXTINGUISHED: u32 = 0x0001_0000;
 const M3_ATTACK_FLAG_USES_CARRIED: u16 = 0x0020;
+const M3_OBJ_FLAG_NO_SHAPE: u32 = 0x0000_0200;
+const M3_OBJ_FLAG_FORCED_PICKUP: u32 = 0x0010_0000;
 
 const M3_MOVEMENT_FLAG_FORMATION: u16 = 0x0008;
 const M3_MOVEMENT_FLAG_FACING: u16 = 0x0010;
@@ -519,6 +523,88 @@ impl BotWorldView for M3WorldView<'_> {
             holder_team: flag.team,
         })
     }
+
+    fn pickable_items(&self) -> Vec<PickableItemView> {
+        let mut out = Vec::new();
+        for (obj_idx, obj) in self.sim.objects.iter().enumerate() {
+            if obj.identifier == 0
+                || obj.flags & OBJ_FLAG_INACTIVE != 0
+                || obj.flags & M3_OBJ_FLAG_NO_SHAPE != 0
+                || obj.flags & M3_OBJ_FLAG_FORCED_PICKUP != 0
+            {
+                continue;
+            }
+            let Ok(object_index) = i16::try_from(obj_idx) else {
+                continue;
+            };
+            let (def_tag, active_delay) = match obj.owner_type {
+                4 => {
+                    let Some(tag) = obj.dormant_proj_tag else {
+                        continue;
+                    };
+                    (tag, 0i16)
+                }
+                3 => {
+                    let at_rest = (obj.flags & OBJ_FLAG_AT_REST != 0)
+                        || (obj.vx == 0 && obj.vy == 0 && obj.vz == 0);
+                    if !at_rest {
+                        continue;
+                    }
+                    let Some(tag) = obj.active_proj_tag else {
+                        continue;
+                    };
+                    let delay = self
+                        .sim
+                        .projectiles
+                        .iter()
+                        .find(|p| p.alive && p.object_index == obj_idx)
+                        .map_or(0, |p| p.delay);
+                    (tag, delay)
+                }
+                _ => continue,
+            };
+            let Some((priority, is_explosive)) =
+                score_m3_pickable_projectile(&self.sim.data, def_tag)
+            else {
+                continue;
+            };
+            if is_explosive && active_delay > 0 {
+                continue;
+            }
+            out.push(PickableItemView {
+                object_index,
+                object_identifier: obj.identifier,
+                position: (obj.x, obj.y),
+                priority,
+                is_explosive,
+            });
+        }
+        out
+    }
+
+    fn can_unit_pick_up(&self, unit_slot: usize, item: &PickableItemView) -> bool {
+        if unit_slot >= self.sim.monsters.len() {
+            return false;
+        }
+        let Ok(obj_idx) = usize::try_from(item.object_index) else {
+            return false;
+        };
+        let Some(obj) = self.sim.objects.get(obj_idx) else {
+            return false;
+        };
+        if obj.identifier == 0 || obj.identifier != item.object_identifier {
+            return false;
+        }
+        let bits = monster_could_pick_up_object(
+            &self.sim.data,
+            &self.sim.objects,
+            &self.sim.monsters,
+            unit_slot,
+            obj_idx,
+            obj.generation,
+        );
+        bits != 0 && bits != 3
+    }
 }
 
 impl BotCommandEncoder for M3WorldView<'_> {
@@ -670,6 +756,32 @@ impl BotCommandEncoder for M3WorldView<'_> {
         _unit_ids: &[u16],
     ) -> Option<CommandPacket> {
         None
+    }
+
+    fn encode_pick_up(
+        &self,
+        bot_net_id: u8,
+        object_index: i16,
+        object_identifier: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        if object_index < 0 || object_identifier == 0 {
+            return None;
+        }
+        let valid_units: Vec<u16> = dedup_nonzero_m3_units(unit_ids)
+            .into_iter()
+            .filter(|&id| self.monster_slot_by_identifier(id).is_some())
+            .collect();
+        if valid_units.is_empty() {
+            return None;
+        }
+        let mut raw = Vec::with_capacity(10 + 2 * valid_units.len());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&object_index.to_be_bytes());
+        raw.extend_from_slice(&object_identifier.to_be_bytes());
+        write_u16_array(&mut raw, &valid_units);
+        Some(CommandPacket::parse(0, bot_net_id, M3_WIRE_PICK_UP, &raw))
     }
 }
 
@@ -1059,4 +1171,41 @@ fn merge_m3_sub_traits(
         dst.has_bouncing_submunitions = true;
     }
     dst.has_bouncing_submunitions |= sub.has_bouncing_submunitions;
+}
+
+fn score_m3_pickable_projectile(data: &M3Data, proj_tag: FourCC) -> Option<(i32, bool)> {
+    let proj = data.proj_defs.get(&proj_tag)?;
+    let explosive_blast = is_m3_explosive_projectile(data, proj_tag);
+    let mut has_artifact = false;
+    let mut has_healing_artifact = false;
+    for tag in [Some(proj_tag), proj.tag.secondary_projectile]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(p) = data.proj_defs.get(&tag)
+            && let Some(arti_tag) = p.artifact_tag()
+            && let Some(arti) = data.artifact_defs.get(&arti_tag)
+        {
+            has_artifact = true;
+            if m3_attack_is_healing(data, &arti.attack) {
+                has_healing_artifact = true;
+            }
+        }
+    }
+    let priority = if has_artifact {
+        if explosive_blast.is_some() {
+            1_000
+        } else if has_healing_artifact {
+            950
+        } else {
+            850
+        }
+    } else if let Some(blast) = explosive_blast {
+        700 + (blast / WORLD_UNITS_PER_CELL).clamp(0, 6) * 50
+    } else if is_m3_high_damage_linear_projectile(data, proj_tag) || proj.damage().deals_damage() {
+        400
+    } else {
+        250
+    };
+    Some((priority, explosive_blast.is_some()))
 }

@@ -16,7 +16,7 @@ use crate::bot::roles::{
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, ProjectileFlightView, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitView,
 };
 
 const TFL_MAX_COMMAND_UNITS: usize = 90;
@@ -33,6 +33,7 @@ const TFL_MONSTER_DEF_FLAG_UNDEAD: u32 = 0x0000_0400;
 const TFL_OBJECT_FLAG_MEDIA_SUBMERGED: u32 = 0x0000_0080;
 const TFL_OBJECT_FLAG_AT_REST: u32 = 0x0000_0100;
 const TFL_OBJECT_FLAG_NO_SHAPE: u32 = 0x0000_0200;
+const TFL_OBJECT_FLAG_FORCED_PICKUP: u32 = 0x0010_0000;
 
 const TFL_CELL_FLAG_MEDIA_MASK: u8 = 0x18;
 const TFL_CELL_FLAG_KILLED: u8 = 0x40;
@@ -480,6 +481,72 @@ impl BotWorldView for TflWorldView<'_> {
             holder_team: flag.team,
         })
     }
+
+    fn pickable_items(&self) -> Vec<PickableItemView> {
+        let mut out = Vec::new();
+        for (obj_idx, ob) in self.sim.objects.iter().enumerate() {
+            if ob.identifier == 0
+                || ob.flags & TFL_OBJECT_FLAG_NO_SHAPE != 0
+                || ob.flags & TFL_OBJECT_FLAG_FORCED_PICKUP != 0
+            {
+                continue;
+            }
+            let Ok(object_index) = i16::try_from(obj_idx) else {
+                continue;
+            };
+            let (def_tag, active_delay) = match ob.kind {
+                4 => {
+                    let Some(tag) = ob.sleeping else {
+                        continue;
+                    };
+                    (tag, 0i16)
+                }
+                3 => {
+                    let at_rest =
+                        (ob.flags & TFL_OBJECT_FLAG_AT_REST != 0) || (ob.velocity == [0, 0, 0]);
+                    if !at_rest {
+                        continue;
+                    }
+                    let Some(proj) = self.sim.projectiles.list.get(ob.owner as usize) else {
+                        continue;
+                    };
+                    let Some(tag) = proj.definition else {
+                        continue;
+                    };
+                    (tag, proj.delay)
+                }
+                _ => continue,
+            };
+            let Some((priority, is_explosive)) = score_tfl_pickable_projectile(self.sim, def_tag)
+            else {
+                continue;
+            };
+            if is_explosive && active_delay > 0 {
+                continue;
+            }
+            out.push(PickableItemView {
+                object_index,
+                object_identifier: ob.identifier,
+                position: (ob.x, ob.y),
+                priority,
+                is_explosive,
+            });
+        }
+        out
+    }
+
+    fn can_unit_pick_up(&self, unit_slot: usize, item: &PickableItemView) -> bool {
+        let Ok(obj_idx) = usize::try_from(item.object_index) else {
+            return false;
+        };
+        let Some(ob) = self.sim.objects.get(obj_idx) else {
+            return false;
+        };
+        if ob.identifier == 0 || ob.identifier != item.object_identifier {
+            return false;
+        }
+        self.sim.could_take_object(unit_slot, obj_idx)
+    }
 }
 
 impl BotCommandEncoder for TflWorldView<'_> {
@@ -625,6 +692,37 @@ impl BotCommandEncoder for TflWorldView<'_> {
         _unit_ids: &[u16],
     ) -> Option<CommandPacket> {
         None
+    }
+
+    fn encode_pick_up(
+        &self,
+        bot_net_id: u8,
+        object_index: i16,
+        object_identifier: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        if object_index < 0 || object_identifier == 0 {
+            return None;
+        }
+        let valid_units: Vec<u16> = dedup_nonzero_tfl_units(unit_ids)
+            .into_iter()
+            .filter(|&id| self.monster_slot_by_identifier(id).is_some())
+            .collect();
+        if valid_units.is_empty() {
+            return None;
+        }
+        let mut raw = Vec::with_capacity(10 + 2 * valid_units.len());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&object_index.to_be_bytes());
+        raw.extend_from_slice(&object_identifier.to_be_bytes());
+        write_u16_array(&mut raw, &valid_units);
+        Some(CommandPacket::parse(
+            0,
+            bot_net_id,
+            CommandType::PickUp.to_u8(),
+            &raw,
+        ))
     }
 }
 
@@ -962,4 +1060,47 @@ fn merge_tfl_sub_traits(
         dst.has_bouncing_submunitions = true;
     }
     dst.has_bouncing_submunitions |= sub.has_bouncing_submunitions;
+}
+
+fn score_tfl_pickable_projectile(sim: &TflSim, proj_tag: FourCC) -> Option<(i32, bool)> {
+    let proj = read_tfl_def(sim, b"proj", proj_tag)?;
+    let promoted = proj.tag(0x60);
+    let mut explosive_blast = is_tfl_explosive_projectile(sim, proj_tag);
+    if let Some(next) = promoted
+        && let Some(b) = is_tfl_explosive_projectile(sim, next)
+    {
+        explosive_blast = Some(explosive_blast.map_or(b, |cur| cur.max(b)));
+    }
+    let mut has_artifact = false;
+    let mut has_healing_artifact = false;
+    for tag in [Some(proj_tag), promoted].into_iter().flatten() {
+        if let Some(p) = read_tfl_def(sim, b"proj", tag)
+            && let Some(arti_id) = p.tag(0x7c)
+            && let Some(arti) = read_tfl_def(sim, b"arti", arti_id)
+        {
+            has_artifact = true;
+            if arti.u32(0) & 1 != 0 && tfl_attack_is_healing(sim, &Attack::read_at(&arti, 0x4c)) {
+                has_healing_artifact = true;
+            }
+        }
+    }
+    let high_dmg = is_tfl_high_damage_linear_projectile(sim, proj_tag)
+        || promoted.is_some_and(|next| is_tfl_high_damage_linear_projectile(sim, next))
+        || DamageDef::read(&proj, 0x6c).kind != -1;
+    let priority = if has_artifact {
+        if explosive_blast.is_some() {
+            1_000
+        } else if has_healing_artifact {
+            950
+        } else {
+            850
+        }
+    } else if let Some(blast) = explosive_blast {
+        700 + (blast / WORLD_UNITS_PER_CELL).clamp(0, 6) * 50
+    } else if high_dmg {
+        400
+    } else {
+        250
+    };
+    Some((priority, explosive_blast.is_some()))
 }

@@ -115,6 +115,15 @@ pub struct ObjectiveFlagView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickableItemView {
+    pub object_index: i16,
+    pub object_identifier: i16,
+    pub position: (i32, i32),
+    pub priority: i32,
+    pub is_explosive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealerAction {
     Ready {
         untargeted: bool,
@@ -239,6 +248,14 @@ pub trait BotWorldView {
     fn objective_flag_count(&self) -> usize;
 
     fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView>;
+
+    fn pickable_items(&self) -> Vec<PickableItemView> {
+        Vec::new()
+    }
+
+    fn can_unit_pick_up(&self, _unit_slot: usize, _item: &PickableItemView) -> bool {
+        false
+    }
 }
 
 pub trait BotCommandEncoder {
@@ -285,6 +302,16 @@ pub trait BotCommandEncoder {
         slot: i16,
         unit_ids: &[u16],
     ) -> Option<CommandPacket>;
+
+    fn encode_pick_up(
+        &self,
+        _bot_net_id: u8,
+        _object_index: i16,
+        _object_identifier: i16,
+        _unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        None
+    }
 }
 
 pub fn unit_centerpoint<W: BotWorldView + ?Sized>(world: &W, slots: &[usize]) -> (i32, i32) {
