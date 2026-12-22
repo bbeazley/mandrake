@@ -22,6 +22,7 @@ use crate::bot::world::{
 const TFL_MAX_COMMAND_UNITS: usize = 90;
 const TFL_MAX_WAYPOINTS: usize = 4;
 const TFL_MAX_FORMATION_ID: i16 = 9;
+const TFL_WIRE_DETACH: u8 = 10;
 
 const TFL_MONSTER_FLAG_UNCONTROLLABLE: u32 = 0x1000_0000;
 const TFL_MONSTER_FLAG_INVISIBLE: u32 = 0x4000_0000;
@@ -203,6 +204,57 @@ impl BotWorldView for TflWorldView<'_> {
     fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo> {
         let (player_index, team) = self.sim.player_team_for_net_id(net_id)?;
         Some(BotPlayerInfo { player_index, team })
+    }
+
+    fn team_teammates(&self, bot_player_index: i16, bot_team: i16) -> Vec<i16> {
+        if bot_team < 0 {
+            return Vec::new();
+        }
+        let dropped = self.sim.dropped_players();
+        self.sim
+            .data
+            .film
+            .header
+            .players
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| {
+                if dropped.contains(&idx) || idx as i16 == bot_player_index {
+                    return None;
+                }
+                let net_id = u8::try_from(p.net_id).ok()?;
+                let (p_idx, team) = self.sim.player_team_for_net_id(net_id)?;
+                (team == bot_team && p_idx != bot_player_index).then_some(p_idx)
+            })
+            .collect()
+    }
+
+    fn is_team_captain(&self, bot_player_index: i16, bot_team: i16) -> bool {
+        if bot_team < 0 {
+            return false;
+        }
+        let dropped = self.sim.dropped_players();
+        let mut active_captain = None;
+        for (idx, p) in self.sim.data.film.header.players.iter().enumerate() {
+            if dropped.contains(&idx) {
+                continue;
+            }
+            let Ok(net_id) = u8::try_from(p.net_id) else {
+                continue;
+            };
+            let Some((p_idx, team)) = self.sim.player_team_for_net_id(net_id) else {
+                continue;
+            };
+            if team == bot_team && p.captain == p.net_id {
+                active_captain = Some(p_idx);
+                break;
+            }
+        }
+        if let Some(cap) = active_captain {
+            return cap == bot_player_index;
+        }
+        let teammates = self.team_teammates(bot_player_index, bot_team);
+        teammates.iter().all(|&other| bot_player_index < other)
     }
 
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
@@ -748,6 +800,29 @@ impl BotCommandEncoder for TflWorldView<'_> {
             CommandType::PickUp.to_u8(),
             &raw,
         ))
+    }
+
+    fn encode_detach(
+        &self,
+        bot_net_id: u8,
+        target_player_index: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        if target_player_index < 0 {
+            return None;
+        }
+        let valid_units: Vec<u16> = dedup_nonzero_tfl_units(unit_ids)
+            .into_iter()
+            .filter(|&id| self.monster_slot_by_identifier(id).is_some())
+            .collect();
+        if valid_units.is_empty() {
+            return None;
+        }
+        let mut raw = Vec::with_capacity(6 + 2 * valid_units.len());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&target_player_index.to_be_bytes());
+        write_u16_array(&mut raw, &valid_units);
+        Some(CommandPacket::parse(0, bot_net_id, TFL_WIRE_DETACH, &raw))
     }
 }
 

@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
-use mandrake_common::game_options::{COOPERATIVE, HOST_OBSERVER};
+use mandrake_common::game_options::{COOPERATIVE, HOST_OBSERVER, TEAMS};
 use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::Host;
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
@@ -21,6 +21,8 @@ pub const BOTS_UNSUPPORTED_MODE_LINE: &[u8] =
     b"Bots are only supported in non-cooperative multiplayer modes.";
 pub const BOTS_REMOVED_MODE_LINE: &[u8] =
     b"Bots removed: bots are only supported in non-cooperative multiplayer modes.";
+pub const BOTS_TEAMS_DISABLED_LINE: &[u8] =
+    b"Bot teams require the Teams game option to be enabled.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PolicyKind {
@@ -268,6 +270,22 @@ pub(crate) fn human_count_on_host(host: &Host) -> usize {
         .count()
 }
 
+pub(crate) fn human_team_count_on_host(host: &Host) -> usize {
+    let mut solo = 0usize;
+    let mut teams = BTreeSet::new();
+    for p in host.topology().joined() {
+        if p.id == 0 || is_bot_record(&p.data) {
+            continue;
+        }
+        if p.data.team < 0 {
+            solo += 1;
+        } else {
+            teams.insert(p.data.team);
+        }
+    }
+    solo + teams.len()
+}
+
 pub fn map_army_slots(
     game_dir: &Path,
     d: &GameDescription,
@@ -365,13 +383,8 @@ pub fn effective_playable_cap(
     army_slots.min(lobby_playable_cap)
 }
 
-pub fn effective_playable_cap_for_policy(
-    game_dir: &Path,
-    d: &GameDescription,
-    policy: &Policy,
-) -> usize {
-    let lobby_playable_cap = (d.parameters.max_players.max(1) as usize).saturating_sub(1);
-    let army_slots = match policy.kind {
+pub fn map_army_slots_for_policy(game_dir: &Path, d: &GameDescription, policy: &Policy) -> usize {
+    match policy.kind {
         PolicyKind::Myth2 => {
             map_army_slots(game_dir, d, policy.m3_in_m2_catalog.as_deref()).unwrap_or(0)
         }
@@ -379,8 +392,45 @@ pub fn effective_playable_cap_for_policy(
             crate::tfl_game::map_army_slots(game_dir, words[1], d).unwrap_or(0)
         }
         PolicyKind::Myth3(_) => crate::m3_game::map_army_slots(game_dir, d).unwrap_or(0),
-    };
+    }
+}
+
+pub fn effective_playable_cap_for_policy(
+    game_dir: &Path,
+    d: &GameDescription,
+    policy: &Policy,
+) -> usize {
+    let lobby_playable_cap = (d.parameters.max_players.max(1) as usize).saturating_sub(1);
+    let army_slots = map_army_slots_for_policy(game_dir, d, policy);
     army_slots.min(lobby_playable_cap)
+}
+
+pub fn max_bots_for_lobby(
+    host: &Host,
+    game_dir: &Path,
+    d: &GameDescription,
+    policy: &Policy,
+    bot_team_mode: bool,
+) -> usize {
+    if !bots_supported_for_kind(host.kind()) || !bots_mode_supported(d) {
+        return 0;
+    }
+    let lobby_playable_cap = (d.parameters.max_players.max(1) as usize).saturating_sub(1);
+    let army_slots = map_army_slots_for_policy(game_dir, d, policy);
+    let humans = human_count_on_host(host);
+    let open_seats = lobby_playable_cap.saturating_sub(humans);
+    let teams_enabled = d.parameters.options & TEAMS != 0;
+    let human_teams = if teams_enabled {
+        human_team_count_on_host(host)
+    } else {
+        humans
+    };
+    let open_army_slots = army_slots.saturating_sub(human_teams);
+    if bot_team_mode && teams_enabled {
+        if open_army_slots == 0 { 0 } else { open_seats }
+    } else {
+        open_army_slots.min(open_seats)
+    }
 }
 
 pub(crate) fn reconcile_bots_for_description(
@@ -393,6 +443,7 @@ pub(crate) fn reconcile_bots_for_description(
     if !bots_supported_for_kind(host.kind()) || !bots_mode_supported(d) {
         let ids = host.bot_ids();
         host.set_bot_evict_cap(None);
+        host.set_bot_team_mode(false);
         if ids.is_empty() {
             return false;
         }
@@ -404,13 +455,15 @@ pub(crate) fn reconcile_bots_for_description(
         }
         return true;
     }
+    if d.parameters.options & TEAMS == 0 && host.bot_team_mode() {
+        host.set_bot_team_mode(false);
+    }
     if host.bot_ids().is_empty() {
         host.set_bot_evict_cap(None);
         return false;
     }
-    let effective_cap = effective_playable_cap_for_policy(game_dir, d, policy);
     let humans = human_count_on_host(host);
-    let max_bots = effective_cap.saturating_sub(humans);
+    let max_bots = max_bots_for_lobby(host, game_dir, d, policy, host.bot_team_mode());
     let before = host.bot_ids().len();
     while host.bot_ids().len() > max_bots {
         let Some(&id) = host.bot_ids().last() else {
@@ -422,7 +475,7 @@ pub(crate) fn reconcile_bots_for_description(
     if after == 0 {
         host.set_bot_evict_cap(None);
     } else {
-        host.set_bot_evict_cap(Some(1 + effective_cap));
+        host.set_bot_evict_cap(Some(1 + humans + max_bots));
     }
     if announce && after < before {
         let line = format!("Bots reduced to {after} (max {max_bots}).");

@@ -1133,3 +1133,89 @@ fn m3_pick_up_encoding_inspection_and_round_trip() {
         .expect("M3Sim executes PickUp packet cleanly");
     assert!(!net_game.out_of_sync_flag);
 }
+
+#[test]
+fn m3_bot_captain_encodes_and_executes_detach_for_teammate() {
+    use mandrake_rec::m3::{M3_WIRE_DETACH, M3Command, decode_m3_command};
+
+    let dir = SynthM3GameDir::new("m3-bot-detach");
+    let checksum = mandrake_session::m3::m3_dir_foundation_checksum(&dir.root);
+    let mut desc = mandrake_session::net::m3_host_description(
+        &mandrake_session::Text(b"M3 Detach".to_vec()),
+        &mandrake_session::Text::default(),
+        checksum,
+        Some((FourCC(*b"4arm"), b"Four Armies")),
+        PluginList::default(),
+    );
+    desc.parameters.game_type = 0;
+    desc.parameters.time_limit = 9_000;
+    desc.parameters.planning_time = 0;
+    desc.parameters.options |= mandrake_common::game_options::TEAMS;
+    let mut server = PlayerData::new(b"Server", b"Server", [0; 8]);
+    server.net_id = 0;
+    server.flags = mandrake_net::lobby::FLAG_NO_TEAM_CHANGE;
+    server.field_22 = mandrake_net::ours::SERVER_MARK;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 1;
+    let mut b1 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    b1.net_id = 2;
+    b1.team = 2;
+    b1.team_locked = 1;
+    b1.field_22 = BOT_MARK;
+    let mut b2 = PlayerData::new(b"[Bot] Rabican", b"B", [0; 8]);
+    b2.net_id = 3;
+    b2.team = 2;
+    b2.team_locked = 1;
+    b2.field_22 = BOT_MARK;
+    let header = mandrake_net::m3::new_game(&desc, &[server, p1, b1, b2], 0).unwrap();
+    let archive = mandrake_tag::m3::open_m3_tags(&dir.root).unwrap();
+    let mut sim = M3Sim::new_network(&archive, header).unwrap();
+
+    let view = M3WorldView::new(&sim);
+    let cap_info = view.resolve_player(2).expect("captain resolved");
+    let mate_info = view.resolve_player(3).expect("teammate resolved");
+    assert_eq!(cap_info.team, mate_info.team);
+    assert_eq!(
+        view.team_teammates(cap_info.player_index, cap_info.team),
+        vec![mate_info.player_index]
+    );
+    assert!(view.is_team_captain(cap_info.player_index, cap_info.team));
+    assert!(!view.is_team_captain(mate_info.player_index, mate_info.team));
+
+    let cap_unit = sim
+        .monsters
+        .iter()
+        .find(|m| m.alive && m.identifier != 0 && m.team == cap_info.team)
+        .expect("captain team has a unit")
+        .identifier as u16;
+    let mut pkt = view
+        .encode_detach(2, mate_info.player_index, &[cap_unit])
+        .expect("M3 Detach packet");
+    assert_eq!(pkt.command_type.to_u8(), M3_WIRE_DETACH);
+    assert!(matches!(
+        decode_m3_command(&pkt),
+        Some(M3Command::Detach(d))
+            if d.flags == 0
+                && d.target_player == mate_info.player_index
+                && d.unit_ids == vec![cap_unit]
+    ));
+
+    let mut net_game = NetGame::new(0, 0);
+    pkt.tick = 0;
+    pkt.player_index = cap_info.player_index as u8;
+    net_game.queue_incoming_command(pkt);
+    net_game
+        .body(&mut sim)
+        .expect("M3Sim executes Detach packet cleanly");
+    assert!(!net_game.out_of_sync_flag);
+
+    let detached = sim
+        .monsters
+        .iter()
+        .find(|m| m.identifier as u16 == cap_unit)
+        .expect("unit still exists");
+    assert_eq!(
+        detached.owner_player, mate_info.player_index,
+        "unit ownership must transfer to teammate in M3Sim"
+    );
+}

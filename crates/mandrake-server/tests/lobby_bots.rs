@@ -602,7 +602,7 @@ fn owner_vs_non_owner_vs_autohost_permissions_and_private_whisper_isolation() {
     let status = wait_for_chat_matching(&mut guest, clock, |t| t.starts_with("Bots in lobby:"));
     assert_eq!(
         status,
-        "Bots in lobby: 0 / 2 (normal). Use .bot <num> (easy/normal/hard)."
+        "Bots in lobby: 0 / 2 (normal, ffa). Use .bot <num> (easy/normal/hard) (team/ffa)."
     );
     assert!(!status.contains('|'));
 
@@ -1375,7 +1375,7 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
     let initial = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Bots in lobby:"));
     assert_eq!(
         initial,
-        "Bots in lobby: 0 / 2 (normal). Use .bot <num> (easy/normal/hard)."
+        "Bots in lobby: 0 / 2 (normal, ffa). Use .bot <num> (easy/normal/hard) (team/ffa)."
     );
 
     assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".bot help"));
@@ -1383,7 +1383,7 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
     let guest_help = wait_for_chat_matching(&mut guest, clock, |t| t.starts_with("Bots in lobby:"));
     assert_eq!(
         guest_help,
-        "Bots in lobby: 0 / 2 (normal). Use .bot <num> (easy/normal/hard)."
+        "Bots in lobby: 0 / 2 (normal, ffa). Use .bot <num> (easy/normal/hard) (team/ffa)."
     );
 
     assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".bot ?"));
@@ -1391,7 +1391,7 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
     let guest_q = wait_for_chat_matching(&mut guest, clock, |t| t.starts_with("Bots in lobby:"));
     assert_eq!(
         guest_q,
-        "Bots in lobby: 0 / 2 (normal). Use .bot <num> (easy/normal/hard)."
+        "Bots in lobby: 0 / 2 (normal, ffa). Use .bot <num> (easy/normal/hard) (team/ffa)."
     );
 
     assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".bot hard"));
@@ -1413,7 +1413,7 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
         wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Bots in lobby:"));
     assert_eq!(
         hard_status,
-        "Bots in lobby: 2 / 2 (hard). Use .bot <num> (easy/normal/hard)."
+        "Bots in lobby: 2 / 2 (hard, ffa). Use .bot <num> (easy/normal/hard) (team/ffa)."
     );
 
     assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot EASY"));
@@ -1444,7 +1444,7 @@ fn bot_difficulty_commands_switch_tiers_preserve_counts_and_reject_invalid_synta
         assert!(owner.joiner_mut().chat(ChatTo::Player(0), invalid));
         owner.flush();
         let usage = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Usage:"));
-        assert_eq!(usage, "Usage: .bot <num> (easy/normal/hard)");
+        assert_eq!(usage, mandrake_server::game::BOT_USAGE_CHAT);
         assert!(!usage.contains('|'));
     }
 
@@ -1610,5 +1610,154 @@ fn a_controller_decides_who_may_add_bots() {
     signal.stop.store(true, Ordering::Release);
     guest.leave();
     drop(ctl);
+    assert!(handle.join().unwrap().is_ok());
+}
+
+#[test]
+fn bot_teams_cap_humans_vs_bots_chat_commands_captain_promotion_and_teams_toggle() {
+    let dir = SynthGameDir::new("bot-teams");
+    let server = Server::new(dir.config("2arm", 0, 16, "")).unwrap();
+    let (addr, signal, handle) = spawn_lobby_server(server, Duration::from_secs(10));
+    let clock = Instant::now();
+
+    let mut owner = Endpoint::join(addr, join_request(b"Owner", b""), 0).unwrap();
+    wait_joined_and_described(&mut owner, clock, true);
+
+    let mut guest = Endpoint::join(addr, join_request(b"Guest", b""), 0).unwrap();
+    wait_joined_and_described(&mut guest, clock, false);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(60),
+    );
+
+    // Enable TEAMS via owner description so humans and bots can form separate teams.
+    let mut desc = owner.joiner().description().unwrap().clone();
+    desc.parameters.options |= TEAMS;
+    owner
+        .joiner_mut()
+        .send_ours(Ours::Description(desc.to_bytes()));
+    owner.flush();
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(80),
+    );
+
+    // 2 solo humans on a 2-team map occupy both armies -> 0 bots allowed.
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 1"));
+    owner.flush();
+    let solo_clamped = wait_for_chat_matching(&mut owner, clock, |t| {
+        t == "Bots set to 0 (clamped to max 0)."
+    });
+    assert_eq!(solo_clamped, "Bots set to 0 (clamped to max 0).");
+
+    // Team owner + guest together (1 human team -> 1 open army slot).
+    let owner_id = i32::from(owner.joiner().local_id().unwrap());
+    assert!(guest.joiner_mut().team_button(Some(owner_id)));
+    guest.flush();
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(80),
+    );
+
+    // In FFA mode, 2 teamed humans vs 1 bot is allowed (max 1).
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
+    owner.flush();
+    let ffa_clamped = wait_for_chat_matching(&mut owner, clock, |t| {
+        t == "Bots set to 1 (clamped to max 1)."
+    });
+    assert_eq!(ffa_clamped, "Bots set to 1 (clamped to max 1).");
+    wait_for_bot_count(&mut owner, clock, 1);
+
+    // Switch to team mode with 3 hard bots -> all 3 bots share 1 team slot!
+    assert!(
+        owner
+            .joiner_mut()
+            .chat(ChatTo::Player(0), b".bot 3 hard team")
+    );
+    owner.flush();
+    let teamed_msg =
+        wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 3 (hard, team).");
+    assert_eq!(teamed_msg, "Bots set to 3 (hard, team).");
+    wait_for_bot_count(&mut owner, clock, 3);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(60),
+    );
+
+    let bots = listed_bots(&owner);
+    assert_eq!(bots.len(), 3);
+    let captain_id = i32::from(bots[0].id);
+    for b in &bots {
+        assert_eq!(b.data.team, captain_id);
+        assert_eq!(b.data.team_locked, 1);
+        assert_eq!(b.data.ready, 1);
+    }
+
+    // Booting bot captain promotes the next bot as captain for the remaining 2 bots.
+    owner.joiner_mut().send_ours(Ours::Boot { id: bots[0].id });
+    owner.flush();
+    wait_for_bot_count(&mut owner, clock, 2);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(60),
+    );
+    let remaining_bots = listed_bots(&owner);
+    assert_eq!(remaining_bots.len(), 2);
+    let promoted_captain = i32::from(remaining_bots[0].id);
+    assert_ne!(promoted_captain, captain_id);
+    for b in &remaining_bots {
+        assert_eq!(b.data.team, promoted_captain);
+        assert_eq!(b.data.team_locked, 1);
+        assert_eq!(b.data.ready, 1);
+    }
+
+    // Switching to .bot ffa disbands bot team and clamps to 1 open army slot.
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot ffa"));
+    owner.flush();
+    let ffa_msg = wait_for_chat_matching(&mut owner, clock, |t| {
+        t == "Bots set to 1 (hard, ffa, clamped to max 1)."
+    });
+    assert_eq!(ffa_msg, "Bots set to 1 (hard, ffa, clamped to max 1).");
+    wait_for_bot_count(&mut owner, clock, 1);
+    assert_eq!(listed_bots(&owner)[0].data.team, -1);
+
+    // Re-enable 2 teamed bots, then disable TEAMS in options -> bots disband and clamp.
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 2 team"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 2 (hard, team).");
+    wait_for_bot_count(&mut owner, clock, 2);
+
+    let mut no_teams = owner.joiner().description().unwrap().clone();
+    no_teams.parameters.options &= !TEAMS;
+    owner
+        .joiner_mut()
+        .send_ours(Ours::Description(no_teams.to_bytes()));
+    owner.flush();
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(80),
+    );
+    wait_for_bot_count(&mut owner, clock, 0);
+
+    // Requesting .bot team when TEAMS is disabled tells the user Teams must be enabled.
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 2 team"));
+    owner.flush();
+    let disabled = wait_for_chat_matching(&mut owner, clock, |t| {
+        t.as_bytes() == mandrake_server::owner::BOTS_TEAMS_DISABLED_LINE
+    });
+    assert_eq!(
+        disabled.as_bytes(),
+        mandrake_server::owner::BOTS_TEAMS_DISABLED_LINE
+    );
+
+    signal.stop.store(true, Ordering::Release);
+    owner.leave();
+    guest.leave();
     assert!(handle.join().unwrap().is_ok());
 }

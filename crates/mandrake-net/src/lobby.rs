@@ -647,7 +647,6 @@ pub fn restart_records(players: &[Player]) -> Vec<PlayerData> {
             let mut r = record(p);
             if crate::ours::is_bot_record(&r) {
                 r.ready = 1;
-                r.team = NONE;
                 r.team_locked = 1;
             } else if r.field_1d == 0 {
                 r.ready = 0;

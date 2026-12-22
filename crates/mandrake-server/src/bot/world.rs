@@ -76,6 +76,24 @@ impl UnitView {
         self.controllable && (self.player_index == bot_player_index || self.team == bot_team)
     }
 
+    pub fn is_controllable_by(
+        &self,
+        bot_player_index: i16,
+        bot_team: i16,
+        teamed: bool,
+        is_captain: bool,
+    ) -> bool {
+        if !self.controllable {
+            return false;
+        }
+        if teamed {
+            self.player_index == bot_player_index
+                || (is_captain && self.player_index < 0 && self.team == bot_team)
+        } else {
+            self.player_index == bot_player_index || self.team == bot_team
+        }
+    }
+
     pub fn is_friendly_or_allied_present<W: BotWorldView + ?Sized>(
         &self,
         world: &W,
@@ -179,6 +197,15 @@ pub trait BotWorldView {
     fn game_time(&self) -> i32;
 
     fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo>;
+
+    fn team_teammates(&self, _bot_player_index: i16, _bot_team: i16) -> Vec<i16> {
+        Vec::new()
+    }
+
+    fn is_team_captain(&self, bot_player_index: i16, bot_team: i16) -> bool {
+        let teammates = self.team_teammates(bot_player_index, bot_team);
+        teammates.iter().all(|&other| bot_player_index < other)
+    }
 
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool;
 
@@ -333,6 +360,15 @@ pub trait BotCommandEncoder {
         _bot_net_id: u8,
         _object_index: i16,
         _object_identifier: i16,
+        _unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        None
+    }
+
+    fn encode_detach(
+        &self,
+        _bot_net_id: u8,
+        _target_player_index: i16,
         _unit_ids: &[u16],
     ) -> Option<CommandPacket> {
         None
@@ -610,6 +646,388 @@ mod tests {
             cmds.iter()
                 .any(|c| c.packet.command_type == CommandType::Movement),
             "bot should issue a movement order toward the enemy cluster"
+        );
+    }
+
+    #[test]
+    fn plan_team_delegation_splits_roles_for_two_bots_and_round_robins_for_three_plus() {
+        use crate::bot::plan_team_delegation;
+
+        let mixed = vec![
+            (10, UnitRole::MeleeVanguard, 100),
+            (11, UnitRole::MeleeVanguard, 100),
+            (12, UnitRole::Detonator, 80),
+            (20, UnitRole::RangedDirect, 90),
+            (21, UnitRole::ExplosiveArtillery, 120),
+            (22, UnitRole::HealerSupport, 70),
+        ];
+        let split2 = plan_team_delegation(&mixed, &[3]);
+        assert_eq!(split2.len(), 1);
+        assert_eq!(split2[0].0, 3);
+        assert_eq!(split2[0].1, vec![20, 21, 22]);
+
+        let all_melee = vec![
+            (10, UnitRole::MeleeVanguard, 120),
+            (11, UnitRole::MeleeVanguard, 110),
+            (12, UnitRole::MeleeVanguard, 100),
+            (13, UnitRole::MeleeVanguard, 90),
+        ];
+        let fallback2 = plan_team_delegation(&all_melee, &[3]);
+        assert_eq!(fallback2, vec![(3, vec![11, 13])]);
+
+        let split3 = plan_team_delegation(&mixed, &[2, 3]);
+        assert_eq!(split3.len(), 2);
+        assert_eq!(split3[0].0, 2);
+        assert_eq!(split3[1].0, 3);
+        assert_eq!(split3[0].1.len(), 2);
+        assert_eq!(split3[1].1.len(), 2);
+        let mut all_detached: Vec<u16> = split3
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        all_detached.sort_unstable();
+        all_detached.dedup();
+        assert_eq!(all_detached.len(), 4);
+    }
+
+    struct TeamedSyntheticWorld {
+        tick: u32,
+        units: Vec<UnitView>,
+    }
+
+    impl BotWorldView for TeamedSyntheticWorld {
+        fn current_tick(&self) -> u32 {
+            self.tick
+        }
+
+        fn is_game_over(&self) -> bool {
+            false
+        }
+
+        fn is_pre_game(&self) -> bool {
+            false
+        }
+
+        fn game_type(&self) -> i16 {
+            GAME_TYPE_BODY_COUNT
+        }
+
+        fn game_state(&self) -> i16 {
+            2
+        }
+
+        fn game_timer(&self) -> i32 {
+            9_000
+        }
+
+        fn game_time(&self) -> i32 {
+            9_000
+        }
+
+        fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo> {
+            match net_id {
+                1 => Some(BotPlayerInfo {
+                    player_index: 0,
+                    team: 0,
+                }),
+                2 => Some(BotPlayerInfo {
+                    player_index: 1,
+                    team: 0,
+                }),
+                3 => Some(BotPlayerInfo {
+                    player_index: 2,
+                    team: 1,
+                }),
+                _ => None,
+            }
+        }
+
+        fn team_teammates(&self, bot_player_index: i16, bot_team: i16) -> Vec<i16> {
+            if bot_team == 0 {
+                [0i16, 1]
+                    .into_iter()
+                    .filter(|&p| p != bot_player_index)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn is_team_captain(&self, bot_player_index: i16, bot_team: i16) -> bool {
+            bot_team == 0 && bot_player_index == 0
+        }
+
+        fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
+            team_a == team_b
+        }
+
+        fn map_cells(&self) -> (i32, i32) {
+            (32, 32)
+        }
+
+        fn has_terrain_cells(&self) -> bool {
+            false
+        }
+
+        fn has_terrain_heights(&self) -> bool {
+            false
+        }
+
+        fn sample_cell_terrain(&self, _cx: i32, _cy: i32) -> CellTerrainSample {
+            CellTerrainSample::default()
+        }
+
+        fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
+            0
+        }
+
+        fn is_point_wet_for_explosives(&self, _pos: (i32, i32)) -> bool {
+            false
+        }
+
+        fn definition_count(&self) -> usize {
+            2
+        }
+
+        fn classify_definition(&self, def_idx: usize) -> UnitProfile {
+            if def_idx == 0 {
+                UnitProfile {
+                    role: UnitRole::MeleeVanguard,
+                    ..default_melee_profile()
+                }
+            } else {
+                UnitProfile {
+                    role: UnitRole::RangedDirect,
+                    min_range: 0,
+                    max_range: 10 * WORLD_UNITS_PER_CELL,
+                    ..default_melee_profile()
+                }
+            }
+        }
+
+        fn unit_count(&self) -> usize {
+            self.units.len()
+        }
+
+        fn unit(&self, slot: usize) -> Option<UnitView> {
+            self.units.get(slot).copied()
+        }
+
+        fn flight_count(&self) -> usize {
+            0
+        }
+
+        fn flight(&self, _index: usize) -> Option<ProjectileFlightView> {
+            None
+        }
+
+        fn objective_flag_count(&self) -> usize {
+            0
+        }
+
+        fn objective_flag(&self, _index: usize) -> Option<ObjectiveFlagView> {
+            None
+        }
+    }
+
+    struct DetachRecordingEncoder;
+
+    impl BotCommandEncoder for DetachRecordingEncoder {
+        fn encode_movement(
+            &self,
+            bot_net_id: u8,
+            unit_ids: &[u16],
+            waypoints: &[(i32, i32)],
+            _formation: Option<i16>,
+            _facing: Option<u16>,
+        ) -> Option<CommandPacket> {
+            if unit_ids.is_empty() || waypoints.is_empty() {
+                return None;
+            }
+            Some(CommandPacket::parse(
+                0,
+                bot_net_id,
+                CommandType::Movement.to_u8(),
+                &[0; 12],
+            ))
+        }
+
+        fn encode_target(
+            &self,
+            bot_net_id: u8,
+            _flags: u16,
+            attacker_ids: &[u16],
+            target_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            if attacker_ids.is_empty() || target_ids.is_empty() {
+                return None;
+            }
+            Some(CommandPacket::parse(
+                0,
+                bot_net_id,
+                CommandType::Target.to_u8(),
+                &[0; 6],
+            ))
+        }
+
+        fn encode_attack_location(
+            &self,
+            _bot_net_id: u8,
+            _point: (i32, i32),
+            _special: bool,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+
+        fn encode_general(
+            &self,
+            _bot_net_id: u8,
+            _action: u16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+
+        fn encode_inventory(
+            &self,
+            _bot_net_id: u8,
+            _projectile_definition: i16,
+            _slot: i16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+
+        fn encode_detach(
+            &self,
+            bot_net_id: u8,
+            target_player_index: i16,
+            unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            let mut raw = Vec::with_capacity(6 + 2 * unit_ids.len());
+            raw.extend_from_slice(&0u16.to_be_bytes());
+            raw.extend_from_slice(&target_player_index.to_be_bytes());
+            raw.extend_from_slice(&(unit_ids.len() as u16).to_be_bytes());
+            for &id in unit_ids {
+                raw.extend_from_slice(&id.to_be_bytes());
+            }
+            Some(CommandPacket::parse(
+                0,
+                bot_net_id,
+                CommandType::Detach.to_u8(),
+                &raw,
+            ))
+        }
+    }
+
+    #[test]
+    fn teamed_bot_strictly_controls_own_player_index_and_captain_delegates_with_detach() {
+        use crate::bot::roles::RoleCache;
+        use crate::bot::strategy::build_world_snapshot_view;
+
+        let make_unit = |slot: usize,
+                         id: u16,
+                         def: usize,
+                         player_index: i16,
+                         team: i16,
+                         position: (i32, i32)| UnitView {
+            slot,
+            id,
+            definition: def,
+            player_index,
+            team,
+            position,
+            z: 0,
+            velocity: (0, 0),
+            facing: 0,
+            health: 200,
+            max_health: 200,
+            alive: true,
+            controllable: true,
+            invisible: false,
+            perceivable_by_enemy: true,
+            submerged: false,
+            in_melee_swing: false,
+            has_target_order: false,
+            target_slot: None,
+            has_attack_location_order: false,
+            attack_location: (0, 0),
+            skip_ranged_squad_move: false,
+            auto_engage_range: 2 * WORLD_UNITS_PER_CELL,
+            is_vip: false,
+            is_prey: false,
+        };
+
+        let world = TeamedSyntheticWorld {
+            tick: 0,
+            units: vec![
+                make_unit(
+                    0,
+                    10,
+                    0,
+                    0,
+                    0,
+                    (4 * WORLD_UNITS_PER_CELL, 4 * WORLD_UNITS_PER_CELL),
+                ),
+                make_unit(
+                    1,
+                    11,
+                    1,
+                    0,
+                    0,
+                    (5 * WORLD_UNITS_PER_CELL, 4 * WORLD_UNITS_PER_CELL),
+                ),
+                make_unit(
+                    2,
+                    20,
+                    0,
+                    2,
+                    1,
+                    (16 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL),
+                ),
+            ],
+        };
+
+        // Strict ownership: teammate (player_index 1) has no controllable units yet,
+        // while captain's units still appear in friendly_points.
+        let mut roles = RoleCache::default();
+        let snap_teammate = build_world_snapshot_view(&world, &mut roles, 1, 0);
+        assert!(snap_teammate.friendly_vanguard.is_empty());
+        assert!(snap_teammate.friendly_ranged.is_empty());
+        assert_eq!(snap_teammate.friendly_points.len(), 2);
+
+        let snap_captain = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        assert_eq!(snap_captain.friendly_vanguard, vec![0]);
+        assert_eq!(snap_captain.friendly_ranged, vec![1]);
+
+        let mut roster = BotMatchRoster::from_world_view(&world, 777, &[1, 2]);
+        let cmds = roster.tick_view(&world, &DetachRecordingEncoder);
+        let detach_cmds: Vec<_> = cmds
+            .iter()
+            .filter(|c| c.packet.command_type == CommandType::Detach)
+            .collect();
+        assert_eq!(
+            detach_cmds.len(),
+            1,
+            "only captain emits Detach once at match start"
+        );
+        assert_eq!(detach_cmds[0].bot_net_id, 1);
+        let payload = &detach_cmds[0].packet.raw_payload;
+        assert_eq!(i16::from_be_bytes([payload[2], payload[3]]), 1);
+        assert_eq!(u16::from_be_bytes([payload[4], payload[5]]), 1);
+        assert_eq!(u16::from_be_bytes([payload[6], payload[7]]), 11);
+
+        // Subsequent ticks do not re-emit Detach.
+        let world_later = TeamedSyntheticWorld {
+            tick: 60,
+            units: world.units,
+        };
+        let cmds_later = roster.tick_view(&world_later, &DetachRecordingEncoder);
+        assert!(
+            cmds_later
+                .iter()
+                .all(|c| c.packet.command_type != CommandType::Detach)
         );
     }
 }

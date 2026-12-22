@@ -3800,3 +3800,73 @@ fn balls_on_parade_recovers_home_ball_raids_enemy_ball_and_focuses_enemy_carrier
         "Balls on Parade archers must prioritize enemy ball carrier over closer enemy: {ff_orders:?}"
     );
 }
+
+#[test]
+fn myth2_bot_captain_encodes_valid_detach_wire_command() {
+    let (mut sim, defs) = build_base_sim(32, 32, &[(1, 0), (2, 0), (3, 1)]);
+    sim.engine.players.teams = vec![
+        mandrake_sim::players::Team {
+            flags: 0,
+            players: 2,
+            player: 1,
+        },
+        mandrake_sim::players::Team {
+            flags: 0,
+            players: 1,
+            player: 3,
+        },
+    ];
+    let (_melee_slot, melee_id) = spawn_unit(
+        &mut sim,
+        defs.warrior,
+        1,
+        0,
+        (6 * WORLD_UNITS_PER_CELL, 6 * WORLD_UNITS_PER_CELL),
+        200,
+        200,
+    );
+    let (_archer_slot, archer_id) = spawn_unit(
+        &mut sim,
+        defs.archer,
+        1,
+        0,
+        (7 * WORLD_UNITS_PER_CELL, 6 * WORLD_UNITS_PER_CELL),
+        120,
+        120,
+    );
+    let _enemy = spawn_unit(
+        &mut sim,
+        defs.warrior,
+        3,
+        1,
+        (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL),
+        200,
+        200,
+    );
+
+    let view = Myth2WorldView::new(&sim);
+    assert_eq!(view.team_teammates(1, 0), vec![2]);
+    assert_eq!(view.team_teammates(2, 0), vec![1]);
+    assert!(view.is_team_captain(1, 0));
+    assert!(!view.is_team_captain(2, 0));
+
+    let mut roster =
+        BotMatchRoster::from_sim_with_difficulty(&sim, 900, &[1, 2], BotDifficulty::Hard);
+    let cmds = roster.tick(&sim);
+    let detach_cmds: Vec<_> = cmds
+        .iter()
+        .filter(|c| c.packet.command_type == CommandType::Detach)
+        .collect();
+    assert_eq!(detach_cmds.len(), 1);
+    assert_eq!(detach_cmds[0].bot_net_id, 1);
+    assert!(is_valid_dedicated_myth2_command(
+        detach_cmds[0].kind(),
+        detach_cmds[0].wire_payload(),
+        sim.engine.players.players.len(),
+    ));
+    let raw = detach_cmds[0].wire_payload();
+    assert_eq!(i16::from_be_bytes([raw[2], raw[3]]), 2);
+    assert_eq!(u16::from_be_bytes([raw[4], raw[5]]), 1);
+    assert_eq!(u16::from_be_bytes([raw[6], raw[7]]), archer_id);
+    assert_ne!(archer_id, melee_id);
+}

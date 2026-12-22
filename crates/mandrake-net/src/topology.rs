@@ -720,7 +720,12 @@ impl HostTopology {
         let mut data = PlayerData::read(player_data).ok()?;
         if self.bots.contains(&id) {
             data.ready = 1;
-            data.team = crate::player_data::NONE;
+            let bot_team = data.team >= 0
+                && u8::try_from(data.team)
+                    .is_ok_and(|t| self.bots.contains(&t) && self.player(t).is_some());
+            if !bot_team {
+                data.team = crate::player_data::NONE;
+            }
             data.team_locked = 1;
             data.field_22 = crate::ours::BOT_MARK;
         } else if data.team >= 0 && u8::try_from(data.team).is_ok_and(|t| self.bots.contains(&t)) {

@@ -312,6 +312,34 @@ pub fn encode_pick_up(
     ))
 }
 
+pub fn encode_detach(
+    world: &EngineWorld,
+    bot_net_id: u8,
+    target_player_index: i16,
+    unit_ids: &[u16],
+) -> Option<CommandPacket> {
+    if target_player_index < 0 {
+        return None;
+    }
+    let valid_units: Vec<u16> = dedup_nonzero_units(unit_ids)
+        .into_iter()
+        .filter(|&id| world.monster_index_by_identifier(id).is_some())
+        .collect();
+    if valid_units.is_empty() {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(6 + 2 * valid_units.len());
+    raw.extend_from_slice(&0u16.to_be_bytes());
+    raw.extend_from_slice(&target_player_index.to_be_bytes());
+    write_u16_array(&mut raw, &valid_units);
+    Some(CommandPacket::parse(
+        0,
+        bot_net_id,
+        CommandType::Detach.to_u8(),
+        &raw,
+    ))
+}
+
 pub fn is_valid_formation_id(formation: i16) -> bool {
     matches!(formation, 0..=11 | 13)
 }

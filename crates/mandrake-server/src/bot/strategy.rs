@@ -280,11 +280,14 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
     let mut enemy_ranged_value = 0i32;
     let mut enemy_max_range_wu = 0i32;
 
+    let teamed = !world.team_teammates(bot_player_index, bot_team).is_empty();
+    let is_captain = world.is_team_captain(bot_player_index, bot_team);
+
     for idx in 0..world.unit_count() {
         let Some(u) = world.unit(idx) else {
             continue;
         };
-        if u.is_friendly_controllable(bot_player_index, bot_team) {
+        if u.is_controllable_by(bot_player_index, bot_team, teamed, is_captain) {
             let profile = roles.unit_profile(world, idx);
             let val = u.combat_value(&profile);
             our_value = our_value.saturating_add(val);
@@ -317,6 +320,10 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
                     UnitRole::Detonator => friendly_detonators.push(idx),
                 }
             }
+        } else if u.is_friendly_or_allied_present(world, bot_team) {
+            let profile = roles.unit_profile(world, idx);
+            let val = u.combat_value(&profile);
+            friendly_points.push((u.position, val));
         } else if u.is_enemy_perceivable(world, bot_team) {
             let profile = roles.unit_profile(world, idx);
             let val = u.combat_value(&profile);

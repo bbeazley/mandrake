@@ -937,3 +937,92 @@ fn tfl_pick_up_encoding_inspection_and_round_trip() {
         .expect("TflSim executes PickUp packet cleanly");
     assert!(!net_game.out_of_sync_flag);
 }
+
+#[test]
+fn tfl_bot_captain_encodes_and_executes_detach_for_teammate() {
+    let dir = SynthTflGameDir::new("tfl-bot-detach");
+    let words = mandrake_tag::tag_files::tfl_data_checksums(&dir.root, None).unwrap();
+    let mut desc = mandrake_session::net::tfl_host_description(
+        &mandrake_session::Text(b"TFL Detach".to_vec()),
+        &mandrake_session::Text::default(),
+        words,
+    );
+    desc.parameters.mesh = *b"2arm";
+    desc.parameters.game_type = 0;
+    desc.parameters.time_limit = 9_000;
+    desc.parameters.planning_time = 0;
+    desc.parameters.options |= mandrake_common::game_options::TEAMS;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 1;
+    let mut b1 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    b1.net_id = 2;
+    b1.team = 2;
+    b1.team_locked = 1;
+    b1.field_22 = BOT_MARK;
+    let mut b2 = PlayerData::new(b"[Bot] Rabican", b"B", [0; 8]);
+    b2.net_id = 3;
+    b2.team = 2;
+    b2.team_locked = 1;
+    b2.field_22 = BOT_MARK;
+    let game = mandrake_net::tfl::new_game(&desc, &[p1, b1, b2], 0).unwrap();
+    let film_bytes = mandrake_server::tfl_game::film(&game, words, b"", 0, &[], &[]);
+    let mut sim = TflSim::network_game(&dir.root, &film_bytes).unwrap();
+
+    let view = TflWorldView::new(&sim);
+    let cap_info = view.resolve_player(2).expect("captain resolved");
+    let mate_info = view.resolve_player(3).expect("teammate resolved");
+    assert_eq!(cap_info.team, mate_info.team);
+    assert_eq!(
+        view.team_teammates(cap_info.player_index, cap_info.team),
+        vec![mate_info.player_index]
+    );
+    assert!(view.is_team_captain(cap_info.player_index, cap_info.team));
+    assert!(!view.is_team_captain(mate_info.player_index, mate_info.team));
+
+    let cap_unit = sim
+        .monsters
+        .iter()
+        .find(|m| {
+            m.flags & 0x4000_0000 == 0
+                && m.identifier != 0
+                && i16::from(m.player) == cap_info.player_index
+        })
+        .expect("captain owns a unit")
+        .identifier as u16;
+    let mut pkt = view
+        .encode_detach(2, mate_info.player_index, &[cap_unit])
+        .expect("TFL Detach packet");
+    assert_eq!(pkt.command_type.to_u8(), 10);
+    assert_eq!(
+        i16::from_be_bytes([pkt.raw_payload[2], pkt.raw_payload[3]]),
+        mate_info.player_index
+    );
+    assert_eq!(
+        u16::from_be_bytes([pkt.raw_payload[4], pkt.raw_payload[5]]),
+        1
+    );
+    assert_eq!(
+        u16::from_be_bytes([pkt.raw_payload[6], pkt.raw_payload[7]]),
+        cap_unit
+    );
+
+    let mut net_game = NetGame::new(0, 0);
+    pkt.tick = 0;
+    pkt.player_index = cap_info.player_index as u8;
+    net_game.queue_incoming_command(pkt);
+    net_game
+        .body(&mut sim)
+        .expect("TflSim executes Detach packet cleanly");
+    assert!(!net_game.out_of_sync_flag);
+
+    let detached = sim
+        .monsters
+        .iter()
+        .find(|m| m.identifier as u16 == cap_unit)
+        .expect("unit still exists");
+    assert_eq!(
+        i16::from(detached.player),
+        mate_info.player_index,
+        "unit ownership must transfer to teammate in TflSim"
+    );
+}

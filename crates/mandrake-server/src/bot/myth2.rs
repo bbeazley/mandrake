@@ -163,6 +163,14 @@ impl BotWorldView for Myth2WorldView<'_> {
         resolve_engine_player(&self.sim.engine, net_id)
     }
 
+    fn team_teammates(&self, bot_player_index: i16, bot_team: i16) -> Vec<i16> {
+        engine_team_teammates(&self.sim.engine, bot_player_index, bot_team)
+    }
+
+    fn is_team_captain(&self, bot_player_index: i16, bot_team: i16) -> bool {
+        engine_is_team_captain(&self.sim.engine, bot_player_index, bot_team)
+    }
+
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
         self.sim.engine.teams_are_allied(team_a, team_b)
     }
@@ -374,6 +382,15 @@ impl BotCommandEncoder for Myth2WorldView<'_> {
             unit_ids,
         )
     }
+
+    fn encode_detach(
+        &self,
+        bot_net_id: u8,
+        target_player_index: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        commands::encode_detach(&self.sim.engine, bot_net_id, target_player_index, unit_ids)
+    }
 }
 
 impl BotWorldView for Myth2EngineWorldView<'_> {
@@ -411,6 +428,14 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
 
     fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo> {
         resolve_engine_player(self.world, net_id)
+    }
+
+    fn team_teammates(&self, bot_player_index: i16, bot_team: i16) -> Vec<i16> {
+        engine_team_teammates(self.world, bot_player_index, bot_team)
+    }
+
+    fn is_team_captain(&self, bot_player_index: i16, bot_team: i16) -> bool {
+        engine_is_team_captain(self.world, bot_player_index, bot_team)
     }
 
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
@@ -528,6 +553,36 @@ fn resolve_engine_player(world: &EngineWorld, net_id: u8) -> Option<BotPlayerInf
         player_index: player_index as i16,
         team,
     })
+}
+
+fn engine_team_teammates(world: &EngineWorld, bot_player_index: i16, bot_team: i16) -> Vec<i16> {
+    if bot_team < 0 {
+        return Vec::new();
+    }
+    world
+        .players
+        .players
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pl)| {
+            let idx = i as i16;
+            (pl.flags & 4 == 0 && i16::from(pl.team) == bot_team && idx != bot_player_index)
+                .then_some(idx)
+        })
+        .collect()
+}
+
+fn engine_is_team_captain(world: &EngineWorld, bot_player_index: i16, bot_team: i16) -> bool {
+    if bot_team < 0 {
+        return false;
+    }
+    if let Some(team) = world.players.teams.get(bot_team as usize)
+        && team.player >= 0
+    {
+        return team.player == bot_player_index;
+    }
+    let teammates = engine_team_teammates(world, bot_player_index, bot_team);
+    teammates.iter().all(|&other| bot_player_index < other)
 }
 
 fn engine_map_cells(world: &EngineWorld) -> (i32, i32) {

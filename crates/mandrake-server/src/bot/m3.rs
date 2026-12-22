@@ -18,8 +18,8 @@ use mandrake_m3_sim::physics::{
     mesh_cell,
 };
 use mandrake_rec::m3::{
-    M3_WIRE_ATTACK_LOCATION, M3_WIRE_MOVEMENT, M3_WIRE_PICK_UP, M3_WIRE_TARGET,
-    encode_m3_sync_formation,
+    M3_WIRE_ATTACK_LOCATION, M3_WIRE_DETACH, M3_WIRE_MOVEMENT, M3_WIRE_PICK_UP, M3_WIRE_TARGET,
+    encode_m3_detach_payload, encode_m3_sync_formation,
 };
 use mandrake_rec::{CommandPacket, MAX_WAYPOINTS, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::trig_tables;
@@ -220,6 +220,38 @@ impl BotWorldView for M3WorldView<'_> {
             player_index: player.slot as i16,
             team: player.team,
         })
+    }
+
+    fn team_teammates(&self, bot_player_index: i16, bot_team: i16) -> Vec<i16> {
+        if bot_team < 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<i16> = self
+            .sim
+            .mp_state
+            .players
+            .iter()
+            .filter_map(|p| {
+                let slot = p.slot as i16;
+                (!p.dropped && !p.is_observer && p.team == bot_team && slot != bot_player_index)
+                    .then_some(slot)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn is_team_captain(&self, bot_player_index: i16, bot_team: i16) -> bool {
+        if bot_team < 0 {
+            return false;
+        }
+        if let Some(team) = self.sim.mp_state.teams.iter().find(|t| t.team == bot_team)
+            && team.captain_player >= 0
+        {
+            return team.captain_player == bot_player_index;
+        }
+        let teammates = self.team_teammates(bot_player_index, bot_team);
+        teammates.iter().all(|&other| bot_player_index < other)
     }
 
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
@@ -801,6 +833,26 @@ impl BotCommandEncoder for M3WorldView<'_> {
         raw.extend_from_slice(&object_identifier.to_be_bytes());
         write_u16_array(&mut raw, &valid_units);
         Some(CommandPacket::parse(0, bot_net_id, M3_WIRE_PICK_UP, &raw))
+    }
+
+    fn encode_detach(
+        &self,
+        bot_net_id: u8,
+        target_player_index: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        if target_player_index < 0 {
+            return None;
+        }
+        let valid_units: Vec<u16> = dedup_nonzero_m3_units(unit_ids)
+            .into_iter()
+            .filter(|&id| self.monster_slot_by_identifier(id).is_some())
+            .collect();
+        if valid_units.is_empty() {
+            return None;
+        }
+        let raw = encode_m3_detach_payload(0, target_player_index, &valid_units);
+        Some(CommandPacket::parse(0, bot_net_id, M3_WIRE_DETACH, &raw))
     }
 }
 

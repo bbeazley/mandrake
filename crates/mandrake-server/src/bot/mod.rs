@@ -23,9 +23,9 @@ use mandrake_sim::Simulation;
 pub use commands::{
     FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
     GENERAL_HOLD, GENERAL_RETREAT, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP,
-    TARGET_FLAG_SPECIAL, encode_attack_location, encode_general, encode_inventory, encode_movement,
-    encode_pick_up, encode_sync_formation, encode_target, is_valid_dedicated_myth2_command,
-    is_valid_formation_id,
+    TARGET_FLAG_SPECIAL, encode_attack_location, encode_detach, encode_general, encode_inventory,
+    encode_movement, encode_pick_up, encode_sync_formation, encode_target,
+    is_valid_dedicated_myth2_command, is_valid_formation_id,
 };
 pub use m3::{M3WorldView, sanitize_m3_formation_definition};
 pub use micro::{
@@ -111,6 +111,8 @@ pub struct BotBrain {
     roles: RoleCache,
     terrain: Option<TerrainGrid>,
     sync_formation_sent: bool,
+    delegation_planned: bool,
+    delegation_queue: VecDeque<(i16, Vec<u16>)>,
     sent_command_ticks: VecDeque<u32>,
     strategic_plan: Option<StrategicPlan>,
     squad_memory: strategy::SquadMemoryState,
@@ -194,6 +196,8 @@ impl BotBrain {
             roles: RoleCache::default(),
             terrain: None,
             sync_formation_sent: false,
+            delegation_planned: false,
+            delegation_queue: VecDeque::new(),
             sent_command_ticks: VecDeque::with_capacity(MAX_COMMANDS_PER_SECOND + 1),
             strategic_plan: None,
             squad_memory: strategy::SquadMemoryState::default(),
@@ -321,6 +325,45 @@ impl BotBrain {
 
         if world.is_pre_game() {
             return emitted;
+        }
+
+        if !self.delegation_planned {
+            let teammates = world.team_teammates(identity.player_index, identity.team);
+            if teammates.is_empty() || !world.is_team_captain(identity.player_index, identity.team)
+            {
+                self.delegation_planned = true;
+            } else {
+                let mut units = Vec::new();
+                for idx in 0..world.unit_count() {
+                    let Some(u) = world.unit(idx) else {
+                        continue;
+                    };
+                    if u.id != 0
+                        && u.is_controllable_by(identity.player_index, identity.team, true, true)
+                    {
+                        let profile = self.roles.unit_profile(world, idx);
+                        let val = u.combat_value(&profile);
+                        units.push((u.id, profile.role, val));
+                    }
+                }
+                if !units.is_empty() {
+                    if units.len() >= 2 {
+                        for assignment in plan_team_delegation(&units, &teammates) {
+                            self.delegation_queue.push_back(assignment);
+                        }
+                    }
+                    self.delegation_planned = true;
+                }
+            }
+        }
+
+        while self.remaining_budget() > 0 {
+            let Some((target_player, unit_ids)) = self.delegation_queue.pop_front() else {
+                break;
+            };
+            if let Some(pkt) = encoder.encode_detach(self.bot_net_id, target_player, &unit_ids) {
+                self.record_emitted(tick, &mut emitted, pkt);
+            }
         }
 
         self.micro_memory.sync_active_flights_view(world, tick);
@@ -489,6 +532,69 @@ impl BotBrain {
         self.sent_command_ticks.push_back(tick);
         emitted.push(pkt);
     }
+}
+
+pub fn plan_team_delegation(
+    units: &[(u16, UnitRole, i32)],
+    teammates: &[i16],
+) -> Vec<(i16, Vec<u16>)> {
+    if units.len() < 2 || teammates.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = units.to_vec();
+    sorted.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    if teammates.len() == 1 {
+        let mut captain_bucket = Vec::new();
+        let mut teammate_bucket = Vec::new();
+        for &(id, role, _) in &sorted {
+            match role {
+                UnitRole::MeleeVanguard | UnitRole::Detonator => captain_bucket.push(id),
+                UnitRole::RangedDirect | UnitRole::ExplosiveArtillery | UnitRole::HealerSupport => {
+                    teammate_bucket.push(id)
+                }
+            }
+        }
+        let assigned = if !captain_bucket.is_empty() && !teammate_bucket.is_empty() {
+            teammate_bucket
+        } else {
+            sorted
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(id, _, _))| (i % 2 == 1).then_some(id))
+                .collect()
+        };
+        return if assigned.is_empty() {
+            Vec::new()
+        } else {
+            vec![(teammates[0], assigned)]
+        };
+    }
+
+    let player_count = 1 + teammates.len();
+    let mut buckets: Vec<Vec<u16>> = vec![Vec::new(); teammates.len()];
+    for (i, &(id, _, _)) in sorted.iter().enumerate() {
+        let round = i / player_count;
+        let offset = i % player_count;
+        let slot = if round.is_multiple_of(2) {
+            offset
+        } else {
+            player_count - 1 - offset
+        };
+        if slot > 0 {
+            buckets[slot - 1].push(id);
+        }
+    }
+    teammates
+        .iter()
+        .copied()
+        .zip(buckets)
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect()
 }
 
 pub struct BotMatchRoster {

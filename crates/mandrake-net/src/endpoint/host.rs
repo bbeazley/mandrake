@@ -238,6 +238,7 @@ pub struct Host {
     server: Server,
     peers: BTreeMap<u8, Peer>,
     bots: BTreeMap<u8, Joiner>,
+    bot_team_mode: bool,
     local: Joiner,
     udp_port: u16,
     events: Vec<HostEvent>,
@@ -490,6 +491,7 @@ impl Host {
             server: Server::new(kind),
             peers,
             bots: BTreeMap::new(),
+            bot_team_mode: false,
             local,
             udp_port,
             events: Vec::new(),
@@ -672,6 +674,50 @@ impl Host {
         self.topology.bot_ids()
     }
 
+    pub fn bot_team_mode(&self) -> bool {
+        self.bot_team_mode
+    }
+
+    pub fn set_bot_team_mode(&mut self, teamed: bool) {
+        let teams_enabled = self.lobby.description().parameters.options & game_options::TEAMS != 0;
+        self.bot_team_mode = teamed && teams_enabled;
+        self.sync_bot_team();
+    }
+
+    fn bot_target_team(&self, bots: &[u8]) -> i32 {
+        let teams_enabled = self.lobby.description().parameters.options & game_options::TEAMS != 0;
+        if self.bot_team_mode && teams_enabled && bots.len() >= 2 {
+            i32::from(bots[0])
+        } else {
+            crate::player_data::NONE
+        }
+    }
+
+    fn sync_bot_team(&mut self) {
+        let teams_enabled = self.lobby.description().parameters.options & game_options::TEAMS != 0;
+        if !teams_enabled {
+            self.bot_team_mode = false;
+        }
+        let bots = self.bot_ids();
+        let target_team = self.bot_target_team(&bots);
+        let mut records = Vec::new();
+        for id in bots {
+            if let Some(p) = self.topology.player(id)
+                && (p.data.team != target_team || p.data.team_locked != 1 || p.data.ready != 1)
+            {
+                let mut r = p.data.clone();
+                r.net_id = i32::from(id);
+                r.team = target_team;
+                r.team_locked = 1;
+                r.ready = 1;
+                records.push(r);
+            }
+        }
+        if !records.is_empty() {
+            self.host_records(records);
+        }
+    }
+
     pub fn add_bot(&mut self, name: &[u8], colors: [u16; 8], now_ms: u64) -> Option<u8> {
         if self.server.is_running() || self.lobby.barrier().is_some() {
             return None;
@@ -714,6 +760,8 @@ impl Host {
             self.remove(id);
             return None;
         }
+        self.sync_bot_team();
+        self.drive_bots(now_ms);
         Some(id)
     }
 
@@ -1246,6 +1294,9 @@ impl Host {
             joined: player.is_some(),
             arrived,
         });
+        if was_bot {
+            self.sync_bot_team();
+        }
     }
 
     fn queue(&mut self, to: u8, m: &Message) {
@@ -1361,6 +1412,7 @@ impl Host {
         let d = self.lobby.description_message();
         self.broadcast(&d);
         self.broadcast_saved_game();
+        self.sync_bot_team();
     }
 
     pub fn send_description_to(&mut self, to: u8) {
@@ -1405,12 +1457,14 @@ impl Host {
             record.flags &= !FLAG_NO_TEAM_CHANGE;
         }
         let mut records = vec![record];
-        for id in self.bot_ids() {
+        let bots = self.bot_ids();
+        let target_team = self.bot_target_team(&bots);
+        for id in bots {
             if let Some(p) = self.topology.player(id) {
                 let mut r = p.data.clone();
                 r.net_id = i32::from(id);
                 r.ready = 1;
-                r.team = crate::player_data::NONE;
+                r.team = target_team;
                 r.team_locked = 1;
                 records.push(r);
             }
@@ -1471,9 +1525,11 @@ impl Host {
         self.set_description(description);
         self.clear_ready();
         if new & game_options::TEAMS == 0 {
+            self.bot_team_mode = false;
             let players = self.table_players();
             self.host_records(leave_every_team(&players));
         }
+        self.sync_bot_team();
     }
 
     pub fn configure(&mut self, code: u16, value: u32) {
@@ -1957,6 +2013,147 @@ mod tests {
                 false,
                 2
             ));
+        }
+    }
+
+    #[test]
+    fn bot_team_mode_teams_bots_promotes_captain_disbands_on_teams_off_and_blocks_humans() {
+        let mut parameters = crate::game_description::GameParameters::read(
+            &[0; crate::game_description::PARAMETERS_SIZE],
+        );
+        parameters.max_players = 8;
+        parameters.options = game_options::HOST_OBSERVER | game_options::TEAMS;
+        parameters.mesh = *b"wabe";
+        let desc = GameDescription {
+            parameters,
+            plugins: crate::game_description::PluginList::default(),
+            foundation_checksum: 0,
+            field_230: 0,
+            flags: 0,
+            player_count: 0,
+            game_name: b"Server".to_vec(),
+            map_name: Vec::new(),
+        };
+        let mut host_player = PlayerData::new(b"Server", b"Server", [0; 8]);
+        host_player.field_22 = SERVER_MARK;
+        let mut host = Host::new(
+            HostOptions {
+                player: JoinRequest {
+                    name: b"Server".to_vec(),
+                    password: Vec::new(),
+                    player: host_player,
+                },
+                password: Vec::new(),
+                description: desc.clone(),
+            },
+            3453,
+            0,
+        );
+        let _ = host.poll(0);
+
+        let human_id = host.accept().unwrap();
+        let mut human_pd = PlayerData::new(b"Human", b"Human", [0; 8]);
+        human_pd.net_id = i32::from(human_id);
+        let join = Message::new(
+            TO_HOST,
+            human_id,
+            JoinRequest {
+                name: b"Human".to_vec(),
+                password: Vec::new(),
+                player: human_pd.clone(),
+            }
+            .to_body(),
+        );
+        host.receive(human_id, &encode_greeting(3454));
+        host.receive(human_id, &join.encode().unwrap());
+        let _ = host.poll(10);
+
+        host.set_bot_team_mode(true);
+        assert!(host.bot_team_mode());
+
+        let b1 = host.add_bot(b"[Bot] A", [0; 8], 20).unwrap();
+        assert_eq!(
+            host.topology().player(b1).unwrap().data.team,
+            crate::player_data::NONE,
+            "a single bot stays solo until a second bot joins"
+        );
+
+        let b2 = host.add_bot(b"[Bot] B", [0; 8], 30).unwrap();
+        let b3 = host.add_bot(b"[Bot] C", [0; 8], 40).unwrap();
+        for id in [b1, b2, b3] {
+            let d = &host.topology().player(id).unwrap().data;
+            assert_eq!(d.team, i32::from(b1));
+            assert_eq!(d.team_locked, 1);
+            assert_eq!(d.ready, 1);
+        }
+
+        // Human attempting to join bot team via PlayerDataChanged is refused.
+        let mut spoof = host.topology().player(human_id).unwrap().data.clone();
+        spoof.team = i32::from(b1);
+        let spoof_msg = Message::new(
+            TO_HOST,
+            human_id,
+            Body::PlayerDataChanged {
+                id: u16::from(human_id),
+                player_data: spoof.to_bytes().to_vec(),
+            },
+        );
+        host.receive(human_id, &spoof_msg.encode().unwrap());
+        let _ = host.poll(50);
+        assert_eq!(
+            host.topology().player(human_id).unwrap().data.team,
+            crate::player_data::NONE
+        );
+
+        // Human attempting to join bot team via SEAT is ignored.
+        let _ = host.take_events();
+        let seat_msg = Message::new(
+            HOST_NET_ID,
+            human_id,
+            Body::Configuration {
+                flags: 1,
+                code: crate::lobby::code::SEAT,
+                value: u32::from(b1),
+            },
+        );
+        host.receive(human_id, &seat_msg.encode().unwrap());
+        let _ = host.poll(60);
+        assert!(host.take_events().iter().all(|e| !matches!(
+            e,
+            HostEvent::ConfigurationRequest {
+                code: crate::lobby::code::SEAT,
+                ..
+            }
+        )));
+
+        // Removing bot captain promotes b2 as captain for [b2, b3].
+        assert!(host.remove_bot(b1));
+        for id in [b2, b3] {
+            let d = &host.topology().player(id).unwrap().data;
+            assert_eq!(d.team, i32::from(b2));
+            assert_eq!(d.team_locked, 1);
+            assert_eq!(d.ready, 1);
+        }
+
+        // Postgame lobby reopen preserves bot team.
+        host.restart_game();
+        for id in [b2, b3] {
+            let d = &host.topology().player(id).unwrap().data;
+            assert_eq!(d.team, i32::from(b2));
+            assert_eq!(d.team_locked, 1);
+            assert_eq!(d.ready, 1);
+        }
+
+        // Turning off TEAMS disbands bot team and clears bot_team_mode.
+        let mut no_teams = desc;
+        no_teams.parameters.options &= !game_options::TEAMS;
+        host.set_options(no_teams);
+        assert!(!host.bot_team_mode());
+        for id in [b2, b3] {
+            let d = &host.topology().player(id).unwrap().data;
+            assert_eq!(d.team, crate::player_data::NONE);
+            assert_eq!(d.team_locked, 1);
+            assert_eq!(d.ready, 1);
         }
     }
 }

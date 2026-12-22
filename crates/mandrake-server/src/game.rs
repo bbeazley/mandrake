@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use mandrake_common::game_options::COOPERATIVE;
+use mandrake_common::game_options::{COOPERATIVE, TEAMS};
 use mandrake_common::{FourCC, NativeVfs};
 use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
@@ -124,17 +124,18 @@ impl RoomInviteInfo {
     }
 }
 
-pub const BOT_WELCOME_CHAT: &str =
-    "AI Bots: type \".bot <num> (easy/normal/hard)\" (or \"!bot ...\") in chat (.bot 0 to clear).";
-pub const BOT_USAGE_CHAT: &str = "Usage: .bot <num> (easy/normal/hard)";
+pub const BOT_WELCOME_CHAT: &str = "AI Bots: type \".bot <num> (easy/normal/hard) (team/ffa)\" (or \"!bot ...\") in chat (.bot 0 to clear).";
+pub const BOT_USAGE_CHAT: &str = "Usage: .bot <num> (easy/normal/hard) (team/ffa)";
 
 fn format_bot_status_chat(
     count: usize,
     max_bots: usize,
     diff: crate::bot::BotDifficulty,
+    teamed: bool,
 ) -> String {
+    let mode = if teamed { "team" } else { "ffa" };
     format!(
-        "Bots in lobby: {count} / {max_bots} ({}). Use .bot <num> (easy/normal/hard).",
+        "Bots in lobby: {count} / {max_bots} ({}, {mode}). Use .bot <num> (easy/normal/hard) (team/ffa).",
         diff.as_str()
     )
 }
@@ -775,6 +776,7 @@ impl Server {
                         host.remove_bot(id);
                     }
                     host.set_bot_evict_cap(None);
+                    host.set_bot_team_mode(false);
                     self.bot_difficulty = crate::bot::BotDifficulty::Normal;
                 } else {
                     let current_desc = host.lobby().description().clone();
@@ -951,6 +953,31 @@ impl Server {
                         meta_dirty = true;
                         if !started {
                             self.send_lobby_welcome(host, id);
+                            if id != 0 && !host.is_bot(id) && !host.bot_ids().is_empty() {
+                                let current_desc = host.lobby().description().clone();
+                                crate::owner::reconcile_bots_for_description(
+                                    host,
+                                    &self.game_dir,
+                                    &current_desc,
+                                    &policy,
+                                    true,
+                                );
+                            }
+                        }
+                        log_host_event("", &e, None);
+                    }
+                    HostEvent::PlayerChanged { id } => {
+                        if !started && id != 0 && !host.is_bot(id) && !host.bot_ids().is_empty() {
+                            let current_desc = host.lobby().description().clone();
+                            if crate::owner::reconcile_bots_for_description(
+                                host,
+                                &self.game_dir,
+                                &current_desc,
+                                &policy,
+                                true,
+                            ) {
+                                meta_dirty = true;
+                            }
                         }
                         log_host_event("", &e, None);
                     }
@@ -962,6 +989,16 @@ impl Server {
                         }
                         if joined {
                             meta_dirty = true;
+                            if !started && id != 0 && !host.bot_ids().is_empty() {
+                                let current_desc = host.lobby().description().clone();
+                                crate::owner::reconcile_bots_for_description(
+                                    host,
+                                    &self.game_dir,
+                                    &current_desc,
+                                    &policy,
+                                    false,
+                                );
+                            }
                         }
                     }
                     HostEvent::Chat { from, ref chat } => {
@@ -995,6 +1032,7 @@ impl Server {
                     host.remove_bot(bot_id);
                 }
                 host.set_bot_evict_cap(None);
+                host.set_bot_team_mode(false);
                 self.bot_difficulty = crate::bot::BotDifficulty::Normal;
                 let _ = rule.abort();
                 autohost_start = None;
@@ -1735,16 +1773,22 @@ impl Server {
         let before = host.bot_ids().len();
         let supported = crate::owner::bots_mode_supported(&desc);
         let policy = self.policy();
-        let effective_cap = if supported {
-            crate::owner::effective_playable_cap_for_policy(&self.game_dir, &desc, &policy)
-        } else {
-            0
-        };
         let humans = crate::owner::human_count_on_host(host);
-        let max_bots = effective_cap.saturating_sub(humans);
+        let current_max_bots = crate::owner::max_bots_for_lobby(
+            host,
+            &self.game_dir,
+            &desc,
+            &policy,
+            host.bot_team_mode(),
+        );
         let tokens: Vec<&str> = arg.split_whitespace().collect();
         if tokens.is_empty() || (tokens.len() == 1 && is_bot_help_token(tokens[0])) {
-            let line = format_bot_status_chat(before, max_bots, self.bot_difficulty);
+            let line = format_bot_status_chat(
+                before,
+                current_max_bots,
+                self.bot_difficulty,
+                host.bot_team_mode(),
+            );
             host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
             return false;
         }
@@ -1757,30 +1801,12 @@ impl Server {
             return false;
         }
 
-        if tokens.len() == 1
-            && let Some(new_diff) = crate::bot::BotDifficulty::parse(tokens[0])
-        {
-            if !supported {
-                host.chat_as_to(
-                    crate::owner::SERVER_NAME,
-                    whisper,
-                    crate::owner::BOTS_UNSUPPORTED_MODE_LINE,
-                );
-                return false;
-            }
-            self.bot_difficulty = new_diff;
-            let line = format!(
-                "Bot difficulty set to {} ({before} / {max_bots} bots).",
-                self.bot_difficulty.as_str()
-            );
-            host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
-            return false;
-        }
-
-        let (count_arg, requested_diff) = match tokens.as_slice() {
-            [single] => match BotCountArg::parse(single) {
-                Some(c) => (c, None),
-                None => {
+        let mut count_arg: Option<BotCountArg> = None;
+        let mut requested_diff: Option<crate::bot::BotDifficulty> = None;
+        let mut requested_team: Option<BotTeamArg> = None;
+        for &tok in &tokens {
+            if let Some(c) = BotCountArg::parse(tok) {
+                if count_arg.replace(c).is_some() {
                     host.chat_as_to(
                         crate::owner::SERVER_NAME,
                         whisper,
@@ -1788,19 +1814,8 @@ impl Server {
                     );
                     return false;
                 }
-            },
-            [first, second] => {
-                if let (Some(c), Some(d)) = (
-                    BotCountArg::parse(first),
-                    crate::bot::BotDifficulty::parse(second),
-                ) {
-                    (c, Some(d))
-                } else if let (Some(d), Some(c)) = (
-                    crate::bot::BotDifficulty::parse(first),
-                    BotCountArg::parse(second),
-                ) {
-                    (c, Some(d))
-                } else {
+            } else if let Some(d) = crate::bot::BotDifficulty::parse(tok) {
+                if requested_diff.replace(d).is_some() {
                     host.chat_as_to(
                         crate::owner::SERVER_NAME,
                         whisper,
@@ -1808,8 +1823,16 @@ impl Server {
                     );
                     return false;
                 }
-            }
-            _ => {
+            } else if let Some(t) = BotTeamArg::parse(tok) {
+                if requested_team.replace(t).is_some() {
+                    host.chat_as_to(
+                        crate::owner::SERVER_NAME,
+                        whisper,
+                        BOT_USAGE_CHAT.as_bytes(),
+                    );
+                    return false;
+                }
+            } else {
                 host.chat_as_to(
                     crate::owner::SERVER_NAME,
                     whisper,
@@ -1817,23 +1840,13 @@ impl Server {
                 );
                 return false;
             }
-        };
+        }
 
-        let (requested, wants_bots) = match count_arg {
-            BotCountArg::Exact(n) => (n, n > 0),
-            BotCountArg::Max => (max_bots, true),
-            BotCountArg::Clear => (0, false),
-            BotCountArg::Add(delta) => {
-                let n = before.saturating_add(delta);
-                (n, n > 0 || delta > 0)
-            }
-            BotCountArg::Sub(delta) => {
-                let n = before.saturating_sub(delta);
-                (n, n > 0)
-            }
-        };
-
-        if (wants_bots || requested_diff.is_some()) && !supported {
+        let wants_clear_only =
+            matches!(count_arg, Some(BotCountArg::Clear | BotCountArg::Exact(0)))
+                && requested_diff.is_none()
+                && requested_team.is_none();
+        if !supported && !wants_clear_only {
             host.chat_as_to(
                 crate::owner::SERVER_NAME,
                 whisper,
@@ -1841,15 +1854,46 @@ impl Server {
             );
             return false;
         }
+
+        let teams_enabled = desc.parameters.options & TEAMS != 0;
+        if requested_team == Some(BotTeamArg::Team) && !teams_enabled {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                crate::owner::BOTS_TEAMS_DISABLED_LINE,
+            );
+            return false;
+        }
+
+        let prev_team_mode = host.bot_team_mode();
+        let new_team_mode = match requested_team {
+            Some(BotTeamArg::Team) => true,
+            Some(BotTeamArg::Ffa) => false,
+            None => prev_team_mode,
+        };
+        let max_bots =
+            crate::owner::max_bots_for_lobby(host, &self.game_dir, &desc, &policy, new_team_mode);
+
+        let requested = match count_arg {
+            Some(BotCountArg::Exact(n)) => n,
+            Some(BotCountArg::Max) => max_bots,
+            Some(BotCountArg::Clear) => 0,
+            Some(BotCountArg::Add(delta)) => before.saturating_add(delta),
+            Some(BotCountArg::Sub(delta)) => before.saturating_sub(delta),
+            None => before,
+        };
+
         let prev_diff = self.bot_difficulty;
         if let Some(d) = requested_diff {
             self.bot_difficulty = d;
         }
         let diff_changed = self.bot_difficulty != prev_diff;
+        host.set_bot_team_mode(new_team_mode);
+        let team_changed = host.bot_team_mode() != prev_team_mode;
 
         let target = requested.min(max_bots);
         if target > 0 {
-            host.set_bot_evict_cap(Some(1 + effective_cap));
+            host.set_bot_evict_cap(Some(1 + humans + max_bots));
         }
         while host.bot_ids().len() < target {
             let (name, colors) = next_bot_appearance(host);
@@ -1867,10 +1911,18 @@ impl Server {
         if actual == 0 {
             host.set_bot_evict_cap(None);
         } else {
-            host.set_bot_evict_cap(Some(1 + effective_cap));
+            host.set_bot_evict_cap(Some(1 + humans + max_bots));
         }
+
+        let teamed = host.bot_team_mode();
+        let mode_str = if teamed { "team" } else { "ffa" };
         if requested > max_bots {
-            let line = if requested_diff.is_some() {
+            let line = if teamed || team_changed {
+                format!(
+                    "Bots set to {actual} ({}, {mode_str}, clamped to max {max_bots}).",
+                    self.bot_difficulty.as_str()
+                )
+            } else if requested_diff.is_some() {
                 format!(
                     "Bots set to {actual} ({}, clamped to max {max_bots}).",
                     self.bot_difficulty.as_str()
@@ -1878,7 +1930,7 @@ impl Server {
             } else {
                 format!("Bots set to {actual} (clamped to max {max_bots}).")
             };
-            if actual != before || diff_changed {
+            if actual != before || diff_changed || team_changed {
                 host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
             } else {
                 host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
@@ -1886,9 +1938,23 @@ impl Server {
         } else if actual != before {
             let line = if actual == 0 {
                 String::from("Bots set to 0.")
+            } else if teamed || team_changed {
+                format!(
+                    "Bots set to {actual} ({}, {mode_str}).",
+                    self.bot_difficulty.as_str()
+                )
             } else {
                 format!("Bots set to {actual} ({}).", self.bot_difficulty.as_str())
             };
+            host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
+        } else if team_changed && diff_changed {
+            let line = format!(
+                "Bots set to {}, {mode_str} ({actual} / {max_bots} bots).",
+                self.bot_difficulty.as_str()
+            );
+            host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
+        } else if team_changed {
+            let line = format!("Bot teams set to {mode_str} ({actual} / {max_bots} bots).");
             host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
         } else if diff_changed {
             let line = format!(
@@ -1897,10 +1963,31 @@ impl Server {
             );
             host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
         } else {
-            let line = format_bot_status_chat(actual, max_bots, self.bot_difficulty);
+            let line = format_bot_status_chat(actual, max_bots, self.bot_difficulty, teamed);
             host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
         }
-        actual != before
+        actual != before || team_changed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotTeamArg {
+    Team,
+    Ffa,
+}
+
+impl BotTeamArg {
+    fn parse(raw: &str) -> Option<Self> {
+        let cleaned = raw.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',')
+        });
+        if cleaned.eq_ignore_ascii_case("team") || cleaned.eq_ignore_ascii_case("teams") {
+            Some(Self::Team)
+        } else if cleaned.eq_ignore_ascii_case("ffa") || cleaned.eq_ignore_ascii_case("solo") {
+            Some(Self::Ffa)
+        } else {
+            None
+        }
     }
 }
 
@@ -2882,7 +2969,8 @@ mod tests {
         let lines = [
             BOT_WELCOME_CHAT.to_owned(),
             BOT_USAGE_CHAT.to_owned(),
-            format_bot_status_chat(0, 3, crate::bot::BotDifficulty::Normal),
+            format_bot_status_chat(0, 3, crate::bot::BotDifficulty::Normal, false),
+            format_bot_status_chat(2, 4, crate::bot::BotDifficulty::Hard, true),
             format_room_invite_chat("dwarves42", Some("play.example.com")),
             format_room_invite_chat("dwarves42", None),
             String::from_utf8(AUTOHOST_RESTART_LINE.to_vec()).unwrap(),
@@ -2890,6 +2978,7 @@ mod tests {
             String::from_utf8(crate::owner::BOTS_OWNER_ONLY_LINE.to_vec()).unwrap(),
             String::from_utf8(crate::owner::BOTS_UNSUPPORTED_MODE_LINE.to_vec()).unwrap(),
             String::from_utf8(crate::owner::BOTS_REMOVED_MODE_LINE.to_vec()).unwrap(),
+            String::from_utf8(crate::owner::BOTS_TEAMS_DISABLED_LINE.to_vec()).unwrap(),
         ];
         for line in &lines {
             assert!(!line.contains('|'), "unescaped pipe in server chat: {line}");

@@ -243,17 +243,19 @@ Myth II, The Fallen Lords (TFL), and Myth III lobbies on `mandrake-server` suppo
 tactical bot seats without changing the original wire protocols or `.m2rec` / `.tflrec` / `.m3rec`
 film formats:
 
-- **Lobby commands and difficulty tiers**: `.bot <num> (easy/normal/hard)` (or reversed
-  `.bot <difficulty> <num>`) sets the bot count (clamped to the map's open army capacity, also
-  accepting `max`/`fill`, `clear`/`off`, and relative `+N`/`-N`) and optional lobby bot difficulty
-  (`normal` by default; aliases `medium`/`norm` and `vet`/`veteran` are also accepted),
-  `.bot (easy/normal/hard)` switches difficulty for current and future bots without changing the
-  count, `.bot 0` clears all bots, and bare `.bot` (or `.bot help` / `.bot ?`) reports the active
-  count, cap, and difficulty. Mandrake desktop and web clients recognize `.bot` in lobby chat and
-  whisper it privately to player 0 (`ChatTo::Player(0)`); original Myth II 1.8.5, TFL 1.5, and
-  Myth III 1.3.1 clients can whisper `.bot ...` to row 0 or send `!bot ...` in public lobby chat.
-  Each human player joining a Myth II, TFL, or Myth III lobby receives a private `Server` welcome
-  line (`game::BOT_WELCOME_CHAT`) with `.bot` / `!bot` instructions.
+- **Lobby commands, difficulty tiers, and bot teams**: `.bot <num> (easy/normal/hard) (team/ffa)`
+  (tokens accepted in any order) sets the bot count (clamped to the map's open army/seat capacity,
+  also accepting `max`/`fill`, `clear`/`off`, and relative `+N`/`-N`), optional lobby bot difficulty
+  (`normal` by default; aliases `medium`/`norm` and `vet`/`veteran` are also accepted), and optional
+  team mode (`ffa`/`solo` by default, or `team`/`teams` when the **Teams** game option is enabled).
+  `.bot (easy/normal/hard)` switches difficulty and `.bot team` / `.bot ffa` toggles bot teaming
+  without changing the count, `.bot 0` clears all bots, and bare `.bot` (or `.bot help` / `.bot ?`)
+  reports the active count, cap, difficulty, and team mode. Mandrake desktop and web clients
+  recognize `.bot` in lobby chat and whisper it privately to player 0 (`ChatTo::Player(0)`);
+  original Myth II 1.8.5, TFL 1.5, and Myth III 1.3.1 clients can whisper `.bot ...` to row 0 or
+  send `!bot ...` in public lobby chat. Each human player joining a Myth II, TFL, or Myth III lobby
+  receives a private `Server` welcome line (`game::BOT_WELCOME_CHAT`) with `.bot` / `!bot`
+  instructions.
 - **Permissions and human presence**: when a lobby has an owner (`Owner`), only the owner may
   change the bot count (the owner can also click **Boot** on a bot row); in an ownerless autohost
   lobby, any human player may run `.bot <num>` / `!bot <num>`. Autohost still requires at least
@@ -265,21 +267,29 @@ film formats:
   Parade** (`6`), **Territories** (`7`), **Captures** (`8`), **King of the Hill** (`9`),
   **Stampede** (`10`), **Assassin** (`11`), and **Hunting** (`12`). Enabling Co-op removes existing
   bots with a lobby chat notice.
-- **Map capacity and post-auth eviction**: `owner::effective_playable_cap_for_policy` resolves open
-  army slots per game — `owner::map_army_slots` for Myth II (`MeshTag` palettes and
-  `MeshMapActions` reserved teams), `tfl_game::map_army_slots` for TFL (`TflMesh` unit palettes),
-  and `m3_game::map_army_slots` for Myth III (`M3MeshTag` starting locations / unit palettes and
-  `prta` reserved teams) — capping playable seats at `min(map_army_slots, max_players - 1)` and
-  `max_bots = effective_cap - human_players`. While replaceable bot seats exist, the host stays
-  open and unlocked on the metaserver (`metaserver_game_snapshot`, excluding bots from
-  `player_count` and `metaserver_player_ids`); a bot is evicted only after a joining human's
-  `JoinRequest` passes password, gameplay-version, and metaserver checks.
-- **Solo-army team isolation**: every bot `PlayerData` record carries `mandrake_net::ours::BOT_MARK`
-  with `team = -1`, `team_locked = 1`, `ready = 1`, and the game's matching player version/build
-  (surviving bots return to the reopened lobby after postgame with `ready = 1`). `team_locked = 1`
-  disables **Join Team** on bot rows, the host ignores `SEAT` requests targeting bots, and
-  `human_sides + bots <= map_army_slots` guarantees each bot receives its own solo army at map
-  load.
+- **Map capacity and post-auth eviction**: `owner::max_bots_for_lobby` resolves open army slots per
+  game — `owner::map_army_slots` for Myth II (`MeshTag` palettes and `MeshMapActions` reserved
+  teams), `tfl_game::map_army_slots` for TFL (`TflMesh` unit palettes), and
+  `m3_game::map_army_slots` for Myth III (`M3MeshTag` starting locations / unit palettes and `prta`
+  reserved teams). When **Teams** is enabled, each teamed human group counts as 1 occupied army
+  slot (each solo human counts as 1); in `ffa` mode bots are capped by
+  `min(army_slots - human_teams, max_players - 1 - humans)`, while in `team` mode all bots share 1
+  army slot and scale up to `max_players - 1 - humans` whenever at least 1 army slot is open. While
+  replaceable bot seats exist, the host stays open and unlocked on the metaserver
+  (`metaserver_game_snapshot`, excluding bots from `player_count` and `metaserver_player_ids`); a
+  bot is evicted only after a joining human's `JoinRequest` passes password, gameplay-version, and
+  metaserver checks.
+- **Bot-only team isolation and automatic `Detach` delegation**: every bot `PlayerData` record
+  carries `mandrake_net::ours::BOT_MARK` with `team_locked = 1`, `ready = 1`, and the game's
+  matching player version/build (surviving bots return to the reopened lobby after postgame with
+  `ready = 1` and their bot team preserved). Humans and bots are strictly separated: `team_locked = 1`
+  disables **Join Team** on bot rows, the host rejects `SEAT` and `PlayerDataChanged` attempts for
+  humans to join a bot team or bots to join a human team, and toggling **Teams** off automatically
+  disbands the bot team. In `team` mode with 2 or more bots, the first bot is the locked team
+  captain (promoting the next bot if removed) and at match start automatically splits and detaches
+  units to its bot teammates using the native wire `Detach` command (Myth II cmd 11, TFL cmd 10,
+  Myth III cmd 12); teamed bots strictly command only their own `player_index` units while treating
+  teammates' units as friendly for healing, focus fire, and friendly-fire avoidance.
 - **Game-agnostic world adapter and parameterized tactical brain**: each bot is an in-memory
   `mandrake_net::Joiner` on `Host` (no extra sockets or threads; compatible with both Mandrake and
   Stock 1.5 TFL wire modes), answering barriers and `0 ms` pings automatically. During active play
