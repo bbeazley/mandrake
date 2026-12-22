@@ -35,15 +35,15 @@ bot Elo benchmark and evolutionary parameter trainer). Module map:
 | Module | What |
 |-|-|
 | `mandrake_server::config` | the server's TOML file (`Config`, `GameConfig`, `MetaserverHostConfig`) |
-| `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite and Myth II bot welcome whispers (`RoomInviteInfo`, `format_room_invite_chat`, `BOT_WELCOME_CHAT`), the tick loop, films |
-| `mandrake_server::tfl_game` | TFL dedicated-server map checks, films, and campaign progression |
-| `mandrake_server::m3_game` | Myth III dedicated-server map checks, films, and `M3Sim` match hosting |
-| `mandrake_server::match_loop` (private) | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
+| `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite and bot welcome whispers (`RoomInviteInfo`, `format_room_invite_chat`, `BOT_WELCOME_CHAT`), the tick loop, films |
+| `mandrake_server::tfl_game` | TFL dedicated-server map checks, army-slot parsing, `TflWorldView` bot driving, films, and campaign progression |
+| `mandrake_server::m3_game` | Myth III dedicated-server map checks, army-slot parsing, `M3WorldView` bot driving, films, and `M3Sim` match hosting |
+| `mandrake_server::match_loop` (private) | shared headless lockstep match runner (`DedicatedGameDriver`, including `step_bots`) reused across Myth II, TFL, and Myth III |
 | `mandrake_server::metaserver_host` | dedicated-host Myth II and Myth III metaserver auto-registration (`DedicatedMetaserver`), reverse-connect proxy dialing, scoring, and Myth II film uploads |
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
-| `mandrake_server::bot` | Myth II dedicated-server tactical bots (`BotMatchRoster`, `BotBrain`, `BotDifficulty`, `BotParams`, `TacticalPolicyNet`, ballistic LOS, wet-dud & friendly-fire micro, multi-squad flanking, `.m2rec` behavioral cloning `imitation`, and headless `arena`) |
+| `mandrake_server::bot` | Myth II, TFL, and Myth III dedicated-server tactical bots (`BotWorldView`, `BotCommandEncoder`, `Myth2WorldView`, `TflWorldView`, `M3WorldView`, `BotMatchRoster`, `BotBrain`, `BotDifficulty`, `BotParams`, `TacticalPolicyNet`, ballistic LOS, wet-dud & friendly-fire micro, multi-squad flanking, `.m2rec` behavioral cloning `imitation`, and headless `arena`) |
 | `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
 | `mandrake_server::rooms` | bounded on-demand multi-room manager (`rooms::{backend, control}`: `RoomManager`, `RoomBackend`, `validate_room_code`), port pool, atomic per-IP rate limiting, reaper, and loopback HTTP control API |
 | `mandrake_server::proxy` | the WebSocket proxy (`proxy::{config, rooms_bridge, session}`), allowlist-only metaserver bridge, trusted reverse-proxy header resolution, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `TrustedProxy`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
@@ -194,8 +194,9 @@ restart in 30 seconds.") and restarts with the same players.
 
 ## Dedicated-server bots (`mandrake_server::bot`)
 
-Myth II lobbies on `mandrake-server` support server-side tactical bot seats without changing the
-1.8.5 wire protocol or `.m2rec` film format:
+Myth II, The Fallen Lords (TFL), and Myth III lobbies on `mandrake-server` support server-side
+tactical bot seats without changing the original wire protocols or `.m2rec` / `.tflrec` / `.m3rec`
+film formats:
 
 - **Lobby commands and difficulty tiers**: `.bot <num> (easy/normal/hard)` (or reversed
   `.bot <difficulty> <num>`) sets the bot count (clamped to the map's open army capacity, also
@@ -204,50 +205,56 @@ Myth II lobbies on `mandrake-server` support server-side tactical bot seats with
   `.bot (easy/normal/hard)` switches difficulty for current and future bots without changing the
   count, `.bot 0` clears all bots, and bare `.bot` (or `.bot help` / `.bot ?`) reports the active
   count, cap, and difficulty. Mandrake desktop and web clients recognize `.bot` in lobby chat and
-  whisper it privately to player 0 (`ChatTo::Player(0)`); original 1.8.5 clients can whisper
-  `.bot ...` to row 0 or send `!bot ...` in public lobby chat. Each human player joining a Myth II
-  lobby receives a private `Server` welcome line (`game::BOT_WELCOME_CHAT`) with `.bot` / `!bot`
-  instructions.
+  whisper it privately to player 0 (`ChatTo::Player(0)`); original Myth II 1.8.5, TFL 1.5, and
+  Myth III 1.3.1 clients can whisper `.bot ...` to row 0 or send `!bot ...` in public lobby chat.
+  Each human player joining a Myth II, TFL, or Myth III lobby receives a private `Server` welcome
+  line (`game::BOT_WELCOME_CHAT`) with `.bot` / `!bot` instructions.
 - **Permissions and human presence**: when a lobby has an owner (`Owner`), only the owner may
   change the bot count (the owner can also click **Boot** on a bot row); in an ownerless autohost
   lobby, any human player may run `.bot <num>` / `!bot <num>`. Autohost still requires at least
   one ready human player to start, a lobby with zero humans clears all bots (and reports `0` active
   players to `RoomManager`), and a running match deserted by all humans ends normally.
-- **Supported Myth II modes**: non-cooperative Myth II games in **Body Count** (`0`), **Last Man on
-  the Hill** (`2`), and **King of the Hill** (`9`). Switching to another mode or enabling Co-op
-  removes existing bots with a lobby chat notice.
-- **Map capacity and post-auth eviction**: `owner::map_army_slots` parses the map's `MeshTag` unit
-  palettes and `MeshMapActions` reserved teams so playable seats are capped at
-  `min(map_army_slots, max_players - 1)` and `max_bots = effective_cap - human_players`. While
-  replaceable bot seats exist, the host stays open and unlocked on the metaserver
-  (`metaserver_game_snapshot`, excluding bots from `player_count` and `metaserver_player_ids`); a
-  bot is evicted only after a joining human's `JoinRequest` passes password, gameplay-version, and
-  metaserver checks.
+- **Supported modes**: non-cooperative Myth II, TFL, and Myth III games in **Body Count** (`0`),
+  **Last Man on the Hill** (`2`), and **King of the Hill** (`9`). Switching to another mode or
+  enabling Co-op removes existing bots with a lobby chat notice.
+- **Map capacity and post-auth eviction**: `owner::effective_playable_cap_for_policy` resolves open
+  army slots per game — `owner::map_army_slots` for Myth II (`MeshTag` palettes and
+  `MeshMapActions` reserved teams), `tfl_game::map_army_slots` for TFL (`TflMesh` unit palettes),
+  and `m3_game::map_army_slots` for Myth III (`M3MeshTag` starting locations / unit palettes and
+  `prta` reserved teams) — capping playable seats at `min(map_army_slots, max_players - 1)` and
+  `max_bots = effective_cap - human_players`. While replaceable bot seats exist, the host stays
+  open and unlocked on the metaserver (`metaserver_game_snapshot`, excluding bots from
+  `player_count` and `metaserver_player_ids`); a bot is evicted only after a joining human's
+  `JoinRequest` passes password, gameplay-version, and metaserver checks.
 - **Solo-army team isolation**: every bot `PlayerData` record carries `mandrake_net::ours::BOT_MARK`
-  with `team = -1`, `team_locked = 1`, and `ready = 1` (surviving bots return to the reopened lobby
-  after postgame with `ready = 1`). `team_locked = 1` disables **Join Team** on bot rows, the host
-  ignores `SEAT` requests targeting bots, and `human_sides + bots <= map_army_slots` guarantees each
-  bot receives its own solo army at map load.
-- **Sans-IO seats and parameterized tactical brain**: each bot is an in-memory
-  `mandrake_net::Joiner` on `Host` (no extra sockets or threads), answering barriers and `0 ms`
-  pings automatically. During active play in `Server::play`, `BotMatchRoster` steps one
-  integer-only `BotBrain` per bot (`BotParams::EASY`, `NORMAL`, or `HARD`) against an immutable
-  `&Simulation` view with a private `BotRng` (never mutating sim state or drawing from
-  `BungieRng`), emits a tick-0 `SyncFormation` followed by staggered (`bot_slot * 5` ticks),
-  rate-limited (`1/s` Easy, `2/s` Normal, `3/s` Hard) orders stamped by `Host` and recorded into
-  `.m2rec`:
+  with `team = -1`, `team_locked = 1`, `ready = 1`, and the game's matching player version/build
+  (surviving bots return to the reopened lobby after postgame with `ready = 1`). `team_locked = 1`
+  disables **Join Team** on bot rows, the host ignores `SEAT` requests targeting bots, and
+  `human_sides + bots <= map_army_slots` guarantees each bot receives its own solo army at map
+  load.
+- **Game-agnostic world adapter and parameterized tactical brain**: each bot is an in-memory
+  `mandrake_net::Joiner` on `Host` (no extra sockets or threads; compatible with both Mandrake and
+  Stock 1.5 TFL wire modes), answering barriers and `0 ms` pings automatically. During active play
+  (`Server::play` for Myth II, and `DedicatedGameDriver::step_bots` in `match_loop.rs` for TFL and
+  Myth III), `BotMatchRoster` steps one integer-only `BotBrain` per bot (`BotParams::EASY`,
+  `NORMAL`, or `HARD`) against a read-only `BotWorldView` + `BotCommandEncoder` adapter
+  (`Myth2WorldView`, `TflWorldView`, or `M3WorldView`) with a private `BotRng` (never mutating sim
+  state or drawing from the sim RNG). Myth II and Myth III emit a tick-0 `SyncFormation` (TFL uses
+  built-in formations without `SyncFormation`), followed by staggered (`bot_slot * 5` ticks),
+  rate-limited (`1/s` Easy, `2/s` Normal, `3/s` Hard) wire commands stamped by `Host` and recorded
+  into `.m2rec`, `.tflrec`, or `.m3rec`:
   tag-driven unit classification (`MeleeVanguard`, `RangedDirect`, `ExplosiveArtillery`,
-  `Detonator`, `HealerSupport`, including `duds_in_water` for media-extinguished explosives),
-  fair perception (ignoring invisible/submerged enemies and staying idle during `planning_time`),
-  1-cell heightfield ballistic LOS (`has_clear_ballistic_los`) and `4x4`-cell terrain/media
-  (including shallow-water) influence grids, humanized reaction latency (`reaction_delay_ticks`), a
-  single virtual-camera attention window (`attention_radius_wu`), bounded perpendicular trajectory
-  juking (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`,
-  active on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH endgame hill
-  override), mode, outnumbered-FFA, and trade postures (`FlankAttack`, `PokeAndScreen`,
-  `HoldHighGround`, KOTH/LMOTH hill control), learned 4-class and anti-AoE loose formations,
-  wet-dud and friendly-fire splash
-  gating, shoot-step ranged kiting (`Hard`), and healer/detonator specials.
+  `Detonator`, `HealerSupport`, including `duds_in_water` for media-extinguished explosives and
+  Myth III `M3SpecialAbilityKind::Instant` vs `Targeted` special handling), fair perception
+  (ignoring invisible/submerged enemies and staying idle during `planning_time`), 1-cell
+  heightfield ballistic LOS (`has_clear_ballistic_los`) and `4x4`-cell terrain/media (including
+  shallow-water) influence grids, humanized reaction latency (`reaction_delay_ticks`), a single
+  virtual-camera attention window (`attention_radius_wu`), bounded perpendicular trajectory juking
+  (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`, active
+  on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH endgame hill override),
+  mode, outnumbered-FFA, and trade postures (`FlankAttack`, `PokeAndScreen`, `HoldHighGround`,
+  KOTH/LMOTH hill control), learned 4-class and anti-AoE loose formations, wet-dud and
+  friendly-fire splash gating, shoot-step ranged kiting (`Hard`), and healer/detonator specials.
 - **Headless benchmark, behavioral cloning, and trainer (`mandrake-bot-arena`)**: runs
   multi-threaded socket-free lockstep `Simulation` matches and `.m2rec` film replays
   (`mandrake-bot-arena bench` for mirrored-seed W/L/D, Elo + 95% CI, damage trade, friendly-fire,
@@ -270,8 +277,8 @@ Myth II lobbies on `mandrake-server` support server-side tactical bot seats with
    arrivals (`Endpoint::wait`, 5 ms at most). When a human player joins the lobby (never player 0
    or a virtual bot seat), the server whispers the room's `https://<public_host>/join/<room>`
    invite link or room code fallback (`format_room_invite_chat`) if `Server::room_invite` is
-   configured, followed in Myth II lobbies by `BOT_WELCOME_CHAT` explaining `.bot <num>` /
-   `!bot <num>` across native, web, and original 1.8.5 clients.
+   configured, followed in Myth II, TFL, and Myth III lobbies by `BOT_WELCOME_CHAT` explaining
+   `.bot <num>` / `!bot <num>` across native, web, and original clients.
 2. **Start with the map loaded first.** Before the Start goes out, the server takes the new-game
    data the Start will give (`Host::start_preview`), loads the map and the sim from it
    (`game::start_sim_with`), and only then sends the Start (`Host::start`) with the same seeds. A

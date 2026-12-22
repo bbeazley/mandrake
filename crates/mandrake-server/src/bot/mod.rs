@@ -1,6 +1,7 @@
 pub mod arena;
 pub mod commands;
 pub mod imitation;
+pub mod m3;
 pub mod micro;
 pub mod myth2;
 pub mod params;
@@ -23,6 +24,7 @@ pub use commands::{
     TARGET_FLAG_SPECIAL, encode_attack_location, encode_general, encode_inventory, encode_movement,
     encode_sync_formation, encode_target, is_valid_dedicated_myth2_command, is_valid_formation_id,
 };
+pub use m3::{M3WorldView, sanitize_m3_formation_definition};
 pub use micro::{
     MicroMemoryState, compute_attention_focus, find_best_safe_artillery_target,
     flight_tracking_key, friendly_fire_score, friendly_fire_score_with_weights,

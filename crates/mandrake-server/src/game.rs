@@ -2895,13 +2895,19 @@ mod tests {
             public_host: Some("play.example.com".to_owned()),
         };
         assert_eq!(
-            collect_for_kind("myth3", GameKind::Myth3, Some(m3_invite), 1),
-            vec![(
-                crate::owner::SERVER_NAME.to_vec(),
-                b"Room \"wolfage\" - invite friends: https://play.example.com/join/wolfage"
-                    .to_vec(),
-            )],
-            "Myth III lobby must not append BOT_WELCOME_CHAT"
+            collect_for_kind("myth3", GameKind::Myth3, Some(m3_invite), 2),
+            vec![
+                (
+                    crate::owner::SERVER_NAME.to_vec(),
+                    b"Room \"wolfage\" - invite friends: https://play.example.com/join/wolfage"
+                        .to_vec(),
+                ),
+                (
+                    crate::owner::SERVER_NAME.to_vec(),
+                    BOT_WELCOME_CHAT.as_bytes().to_vec(),
+                ),
+            ],
+            "Myth III lobby must send room invite followed by BOT_WELCOME_CHAT"
         );
 
         let signal = Arc::new(RoomSignal::default());

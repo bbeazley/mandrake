@@ -14,7 +14,8 @@ use mandrake_tag::{MeshMapActions, MeshTag, TagArchive, engine_tag_files};
 use tracing::{info, warn};
 
 pub const SERVER_NAME: &[u8] = b"Server";
-pub const BOTS_MYTH2_ONLY_LINE: &[u8] = b"Bots are only supported in Myth II and The Fallen Lords.";
+pub const BOTS_MYTH2_ONLY_LINE: &[u8] =
+    b"Bots are only supported in Myth II, The Fallen Lords, and Myth III.";
 pub const BOTS_OWNER_ONLY_LINE: &[u8] = b"Only the game owner can change bots.";
 pub const BOTS_UNSUPPORTED_MODE_LINE: &[u8] =
     b"Bots are only supported in Body Count, Last Man on the Hill, and King of the Hill.";
@@ -249,7 +250,7 @@ impl Owner {
 }
 
 pub fn bots_supported_for_kind(kind: GameKind) -> bool {
-    matches!(kind, GameKind::Myth2 | GameKind::Tfl)
+    matches!(kind, GameKind::Myth2 | GameKind::Tfl | GameKind::Myth3)
 }
 
 pub fn bots_mode_supported(d: &GameDescription) -> bool {
@@ -373,7 +374,7 @@ pub fn effective_playable_cap_for_policy(
         PolicyKind::Tfl(words) => {
             crate::tfl_game::map_army_slots(game_dir, words[1], d).unwrap_or(0)
         }
-        PolicyKind::Myth3(_) => 0,
+        PolicyKind::Myth3(_) => crate::m3_game::map_army_slots(game_dir, d).unwrap_or(0),
     };
     army_slots.min(lobby_playable_cap)
 }

@@ -1319,8 +1319,8 @@ fn postgame_return_preserves_bots_with_ready_one_and_deserted_match_ends() {
 }
 
 #[test]
-fn non_myth2_server_refuses_bots_with_clear_notice() {
-    let dir = SynthGameDir::new("non-myth2");
+fn myth3_server_accepts_bot_command_and_clamps_to_zero_without_m3_tags() {
+    let dir = SynthGameDir::new("myth3-lobby-bot");
     let mut server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
     server.config.kind = mandrake_net::game_kind::GameKind::Myth3;
     server.description = mandrake_session::net::m3_host_description(
@@ -1342,13 +1342,8 @@ fn non_myth2_server_refuses_bots_with_clear_notice() {
 
     assert!(joiner.joiner_mut().chat(ChatTo::Player(0), b".bot 1"));
     joiner.flush();
-    let msg = wait_for_chat_matching(&mut joiner, clock, |t| {
-        t == "Bots are only supported in Myth II and The Fallen Lords."
-    });
-    assert_eq!(
-        msg,
-        "Bots are only supported in Myth II and The Fallen Lords."
-    );
+    let msg = wait_for_chat_matching(&mut joiner, clock, |t| t.contains("clamped to max 0"));
+    assert_eq!(msg, "Bots set to 0 (clamped to max 0).");
     assert_eq!(listed_bots(&joiner).len(), 0);
 
     signal.stop.store(true, Ordering::Release);
