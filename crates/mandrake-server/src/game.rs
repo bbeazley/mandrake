@@ -973,7 +973,8 @@ impl Server {
                                 // The controller decides who may: it answers with Command::Bots.
                                 // Clients whisper .bot to the server, so it goes on whoever it was to.
                                 control.chat(from, &chat.text);
-                            } else if self.handle_lobby_bot_chat(host, owner, from, &arg, now) {
+                            } else if self.handle_lobby_bot_chat(host, owner, Some(from), &arg, now)
+                            {
                                 meta_dirty = true;
                             }
                         } else {
@@ -1708,19 +1709,21 @@ impl Server {
         &mut self,
         host: &mut mandrake_net::endpoint::Host,
         owner: &Owner,
-        from: u8,
+        from: Option<u8>,
         arg: &str,
         now_ms: u64,
     ) -> bool {
-        let is_human = host
-            .topology()
-            .player(from)
-            .is_some_and(|p| p.id != 0 && !is_bot_record(&p.data));
-        if !is_human {
+        // None: the controlling program's own, as a host setting; the answers go to everyone.
+        let is_human = |from| {
+            host.topology()
+                .player(from)
+                .is_some_and(|p| p.id != 0 && !is_bot_record(&p.data))
+        };
+        if from.is_some_and(|f| !is_human(f)) {
             return false;
         }
-        info!("lobby: bot command from player {from}: {arg:?}");
-        let whisper = ChatTo::Player(u16::from(from));
+        info!("lobby: bot command from player {from:?}: {arg:?}");
+        let whisper = from.map_or(ChatTo::All, |f| ChatTo::Player(u16::from(f)));
         if !crate::owner::bots_supported_for_kind(self.config.kind) {
             host.chat_as_to(
                 crate::owner::SERVER_NAME,
@@ -1746,7 +1749,7 @@ impl Server {
             host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
             return false;
         }
-        if owner.id().is_some() && !owner.is(from) {
+        if owner.id().is_some() && !from.is_some_and(|f| owner.is(f)) {
             host.chat_as_to(
                 crate::owner::SERVER_NAME,
                 whisper,

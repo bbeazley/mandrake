@@ -56,10 +56,12 @@ pub enum Command {
     End,
     Lobby,
     Close,
-    /// A player's `.bot` command (`arg` is what follows it), which the controller allows. With a
+    /// A `.bot` command (`arg` is what follows it): a player's, which the controller allows, or
+    /// without `player` the controller's own, such as `max` to fill the map's empty starts. With a
     /// controller, players' own `.bot` commands go to it as chat and do nothing by themselves.
     Bots {
-        player: u8,
+        #[serde(default)]
+        player: Option<u8>,
         arg: String,
     },
     /// Shows the players as these aliases, dealt in join order, or with none as themselves.
@@ -578,8 +580,16 @@ mod tests {
         assert_eq!(
             c,
             Command::Bots {
-                player: 3,
+                player: Some(3),
                 arg: "2 hard".to_owned()
+            }
+        );
+        let own: Command = serde_json::from_str(r#"{"cmd":"bots","arg":"max"}"#).unwrap();
+        assert_eq!(
+            own,
+            Command::Bots {
+                player: None,
+                arg: "max".to_owned()
             }
         );
     }

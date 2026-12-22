@@ -200,7 +200,7 @@ One program at a time connects over TCP. Both sides send JSON objects, one to a 
 | `lobby` | postgame | takes everyone back to the lobby |
 | `close` | always | ends the server |
 | `anonymous` | lobby | `aliases` (1 to 64: `{"name", "team", "primary", "secondary", "caste", "coat_of_arms"}`, colours as 0xRRGGBB) shows the players as these, dealt in join order; without `aliases` they are themselves again. See below |
-| `bots` | lobby | `player`, `arg`: runs that player's `.bot <arg>` as if they owned the game. Players' own `.bot` commands only reach the program, which decides who may |
+| `bots` | lobby | `arg`, and `player`: runs that player's `.bot <arg>` as if they owned the game. Without `player` it is the program's own, answered to everyone: `max` fills the map's empty starts. Players' own `.bot` commands only reach the program, which decides who may |
 
 The server sends `{"event": "state"}` on connecting and at each change: `phase` (`lobby`,
 `starting`, `game`, `postgame`), `game` (the settings above, with `map_name`), `players` (`id`,
