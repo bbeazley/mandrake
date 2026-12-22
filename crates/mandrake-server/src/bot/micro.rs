@@ -1,29 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use mandrake_common::FourCC;
 use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
 use mandrake_sim::Simulation;
-use mandrake_sim::attack_ai::AttackDefinition;
-use mandrake_sim::engine_move::{arctangent, distance2d, trig_tables};
+use mandrake_sim::engine_move::{arctangent, distance2d};
 use mandrake_sim::engine_rng::{EngineMonster, EngineWorld};
 use mandrake_sim::formations::FormationDefinition;
-use mandrake_sim::projectiles::{FlightProjectile, OBJECT_AT_REST};
+use mandrake_sim::projectiles::FlightProjectile;
 
 use crate::bot::commands::{
     FORMATION_LOOSE_LINE, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP, TARGET_FLAG_SPECIAL,
-    encode_general, encode_inventory, encode_movement, encode_target,
 };
+use crate::bot::myth2::{self, Myth2EngineWorldView, Myth2WorldView, estimate_monster_velocity};
 use crate::bot::params::BotParams;
-use crate::bot::policy::{TacticalPolicyNet, extract_target_features};
+use crate::bot::policy::{TacticalPolicyNet, extract_target_features_view};
 use crate::bot::rng::BotRng;
-use crate::bot::roles::{
-    RoleCache, UnitProfile, UnitRole, is_enemy_perceivable, is_explosive_projectile,
-    is_friendly_or_allied_present, is_high_damage_linear_projectile, monster_combat_value,
-    monster_hp_percent, projectile_heals_or_artifact_heals,
-};
+use crate::bot::roles::{RoleCache, UnitProfile, UnitRole};
 use crate::bot::strategy::WorldSnapshot;
-use crate::bot::terrain::{
-    MediaDepth, TerrainGrid, has_clear_ballistic_los, is_point_wet_for_explosives, sample_ground_z,
+use crate::bot::terrain::{MediaDepth, TerrainGrid};
+use crate::bot::world::{
+    BotCommandEncoder, BotWorldView, HealerAction, ProjectileFlightView, unit_centerpoint,
 };
 
 const DEFAULT_FF_MARGIN_WU: i32 = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
@@ -57,26 +52,27 @@ impl MicroMemoryState {
     }
 
     pub fn has_newly_matured_flight(&self, sim: &Simulation, tick: u32, delay_ticks: i32) -> bool {
+        self.has_newly_matured_flight_view(&Myth2WorldView::new(sim), tick, delay_ticks)
+    }
+
+    pub fn has_newly_matured_flight_view<W: BotWorldView + ?Sized>(
+        &self,
+        world: &W,
+        tick: u32,
+        delay_ticks: i32,
+    ) -> bool {
         if delay_ticks < 0 {
             return false;
         }
         let min_age = delay_ticks as u32;
-        let catalog = &sim.engine.catalog;
-        for (slot, proj) in sim
-            .combat
-            .flight
-            .flights
-            .iter()
-            .chain(sim.engine.projectile_records.iter())
-            .enumerate()
-        {
-            if is_explosive_projectile(catalog, proj.definition).is_none()
-                && !is_high_damage_linear_projectile(catalog, proj.definition)
-            {
+        for idx in 0..world.flight_count() {
+            let Some(proj) = world.flight(idx) else {
+                continue;
+            };
+            if proj.explosive_blast_radius.is_none() && !proj.is_high_damage_linear {
                 continue;
             }
-            let key = flight_tracking_key(proj.as_ref(), slot);
-            if let Some(&seen) = self.first_seen_flight_tick.get(&key)
+            if let Some(&seen) = self.first_seen_flight_tick.get(&proj.tracking_key)
                 && tick.saturating_sub(seen) == min_age
             {
                 return true;
@@ -95,18 +91,19 @@ impl MicroMemoryState {
     }
 
     pub fn sync_active_flights(&mut self, sim: &Simulation, tick: u32) {
+        self.sync_active_flights_view(&Myth2WorldView::new(sim), tick);
+    }
+
+    pub fn sync_active_flights_view<W: BotWorldView + ?Sized>(&mut self, world: &W, tick: u32) {
         let mut active_keys = BTreeSet::new();
-        for (slot, proj) in sim
-            .combat
-            .flight
-            .flights
-            .iter()
-            .chain(sim.engine.projectile_records.iter())
-            .enumerate()
-        {
-            let key = flight_tracking_key(proj.as_ref(), slot);
-            active_keys.insert(key);
-            self.first_seen_flight_tick.entry(key).or_insert(tick);
+        for idx in 0..world.flight_count() {
+            let Some(proj) = world.flight(idx) else {
+                continue;
+            };
+            active_keys.insert(proj.tracking_key);
+            self.first_seen_flight_tick
+                .entry(proj.tracking_key)
+                .or_insert(tick);
         }
         self.first_seen_flight_tick
             .retain(|k, _| active_keys.contains(k));
@@ -121,8 +118,23 @@ impl MicroMemoryState {
         tick: u32,
         attention_radius_wu: i32,
     ) -> (i32, i32) {
-        let focus = compute_attention_focus(
-            sim,
+        self.update_attention_focus_view(
+            &Myth2WorldView::new(sim),
+            snapshot,
+            tick,
+            attention_radius_wu,
+        )
+    }
+
+    pub fn update_attention_focus_view<W: BotWorldView + ?Sized>(
+        &mut self,
+        world: &W,
+        snapshot: &WorldSnapshot,
+        tick: u32,
+        attention_radius_wu: i32,
+    ) -> (i32, i32) {
+        let focus = compute_attention_focus_view(
+            world,
             snapshot,
             self.focus_pos,
             self.focus_updated_tick,
@@ -138,21 +150,29 @@ impl MicroMemoryState {
 }
 
 pub fn flight_tracking_key(proj: &FlightProjectile, fallback_slot: usize) -> i32 {
-    if let Some(shape) = proj.shape.as_ref()
-        && shape.index != -1
-    {
-        shape.index
-    } else if proj.index != 0 {
-        proj.index
-    } else if proj.id != 0 {
-        (proj.id as i32) ^ 0x4000_0000
-    } else {
-        (fallback_slot as i32) ^ 0x2000_0000
-    }
+    myth2::flight_tracking_key(proj, fallback_slot)
 }
 
 pub fn compute_attention_focus(
     sim: &Simulation,
+    snapshot: &WorldSnapshot,
+    prev_focus: Option<(i32, i32)>,
+    prev_tick: u32,
+    tick: u32,
+    attention_radius_wu: i32,
+) -> (i32, i32) {
+    compute_attention_focus_view(
+        &Myth2WorldView::new(sim),
+        snapshot,
+        prev_focus,
+        prev_tick,
+        tick,
+        attention_radius_wu,
+    )
+}
+
+pub fn compute_attention_focus_view<W: BotWorldView + ?Sized>(
+    world: &W,
     snapshot: &WorldSnapshot,
     prev_focus: Option<(i32, i32)>,
     prev_tick: u32,
@@ -197,15 +217,11 @@ pub fn compute_attention_focus(
         }
     }
 
-    let world = &sim.engine;
-    for proj in sim
-        .combat
-        .flight
-        .flights
-        .iter()
-        .chain(world.projectile_records.iter())
-    {
-        if let Some(h) = inspect_flight_hazard(world, proj.as_ref())
+    for idx in 0..world.flight_count() {
+        let Some(proj) = world.flight(idx) else {
+            continue;
+        };
+        if let Some(h) = inspect_flight_hazard(world, &proj)
             && let Some(&(fpos, _)) = snapshot.friendly_points.iter().find(|&&(fp, _)| {
                 point_to_segment_distance(fp, h.start, h.impact)
                     <= h.radius + 2 * WORLD_UNITS_PER_CELL
@@ -237,27 +253,35 @@ fn cluster_centroid_near(points: &[((i32, i32), i32)], anchor: (i32, i32)) -> (i
     }
 }
 
+pub fn projected_impact_point_view(
+    shooter_pos: (i32, i32),
+    target_pos: (i32, i32),
+    target_vel: (i32, i32),
+    projectile_speed: i32,
+) -> (i32, i32) {
+    let dist = distance2d(target_pos.0 - shooter_pos.0, target_pos.1 - shooter_pos.1);
+    let speed = projectile_speed.max(128);
+    let tof = (dist / speed).clamp(0, 45);
+    (
+        target_pos
+            .0
+            .saturating_add(target_vel.0.saturating_mul(tof)),
+        target_pos
+            .1
+            .saturating_add(target_vel.1.saturating_mul(tof)),
+    )
+}
+
 pub fn projected_impact_point(
     shooter_pos: (i32, i32),
     target_monster: &EngineMonster,
     projectile_speed: i32,
 ) -> (i32, i32) {
-    let dist = distance2d(
-        target_monster.position.0 - shooter_pos.0,
-        target_monster.position.1 - shooter_pos.1,
-    );
-    let speed = projectile_speed.max(128);
-    let tof = (dist / speed).clamp(0, 45);
-    let (vx, vy) = estimate_monster_velocity(target_monster);
-    (
-        target_monster
-            .position
-            .0
-            .saturating_add(vx.saturating_mul(tof)),
-        target_monster
-            .position
-            .1
-            .saturating_add(vy.saturating_mul(tof)),
+    projected_impact_point_view(
+        shooter_pos,
+        target_monster.position,
+        estimate_monster_velocity(target_monster),
+        projectile_speed,
     )
 }
 
@@ -288,23 +312,63 @@ pub fn friendly_fire_score_with_weights(
     margin_wu: i32,
     ally_weight_pct: i32,
 ) -> i32 {
+    friendly_fire_score_with_weights_view(
+        &Myth2EngineWorldView::new(world),
+        roles,
+        bot_team,
+        impact_pos,
+        blast_radius,
+        margin_wu,
+        ally_weight_pct,
+    )
+}
+
+pub fn friendly_fire_score_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    impact_pos: (i32, i32),
+    blast_radius: i32,
+) -> i32 {
+    friendly_fire_score_with_weights_view(
+        world,
+        roles,
+        bot_team,
+        impact_pos,
+        blast_radius,
+        DEFAULT_FF_MARGIN_WU,
+        200,
+    )
+}
+
+pub fn friendly_fire_score_with_weights_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    impact_pos: (i32, i32),
+    blast_radius: i32,
+    margin_wu: i32,
+    ally_weight_pct: i32,
+) -> i32 {
     let enemy_radius = blast_radius.max(WORLD_UNITS_PER_CELL);
     let ally_radius = enemy_radius + margin_wu.max(256);
     let mut enemy_value = 0i32;
     let mut friendly_value = 0i32;
 
-    for idx in 0..world.monsters.len() {
-        let m = &world.monsters[idx];
-        let d = distance2d(m.position.0 - impact_pos.0, m.position.1 - impact_pos.1);
+    for idx in 0..world.unit_count() {
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        let d = distance2d(u.position.0 - impact_pos.0, u.position.1 - impact_pos.1);
         if d > ally_radius {
             continue;
         }
-        if d <= enemy_radius && is_enemy_perceivable(world, idx, bot_team) {
-            let profile = roles.monster_profile(world, idx);
-            enemy_value = enemy_value.saturating_add(monster_combat_value(m, &profile));
-        } else if is_friendly_or_allied_present(world, idx, bot_team) {
-            let profile = roles.monster_profile(world, idx);
-            friendly_value = friendly_value.saturating_add(monster_combat_value(m, &profile));
+        if d <= enemy_radius && u.is_enemy_perceivable(world, bot_team) {
+            let profile = roles.unit_profile(world, idx);
+            enemy_value = enemy_value.saturating_add(u.combat_value(&profile));
+        } else if u.is_friendly_or_allied_present(world, bot_team) {
+            let profile = roles.unit_profile(world, idx);
+            friendly_value = friendly_value.saturating_add(u.combat_value(&profile));
         }
     }
 
@@ -361,8 +425,43 @@ pub fn issue_micro_orders_with_policy(
     memory: &mut MicroMemoryState,
     budget_left: usize,
 ) -> Vec<CommandPacket> {
-    memory.sync_active_flights(sim, tick);
-    let focus_pos = memory.update_attention_focus(sim, snapshot, tick, params.attention_radius_wu);
+    let view = Myth2WorldView::with_formation_definition(sim, *bot_formation);
+    issue_micro_orders_view(
+        &view,
+        &view,
+        tick,
+        bot_net_id,
+        bot_team,
+        params,
+        policy,
+        terrain,
+        roles,
+        snapshot,
+        rng,
+        memory,
+        budget_left,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
+    tick: u32,
+    bot_net_id: u8,
+    bot_team: i16,
+    params: &BotParams,
+    policy: &TacticalPolicyNet,
+    terrain: &TerrainGrid,
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    rng: &mut BotRng,
+    memory: &mut MicroMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
+    memory.sync_active_flights_view(world, tick);
+    let focus_pos =
+        memory.update_attention_focus_view(world, snapshot, tick, params.attention_radius_wu);
 
     if budget_left == 0 {
         return Vec::new();
@@ -371,7 +470,8 @@ pub fn issue_micro_orders_with_policy(
 
     if out.len() < budget_left {
         out.extend(handle_detonator_specials(
-            sim,
+            world,
+            encoder,
             tick,
             bot_net_id,
             bot_team,
@@ -385,11 +485,11 @@ pub fn issue_micro_orders_with_policy(
 
     if out.len() < budget_left {
         out.extend(handle_hazard_evasion(
-            sim,
+            world,
+            encoder,
             tick,
             bot_net_id,
             bot_team,
-            bot_formation,
             params,
             focus_pos,
             terrain,
@@ -403,7 +503,8 @@ pub fn issue_micro_orders_with_policy(
 
     if out.len() < budget_left {
         out.extend(handle_friendly_fire_gate_and_artillery(
-            sim,
+            world,
+            encoder,
             tick,
             bot_net_id,
             bot_team,
@@ -418,11 +519,11 @@ pub fn issue_micro_orders_with_policy(
 
     if params.enable_kiting && out.len() < budget_left {
         out.extend(handle_ranged_kiting(
-            sim,
+            world,
+            encoder,
             tick,
             bot_net_id,
             bot_team,
-            bot_formation,
             params,
             focus_pos,
             terrain,
@@ -435,7 +536,8 @@ pub fn issue_micro_orders_with_policy(
 
     if out.len() < budget_left {
         out.extend(handle_healer_specials(
-            sim,
+            world,
+            encoder,
             tick,
             bot_net_id,
             params,
@@ -448,7 +550,8 @@ pub fn issue_micro_orders_with_policy(
 
     if params.enable_focus_fire && out.len() < budget_left {
         out.extend(handle_ranged_focus_fire(
-            sim,
+            world,
+            encoder,
             tick,
             bot_net_id,
             bot_team,
@@ -464,7 +567,8 @@ pub fn issue_micro_orders_with_policy(
 
     if params.enable_melee_pounce && out.len() < budget_left {
         out.extend(handle_melee_assault_focus(
-            sim,
+            world,
+            encoder,
             tick,
             bot_net_id,
             bot_team,
@@ -482,8 +586,12 @@ pub fn issue_micro_orders_with_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_friendly_fire_gate_and_artillery(
-    sim: &Simulation,
+fn handle_friendly_fire_gate_and_artillery<
+    W: BotWorldView + ?Sized,
+    E: BotCommandEncoder + ?Sized,
+>(
+    world: &W,
+    encoder: &E,
     tick: u32,
     bot_net_id: u8,
     bot_team: i16,
@@ -497,33 +605,36 @@ fn handle_friendly_fire_gate_and_artillery(
     if budget_left == 0 || snapshot.friendly_artillery.is_empty() {
         return Vec::new();
     }
-    let world = &sim.engine;
     let mut out = Vec::new();
     let mut stop_units: Vec<u16> = Vec::new();
     let mut retarget_groups: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
 
     for &art_idx in &snapshot.friendly_artillery {
-        let art = &world.monsters[art_idx];
-        let art_id = art.identifier as u16;
+        let Some(art) = world.unit(art_idx) else {
+            continue;
+        };
+        let art_id = art.id;
         if memory.is_unit_micro_moving(art_id, tick) {
             continue;
         }
-        let profile = roles.monster_profile(world, art_idx);
+        let profile = roles.unit_profile(world, art_idx);
 
         let current_unsafe =
             is_current_artillery_aim_unsafe(world, roles, bot_team, art_idx, &profile, params);
-        let best_safe_target = find_best_safe_artillery_target_with_policy(
+        let best_safe_target = find_best_safe_artillery_target_view(
             world, roles, bot_team, art_idx, &profile, params, policy,
         );
 
         if let Some((safe_target_idx, _score)) = best_safe_target {
             if params.enable_focus_fire || current_unsafe {
-                let safe_target_id = world.monsters[safe_target_idx].identifier as u16;
+                let Some(safe_target) = world.unit(safe_target_idx) else {
+                    continue;
+                };
                 let already_on_safe =
-                    art.flags & 0x08 != 0 && world.combat(art_idx).target == safe_target_idx as i16;
+                    art.has_target_order && art.target_slot == Some(safe_target_idx);
                 if !already_on_safe {
                     retarget_groups
-                        .entry(safe_target_id)
+                        .entry(safe_target.id)
                         .or_default()
                         .push(art_id);
                 }
@@ -541,7 +652,7 @@ fn handle_friendly_fire_gate_and_artillery(
 
     if !stop_units.is_empty()
         && out.len() < budget_left
-        && let Some(pkt) = encode_general(bot_net_id, GENERAL_STOP, &stop_units)
+        && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_STOP, &stop_units)
     {
         out.push(pkt);
     }
@@ -550,7 +661,7 @@ fn handle_friendly_fire_gate_and_artillery(
         if out.len() >= budget_left {
             break;
         }
-        if let Some(pkt) = encode_target(world, bot_net_id, 0, &attackers, &[target_id]) {
+        if let Some(pkt) = encoder.encode_target(bot_net_id, 0, &attackers, &[target_id]) {
             out.push(pkt);
         }
     }
@@ -558,12 +669,12 @@ fn handle_friendly_fire_gate_and_artillery(
     out
 }
 
-fn is_impact_wet_with_roll(
-    world: &EngineWorld,
+fn is_impact_wet_with_roll<W: BotWorldView + ?Sized>(
+    world: &W,
     shooter_pos: (i32, i32),
     impact: (i32, i32),
 ) -> bool {
-    if is_point_wet_for_explosives(world, impact) {
+    if world.is_point_wet_for_explosives(impact) {
         return true;
     }
     let dx = impact.0 - shooter_pos.0;
@@ -574,30 +685,31 @@ fn is_impact_wet_with_roll(
         impact.0 + ((i64::from(dx) * roll) / i64::from(d)) as i32,
         impact.1 + ((i64::from(dy) * roll) / i64::from(d)) as i32,
     );
-    is_point_wet_for_explosives(world, ahead)
+    world.is_point_wet_for_explosives(ahead)
 }
 
-fn is_current_artillery_aim_unsafe(
-    world: &EngineWorld,
+fn is_current_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
+    world: &W,
     roles: &mut RoleCache,
     bot_team: i16,
     art_idx: usize,
     profile: &UnitProfile,
     params: &BotParams,
 ) -> bool {
-    let art = &world.monsters[art_idx];
-    let c = world.combat(art_idx);
+    let Some(art) = world.unit(art_idx) else {
+        return false;
+    };
     let check_wet = params.enable_wet_dud_gate && profile.duds_in_water;
 
-    if art.flags & 0x10 != 0 {
-        if check_wet && is_impact_wet_with_roll(world, art.position, c.location) {
+    if art.has_attack_location_order {
+        if check_wet && is_impact_wet_with_roll(world, art.position, art.attack_location) {
             return true;
         }
-        let score = friendly_fire_score_with_weights(
+        let score = friendly_fire_score_with_weights_view(
             world,
             roles,
             bot_team,
-            c.location,
+            art.attack_location,
             profile.blast_radius,
             params.ff_margin_wu,
             params.ff_ally_weight_pct,
@@ -605,15 +717,20 @@ fn is_current_artillery_aim_unsafe(
         return score <= 0;
     }
 
-    if let Ok(target_idx) = usize::try_from(c.target)
-        && let Some(target_mon) = world.monsters.get(target_idx)
-        && target_mon.identifier != 0
+    if let Some(target_idx) = art.target_slot
+        && let Some(target_unit) = world.unit(target_idx)
+        && target_unit.id != 0
     {
-        let impact = projected_impact_point(art.position, target_mon, profile.projectile_speed);
+        let impact = projected_impact_point_view(
+            art.position,
+            target_unit.position,
+            target_unit.velocity,
+            profile.projectile_speed,
+        );
         if check_wet && is_impact_wet_with_roll(world, art.position, impact) {
             return true;
         }
-        let score = friendly_fire_score_with_weights(
+        let score = friendly_fire_score_with_weights_view(
             world,
             roles,
             bot_team,
@@ -627,33 +744,33 @@ fn is_current_artillery_aim_unsafe(
         }
     }
 
-    let def = &world.monster_definitions[art.definition];
-    let auto_engage_range = i32::from(def.ai.engage_distance)
-        .max(i32::from(def.ai.alert_radius))
-        .max(profile.max_range);
+    let auto_engage_range = art.auto_engage_range.max(profile.max_range);
     let mut nearest_enemy: Option<(i32, usize)> = None;
-    for idx in 0..world.monsters.len() {
-        if !is_enemy_perceivable(world, idx, bot_team) {
+    for idx in 0..world.unit_count() {
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        if !u.is_enemy_perceivable(world, bot_team) {
             continue;
         }
-        let d = distance2d(
-            world.monsters[idx].position.0 - art.position.0,
-            world.monsters[idx].position.1 - art.position.1,
-        );
+        let d = distance2d(u.position.0 - art.position.0, u.position.1 - art.position.1);
         if d <= auto_engage_range && nearest_enemy.is_none_or(|(bd, _)| d < bd) {
             nearest_enemy = Some((d, idx));
         }
     }
-    if let Some((_, enemy_idx)) = nearest_enemy {
-        let impact = projected_impact_point(
+    if let Some((_, enemy_idx)) = nearest_enemy
+        && let Some(enemy) = world.unit(enemy_idx)
+    {
+        let impact = projected_impact_point_view(
             art.position,
-            &world.monsters[enemy_idx],
+            enemy.position,
+            enemy.velocity,
             profile.projectile_speed,
         );
         if check_wet && is_impact_wet_with_roll(world, art.position, impact) {
             return true;
         }
-        return friendly_fire_score_with_weights(
+        return friendly_fire_score_with_weights_view(
             world,
             roles,
             bot_team,
@@ -695,34 +812,61 @@ pub fn find_best_safe_artillery_target_with_policy(
     params: &BotParams,
     policy: &TacticalPolicyNet,
 ) -> Option<(usize, i32)> {
-    let art = &world.monsters[art_idx];
+    find_best_safe_artillery_target_view(
+        &Myth2EngineWorldView::new(world),
+        roles,
+        bot_team,
+        art_idx,
+        profile,
+        params,
+        policy,
+    )
+}
+
+pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    art_idx: usize,
+    profile: &UnitProfile,
+    params: &BotParams,
+    policy: &TacticalPolicyNet,
+) -> Option<(usize, i32)> {
+    let art = world.unit(art_idx)?;
     let art_pos = art.position;
-    let art_z = art.object.z.max(sample_ground_z(world, art_pos));
+    let art_z = art.z.max(world.sample_ground_z(art_pos));
     let max_reach = profile.max_range + 2 * WORLD_UNITS_PER_CELL;
     let check_wet = params.enable_wet_dud_gate && profile.duds_in_water;
     let mut best: Option<(i32, usize)> = None;
 
-    for idx in 0..world.monsters.len() {
-        if !is_enemy_perceivable(world, idx, bot_team) {
+    for idx in 0..world.unit_count() {
+        let Some(enemy) = world.unit(idx) else {
+            continue;
+        };
+        if !enemy.is_enemy_perceivable(world, bot_team) {
             continue;
         }
-        let enemy = &world.monsters[idx];
         let dist = distance2d(enemy.position.0 - art_pos.0, enemy.position.1 - art_pos.1);
         if dist < profile.min_range || dist > max_reach {
             continue;
         }
-        let impact = projected_impact_point(art_pos, enemy, profile.projectile_speed);
+        let impact = projected_impact_point_view(
+            art_pos,
+            enemy.position,
+            enemy.velocity,
+            profile.projectile_speed,
+        );
         let impact_wet = check_wet && is_impact_wet_with_roll(world, art_pos, impact);
         if impact_wet && params.wet_dud_penalty >= 2_000 {
             continue;
         }
         if params.enable_ballistic_los {
-            let target_z = enemy.object.z.max(sample_ground_z(world, impact));
-            if !has_clear_ballistic_los(world, art_pos, art_z, impact, target_z, true) {
+            let target_z = enemy.z.max(world.sample_ground_z(impact));
+            if !world.has_clear_ballistic_los(art_pos, art_z, impact, target_z, true) {
                 continue;
             }
         }
-        let ff = friendly_fire_score_with_weights(
+        let ff = friendly_fire_score_with_weights_view(
             world,
             roles,
             bot_team,
@@ -742,7 +886,7 @@ pub fn find_best_safe_artillery_target_with_policy(
         if ff - wet_pen <= 0 {
             continue;
         }
-        let enemy_role = roles.monster_profile(world, idx).role;
+        let enemy_role = roles.unit_profile(world, idx).role;
         let role_bonus = match enemy_role {
             UnitRole::Detonator => 500,
             UnitRole::ExplosiveArtillery => 350,
@@ -750,8 +894,15 @@ pub fn find_best_safe_artillery_target_with_policy(
             UnitRole::MeleeVanguard => 0,
         };
         let policy_bonus = if params.use_learned_policy && params.policy_weight_pct > 0 {
-            let t_feats =
-                extract_target_features(world, roles, art_pos, art_z, profile.max_range, true, idx);
+            let t_feats = extract_target_features_view(
+                world,
+                roles,
+                art_pos,
+                art_z,
+                profile.max_range,
+                true,
+                idx,
+            );
             (policy.score_target(&t_feats) * params.policy_weight_pct.clamp(0, 100)) / 100
         } else {
             0
@@ -766,12 +917,12 @@ pub fn find_best_safe_artillery_target_with_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_ranged_kiting(
-    sim: &Simulation,
+fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
     tick: u32,
     bot_net_id: u8,
     bot_team: i16,
-    bot_formation: &FormationDefinition,
     params: &BotParams,
     focus_pos: (i32, i32),
     terrain: &TerrainGrid,
@@ -785,7 +936,6 @@ fn handle_ranged_kiting(
     {
         return Vec::new();
     }
-    let world = &sim.engine;
     let trigger_wu = params.kite_trigger_wu.max(2 * WORLD_UNITS_PER_CELL);
     let mut threatened: Vec<(usize, (i32, i32))> = Vec::new();
 
@@ -794,12 +944,14 @@ fn handle_ranged_kiting(
         .iter()
         .chain(snapshot.friendly_artillery.iter())
     {
-        let m = &world.monsters[f_idx];
-        if matches!(m.mode, 7 | 8) {
+        let Some(u) = world.unit(f_idx) else {
+            continue;
+        };
+        if u.in_melee_swing {
             continue;
         }
-        let id = m.identifier as u16;
-        if distance2d(m.position.0 - focus_pos.0, m.position.1 - focus_pos.1)
+        let id = u.id;
+        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
             > params.attention_radius_wu
         {
             continue;
@@ -809,7 +961,7 @@ fn handle_ranged_kiting(
         {
             continue;
         }
-        let my_profile = roles.monster_profile(world, f_idx);
+        let my_profile = roles.unit_profile(world, f_idx);
         let unit_trigger = if my_profile.role == UnitRole::ExplosiveArtillery {
             trigger_wu.min(
                 (my_profile.min_range + WORLD_UNITS_PER_CELL).max(2 * WORLD_UNITS_PER_CELL + 256),
@@ -819,23 +971,27 @@ fn handle_ranged_kiting(
         };
 
         let mut nearest_melee: Option<(i32, (i32, i32))> = None;
-        for idx in 0..world.monsters.len() {
-            if !is_enemy_perceivable(world, idx, bot_team) {
+        for idx in 0..world.unit_count() {
+            let Some(enemy) = world.unit(idx) else {
+                continue;
+            };
+            if !enemy.is_enemy_perceivable(world, bot_team) {
                 continue;
             }
-            let e_role = roles.monster_profile(world, idx).role;
+            let e_role = roles.unit_profile(world, idx).role;
             if !matches!(e_role, UnitRole::MeleeVanguard | UnitRole::Detonator) {
                 continue;
             }
-            let epos = world.monsters[idx].position;
-            let d = distance2d(epos.0 - m.position.0, epos.1 - m.position.1);
+            let epos = enemy.position;
+            let d = distance2d(epos.0 - u.position.0, epos.1 - u.position.1);
             if d > unit_trigger {
                 continue;
             }
             let screened_by_vanguard = snapshot.friendly_vanguard.iter().any(|&v_idx| {
-                let vpos = world.monsters[v_idx].position;
-                let dv = distance2d(vpos.0 - epos.0, vpos.1 - epos.1);
-                dv <= 3 * WORLD_UNITS_PER_CELL / 2 && dv < d
+                world.unit(v_idx).is_some_and(|vu| {
+                    let dv = distance2d(vu.position.0 - epos.0, vu.position.1 - epos.1);
+                    dv <= 3 * WORLD_UNITS_PER_CELL / 2 && dv < d
+                })
             });
             if screened_by_vanguard {
                 continue;
@@ -854,13 +1010,13 @@ fn handle_ranged_kiting(
     }
 
     let unit_indices: Vec<usize> = threatened.iter().map(|&(idx, _)| idx).collect();
-    let group_center = world.centerpoint(&unit_indices);
+    let group_center = unit_centerpoint(world, &unit_indices);
     let threat_pos = threatened[0].1;
     let mut retreat_dx = group_center.0 - threat_pos.0;
     let mut retreat_dy = group_center.1 - threat_pos.1;
 
     if !snapshot.friendly_vanguard.is_empty() {
-        let screen_center = world.centerpoint(&snapshot.friendly_vanguard);
+        let screen_center = unit_centerpoint(world, &snapshot.friendly_vanguard);
         retreat_dx = retreat_dx.saturating_add((screen_center.0 - threat_pos.0) / 2);
         retreat_dy = retreat_dy.saturating_add((screen_center.1 - threat_pos.1) / 2);
     }
@@ -884,19 +1040,11 @@ fn handle_ranged_kiting(
     );
     let ids: Vec<u16> = unit_indices
         .iter()
-        .map(|&idx| world.monsters[idx].identifier as u16)
+        .filter_map(|&idx| world.unit(idx).map(|u| u.id))
         .collect();
     let form = (ids.len() >= 2).then_some(FORMATION_LOOSE_LINE);
 
-    if let Some(pkt) = encode_movement(
-        world,
-        bot_net_id,
-        bot_formation,
-        &ids,
-        &[dest],
-        form,
-        Some(facing),
-    ) {
+    if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[dest], form, Some(facing)) {
         let cooldown = params.kite_cooldown_ticks.max(20) as u32;
         for &id in &ids {
             memory.kite_until.insert(id, tick + cooldown);
@@ -945,8 +1093,9 @@ fn choose_best_kite_destination(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_ranged_focus_fire(
-    sim: &Simulation,
+fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
     tick: u32,
     bot_net_id: u8,
     bot_team: i16,
@@ -961,38 +1110,39 @@ fn handle_ranged_focus_fire(
     if budget_left == 0 || snapshot.friendly_ranged.is_empty() {
         return Vec::new();
     }
-    let world = &sim.engine;
     let focused_ranged: Vec<usize> = snapshot
         .friendly_ranged
         .iter()
         .copied()
         .filter(|&idx| {
-            let m = &world.monsters[idx];
-            let id = m.identifier as u16;
-            !memory.is_unit_micro_moving(id, tick)
-                && distance2d(m.position.0 - focus_pos.0, m.position.1 - focus_pos.1)
-                    <= params.attention_radius_wu
+            world.unit(idx).is_some_and(|u| {
+                !memory.is_unit_micro_moving(u.id, tick)
+                    && distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+                        <= params.attention_radius_wu
+            })
         })
         .collect();
     if focused_ranged.is_empty() {
         return Vec::new();
     }
 
-    let ranged_center = world.centerpoint(&focused_ranged);
-    let ranged_z = sample_ground_z(world, ranged_center);
+    let ranged_center = unit_centerpoint(world, &focused_ranged);
+    let ranged_z = world.sample_ground_z(ranged_center);
     let max_range = focused_ranged
         .iter()
-        .map(|&idx| roles.monster_profile(world, idx).max_range)
+        .map(|&idx| roles.unit_profile(world, idx).max_range)
         .max()
         .unwrap_or(8 * WORLD_UNITS_PER_CELL);
     let engage_window = max_range + 2 * WORLD_UNITS_PER_CELL;
 
     let mut best_target: Option<(i32, usize)> = None;
-    for idx in 0..world.monsters.len() {
-        if !is_enemy_perceivable(world, idx, bot_team) {
+    for idx in 0..world.unit_count() {
+        let Some(enemy) = world.unit(idx) else {
+            continue;
+        };
+        if !enemy.is_enemy_perceivable(world, bot_team) {
             continue;
         }
-        let enemy = &world.monsters[idx];
         let dist = distance2d(
             enemy.position.0 - ranged_center.0,
             enemy.position.1 - ranged_center.1,
@@ -1001,9 +1151,8 @@ fn handle_ranged_focus_fire(
             continue;
         }
         if params.enable_ballistic_los {
-            let enemy_z = enemy.object.z.max(sample_ground_z(world, enemy.position));
-            if !has_clear_ballistic_los(
-                world,
+            let enemy_z = enemy.z.max(world.sample_ground_z(enemy.position));
+            if !world.has_clear_ballistic_los(
                 ranged_center,
                 ranged_z,
                 enemy.position,
@@ -1013,7 +1162,7 @@ fn handle_ranged_focus_fire(
                 continue;
             }
         }
-        let enemy_profile = roles.monster_profile(world, idx);
+        let enemy_profile = roles.unit_profile(world, idx);
         let role_priority = match enemy_profile.role {
             UnitRole::Detonator => 2_000,
             UnitRole::ExplosiveArtillery => 1_200,
@@ -1021,12 +1170,12 @@ fn handle_ranged_focus_fire(
             UnitRole::RangedDirect => 600,
             UnitRole::MeleeVanguard => 200,
         };
-        let low_hp_bonus = (100 - monster_hp_percent(enemy)).clamp(0, 100) * 6;
+        let low_hp_bonus = (100 - enemy.hp_percent()).clamp(0, 100) * 6;
         let in_range_bonus = if dist <= max_range { 400 } else { 0 };
         let heuristic_score = role_priority + low_hp_bonus + in_range_bonus - (dist / 8);
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
-            let t_feats = extract_target_features(
+            let t_feats = extract_target_features_view(
                 world,
                 roles,
                 ranged_center,
@@ -1048,12 +1197,12 @@ fn handle_ranged_focus_fire(
     let Some((_, target_idx)) = best_target else {
         return Vec::new();
     };
-    let target_pos = world.monsters[target_idx].position;
-    let target_z = world.monsters[target_idx]
-        .object
-        .z
-        .max(sample_ground_z(world, target_pos));
-    let target_id = world.monsters[target_idx].identifier as u16;
+    let Some(target) = world.unit(target_idx) else {
+        return Vec::new();
+    };
+    let target_pos = target.position;
+    let target_z = target.z.max(world.sample_ground_z(target_pos));
+    let target_id = target.id;
     if let Some((last_id, last_tick)) = memory.last_ranged_target
         && last_id == target_id
         && tick.saturating_sub(last_tick) < 30
@@ -1063,26 +1212,25 @@ fn handle_ranged_focus_fire(
 
     let attackers: Vec<u16> = focused_ranged
         .into_iter()
-        .filter(|&idx| {
-            let m = &world.monsters[idx];
-            if m.flags & 0x08 != 0 && world.combat(idx).target == target_idx as i16 {
-                return false;
+        .filter_map(|idx| {
+            let u = world.unit(idx)?;
+            if u.has_target_order && u.target_slot == Some(target_idx) {
+                return None;
             }
             if params.enable_ballistic_los {
-                let sz = m.object.z.max(sample_ground_z(world, m.position));
-                if !has_clear_ballistic_los(world, m.position, sz, target_pos, target_z, false) {
-                    return false;
+                let sz = u.z.max(world.sample_ground_z(u.position));
+                if !world.has_clear_ballistic_los(u.position, sz, target_pos, target_z, false) {
+                    return None;
                 }
             }
-            true
+            Some(u.id)
         })
-        .map(|idx| world.monsters[idx].identifier as u16)
         .collect();
     if attackers.is_empty() {
         return Vec::new();
     }
 
-    if let Some(pkt) = encode_target(world, bot_net_id, 0, &attackers, &[target_id]) {
+    if let Some(pkt) = encoder.encode_target(bot_net_id, 0, &attackers, &[target_id]) {
         memory.last_ranged_target = Some((target_id, tick));
         return vec![pkt];
     }
@@ -1090,8 +1238,9 @@ fn handle_ranged_focus_fire(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_melee_assault_focus(
-    sim: &Simulation,
+fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
     tick: u32,
     bot_net_id: u8,
     bot_team: i16,
@@ -1106,31 +1255,29 @@ fn handle_melee_assault_focus(
     if budget_left == 0 || snapshot.friendly_vanguard.is_empty() {
         return Vec::new();
     }
-    let world = &sim.engine;
     let ready_melee: Vec<usize> = snapshot
         .friendly_vanguard
         .iter()
         .copied()
         .filter(|&idx| {
-            let m = &world.monsters[idx];
-            let id = m.identifier as u16;
-            if memory.is_unit_micro_moving(id, tick)
-                || distance2d(m.position.0 - focus_pos.0, m.position.1 - focus_pos.1)
+            let Some(u) = world.unit(idx) else {
+                return false;
+            };
+            if memory.is_unit_micro_moving(u.id, tick)
+                || distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
                     > params.attention_radius_wu
             {
                 return false;
             }
-            if matches!(m.mode, 7 | 8) {
+            if u.in_melee_swing {
                 return false;
             }
-            if m.flags & 0x08 != 0
-                && let Ok(t) = usize::try_from(world.combat(idx).target)
-                && is_enemy_perceivable(world, t, bot_team)
+            if u.has_target_order
+                && let Some(t) = u.target_slot
+                && let Some(tu) = world.unit(t)
+                && tu.is_enemy_perceivable(world, bot_team)
             {
-                let d = distance2d(
-                    world.monsters[t].position.0 - m.position.0,
-                    world.monsters[t].position.1 - m.position.1,
-                );
+                let d = distance2d(tu.position.0 - u.position.0, tu.position.1 - u.position.1);
                 if d <= 4 * WORLD_UNITS_PER_CELL {
                     return false;
                 }
@@ -1142,16 +1289,18 @@ fn handle_melee_assault_focus(
         return Vec::new();
     }
 
-    let melee_center = world.centerpoint(&ready_melee);
-    let melee_z = sample_ground_z(world, melee_center);
+    let melee_center = unit_centerpoint(world, &ready_melee);
+    let melee_z = world.sample_ground_z(melee_center);
     let pounce_window = 5 * WORLD_UNITS_PER_CELL + 256;
     let mut best_target: Option<(i32, usize)> = None;
-    for idx in 0..world.monsters.len() {
-        if !is_enemy_perceivable(world, idx, bot_team) {
+    for idx in 0..world.unit_count() {
+        let Some(enemy) = world.unit(idx) else {
+            continue;
+        };
+        if !enemy.is_enemy_perceivable(world, bot_team) {
             continue;
         }
-        let enemy = &world.monsters[idx];
-        let ep = roles.monster_profile(world, idx);
+        let ep = roles.unit_profile(world, idx);
         if ep.role == UnitRole::Detonator {
             continue;
         }
@@ -1169,14 +1318,14 @@ fn handle_melee_assault_focus(
             UnitRole::MeleeVanguard => 250,
             UnitRole::Detonator => -5_000,
         };
-        let wounded_bonus = (100 - monster_hp_percent(enemy)).clamp(0, 100) * 5;
+        let wounded_bonus = (100 - enemy.hp_percent()).clamp(0, 100) * 5;
         if role_bonus <= 250 && wounded_bonus < 150 && dist > 3 * WORLD_UNITS_PER_CELL {
             continue;
         }
         let heuristic_score = role_bonus + wounded_bonus - (dist / 4);
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
-            let t_feats = extract_target_features(
+            let t_feats = extract_target_features_view(
                 world,
                 roles,
                 melee_center,
@@ -1198,7 +1347,10 @@ fn handle_melee_assault_focus(
     let Some((_, target_idx)) = best_target else {
         return Vec::new();
     };
-    let target_id = world.monsters[target_idx].identifier as u16;
+    let Some(target) = world.unit(target_idx) else {
+        return Vec::new();
+    };
+    let target_id = target.id;
     if let Some((last_id, last_tick)) = memory.last_melee_target
         && last_id == target_id
         && tick.saturating_sub(last_tick) < 25
@@ -1206,21 +1358,22 @@ fn handle_melee_assault_focus(
         return Vec::new();
     }
 
-    let target_pos = world.monsters[target_idx].position;
+    let target_pos = target.position;
     let attackers: Vec<u16> = ready_melee
         .into_iter()
-        .filter(|&idx| {
-            let pos = world.monsters[idx].position;
-            distance2d(pos.0 - target_pos.0, pos.1 - target_pos.1) <= 6 * WORLD_UNITS_PER_CELL
+        .filter_map(|idx| {
+            let u = world.unit(idx)?;
+            (distance2d(u.position.0 - target_pos.0, u.position.1 - target_pos.1)
+                <= 6 * WORLD_UNITS_PER_CELL)
+                .then_some(u.id)
         })
         .take(5)
-        .map(|idx| world.monsters[idx].identifier as u16)
         .collect();
     if attackers.is_empty() {
         return Vec::new();
     }
 
-    if let Some(pkt) = encode_target(world, bot_net_id, 0, &attackers, &[target_id]) {
+    if let Some(pkt) = encoder.encode_target(bot_net_id, 0, &attackers, &[target_id]) {
         memory.last_melee_target = Some((target_id, tick));
         return vec![pkt];
     }
@@ -1239,12 +1392,12 @@ struct FlightHazard {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_hazard_evasion(
-    sim: &Simulation,
+fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
     tick: u32,
     bot_net_id: u8,
     bot_team: i16,
-    bot_formation: &FormationDefinition,
     params: &BotParams,
     focus_pos: (i32, i32),
     terrain: &TerrainGrid,
@@ -1257,41 +1410,38 @@ fn handle_hazard_evasion(
     if budget_left == 0 {
         return Vec::new();
     }
-    let world = &sim.engine;
     let mut point_hazards: Vec<((i32, i32), i32)> = Vec::new();
     let mut flight_hazards: Vec<FlightHazard> = Vec::new();
 
     if params.juke_chance_pct > 0 {
-        for idx in 0..world.monsters.len() {
-            if !is_enemy_perceivable(world, idx, bot_team) {
+        for idx in 0..world.unit_count() {
+            let Some(u) = world.unit(idx) else {
+                continue;
+            };
+            if !u.is_enemy_perceivable(world, bot_team) {
                 continue;
             }
-            let profile = roles.monster_profile(world, idx);
+            let profile = roles.unit_profile(world, idx);
             if profile.role == UnitRole::Detonator {
-                point_hazards.push((world.monsters[idx].position, DETONATOR_EVADE_RADIUS_WU));
+                point_hazards.push((u.position, DETONATOR_EVADE_RADIUS_WU));
             }
         }
 
         let min_flight_age = params.reaction_delay_ticks.max(0) as u32;
-        for (slot, proj) in sim
-            .combat
-            .flight
-            .flights
-            .iter()
-            .chain(world.projectile_records.iter())
-            .enumerate()
-        {
-            let key = flight_tracking_key(proj.as_ref(), slot);
+        for idx in 0..world.flight_count() {
+            let Some(proj) = world.flight(idx) else {
+                continue;
+            };
             let first_seen = memory
                 .first_seen_flight_tick
-                .get(&key)
+                .get(&proj.tracking_key)
                 .copied()
                 .unwrap_or(tick);
             if tick.saturating_sub(first_seen) < min_flight_age {
                 continue;
             }
-            if let Some(mut fh) = inspect_flight_hazard(world, proj.as_ref()) {
-                fh.key = key;
+            if let Some(mut fh) = inspect_flight_hazard(world, &proj) {
+                fh.key = proj.tracking_key;
                 flight_hazards.push(fh);
             }
         }
@@ -1315,9 +1465,11 @@ fn handle_hazard_evasion(
     let mut primary_point_pos = (0, 0);
 
     for f_idx in friendly_non_detonators {
-        let m = &world.monsters[f_idx];
-        let id = m.identifier as u16;
-        if distance2d(m.position.0 - focus_pos.0, m.position.1 - focus_pos.1)
+        let Some(u) = world.unit(f_idx) else {
+            continue;
+        };
+        let id = u.id;
+        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
             > params.attention_radius_wu
         {
             continue;
@@ -1325,9 +1477,9 @@ fn handle_hazard_evasion(
         if tick < memory.evasion_until.get(&id).copied().unwrap_or(0) {
             continue;
         }
-        let locked_in_swordfight = matches!(m.mode, 7 | 8)
+        let locked_in_swordfight = u.in_melee_swing
             && snapshot.enemy_points.iter().any(|&(ep, _)| {
-                distance2d(ep.0 - m.position.0, ep.1 - m.position.1)
+                distance2d(ep.0 - u.position.0, ep.1 - u.position.1)
                     <= WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL * 3) / 4
             });
 
@@ -1335,9 +1487,9 @@ fn handle_hazard_evasion(
         if !locked_in_swordfight {
             for fh in &flight_hazards {
                 let in_impact =
-                    distance2d(m.position.0 - fh.impact.0, m.position.1 - fh.impact.1) <= fh.radius;
+                    distance2d(u.position.0 - fh.impact.0, u.position.1 - fh.impact.1) <= fh.radius;
                 let in_corridor = fh.corridor_radius > 0
-                    && point_to_segment_distance(m.position, fh.low_corridor_start, fh.impact)
+                    && point_to_segment_distance(u.position, fh.low_corridor_start, fh.impact)
                         <= fh.corridor_radius;
                 if in_impact || in_corridor {
                     let will_juke = if params.juke_chance_pct >= 100 {
@@ -1365,7 +1517,7 @@ fn handle_hazard_evasion(
         }
 
         for &(hpos, hrad) in &point_hazards {
-            if distance2d(m.position.0 - hpos.0, m.position.1 - hpos.1) <= hrad {
+            if distance2d(u.position.0 - hpos.0, u.position.1 - hpos.1) <= hrad {
                 if threatened_by_point.is_empty() {
                     primary_point_pos = hpos;
                 }
@@ -1380,7 +1532,7 @@ fn handle_hazard_evasion(
     {
         let ids: Vec<u16> = threatened_by_flight
             .iter()
-            .map(|&idx| world.monsters[idx].identifier as u16)
+            .filter_map(|&idx| world.unit(idx).map(|u| u.id))
             .collect();
         for &id in &ids {
             memory
@@ -1392,7 +1544,7 @@ fn handle_hazard_evasion(
         }
 
         if fh.velocity.0 != 0 || fh.velocity.1 != 0 {
-            let group_center = world.centerpoint(&threatened_by_flight);
+            let group_center = unit_centerpoint(world, &threatened_by_flight);
             let juke_dest = choose_perpendicular_juke_point(
                 terrain,
                 group_center,
@@ -1403,33 +1555,16 @@ fn handle_hazard_evasion(
                 world,
                 snapshot,
             );
-            if let Some(pkt) = encode_movement(
-                world,
-                bot_net_id,
-                bot_formation,
-                &ids,
-                &[juke_dest],
-                None,
-                None,
-            ) {
+            if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[juke_dest], None, None) {
                 return vec![pkt];
             }
         } else if ids.len() >= 2 {
-            if let Some(pkt) = encode_general(bot_net_id, GENERAL_SCATTER, &ids) {
+            if let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SCATTER, &ids) {
                 return vec![pkt];
             }
-        } else {
-            let pos = world.monsters[threatened_by_flight[0]].position;
-            let fallback = radial_step_away(pos, fh.impact, params.juke_step_wu);
-            if let Some(pkt) = encode_movement(
-                world,
-                bot_net_id,
-                bot_formation,
-                &ids,
-                &[fallback],
-                None,
-                None,
-            ) {
+        } else if let Some(u0) = world.unit(threatened_by_flight[0]) {
+            let fallback = radial_step_away(u0.position, fh.impact, params.juke_step_wu);
+            if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[fallback], None, None) {
                 return vec![pkt];
             }
         }
@@ -1438,7 +1573,7 @@ fn handle_hazard_evasion(
     if !threatened_by_point.is_empty() {
         let ids: Vec<u16> = threatened_by_point
             .iter()
-            .map(|&idx| world.monsters[idx].identifier as u16)
+            .filter_map(|&idx| world.unit(idx).map(|u| u.id))
             .collect();
         for &id in &ids {
             memory
@@ -1450,21 +1585,13 @@ fn handle_hazard_evasion(
         }
 
         if ids.len() >= 2 {
-            if let Some(pkt) = encode_general(bot_net_id, GENERAL_SCATTER, &ids) {
+            if let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SCATTER, &ids) {
                 return vec![pkt];
             }
-        } else {
-            let pos = world.monsters[threatened_by_point[0]].position;
-            let fallback = radial_step_away(pos, primary_point_pos, 4 * WORLD_UNITS_PER_CELL);
-            if let Some(pkt) = encode_movement(
-                world,
-                bot_net_id,
-                bot_formation,
-                &ids,
-                &[fallback],
-                None,
-                None,
-            ) {
+        } else if let Some(u0) = world.unit(threatened_by_point[0]) {
+            let fallback =
+                radial_step_away(u0.position, primary_point_pos, 4 * WORLD_UNITS_PER_CELL);
+            if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[fallback], None, None) {
                 return vec![pkt];
             }
         }
@@ -1474,14 +1601,14 @@ fn handle_hazard_evasion(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn choose_perpendicular_juke_point(
+fn choose_perpendicular_juke_point<W: BotWorldView + ?Sized>(
     terrain: &TerrainGrid,
     origin: (i32, i32),
     velocity: (i32, i32),
     impact: (i32, i32),
     step_wu: i32,
     threatened_indices: &[usize],
-    world: &EngineWorld,
+    world: &W,
     snapshot: &WorldSnapshot,
 ) -> (i32, i32) {
     let step = step_wu.max(2 * WORLD_UNITS_PER_CELL);
@@ -1493,7 +1620,7 @@ fn choose_perpendicular_juke_point(
     let right = (origin.0 - perp_x, origin.1 - perp_y);
     let threatened_positions: Vec<(i32, i32)> = threatened_indices
         .iter()
-        .map(|&idx| world.monsters[idx].position)
+        .filter_map(|&idx| world.unit(idx).map(|u| u.position))
         .collect();
 
     let score_side = |cand: (i32, i32)| -> i64 {
@@ -1555,26 +1682,27 @@ fn point_to_segment_distance(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> i32
     distance2d(p.0 - proj_x, p.1 - proj_y)
 }
 
-fn inspect_flight_hazard(world: &EngineWorld, proj: &FlightProjectile) -> Option<FlightHazard> {
-    let (danger_radius, corridor_radius) =
-        if let Some(blast) = is_explosive_projectile(&world.catalog, proj.definition) {
-            let rad = blast.max(2 * WORLD_UNITS_PER_CELL) + WORLD_UNITS_PER_CELL;
-            (rad, WORLD_UNITS_PER_CELL + 128)
-        } else if is_high_damage_linear_projectile(&world.catalog, proj.definition) {
-            let rad = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
-            (rad, WORLD_UNITS_PER_CELL + 128)
-        } else {
-            return None;
-        };
+fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
+    world: &W,
+    proj: &ProjectileFlightView,
+) -> Option<FlightHazard> {
+    let (danger_radius, corridor_radius) = if let Some(blast) = proj.explosive_blast_radius {
+        let rad = blast.max(2 * WORLD_UNITS_PER_CELL) + WORLD_UNITS_PER_CELL;
+        (rad, WORLD_UNITS_PER_CELL + 128)
+    } else if proj.is_high_damage_linear {
+        let rad = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
+        (rad, WORLD_UNITS_PER_CELL + 128)
+    } else {
+        return None;
+    };
 
-    let o = &proj.object;
-    let at_rest = o.shape_flags & OBJECT_AT_REST != 0;
-    let stationary = o.vx == 0 && o.vy == 0 && o.vz == 0;
-    if (at_rest || stationary) && proj.countdown <= 0 {
+    let (vx, vy, mut vz) = proj.velocity;
+    let stationary = vx == 0 && vy == 0 && vz == 0;
+    if (proj.at_rest || stationary) && proj.countdown <= 0 {
         return None;
     }
 
-    let start = (o.x, o.y);
+    let start = proj.position;
     if stationary {
         return Some(FlightHazard {
             key: 0,
@@ -1587,22 +1715,12 @@ fn inspect_flight_hazard(world: &EngineWorld, proj: &FlightProjectile) -> Option
         });
     }
 
-    let vx = i32::from(o.vx);
-    let vy = i32::from(o.vy);
-    let mut x = o.x;
-    let mut y = o.y;
-    let mut z = o.z;
-    let mut vz = i32::from(o.vz);
-    let gravity = world
-        .catalog
-        .flights
-        .get(&proj.definition)
-        .map_or(-2, |fd| {
-            let g = i32::from(fd.physics.gravity);
-            if g == 0 { -2 } else { g }
-        });
+    let mut x = start.0;
+    let mut y = start.1;
+    let mut z = proj.z;
+    let gravity = if proj.gravity == 0 { -2 } else { proj.gravity };
     let mut low_corridor_start: Option<(i32, i32)> = None;
-    if z - sample_ground_z(world, start) <= 260 {
+    if z - world.sample_ground_z(start) <= 260 {
         low_corridor_start = Some(start);
     }
 
@@ -1611,7 +1729,7 @@ fn inspect_flight_hazard(world: &EngineWorld, proj: &FlightProjectile) -> Option
         y = y.saturating_add(vy);
         vz = vz.saturating_add(gravity);
         z = z.saturating_add(vz);
-        let gz = sample_ground_z(world, (x, y));
+        let gz = world.sample_ground_z((x, y));
         if low_corridor_start.is_none() && z - gz <= 260 {
             low_corridor_start = Some((x, y));
         }
@@ -1632,8 +1750,9 @@ fn inspect_flight_hazard(world: &EngineWorld, proj: &FlightProjectile) -> Option
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_healer_specials(
-    sim: &Simulation,
+fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
     tick: u32,
     bot_net_id: u8,
     params: &BotParams,
@@ -1645,7 +1764,6 @@ fn handle_healer_specials(
     if budget_left == 0 || snapshot.friendly_healers.is_empty() {
         return Vec::new();
     }
-    let world = &sim.engine;
     let mut out = Vec::new();
     let hp_threshold = params.heal_hp_threshold_pct.clamp(25, 90);
 
@@ -1657,12 +1775,12 @@ fn handle_healer_specials(
         .chain(snapshot.friendly_healers.iter())
         .copied()
         .filter_map(|idx| {
-            let m = &world.monsters[idx];
-            let pct = monster_hp_percent(m);
+            let u = world.unit(idx)?;
+            let pct = u.hp_percent();
             if pct >= hp_threshold {
                 return None;
             }
-            let profile = roles.monster_profile(world, idx);
+            let profile = roles.unit_profile(world, idx);
             let missing_priority = (100 - pct) * (profile.unit_weight / 10).max(10);
             Some((idx, pct, missing_priority))
         })
@@ -1676,8 +1794,10 @@ fn handle_healer_specials(
         if out.len() >= budget_left {
             break;
         }
-        let healer = &world.monsters[healer_idx];
-        let healer_id = healer.identifier as u16;
+        let Some(healer) = world.unit(healer_idx) else {
+            continue;
+        };
+        let healer_id = healer.id;
         if tick < memory.special_until.get(&healer_id).copied().unwrap_or(0) {
             continue;
         }
@@ -1685,12 +1805,15 @@ fn handle_healer_specials(
         let Some(&(wounded_idx, _, _)) = candidates
             .iter()
             .filter(|&&(idx, _, _)| {
-                let pos = world.monsters[idx].position;
-                distance2d(pos.0 - healer.position.0, pos.1 - healer.position.1)
-                    <= 14 * WORLD_UNITS_PER_CELL
+                world.unit(idx).is_some_and(|u| {
+                    distance2d(
+                        u.position.0 - healer.position.0,
+                        u.position.1 - healer.position.1,
+                    ) <= 14 * WORLD_UNITS_PER_CELL
+                })
             })
             .max_by_key(|&&(idx, _, prio)| {
-                let pos = world.monsters[idx].position;
+                let pos = world.unit(idx).map_or(healer.position, |u| u.position);
                 let dist = distance2d(pos.0 - healer.position.0, pos.1 - healer.position.1);
                 prio - dist / 16
             })
@@ -1698,28 +1821,35 @@ fn handle_healer_specials(
             continue;
         };
 
-        match resolve_healer_action(world, healer_idx) {
-            Some(HealerCapability::EquipInventorySlot { proj_tag, slot }) => {
-                let def_index = world.projectile_definition_index(proj_tag);
-                if def_index >= 0
-                    && let Some(pkt) = encode_inventory(bot_net_id, def_index, slot, &[healer_id])
+        match world.healer_action(healer_idx) {
+            Some(HealerAction::EquipInventorySlot {
+                projectile_def_index,
+                slot,
+            }) => {
+                if projectile_def_index >= 0
+                    && let Some(pkt) = encoder.encode_inventory(
+                        bot_net_id,
+                        projectile_def_index,
+                        slot,
+                        &[healer_id],
+                    )
                 {
                     memory.special_until.insert(healer_id, tick + 10);
                     out.push(pkt);
                 }
             }
-            Some(HealerCapability::Ready { untargeted }) => {
+            Some(HealerAction::Ready { untargeted }) => {
                 let pkt = if untargeted {
-                    encode_general(bot_net_id, GENERAL_SPECIAL, &[healer_id])
-                } else {
-                    let ally_id = world.monsters[wounded_idx].identifier as u16;
-                    encode_target(
-                        world,
+                    encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[healer_id])
+                } else if let Some(wounded) = world.unit(wounded_idx) {
+                    encoder.encode_target(
                         bot_net_id,
                         TARGET_FLAG_SPECIAL,
                         &[healer_id],
-                        &[ally_id],
+                        &[wounded.id],
                     )
+                } else {
+                    None
                 };
                 if let Some(pkt) = pkt {
                     memory
@@ -1735,71 +1865,10 @@ fn handle_healer_specials(
     out
 }
 
-enum HealerCapability {
-    Ready { untargeted: bool },
-    EquipInventorySlot { proj_tag: FourCC, slot: i16 },
-}
-
-fn resolve_healer_action(world: &EngineWorld, healer_idx: usize) -> Option<HealerCapability> {
-    let c = world.combat(healer_idx);
-    if c.carried != -1
-        && let Some(held) = world
-            .projectiles
-            .iter()
-            .find(|p| p.object.index == i32::from(c.carried))
-        && (held.object.charges > 0 || held.object.charges == -1)
-        && let Some(atk) = projectile_heals_or_artifact_heals(&world.catalog, held.definition)
-    {
-        return Some(HealerCapability::Ready {
-            untargeted: atk.flags & 0x0040 != 0,
-        });
-    }
-
-    for (slot_idx, &obj_idx) in c.inventory.objects().iter().enumerate() {
-        if obj_idx == -1 {
-            continue;
-        }
-        let Some(held) = world
-            .projectiles
-            .iter()
-            .find(|p| p.object.index == i32::from(obj_idx))
-        else {
-            continue;
-        };
-        if (held.object.charges > 0 || held.object.charges == -1)
-            && projectile_heals_or_artifact_heals(&world.catalog, held.definition).is_some()
-        {
-            return Some(HealerCapability::EquipInventorySlot {
-                proj_tag: held.definition,
-                slot: slot_idx as i16,
-            });
-        }
-    }
-
-    let def = &world.monster_definitions[world.monsters[healer_idx].definition];
-    for atk in &def.ai.attacks {
-        if innate_attack_heals(world, atk) && c.mana >= atk.mana {
-            return Some(HealerCapability::Ready {
-                untargeted: atk.flags & 0x0040 != 0,
-            });
-        }
-    }
-
-    None
-}
-
-fn innate_attack_heals(world: &EngineWorld, atk: &AttackDefinition) -> bool {
-    if atk.flags & 0x0080 != 0 && atk.flags_3c & 0x0001 != 0 {
-        return true;
-    }
-    atk.projectile
-        .and_then(|p| world.catalog.projectiles.get(&p))
-        .is_some_and(|proj| proj.damage.deals_damage() && proj.damage.damage_lower_bound < 0)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn handle_detonator_specials(
-    sim: &Simulation,
+fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
     tick: u32,
     bot_net_id: u8,
     bot_team: i16,
@@ -1812,7 +1881,6 @@ fn handle_detonator_specials(
     if budget_left == 0 || snapshot.friendly_detonators.is_empty() {
         return Vec::new();
     }
-    let world = &sim.engine;
     let mut out = Vec::new();
     let worth_ratio = i64::from(params.detonator_worth_ratio_pct.max(80));
 
@@ -1820,36 +1888,39 @@ fn handle_detonator_specials(
         if out.len() >= budget_left {
             break;
         }
-        let det = &world.monsters[det_idx];
-        let det_id = det.identifier as u16;
+        let Some(det) = world.unit(det_idx) else {
+            continue;
+        };
+        let det_id = det.id;
         if tick < memory.special_until.get(&det_id).copied().unwrap_or(0) {
             continue;
         }
-        let det_profile = roles.monster_profile(world, det_idx);
+        let det_profile = roles.unit_profile(world, det_idx);
         let blast = det_profile.blast_radius.max(3 * WORLD_UNITS_PER_CELL);
 
         let mut adj_enemy_value = 0i32;
         let mut nearest_enemy_in_blast: Option<(i32, u16)> = None;
         let mut adj_friendly_value = 0i32;
 
-        for idx in 0..world.monsters.len() {
+        for idx in 0..world.unit_count() {
             if idx == det_idx {
                 continue;
             }
-            let m = &world.monsters[idx];
-            let d = distance2d(m.position.0 - det.position.0, m.position.1 - det.position.1);
-            if d <= blast && is_enemy_perceivable(world, idx, bot_team) {
-                let p = roles.monster_profile(world, idx);
-                adj_enemy_value = adj_enemy_value.saturating_add(monster_combat_value(m, &p));
-                let eid = m.identifier as u16;
+            let Some(u) = world.unit(idx) else {
+                continue;
+            };
+            let d = distance2d(u.position.0 - det.position.0, u.position.1 - det.position.1);
+            if d <= blast && u.is_enemy_perceivable(world, bot_team) {
+                let p = roles.unit_profile(world, idx);
+                adj_enemy_value = adj_enemy_value.saturating_add(u.combat_value(&p));
                 if nearest_enemy_in_blast.is_none_or(|(bd, _)| d < bd) {
-                    nearest_enemy_in_blast = Some((d, eid));
+                    nearest_enemy_in_blast = Some((d, u.id));
                 }
             } else if d <= blast + WORLD_UNITS_PER_CELL
-                && is_friendly_or_allied_present(world, idx, bot_team)
+                && u.is_friendly_or_allied_present(world, bot_team)
             {
-                let p = roles.monster_profile(world, idx);
-                adj_friendly_value = adj_friendly_value.saturating_add(monster_combat_value(m, &p));
+                let p = roles.unit_profile(world, idx);
+                adj_friendly_value = adj_friendly_value.saturating_add(u.combat_value(&p));
             }
         }
 
@@ -1859,11 +1930,11 @@ fn handle_detonator_specials(
 
         if worth_cost && minimal_friendly_splash {
             let pkt = if det_profile.self_detonation_untargeted {
-                encode_general(bot_net_id, GENERAL_SPECIAL, &[det_id])
+                encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[det_id])
             } else if let Some((_, eid)) = nearest_enemy_in_blast {
-                encode_target(world, bot_net_id, 0, &[det_id], &[eid])
+                encoder.encode_target(bot_net_id, 0, &[det_id], &[eid])
             } else {
-                encode_general(bot_net_id, GENERAL_SPECIAL, &[det_id])
+                encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[det_id])
             };
             if let Some(pkt) = pkt {
                 memory
@@ -1875,20 +1946,4 @@ fn handle_detonator_specials(
     }
 
     out
-}
-
-fn estimate_monster_velocity(m: &EngineMonster) -> (i32, i32) {
-    let vx = i32::from(m.object.velocity[0]);
-    let vy = i32::from(m.object.velocity[1]);
-    if vx != 0 || vy != 0 {
-        return (vx, vy);
-    }
-    if matches!(m.mode, 2..=5) && m.speed > 0 {
-        let t = trig_tables();
-        let idx = ((m.facing.wrapping_add(0x20)) >> 6) as usize & 0x3ff;
-        let wx = (i32::from(t.cosine[idx]) * i32::from(m.speed)) >> 14;
-        let wy = (i32::from(t.sine[idx]) * i32::from(m.speed)) >> 14;
-        return (wx, wy);
-    }
-    (0, 0)
 }

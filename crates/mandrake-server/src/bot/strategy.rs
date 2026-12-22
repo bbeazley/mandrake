@@ -7,19 +7,18 @@ use mandrake_sim::formations::FormationDefinition;
 
 use crate::bot::commands::{
     FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
-    encode_movement,
 };
 use crate::bot::micro::MicroMemoryState;
+use crate::bot::myth2::Myth2WorldView;
 use crate::bot::params::BotParams;
 use crate::bot::policy::{
-    MacroAction, PolicyEvaluation, TacticalPolicyNet, extract_policy_features,
-    has_active_objective_flag,
+    MacroAction, PolicyEvaluation, TacticalPolicyNet, extract_policy_features_view,
+    has_active_objective_flag_view,
 };
 use crate::bot::rng::BotRng;
-use crate::bot::roles::{
-    RoleCache, UnitRole, is_enemy_perceivable, is_friendly_controllable, monster_combat_value,
-};
+use crate::bot::roles::{RoleCache, UnitRole};
 use crate::bot::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
+use crate::bot::world::{BotCommandEncoder, BotWorldView};
 
 pub const GAME_TYPE_BODY_COUNT: i16 = 0;
 pub const GAME_TYPE_LAST_MAN_ON_THE_HILL: i16 = 2;
@@ -150,7 +149,15 @@ pub fn build_world_snapshot(
     bot_player_index: i16,
     bot_team: i16,
 ) -> WorldSnapshot {
-    let world = &sim.engine;
+    build_world_snapshot_view(&Myth2WorldView::new(sim), roles, bot_player_index, bot_team)
+}
+
+pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_player_index: i16,
+    bot_team: i16,
+) -> WorldSnapshot {
     let mut friendly_vanguard = Vec::new();
     let mut friendly_ranged = Vec::new();
     let mut friendly_artillery = Vec::new();
@@ -174,20 +181,22 @@ pub fn build_world_snapshot(
     let mut enemy_ranged_value = 0i32;
     let mut enemy_max_range_wu = 0i32;
 
-    for idx in 0..world.monsters.len() {
-        if is_friendly_controllable(world, idx, bot_player_index, bot_team) {
-            let profile = roles.monster_profile(world, idx);
-            let m = &world.monsters[idx];
-            let val = monster_combat_value(m, &profile);
+    for idx in 0..world.unit_count() {
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        if u.is_friendly_controllable(bot_player_index, bot_team) {
+            let profile = roles.unit_profile(world, idx);
+            let val = u.combat_value(&profile);
             our_value = our_value.saturating_add(val);
-            friendly_points.push((m.position, val));
-            all_sum_x += i64::from(m.position.0);
-            all_sum_y += i64::from(m.position.1);
+            friendly_points.push((u.position, val));
+            all_sum_x += i64::from(u.position.0);
+            all_sum_y += i64::from(u.position.1);
             all_count += 1;
 
             if profile.role != UnitRole::Detonator {
-                sum_x += i64::from(m.position.0);
-                sum_y += i64::from(m.position.1);
+                sum_x += i64::from(u.position.0);
+                sum_y += i64::from(u.position.1);
                 count_core += 1;
             }
             if matches!(
@@ -205,11 +214,10 @@ pub fn build_world_snapshot(
                 UnitRole::HealerSupport => friendly_healers.push(idx),
                 UnitRole::Detonator => friendly_detonators.push(idx),
             }
-        } else if is_enemy_perceivable(world, idx, bot_team) {
-            let profile = roles.monster_profile(world, idx);
-            let m = &world.monsters[idx];
-            let val = monster_combat_value(m, &profile);
-            enemy_points.push((m.position, val));
+        } else if u.is_enemy_perceivable(world, bot_team) {
+            let profile = roles.unit_profile(world, idx);
+            let val = u.combat_value(&profile);
+            enemy_points.push((u.position, val));
             if matches!(
                 profile.role,
                 UnitRole::RangedDirect | UnitRole::ExplosiveArtillery
@@ -221,10 +229,10 @@ pub fn build_world_snapshot(
                 profile.role,
                 UnitRole::ExplosiveArtillery | UnitRole::Detonator
             ) {
-                enemy_aoe_positions.push(m.position);
+                enemy_aoe_positions.push(u.position);
             }
-            *enemy_by_team.entry(m.team).or_insert(0) += val;
-            raw_enemies.push((idx, m.team, m.position, val));
+            *enemy_by_team.entry(u.team).or_insert(0) += val;
+            raw_enemies.push((idx, u.team, u.position, val));
         }
     }
 
@@ -236,7 +244,7 @@ pub fn build_world_snapshot(
             (all_sum_y / all_count) as i32,
         )
     } else {
-        map_center(sim)
+        world.map_center()
     };
 
     let enemy_clusters = cluster_enemies(&raw_enemies);
@@ -354,11 +362,34 @@ pub fn evaluate_strategic_plan_with_policy(
     policy: &TacticalPolicyNet,
     rng: &mut BotRng,
 ) -> StrategicPlan {
-    let raw_game_type = if sim.engine.game_type != 0 {
-        sim.engine.game_type
-    } else {
-        sim.game_type.unwrap_or(GAME_TYPE_BODY_COUNT)
-    };
+    evaluate_strategic_plan_view(
+        &Myth2WorldView::new(sim),
+        tick,
+        bot_team,
+        params,
+        snapshot,
+        terrain,
+        influence,
+        roles,
+        policy,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_strategic_plan_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    tick: u32,
+    bot_team: i16,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    roles: &mut RoleCache,
+    policy: &TacticalPolicyNet,
+    rng: &mut BotRng,
+) -> StrategicPlan {
+    let raw_game_type = world.game_type();
     let mode = match raw_game_type {
         GAME_TYPE_KING_OF_THE_HILL => GameModeKind::KingOfTheHill,
         GAME_TYPE_LAST_MAN_ON_THE_HILL => GameModeKind::LastManOnTheHill,
@@ -366,9 +397,10 @@ pub fn evaluate_strategic_plan_with_policy(
     };
 
     let policy_eval = if params.use_learned_policy && params.policy_weight_pct > 0 {
-        let feats = extract_policy_features(sim, bot_team, snapshot, terrain, influence, roles);
+        let feats =
+            extract_policy_features_view(world, bot_team, snapshot, terrain, influence, roles);
         let has_obj = mode != GameModeKind::BodyCount
-            && has_active_objective_flag(sim, bot_team, snapshot.army_center);
+            && has_active_objective_flag_view(world, bot_team, snapshot.army_center);
         Some(policy.evaluate(&feats, has_obj))
     } else {
         None
@@ -376,12 +408,12 @@ pub fn evaluate_strategic_plan_with_policy(
 
     let total_enemy_value: i32 = snapshot.enemy_by_team.values().copied().sum();
     let active_enemy_teams = snapshot.enemy_by_team.len();
-    let primary_threat =
-        nearest_enemy_position(snapshot, snapshot.army_center).unwrap_or_else(|| map_center(sim));
+    let primary_threat = nearest_enemy_position(snapshot, snapshot.army_center)
+        .unwrap_or_else(|| world.map_center());
 
     let posture = match mode {
         GameModeKind::BodyCount => evaluate_body_count_posture(
-            sim,
+            world,
             params,
             snapshot,
             terrain,
@@ -392,7 +424,7 @@ pub fn evaluate_strategic_plan_with_policy(
             rng,
         ),
         GameModeKind::KingOfTheHill => evaluate_koth_posture(
-            sim,
+            world,
             bot_team,
             params,
             snapshot,
@@ -404,7 +436,7 @@ pub fn evaluate_strategic_plan_with_policy(
             rng,
         ),
         GameModeKind::LastManOnTheHill => evaluate_lmoth_posture(
-            sim,
+            world,
             bot_team,
             params,
             snapshot,
@@ -445,10 +477,43 @@ pub fn issue_squad_tactical_orders(
     memory: &mut SquadMemoryState,
     budget_left: usize,
 ) -> Vec<CommandPacket> {
+    let view = Myth2WorldView::with_formation_definition(sim, *bot_formation);
+    issue_squad_tactical_orders_view(
+        &view,
+        &view,
+        tick,
+        bot_net_id,
+        params,
+        roles,
+        plan,
+        snapshot,
+        terrain,
+        influence,
+        micro_memory,
+        memory,
+        budget_left,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
+    tick: u32,
+    bot_net_id: u8,
+    params: &BotParams,
+    roles: &mut RoleCache,
+    plan: &StrategicPlan,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    micro_memory: &MicroMemoryState,
+    memory: &mut SquadMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
     if budget_left == 0 {
         return Vec::new();
     }
-    let world = &sim.engine;
     let mut out = Vec::new();
     let hysteresis_wu = params.move_hysteresis_wu.max(WORLD_UNITS_PER_CELL);
     let los_world = params.enable_ballistic_los.then_some(world);
@@ -516,9 +581,10 @@ pub fn issue_squad_tactical_orders(
             .iter()
             .copied()
             .filter(|&idx| {
-                let id = world.monsters[idx].identifier as u16;
-                !micro_memory.is_unit_micro_moving(id, tick)
-                    && !is_melee_locked_in_close_combat(world, idx, tight_ring)
+                world.unit(idx).is_some_and(|u| {
+                    !micro_memory.is_unit_micro_moving(u.id, tick)
+                        && !is_melee_locked_in_close_combat(world, idx, tight_ring)
+                })
             })
             .collect();
 
@@ -562,10 +628,8 @@ pub fn issue_squad_tactical_orders(
                     tick,
                     hysteresis_wu,
                 )
-                && let Some(pkt) = encode_movement(
-                    world,
+                && let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
-                    bot_formation,
                     &center_ids,
                     &[center_goal],
                     Some(center_form),
@@ -607,10 +671,8 @@ pub fn issue_squad_tactical_orders(
                     tick,
                     hysteresis_wu,
                 )
-                && let Some(pkt) = encode_movement(
-                    world,
+                && let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
-                    bot_formation,
                     &flank_ids,
                     &[flank_goal],
                     Some(flank_form),
@@ -641,15 +703,9 @@ pub fn issue_squad_tactical_orders(
                     1,
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encode_movement(
-                    world,
-                    bot_net_id,
-                    bot_formation,
-                    &[sid],
-                    &[s_goal],
-                    None,
-                    Some(s_facing),
-                ) {
+                ) && let Some(pkt) =
+                    encoder.encode_movement(bot_net_id, &[sid], &[s_goal], None, Some(s_facing))
+                {
                     record_squad_move(&mut memory.vanguard_scout, s_goal, s_facing, 1, tick);
                     out.push(pkt);
                 }
@@ -657,7 +713,7 @@ pub fn issue_squad_tactical_orders(
         } else if !free_indices.is_empty() {
             let free_vanguard: Vec<u16> = free_indices
                 .into_iter()
-                .map(|idx| world.monsters[idx].identifier as u16)
+                .filter_map(|idx| world.unit(idx).map(|u| u.id))
                 .collect();
             let vanguard_facing = arctangent(
                 threat_pos.0.wrapping_sub(vanguard_goal.0),
@@ -686,10 +742,8 @@ pub fn issue_squad_tactical_orders(
                 } else {
                     FORMATION_LONG_LINE
                 };
-                if let Some(pkt) = encode_movement(
-                    world,
+                if let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
-                    bot_formation,
                     &free_vanguard,
                     &[vanguard_goal],
                     Some(formation),
@@ -727,13 +781,13 @@ pub fn issue_squad_tactical_orders(
     if !ranged_and_healers.is_empty() && out.len() < budget_left {
         let max_range = ranged_and_healers
             .iter()
-            .map(|&idx| roles.monster_profile(world, idx).max_range)
+            .map(|&idx| roles.unit_profile(world, idx).max_range)
             .max()
             .unwrap_or(8 * WORLD_UNITS_PER_CELL);
         let perch = if let Some(perch) = explicit_perch {
             perch
         } else if !snapshot.friendly_vanguard.is_empty() {
-            terrain.choose_support_perch_with_los(
+            terrain.choose_support_perch_with_los_view(
                 los_world,
                 front_anchor,
                 threat_pos,
@@ -754,12 +808,11 @@ pub fn issue_squad_tactical_orders(
         let ids: Vec<u16> = ranged_and_healers
             .iter()
             .copied()
-            .filter(|&idx| {
-                let m = &world.monsters[idx];
-                let id = m.identifier as u16;
-                m.flags & 0x0080_0000 == 0 && !micro_memory.is_unit_micro_moving(id, tick)
+            .filter_map(|idx| {
+                let u = world.unit(idx)?;
+                (!u.skip_ranged_squad_move && !micro_memory.is_unit_micro_moving(u.id, tick))
+                    .then_some(u.id)
             })
-            .map(|idx| world.monsters[idx].identifier as u16)
             .collect();
         let ranged_form = if aoe_nearby {
             FORMATION_LOOSE_LINE
@@ -782,15 +835,8 @@ pub fn issue_squad_tactical_orders(
                 tick,
                 hysteresis_wu,
             )
-            && let Some(pkt) = encode_movement(
-                world,
-                bot_net_id,
-                bot_formation,
-                &ids,
-                &[perch],
-                Some(ranged_form),
-                Some(facing),
-            )
+            && let Some(pkt) =
+                encoder.encode_movement(bot_net_id, &ids, &[perch], Some(ranged_form), Some(facing))
         {
             record_squad_move(&mut memory.ranged, perch, facing, ids.len(), tick);
             out.push(pkt);
@@ -801,11 +847,11 @@ pub fn issue_squad_tactical_orders(
         let max_range = snapshot
             .friendly_artillery
             .iter()
-            .map(|&idx| roles.monster_profile(world, idx).max_range)
+            .map(|&idx| roles.unit_profile(world, idx).max_range)
             .max()
             .unwrap_or(7 * WORLD_UNITS_PER_CELL);
         let perch = explicit_perch.unwrap_or_else(|| {
-            terrain.choose_support_perch_with_los(
+            terrain.choose_support_perch_with_los_view(
                 los_world,
                 front_anchor,
                 threat_pos,
@@ -825,15 +871,15 @@ pub fn issue_squad_tactical_orders(
             .friendly_artillery
             .iter()
             .copied()
-            .filter(|&idx| {
-                let id = world.monsters[idx].identifier as u16;
-                !micro_memory.is_unit_micro_moving(id, tick)
+            .filter_map(|idx| {
+                let u = world.unit(idx)?;
+                (!micro_memory.is_unit_micro_moving(u.id, tick)).then_some(u.id)
             })
-            .map(|idx| world.monsters[idx].identifier as u16)
             .collect();
         let in_deep_water = snapshot.friendly_artillery.iter().any(|&idx| {
-            let p = world.monsters[idx].position;
-            terrain.tile_at_world(p.0, p.1).media == MediaDepth::Deep
+            world.unit(idx).is_some_and(|u| {
+                terrain.tile_at_world(u.position.0, u.position.1).media == MediaDepth::Deep
+            })
         });
         if !ids.is_empty()
             && (in_deep_water
@@ -845,10 +891,8 @@ pub fn issue_squad_tactical_orders(
                     tick,
                     hysteresis_wu,
                 ))
-            && let Some(pkt) = encode_movement(
-                world,
+            && let Some(pkt) = encoder.encode_movement(
                 bot_net_id,
-                bot_formation,
                 &ids,
                 &[perch],
                 Some(FORMATION_LOOSE_LINE),
@@ -882,7 +926,7 @@ pub fn issue_squad_tactical_orders(
         let ids: Vec<u16> = snapshot
             .friendly_detonators
             .iter()
-            .map(|&idx| world.monsters[idx].identifier as u16)
+            .filter_map(|&idx| world.unit(idx).map(|u| u.id))
             .collect();
         if should_send_squad_move(
             &memory.detonator,
@@ -891,10 +935,8 @@ pub fn issue_squad_tactical_orders(
             ids.len(),
             tick,
             hysteresis_wu,
-        ) && let Some(pkt) = encode_movement(
-            world,
+        ) && let Some(pkt) = encoder.encode_movement(
             bot_net_id,
-            bot_formation,
             &ids,
             &[det_goal],
             Some(FORMATION_LOOSE_LINE),
@@ -909,8 +951,8 @@ pub fn issue_squad_tactical_orders(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_body_count_posture(
-    sim: &Simulation,
+fn evaluate_body_count_posture<W: BotWorldView + ?Sized>(
+    world: &W,
     params: &BotParams,
     snapshot: &WorldSnapshot,
     terrain: &TerrainGrid,
@@ -921,7 +963,7 @@ fn evaluate_body_count_posture(
     rng: &mut BotRng,
 ) -> StrategicPosture {
     if snapshot.enemy_clusters.is_empty() {
-        let roam = roam_waypoint(sim, snapshot.army_center, rng);
+        let roam = roam_waypoint(world, snapshot.army_center, rng);
         return StrategicPosture::Advance { target_pos: roam };
     }
 
@@ -1236,8 +1278,8 @@ fn build_flank_posture(
     }
 }
 
-fn partition_vanguard_wings(
-    world: &mandrake_sim::engine_rng::EngineWorld,
+fn partition_vanguard_wings<W: BotWorldView + ?Sized>(
+    world: &W,
     roles: &mut RoleCache,
     free_indices: &[usize],
     params: &BotParams,
@@ -1251,18 +1293,18 @@ fn partition_vanguard_wings(
             .iter()
             .enumerate()
             .max_by_key(|&(_, &idx)| {
-                let p = roles.monster_profile(world, idx);
-                let id = world.monsters[idx].identifier;
-                (p.base_speed, -p.unit_weight, -i32::from(id))
+                let p = roles.unit_profile(world, idx);
+                let id = world.unit(idx).map_or(0, |u| u.id);
+                (p.base_speed, -p.unit_weight, -i32::from(id as i16))
             })
             .map(|(pos, _)| pos);
         if let Some(pos) = best_scout_pos {
             let s_idx = ordered.remove(pos);
-            scout_id = Some(world.monsters[s_idx].identifier as u16);
+            scout_id = world.unit(s_idx).map(|u| u.id);
         }
     }
 
-    ordered.sort_by_key(|&idx| world.monsters[idx].position.0 + world.monsters[idx].position.1);
+    ordered.sort_by_key(|&idx| world.unit(idx).map_or(0, |u| u.position.0 + u.position.1));
     let flank_pct = params.flank_wing_pct.clamp(20, 50) as usize;
     let flank_count = ((ordered.len() * flank_pct) / 100)
         .max(1)
@@ -1271,11 +1313,11 @@ fn partition_vanguard_wings(
 
     let center_ids = ordered[..center_count]
         .iter()
-        .map(|&idx| world.monsters[idx].identifier as u16)
+        .filter_map(|&idx| world.unit(idx).map(|u| u.id))
         .collect();
     let flank_ids = ordered[center_count..]
         .iter()
-        .map(|&idx| world.monsters[idx].identifier as u16)
+        .filter_map(|&idx| world.unit(idx).map(|u| u.id))
         .collect();
     (center_ids, flank_ids, scout_id)
 }
@@ -1292,8 +1334,8 @@ fn is_enemy_aoe_nearby(snapshot: &WorldSnapshot, pos: (i32, i32), radius_wu: i32
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_koth_posture(
-    sim: &Simulation,
+fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
+    world: &W,
     bot_team: i16,
     params: &BotParams,
     snapshot: &WorldSnapshot,
@@ -1304,9 +1346,9 @@ fn evaluate_koth_posture(
     policy_eval: Option<&PolicyEvaluation>,
     rng: &mut BotRng,
 ) -> StrategicPosture {
-    let Some(hill_pos) = select_hill_flag(sim, bot_team, snapshot.army_center) else {
+    let Some(hill_pos) = select_hill_flag(world, bot_team, snapshot.army_center) else {
         return evaluate_body_count_posture(
-            sim,
+            world,
             params,
             snapshot,
             terrain,
@@ -1322,13 +1364,9 @@ fn evaluate_koth_posture(
     if let Some(eval) = policy_eval
         && active_enemy_teams >= 2
     {
-        let we_hold_hill = sim
-            .engine
-            .flag_data
-            .records
-            .iter()
-            .flatten()
-            .any(|f| f.position == hill_pos && f.team == bot_team);
+        let we_hold_hill = (0..world.objective_flag_count())
+            .filter_map(|i| world.objective_flag(i))
+            .any(|f| f.position == hill_pos && f.holder_team == bot_team);
         let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
         let watch_rad = KOTH_CAPTURE_RADIUS + 4 * WORLD_UNITS_PER_CELL;
         let mut rival_teams_on_hill = Vec::new();
@@ -1372,8 +1410,8 @@ fn evaluate_koth_posture(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_lmoth_posture(
-    sim: &Simulation,
+fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
+    world: &W,
     bot_team: i16,
     params: &BotParams,
     snapshot: &WorldSnapshot,
@@ -1384,9 +1422,9 @@ fn evaluate_lmoth_posture(
     policy_eval: Option<&PolicyEvaluation>,
     rng: &mut BotRng,
 ) -> StrategicPosture {
-    let Some(hill_pos) = select_hill_flag(sim, bot_team, snapshot.army_center) else {
+    let Some(hill_pos) = select_hill_flag(world, bot_team, snapshot.army_center) else {
         return evaluate_body_count_posture(
-            sim,
+            world,
             params,
             snapshot,
             terrain,
@@ -1398,9 +1436,8 @@ fn evaluate_lmoth_posture(
         );
     };
 
-    let game = &sim.engine.game;
-    let is_endgame = match game.state {
-        2 => game.timer <= LMOTH_ENDGAME_TICKS,
+    let is_endgame = match world.game_state() {
+        2 => world.game_timer() <= LMOTH_ENDGAME_TICKS,
         3 | 4 | 1 => true,
         _ => false,
     };
@@ -1472,18 +1509,25 @@ fn evaluate_lmoth_posture(
     }
 }
 
-fn select_hill_flag(
-    sim: &Simulation,
+fn select_hill_flag<W: BotWorldView + ?Sized>(
+    world: &W,
     bot_team: i16,
     army_center: (i32, i32),
 ) -> Option<(i32, i32)> {
     let mut best: Option<(i64, (i32, i32))> = None;
-    for flag in sim.engine.flag_data.records.iter().flatten() {
+    for idx in 0..world.objective_flag_count() {
+        let Some(flag) = world.objective_flag(idx) else {
+            continue;
+        };
         let d = distance2d(
             flag.position.0 - army_center.0,
             flag.position.1 - army_center.1,
         );
-        let held_bonus = if flag.team == bot_team { 1_500i64 } else { 0 };
+        let held_bonus = if flag.holder_team == bot_team {
+            1_500i64
+        } else {
+            0
+        };
         let score = held_bonus - i64::from(d);
         if best.is_none_or(|(b, _)| score > b) {
             best = Some((score, flag.position));
@@ -1620,24 +1664,25 @@ fn record_squad_move(
     mem.unit_count = unit_count;
 }
 
-fn is_melee_locked_in_close_combat(
-    world: &mandrake_sim::engine_rng::EngineWorld,
+fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
+    world: &W,
     idx: usize,
     on_hill_duty: bool,
 ) -> bool {
     if on_hill_duty {
         return false;
     }
-    let m = &world.monsters[idx];
-    if matches!(m.mode, 7 | 8) {
+    let Some(u) = world.unit(idx) else {
+        return false;
+    };
+    if u.in_melee_swing {
         return true;
     }
-    let c = world.combat(idx);
-    if m.flags & 0x08 != 0
-        && let Ok(t) = usize::try_from(c.target)
-        && let Some(tm) = world.monsters.get(t)
+    if u.has_target_order
+        && let Some(t) = u.target_slot
+        && let Some(tm) = world.unit(t)
     {
-        return distance2d(tm.position.0 - m.position.0, tm.position.1 - m.position.1)
+        return distance2d(tm.position.0 - u.position.0, tm.position.1 - u.position.1)
             <= 2 * WORLD_UNITS_PER_CELL;
     }
     false
@@ -1679,8 +1724,12 @@ fn best_detonator_target_point(
     best.map_or(friendly_anchor, |(_, pos)| pos)
 }
 
-fn roam_waypoint(sim: &Simulation, origin: (i32, i32), rng: &mut BotRng) -> (i32, i32) {
-    let center = map_center(sim);
+fn roam_waypoint<W: BotWorldView + ?Sized>(
+    world: &W,
+    origin: (i32, i32),
+    rng: &mut BotRng,
+) -> (i32, i32) {
+    let center = world.map_center();
     let jitter_x = rng.next_range(-4 * WORLD_UNITS_PER_CELL, 4 * WORLD_UNITS_PER_CELL);
     let jitter_y = rng.next_range(-4 * WORLD_UNITS_PER_CELL, 4 * WORLD_UNITS_PER_CELL);
     if distance2d(center.0 - origin.0, center.1 - origin.1) < 5 * WORLD_UNITS_PER_CELL {
@@ -1688,13 +1737,4 @@ fn roam_waypoint(sim: &Simulation, origin: (i32, i32), rng: &mut BotRng) -> (i32
     } else {
         center
     }
-}
-
-fn map_center(sim: &Simulation) -> (i32, i32) {
-    let cw = sim.engine.cells.width.max(sim.engine.mesh_cells.0).max(32);
-    let ch = sim.engine.cells.height.max(sim.engine.mesh_cells.1).max(32);
-    (
-        (cw * WORLD_UNITS_PER_CELL) / 2,
-        (ch * WORLD_UNITS_PER_CELL) / 2,
-    )
 }

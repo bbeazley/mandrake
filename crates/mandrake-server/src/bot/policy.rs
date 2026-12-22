@@ -10,16 +10,13 @@ use toml_edit::{DocumentMut, Item, Value};
 use crate::bot::commands::{
     FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
 };
-use crate::bot::roles::{
-    RoleCache, UnitRole, is_enemy_perceivable, monster_combat_value, monster_hp_percent,
-};
+use crate::bot::myth2::{Myth2EngineWorldView, Myth2WorldView};
+use crate::bot::roles::{RoleCache, UnitRole};
 use crate::bot::strategy::{
     GAME_TYPE_BODY_COUNT, GAME_TYPE_LAST_MAN_ON_THE_HILL, LMOTH_ENDGAME_TICKS, WorldSnapshot,
 };
-use crate::bot::terrain::{
-    InfluenceGrid, MediaDepth, TerrainGrid, has_clear_ballistic_los, is_point_wet_for_explosives,
-    sample_ground_z,
-};
+use crate::bot::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
+use crate::bot::world::BotWorldView;
 
 pub const POLICY_Q8_ONE: i32 = 256;
 pub const POLICY_FEATURES: usize = 20;
@@ -514,11 +511,37 @@ impl TacticalPolicyNet {
 }
 
 pub fn effective_game_type(sim: &Simulation) -> i16 {
-    if sim.engine.game_type != 0 {
-        sim.engine.game_type
-    } else {
-        sim.game_type.unwrap_or(GAME_TYPE_BODY_COUNT)
+    Myth2WorldView::new(sim).game_type()
+}
+
+pub fn select_primary_objective_flag_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    army_center: (i32, i32),
+) -> Option<((i32, i32), i16)> {
+    if world.game_type() == GAME_TYPE_BODY_COUNT {
+        return None;
     }
+    let mut best: Option<(i64, (i32, i32), i16)> = None;
+    for idx in 0..world.objective_flag_count() {
+        let Some(flag) = world.objective_flag(idx) else {
+            continue;
+        };
+        let d = distance2d(
+            flag.position.0 - army_center.0,
+            flag.position.1 - army_center.1,
+        );
+        let held_bonus = if flag.holder_team == bot_team {
+            1_500i64
+        } else {
+            0
+        };
+        let score = held_bonus - i64::from(d);
+        if best.is_none_or(|(b, _, _)| score > b) {
+            best = Some((score, flag.position, flag.holder_team));
+        }
+    }
+    best.map(|(_, pos, holder)| (pos, holder))
 }
 
 pub fn select_primary_objective_flag(
@@ -526,40 +549,41 @@ pub fn select_primary_objective_flag(
     bot_team: i16,
     army_center: (i32, i32),
 ) -> Option<((i32, i32), i16)> {
-    if effective_game_type(sim) == GAME_TYPE_BODY_COUNT {
-        return None;
-    }
-    let mut best: Option<(i64, (i32, i32), i16)> = None;
-    for flag in sim.engine.flag_data.records.iter().flatten() {
-        let d = distance2d(
-            flag.position.0 - army_center.0,
-            flag.position.1 - army_center.1,
-        );
-        let held_bonus = if flag.team == bot_team { 1_500i64 } else { 0 };
-        let score = held_bonus - i64::from(d);
-        if best.is_none_or(|(b, _, _)| score > b) {
-            best = Some((score, flag.position, flag.team));
-        }
-    }
-    best.map(|(_, pos, holder)| (pos, holder))
+    select_primary_objective_flag_view(&Myth2WorldView::new(sim), bot_team, army_center)
+}
+
+pub fn has_active_objective_flag_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    army_center: (i32, i32),
+) -> bool {
+    select_primary_objective_flag_view(world, bot_team, army_center).is_some()
 }
 
 pub fn has_active_objective_flag(sim: &Simulation, bot_team: i16, army_center: (i32, i32)) -> bool {
-    select_primary_objective_flag(sim, bot_team, army_center).is_some()
+    has_active_objective_flag_view(&Myth2WorldView::new(sim), bot_team, army_center)
 }
 
-pub fn is_lmoth_endgame_override(sim: &Simulation, bot_team: i16, army_center: (i32, i32)) -> bool {
-    if effective_game_type(sim) != GAME_TYPE_LAST_MAN_ON_THE_HILL {
+pub fn is_lmoth_endgame_override_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    army_center: (i32, i32),
+) -> bool {
+    if world.game_type() != GAME_TYPE_LAST_MAN_ON_THE_HILL {
         return false;
     }
-    if select_primary_objective_flag(sim, bot_team, army_center).is_none() {
+    if select_primary_objective_flag_view(world, bot_team, army_center).is_none() {
         return false;
     }
-    match sim.engine.game.state {
-        2 => sim.engine.game.timer <= LMOTH_ENDGAME_TICKS,
+    match world.game_state() {
+        2 => world.game_timer() <= LMOTH_ENDGAME_TICKS,
         1 | 3 | 4 => true,
         _ => false,
     }
+}
+
+pub fn is_lmoth_endgame_override(sim: &Simulation, bot_team: i16, army_center: (i32, i32)) -> bool {
+    is_lmoth_endgame_override_view(&Myth2WorldView::new(sim), bot_team, army_center)
 }
 
 pub fn extract_policy_features(
@@ -570,7 +594,24 @@ pub fn extract_policy_features(
     influence: &InfluenceGrid,
     roles: &mut RoleCache,
 ) -> [i16; POLICY_FEATURES] {
-    let world = &sim.engine;
+    extract_policy_features_view(
+        &Myth2WorldView::new(sim),
+        bot_team,
+        snapshot,
+        terrain,
+        influence,
+        roles,
+    )
+}
+
+pub fn extract_policy_features_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    roles: &mut RoleCache,
+) -> [i16; POLICY_FEATURES] {
     let army_center = snapshot.army_center;
     let our = snapshot.our_value;
     let total_enemy: i32 = snapshot.enemy_by_team.values().copied().sum();
@@ -606,22 +647,24 @@ pub fn extract_policy_features(
     let mut enemy_art_14c = 0i32;
     let mut enemy_det_12c = 0i32;
     let det_rad = 12 * WORLD_UNITS_PER_CELL;
-    for idx in 0..world.monsters.len() {
-        if !is_enemy_perceivable(world, idx, bot_team) {
+    for idx in 0..world.unit_count() {
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        if !u.is_enemy_perceivable(world, bot_team) {
             continue;
         }
-        let m = &world.monsters[idx];
-        let d = distance2d(m.position.0 - army_center.0, m.position.1 - army_center.1);
+        let d = distance2d(u.position.0 - army_center.0, u.position.1 - army_center.1);
         if d > local_rad {
             continue;
         }
-        let profile = roles.monster_profile(world, idx);
+        let profile = roles.unit_profile(world, idx);
         match profile.role {
             UnitRole::ExplosiveArtillery => {
-                enemy_art_14c = enemy_art_14c.saturating_add(monster_combat_value(m, &profile));
+                enemy_art_14c = enemy_art_14c.saturating_add(u.combat_value(&profile));
             }
             UnitRole::Detonator if d <= det_rad => {
-                enemy_det_12c = enemy_det_12c.saturating_add(monster_combat_value(m, &profile));
+                enemy_det_12c = enemy_det_12c.saturating_add(u.combat_value(&profile));
             }
             _ => {}
         }
@@ -656,21 +699,22 @@ pub fn extract_policy_features(
     };
     let f5_nearest_dist = distance_to_signed_q8(nearest_dist_wu, max_dist_wu);
 
-    let fallback_center = world_center(world);
+    let fallback_center = world.map_center();
     let threat_pos = threat_pos_opt.unwrap_or(fallback_center);
     let our_tile = terrain.tile_at_world(army_center.0, army_center.1);
     let threat_tile = terrain.tile_at_world(threat_pos.0, threat_pos.1);
-    let our_z = if world.heights.is_empty() {
+    let has_heights = world.has_terrain_heights();
+    let our_z = if !has_heights {
         our_tile.mean_z
     } else {
-        sample_ground_z(world, army_center)
+        world.sample_ground_z(army_center)
     };
     let threat_z = if threat_pos_opt.is_none() {
         our_z
-    } else if world.heights.is_empty() {
+    } else if !has_heights {
         threat_tile.mean_z
     } else {
-        sample_ground_z(world, threat_pos)
+        world.sample_ground_z(threat_pos)
     };
     let f6_elev_delta =
         (((our_z - threat_z) * POLICY_Q8_ONE) / 768).clamp(-POLICY_Q8_ONE, POLICY_Q8_ONE) as i16;
@@ -711,7 +755,7 @@ pub fn extract_policy_features(
     };
 
     let f11_los = if threat_pos_opt.is_none()
-        || has_clear_ballistic_los(world, army_center, our_z, threat_pos, threat_z, false)
+        || world.has_clear_ballistic_los(army_center, our_z, threat_pos, threat_z, false)
     {
         POLICY_Q8_ONE as i16
     } else {
@@ -738,7 +782,7 @@ pub fn extract_policy_features(
             .chain(snapshot.friendly_artillery.iter())
             .chain(snapshot.friendly_healers.iter())
             .chain(snapshot.friendly_detonators.iter())
-            .filter(|&&idx| monster_hp_percent(&world.monsters[idx]) < 60)
+            .filter(|&&idx| world.unit(idx).is_some_and(|u| u.hp_percent() < 60))
             .count() as i32;
         let wounded = ((wounded_count * POLICY_Q8_ONE) / denom).clamp(0, POLICY_Q8_ONE) as i16;
         (melee, ranged, wounded)
@@ -752,7 +796,7 @@ pub fn extract_policy_features(
         _ => 256,
     };
 
-    let primary_flag = select_primary_objective_flag(sim, bot_team, army_center);
+    let primary_flag = select_primary_objective_flag_view(world, bot_team, army_center);
     let (f16_has_obj, f17_obj_dist, f18_obj_owner) = match primary_flag {
         Some((flag_pos, holder_team)) => {
             let d = distance2d(flag_pos.0 - army_center.0, flag_pos.1 - army_center.1);
@@ -774,7 +818,7 @@ pub fn extract_policy_features(
         None => (-POLICY_Q8_ONE as i16, 0, 0),
     };
 
-    let f19_urgency = compute_endgame_urgency_q8(sim);
+    let f19_urgency = compute_endgame_urgency_q8(world);
 
     [
         f0_global_ratio,
@@ -809,10 +853,30 @@ pub fn extract_target_features(
     high_arc: bool,
     enemy_idx: usize,
 ) -> [i16; POLICY_TARGET_FEATURES] {
-    let Some(enemy) = world.monsters.get(enemy_idx) else {
+    extract_target_features_view(
+        &Myth2EngineWorldView::new(world),
+        roles,
+        shooter_center,
+        shooter_z,
+        max_range_wu,
+        high_arc,
+        enemy_idx,
+    )
+}
+
+pub fn extract_target_features_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    shooter_center: (i32, i32),
+    shooter_z: i32,
+    max_range_wu: i32,
+    high_arc: bool,
+    enemy_idx: usize,
+) -> [i16; POLICY_TARGET_FEATURES] {
+    let Some(enemy) = world.unit(enemy_idx) else {
         return [0; POLICY_TARGET_FEATURES];
     };
-    let profile = roles.monster_profile(world, enemy_idx);
+    let profile = roles.unit_profile(world, enemy_idx);
     let is_detonator = if profile.role == UnitRole::Detonator {
         POLICY_Q8_ONE as i16
     } else {
@@ -833,8 +897,7 @@ pub fn extract_target_features(
     } else {
         0
     };
-    let missing_hp_norm =
-        (((100 - monster_hp_percent(enemy)).clamp(0, 100) * POLICY_Q8_ONE) / 100) as i16;
+    let missing_hp_norm = (((100 - enemy.hp_percent()).clamp(0, 100) * POLICY_Q8_ONE) / 100) as i16;
 
     let eff_range = max_range_wu.max(2 * WORLD_UNITS_PER_CELL);
     let dist = distance2d(
@@ -850,9 +913,8 @@ pub fn extract_target_features(
             as i16
     };
 
-    let enemy_z = enemy.object.z.max(sample_ground_z(world, enemy.position));
-    let has_clear_los = if has_clear_ballistic_los(
-        world,
+    let enemy_z = enemy.z.max(world.sample_ground_z(enemy.position));
+    let has_clear_los = if world.has_clear_ballistic_los(
         shooter_center,
         shooter_z,
         enemy.position,
@@ -864,7 +926,7 @@ pub fn extract_target_features(
         0
     };
 
-    let on_dry_ground = if !is_point_wet_for_explosives(world, enemy.position) {
+    let on_dry_ground = if !world.is_point_wet_for_explosives(enemy.position) {
         POLICY_Q8_ONE as i16
     } else {
         0
@@ -905,10 +967,9 @@ const fn media_to_q8(media: MediaDepth) -> i16 {
     }
 }
 
-fn compute_endgame_urgency_q8(sim: &Simulation) -> i16 {
-    let game_type = effective_game_type(sim);
-    let game = &sim.engine.game;
-    match game.state {
+fn compute_endgame_urgency_q8<W: BotWorldView + ?Sized>(world: &W) -> i16 {
+    let game_type = world.game_type();
+    match world.game_state() {
         3 | 4 => POLICY_Q8_ONE as i16,
         1 => {
             if game_type == GAME_TYPE_LAST_MAN_ON_THE_HILL {
@@ -918,7 +979,8 @@ fn compute_endgame_urgency_q8(sim: &Simulation) -> i16 {
             }
         }
         2 => {
-            let timer = game.timer.max(0);
+            let timer = world.game_timer().max(0);
+            let game_time = world.game_time();
             if game_type == GAME_TYPE_LAST_MAN_ON_THE_HILL {
                 if timer <= LMOTH_ENDGAME_TICKS {
                     POLICY_Q8_ONE as i16
@@ -927,7 +989,7 @@ fn compute_endgame_urgency_q8(sim: &Simulation) -> i16 {
                     let rem = 3 * LMOTH_ENDGAME_TICKS - timer;
                     (64 + ((rem * 192) / span)).clamp(64, POLICY_Q8_ONE) as i16
                 } else {
-                    let total = game.game_time.max(timer).max(1);
+                    let total = game_time.max(timer).max(1);
                     (((total - timer).max(0) * 64) / total).clamp(0, 64) as i16
                 }
             } else {
@@ -936,22 +998,13 @@ fn compute_endgame_urgency_q8(sim: &Simulation) -> i16 {
                     (64 + (((ramp_window - timer) * 192) / ramp_window)).clamp(64, POLICY_Q8_ONE)
                         as i16
                 } else {
-                    let total = game.game_time.max(timer).max(1);
+                    let total = game_time.max(timer).max(1);
                     (((total - timer).max(0) * 64) / total).clamp(0, 64) as i16
                 }
             }
         }
         _ => 0,
     }
-}
-
-fn world_center(world: &EngineWorld) -> (i32, i32) {
-    let cw = world.cells.width.max(world.mesh_cells.0).max(32);
-    let ch = world.cells.height.max(world.mesh_cells.1).max(32);
-    (
-        (cw * WORLD_UNITS_PER_CELL) / 2,
-        (ch * WORLD_UNITS_PER_CELL) / 2,
-    )
 }
 
 fn write_i16_matrix_toml<const R: usize, const C: usize>(

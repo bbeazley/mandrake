@@ -1,17 +1,14 @@
 use mandrake_rec::WORLD_UNITS_PER_CELL;
 use mandrake_sim::engine_move::distance2d;
 use mandrake_sim::engine_rng::EngineWorld;
-use mandrake_sim::passability::{
-    CELL_KILLED, CELL_MEDIA, TERRAIN_FLYING_IMPASSABLE, TERRAIN_WALKING_IMPASSABLE,
-    cell_terrain_types,
-};
+
+use crate::bot::myth2::{self, Myth2EngineWorldView};
+use crate::bot::world::BotWorldView;
 
 pub const TILE_CELLS: i32 = 4;
 pub const TILE_WORLD_UNITS: i32 = TILE_CELLS * WORLD_UNITS_PER_CELL;
 
-const DEEP_MEDIA_THRESHOLD_WU: i32 = 96;
 const MIN_WALKABLE_PER_MILLE: u16 = 450;
-const TERRAIN_DEEP_MEDIA_NIBBLE: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MediaDepth {
@@ -52,28 +49,14 @@ pub struct InfluenceGrid {
 }
 
 impl TerrainGrid {
-    pub fn from_world(world: &EngineWorld) -> Self {
-        let cell_width = if world.cells.width > 0 {
-            world.cells.width
-        } else if world.mesh_cells.0 > 0 {
-            world.mesh_cells.0
-        } else {
-            32
-        };
-        let cell_height = if world.cells.height > 0 {
-            world.cells.height
-        } else if world.mesh_cells.1 > 0 {
-            world.mesh_cells.1
-        } else {
-            32
-        };
+    pub fn from_world_view<W: BotWorldView + ?Sized>(world: &W) -> Self {
+        let (cell_width, cell_height) = world.map_cells();
+        let cell_width = cell_width.max(1);
+        let cell_height = cell_height.max(1);
 
         let grid_width = ((cell_width + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
         let grid_height = ((cell_height + TILE_CELLS - 1) / TILE_CELLS).max(1) as usize;
-        let has_real_cells =
-            world.cells.width > 0 && world.cells.height > 0 && !world.cells.flags.is_empty();
-        let has_coverage_spans =
-            world.media.width > 0 && world.media.rows.iter().any(|row| row.len() > 1);
+        let has_real_cells = world.has_terrain_cells();
 
         let map_w_wu = cell_width * WORLD_UNITS_PER_CELL;
         let map_h_wu = cell_height * WORLD_UNITS_PER_CELL;
@@ -118,44 +101,23 @@ impl TerrainGrid {
 
                 for cy in cy0..cy1 {
                     for cx in cx0..cx1 {
-                        let idx = world.cells.cell_index(cx, cy);
-                        let flags = world.cells.flags.get(idx).copied().unwrap_or(0);
-                        let (phys_h, media_h) = world
-                            .heights
-                            .get(idx)
-                            .map_or((0i32, 0i32), |&(p, m)| (i32::from(p), i32::from(m)));
-
-                        z_all_sum += i64::from(phys_h);
+                        let sample = world.sample_cell_terrain(cx, cy);
+                        z_all_sum += i64::from(sample.ground_z);
                         z_all_count += 1;
                         total_halves += 2;
 
-                        if flags & CELL_KILLED != 0 {
+                        if sample.killed {
                             continue;
                         }
 
-                        let (hi, lo) = cell_terrain_types(flags);
-                        let hi_walk = is_nibble_walkable(hi);
-                        let lo_walk = is_nibble_walkable(lo);
-                        if hi_walk {
-                            walkable_halves += 1;
-                        }
-                        if lo_walk {
-                            walkable_halves += 1;
-                        }
-                        if hi_walk || lo_walk {
-                            z_sum += i64::from(phys_h);
+                        let halves = i32::from(sample.walkable_halves.min(2));
+                        walkable_halves += halves;
+                        if halves > 0 {
+                            z_sum += i64::from(sample.ground_z);
                             z_count += 1;
                         }
 
-                        match classify_cell_media(
-                            world,
-                            cx,
-                            cy,
-                            flags,
-                            phys_h,
-                            media_h,
-                            has_coverage_spans,
-                        ) {
+                        match sample.media {
                             MediaDepth::Dry => {}
                             MediaDepth::Shallow => shallow_cells += 1,
                             MediaDepth::Deep => deep_cells += 1,
@@ -203,22 +165,17 @@ impl TerrainGrid {
         }
     }
 
+    pub fn from_world(world: &EngineWorld) -> Self {
+        Self::from_world_view(&Myth2EngineWorldView::new(world))
+    }
+
+    pub fn matches_world_view<W: BotWorldView + ?Sized>(&self, world: &W) -> bool {
+        let (cw, ch) = world.map_cells();
+        self.cell_width == cw.max(1) && self.cell_height == ch.max(1)
+    }
+
     pub fn matches_world(&self, world: &EngineWorld) -> bool {
-        let cw = if world.cells.width > 0 {
-            world.cells.width
-        } else if world.mesh_cells.0 > 0 {
-            world.mesh_cells.0
-        } else {
-            32
-        };
-        let ch = if world.cells.height > 0 {
-            world.cells.height
-        } else if world.mesh_cells.1 > 0 {
-            world.mesh_cells.1
-        } else {
-            32
-        };
-        self.cell_width == cw && self.cell_height == ch
+        self.matches_world_view(&Myth2EngineWorldView::new(world))
     }
 
     pub fn grid_dimensions(&self) -> (usize, usize) {
@@ -347,7 +304,7 @@ impl TerrainGrid {
         max_weapon_range: i32,
         influence: &InfluenceGrid,
     ) -> (i32, i32) {
-        self.choose_support_perch_with_los(
+        self.choose_support_perch_with_los_view::<Myth2EngineWorldView<'_>>(
             None,
             vanguard_pos,
             threat_pos,
@@ -373,6 +330,33 @@ impl TerrainGrid {
         elevation_weight: i32,
         influence: &InfluenceGrid,
     ) -> (i32, i32) {
+        let view = world.map(Myth2EngineWorldView::new);
+        self.choose_support_perch_with_los_view(
+            view.as_ref(),
+            vanguard_pos,
+            threat_pos,
+            forbid_deep_media,
+            max_weapon_range,
+            high_arc,
+            ideal_back_wu,
+            elevation_weight,
+            influence,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn choose_support_perch_with_los_view<W: BotWorldView + ?Sized>(
+        &self,
+        world: Option<&W>,
+        vanguard_pos: (i32, i32),
+        threat_pos: (i32, i32),
+        forbid_deep_media: bool,
+        max_weapon_range: i32,
+        high_arc: bool,
+        ideal_back_wu: i32,
+        elevation_weight: i32,
+        influence: &InfluenceGrid,
+    ) -> (i32, i32) {
         let vx = vanguard_pos.0 - threat_pos.0;
         let vy = vanguard_pos.1 - threat_pos.1;
         let vlen = distance2d(vx, vy).max(1);
@@ -386,7 +370,7 @@ impl TerrainGrid {
         let max_behind = 9 * WORLD_UNITS_PER_CELL;
         let effective_range = max_weapon_range.max(6 * WORLD_UNITS_PER_CELL);
         let threat_z = world.map_or(self.tile_at_world(threat_pos.0, threat_pos.1).mean_z, |w| {
-            sample_ground_z(w, threat_pos)
+            w.sample_ground_z(threat_pos)
         });
         let elev_w = i64::from(elevation_weight.max(1));
 
@@ -419,8 +403,7 @@ impl TerrainGrid {
                 0
             };
             let los_penalty = if let Some(w) = world
-                && !has_clear_ballistic_los(
-                    w,
+                && !w.has_clear_ballistic_los(
                     tile.center,
                     tile.mean_z,
                     threat_pos,
@@ -462,8 +445,7 @@ impl TerrainGrid {
                 0
             };
             let los_penalty = if let Some(w) = world
-                && !has_clear_ballistic_los(
-                    w,
+                && !w.has_clear_ballistic_los(
                     tile.center,
                     tile.mean_z,
                     threat_pos,
@@ -562,37 +544,22 @@ impl TerrainGrid {
 }
 
 pub fn sample_ground_z(world: &EngineWorld, pos: (i32, i32)) -> i32 {
-    if world.cells.width <= 0 || world.cells.height <= 0 || world.heights.is_empty() {
-        return 0;
-    }
-    let cx = (pos.0 >> 9).clamp(0, world.cells.width - 1);
-    let cy = (pos.1 >> 9).clamp(0, world.cells.height - 1);
-    let idx = world.cells.cell_index(cx, cy);
-    world.heights.get(idx).map_or(0, |&(p, _)| i32::from(p))
+    myth2::sample_ground_z(world, pos)
 }
 
 pub fn is_point_wet_for_explosives(world: &EngineWorld, pos: (i32, i32)) -> bool {
-    if world.cells.width <= 0 || world.cells.height <= 0 || world.cells.flags.is_empty() {
-        return false;
-    }
-    let cx = pos.0 >> 9;
-    let cy = pos.1 >> 9;
-    if cx < 0 || cy < 0 || cx >= world.cells.width || cy >= world.cells.height {
-        return false;
-    }
-    let idx = world.cells.cell_index(cx, cy);
-    let flags = world.cells.flags.get(idx).copied().unwrap_or(0);
-    let (phys_h, media_h) = world
-        .heights
-        .get(idx)
-        .map_or((0i32, 0i32), |&(p, m)| (i32::from(p), i32::from(m)));
-    let has_coverage_spans =
-        world.media.width > 0 && world.media.rows.iter().any(|row| row.len() > 1);
-    if has_coverage_spans && !world.media.point_is_media(pos.0, pos.1) && media_h <= phys_h {
-        return false;
-    }
-    classify_cell_media(world, cx, cy, flags, phys_h, media_h, has_coverage_spans)
-        != MediaDepth::Dry
+    myth2::is_point_wet_for_explosives(world, pos)
+}
+
+pub fn has_clear_ballistic_los_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    shooter_pos: (i32, i32),
+    shooter_z: i32,
+    target_pos: (i32, i32),
+    target_z: i32,
+    high_arc: bool,
+) -> bool {
+    world.has_clear_ballistic_los(shooter_pos, shooter_z, target_pos, target_z, high_arc)
 }
 
 pub fn has_clear_ballistic_los(
@@ -603,77 +570,12 @@ pub fn has_clear_ballistic_los(
     target_z: i32,
     high_arc: bool,
 ) -> bool {
-    if world.cells.width <= 0 || world.cells.height <= 0 || world.heights.is_empty() {
-        return true;
-    }
-    let dx = target_pos.0 - shooter_pos.0;
-    let dy = target_pos.1 - shooter_pos.1;
-    let total_dist = distance2d(dx, dy);
-    if total_dist <= WORLD_UNITS_PER_CELL {
-        return true;
-    }
-
-    let z0 = shooter_z + 192;
-    let z1 = target_z + 192;
-    let apex = if high_arc {
-        (total_dist / 4).clamp(160, 4 * WORLD_UNITS_PER_CELL)
-    } else {
-        (((i64::from(total_dist) * i64::from(total_dist)) / 330_000) as i32).clamp(16, 220)
-    };
-    let steps = (total_dist / WORLD_UNITS_PER_CELL).max(2);
-    let steps_i64 = i64::from(steps);
-    let steps_sq = steps_i64 * steps_i64;
-
-    for i in 1..steps {
-        let i_i64 = i64::from(i);
-        let sx = shooter_pos.0 + ((i64::from(dx) * i_i64) / steps_i64) as i32;
-        let sy = shooter_pos.1 + ((i64::from(dy) * i_i64) / steps_i64) as i32;
-        let ground_z = sample_ground_z(world, (sx, sy));
-        let z_lin = z0 + ((i64::from(z1 - z0) * i_i64) / steps_i64) as i32;
-        let arch = ((4 * i64::from(apex) * i_i64 * (steps_i64 - i_i64)) / steps_sq) as i32;
-        if ground_z > z_lin + arch {
-            return false;
-        }
-    }
-
-    true
-}
-
-fn is_nibble_walkable(t: usize) -> bool {
-    t != TERRAIN_WALKING_IMPASSABLE
-        && t != TERRAIN_FLYING_IMPASSABLE
-        && t != TERRAIN_DEEP_MEDIA_NIBBLE
-}
-
-fn classify_cell_media(
-    world: &EngineWorld,
-    cx: i32,
-    cy: i32,
-    flags: u16,
-    phys_h: i32,
-    media_h: i32,
-    has_coverage_spans: bool,
-) -> MediaDepth {
-    let depth = media_h - phys_h;
-    let flag_media = flags & CELL_MEDIA != 0;
-    if !flag_media && depth <= 0 {
-        return MediaDepth::Dry;
-    }
-    if has_coverage_spans && depth <= 0 {
-        let wx = cx * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2;
-        let wy = cy * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2;
-        if !world.media.point_is_media(wx, wy) {
-            return MediaDepth::Dry;
-        }
-    }
-    if depth >= DEEP_MEDIA_THRESHOLD_WU {
-        return MediaDepth::Deep;
-    }
-    if depth <= 0 && flag_media {
-        let (hi, lo) = cell_terrain_types(flags);
-        if (1..=3).contains(&hi) || (1..=3).contains(&lo) {
-            return MediaDepth::Deep;
-        }
-    }
-    MediaDepth::Shallow
+    has_clear_ballistic_los_view(
+        &Myth2EngineWorldView::new(world),
+        shooter_pos,
+        shooter_z,
+        target_pos,
+        target_z,
+        high_arc,
+    )
 }

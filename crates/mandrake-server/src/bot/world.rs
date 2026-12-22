@@ -1,0 +1,561 @@
+use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
+use mandrake_sim::engine_move::distance2d;
+
+use crate::bot::roles::UnitProfile;
+use crate::bot::terrain::MediaDepth;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotPlayerInfo {
+    pub player_index: i16,
+    pub team: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellTerrainSample {
+    pub ground_z: i32,
+    pub walkable_halves: u8,
+    pub media: MediaDepth,
+    pub killed: bool,
+}
+
+impl Default for CellTerrainSample {
+    fn default() -> Self {
+        Self {
+            ground_z: 0,
+            walkable_halves: 2,
+            media: MediaDepth::Dry,
+            killed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitView {
+    pub slot: usize,
+    pub id: u16,
+    pub definition: usize,
+    pub player_index: i16,
+    pub team: i16,
+    pub position: (i32, i32),
+    pub z: i32,
+    pub velocity: (i32, i32),
+    pub facing: u16,
+    pub health: i32,
+    pub max_health: i32,
+    pub alive: bool,
+    pub controllable: bool,
+    pub invisible: bool,
+    pub perceivable_by_enemy: bool,
+    pub submerged: bool,
+    pub in_melee_swing: bool,
+    pub has_target_order: bool,
+    pub target_slot: Option<usize>,
+    pub has_attack_location_order: bool,
+    pub attack_location: (i32, i32),
+    pub skip_ranged_squad_move: bool,
+    pub auto_engage_range: i32,
+}
+
+impl UnitView {
+    pub fn hp_percent(&self) -> i32 {
+        let hp = self.health.max(0);
+        let max_hp = self.max_health.max(hp).max(1);
+        ((i64::from(hp) * 100) / i64::from(max_hp)) as i32
+    }
+
+    pub fn combat_value(&self, profile: &UnitProfile) -> i32 {
+        let hp = self.health.max(0);
+        let max_hp = self.max_health.max(hp).max(1);
+        ((i64::from(hp) * i64::from(profile.unit_weight)) / i64::from(max_hp)).max(1) as i32
+    }
+
+    pub fn is_friendly_controllable(&self, bot_player_index: i16, bot_team: i16) -> bool {
+        self.controllable && (self.player_index == bot_player_index || self.team == bot_team)
+    }
+
+    pub fn is_friendly_or_allied_present<W: BotWorldView + ?Sized>(
+        &self,
+        world: &W,
+        bot_team: i16,
+    ) -> bool {
+        self.alive
+            && !self.invisible
+            && self.team >= 0
+            && (self.team == bot_team || world.teams_are_allied(bot_team, self.team))
+    }
+
+    pub fn is_enemy_perceivable<W: BotWorldView + ?Sized>(&self, world: &W, bot_team: i16) -> bool {
+        self.perceivable_by_enemy
+            && self.team >= 0
+            && self.team != bot_team
+            && !world.teams_are_allied(bot_team, self.team)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectileFlightView {
+    pub tracking_key: i32,
+    pub position: (i32, i32),
+    pub z: i32,
+    pub velocity: (i32, i32, i32),
+    pub gravity: i32,
+    pub countdown: i32,
+    pub at_rest: bool,
+    pub explosive_blast_radius: Option<i32>,
+    pub is_high_damage_linear: bool,
+    pub media_extinguished: bool,
+    pub owner_team: Option<i16>,
+    pub target_slot: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectiveFlagView {
+    pub position: (i32, i32),
+    pub holder_team: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealerAction {
+    Ready {
+        untargeted: bool,
+    },
+    EquipInventorySlot {
+        projectile_def_index: i16,
+        slot: i16,
+    },
+}
+
+pub trait BotWorldView {
+    fn current_tick(&self) -> u32;
+
+    fn ticks_per_second(&self) -> u32 {
+        30
+    }
+
+    fn planning_time(&self) -> u32 {
+        0
+    }
+
+    fn is_game_over(&self) -> bool;
+
+    fn is_pre_game(&self) -> bool;
+
+    fn game_type(&self) -> i16;
+
+    fn game_state(&self) -> i16;
+
+    fn game_timer(&self) -> i32;
+
+    fn game_time(&self) -> i32;
+
+    fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo>;
+
+    fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool;
+
+    fn map_cells(&self) -> (i32, i32);
+
+    fn has_terrain_cells(&self) -> bool;
+
+    fn has_terrain_heights(&self) -> bool;
+
+    fn sample_cell_terrain(&self, cx: i32, cy: i32) -> CellTerrainSample;
+
+    fn sample_ground_z(&self, pos: (i32, i32)) -> i32;
+
+    fn is_point_wet_for_explosives(&self, pos: (i32, i32)) -> bool;
+
+    fn has_clear_ballistic_los(
+        &self,
+        shooter_pos: (i32, i32),
+        shooter_z: i32,
+        target_pos: (i32, i32),
+        target_z: i32,
+        high_arc: bool,
+    ) -> bool {
+        if !self.has_terrain_heights() {
+            return true;
+        }
+        let dx = target_pos.0 - shooter_pos.0;
+        let dy = target_pos.1 - shooter_pos.1;
+        let total_dist = distance2d(dx, dy);
+        if total_dist <= WORLD_UNITS_PER_CELL {
+            return true;
+        }
+
+        let z0 = shooter_z + 192;
+        let z1 = target_z + 192;
+        let apex = if high_arc {
+            (total_dist / 4).clamp(160, 4 * WORLD_UNITS_PER_CELL)
+        } else {
+            (((i64::from(total_dist) * i64::from(total_dist)) / 330_000) as i32).clamp(16, 220)
+        };
+        let steps = (total_dist / WORLD_UNITS_PER_CELL).max(2);
+        let steps_i64 = i64::from(steps);
+        let steps_sq = steps_i64 * steps_i64;
+
+        for i in 1..steps {
+            let i_i64 = i64::from(i);
+            let sx = shooter_pos.0 + ((i64::from(dx) * i_i64) / steps_i64) as i32;
+            let sy = shooter_pos.1 + ((i64::from(dy) * i_i64) / steps_i64) as i32;
+            let ground_z = self.sample_ground_z((sx, sy));
+            let z_lin = z0 + ((i64::from(z1 - z0) * i_i64) / steps_i64) as i32;
+            let arch = ((4 * i64::from(apex) * i_i64 * (steps_i64 - i_i64)) / steps_sq) as i32;
+            if ground_z > z_lin + arch {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn map_center(&self) -> (i32, i32) {
+        let (cw, ch) = self.map_cells();
+        (
+            (cw.max(32) * WORLD_UNITS_PER_CELL) / 2,
+            (ch.max(32) * WORLD_UNITS_PER_CELL) / 2,
+        )
+    }
+
+    fn definition_count(&self) -> usize;
+
+    fn classify_definition(&self, def_idx: usize) -> UnitProfile;
+
+    fn refine_unit_profile(&self, _unit_slot: usize, base: UnitProfile) -> UnitProfile {
+        base
+    }
+
+    fn unit_count(&self) -> usize;
+
+    fn unit(&self, slot: usize) -> Option<UnitView>;
+
+    fn healer_action(&self, _unit_slot: usize) -> Option<HealerAction> {
+        None
+    }
+
+    fn flight_count(&self) -> usize;
+
+    fn flight(&self, index: usize) -> Option<ProjectileFlightView>;
+
+    fn objective_flag_count(&self) -> usize;
+
+    fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView>;
+}
+
+pub trait BotCommandEncoder {
+    fn encode_sync_formation(&self, _bot_net_id: u8) -> Option<CommandPacket> {
+        None
+    }
+
+    fn encode_movement(
+        &self,
+        bot_net_id: u8,
+        unit_ids: &[u16],
+        waypoints: &[(i32, i32)],
+        formation: Option<i16>,
+        facing: Option<u16>,
+    ) -> Option<CommandPacket>;
+
+    fn encode_target(
+        &self,
+        bot_net_id: u8,
+        flags: u16,
+        attacker_ids: &[u16],
+        target_ids: &[u16],
+    ) -> Option<CommandPacket>;
+
+    fn encode_attack_location(
+        &self,
+        bot_net_id: u8,
+        point: (i32, i32),
+        special: bool,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket>;
+
+    fn encode_general(
+        &self,
+        bot_net_id: u8,
+        action: u16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket>;
+
+    fn encode_inventory(
+        &self,
+        bot_net_id: u8,
+        projectile_definition: i16,
+        slot: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket>;
+}
+
+pub fn unit_centerpoint<W: BotWorldView + ?Sized>(world: &W, slots: &[usize]) -> (i32, i32) {
+    if slots.is_empty() {
+        return (-1, -1);
+    }
+    let n = slots.len() as i32;
+    let (sx, sy) = slots.iter().fold((0i32, 0i32), |(x, y), &slot| {
+        let p = world.unit(slot).map_or((0, 0), |u| u.position);
+        (x.wrapping_add(p.0), y.wrapping_add(p.1))
+    });
+    (sx / n, sy / n)
+}
+
+#[cfg(test)]
+mod tests {
+    use mandrake_rec::CommandType;
+
+    use super::*;
+    use crate::bot::roles::{UnitRole, default_melee_profile};
+    use crate::bot::{BotMatchRoster, GAME_TYPE_BODY_COUNT};
+
+    struct SyntheticWorld {
+        tick: u32,
+        units: Vec<UnitView>,
+    }
+
+    impl BotWorldView for SyntheticWorld {
+        fn current_tick(&self) -> u32 {
+            self.tick
+        }
+
+        fn is_game_over(&self) -> bool {
+            false
+        }
+
+        fn is_pre_game(&self) -> bool {
+            false
+        }
+
+        fn game_type(&self) -> i16 {
+            GAME_TYPE_BODY_COUNT
+        }
+
+        fn game_state(&self) -> i16 {
+            2
+        }
+
+        fn game_timer(&self) -> i32 {
+            9_000
+        }
+
+        fn game_time(&self) -> i32 {
+            9_000
+        }
+
+        fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo> {
+            match net_id {
+                1 => Some(BotPlayerInfo {
+                    player_index: 0,
+                    team: 0,
+                }),
+                2 => Some(BotPlayerInfo {
+                    player_index: 1,
+                    team: 1,
+                }),
+                _ => None,
+            }
+        }
+
+        fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
+            team_a == team_b
+        }
+
+        fn map_cells(&self) -> (i32, i32) {
+            (32, 32)
+        }
+
+        fn has_terrain_cells(&self) -> bool {
+            false
+        }
+
+        fn has_terrain_heights(&self) -> bool {
+            false
+        }
+
+        fn sample_cell_terrain(&self, _cx: i32, _cy: i32) -> CellTerrainSample {
+            CellTerrainSample::default()
+        }
+
+        fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
+            0
+        }
+
+        fn is_point_wet_for_explosives(&self, _pos: (i32, i32)) -> bool {
+            false
+        }
+
+        fn definition_count(&self) -> usize {
+            1
+        }
+
+        fn classify_definition(&self, _def_idx: usize) -> UnitProfile {
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                ..default_melee_profile()
+            }
+        }
+
+        fn unit_count(&self) -> usize {
+            self.units.len()
+        }
+
+        fn unit(&self, slot: usize) -> Option<UnitView> {
+            self.units.get(slot).copied()
+        }
+
+        fn flight_count(&self) -> usize {
+            0
+        }
+
+        fn flight(&self, _index: usize) -> Option<ProjectileFlightView> {
+            None
+        }
+
+        fn objective_flag_count(&self) -> usize {
+            0
+        }
+
+        fn objective_flag(&self, _index: usize) -> Option<ObjectiveFlagView> {
+            None
+        }
+    }
+
+    struct NoSyncFormationEncoder;
+
+    impl BotCommandEncoder for NoSyncFormationEncoder {
+        fn encode_movement(
+            &self,
+            bot_net_id: u8,
+            unit_ids: &[u16],
+            waypoints: &[(i32, i32)],
+            _formation: Option<i16>,
+            _facing: Option<u16>,
+        ) -> Option<CommandPacket> {
+            if unit_ids.is_empty() || waypoints.is_empty() {
+                return None;
+            }
+            Some(CommandPacket::parse(
+                0,
+                bot_net_id,
+                CommandType::Movement.to_u8(),
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ))
+        }
+
+        fn encode_target(
+            &self,
+            bot_net_id: u8,
+            _flags: u16,
+            attacker_ids: &[u16],
+            target_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            if attacker_ids.is_empty() || target_ids.is_empty() {
+                return None;
+            }
+            Some(CommandPacket::parse(
+                0,
+                bot_net_id,
+                CommandType::Target.to_u8(),
+                &[0, 0, 0, 0, 0, 0],
+            ))
+        }
+
+        fn encode_attack_location(
+            &self,
+            _bot_net_id: u8,
+            _point: (i32, i32),
+            _special: bool,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+
+        fn encode_general(
+            &self,
+            _bot_net_id: u8,
+            _action: u16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+
+        fn encode_inventory(
+            &self,
+            _bot_net_id: u8,
+            _projectile_definition: i16,
+            _slot: i16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+    }
+
+    #[test]
+    fn bot_roster_runs_against_synthetic_world_without_sync_formation() {
+        let make_unit =
+            |slot: usize, id: u16, player_index: i16, team: i16, position: (i32, i32)| UnitView {
+                slot,
+                id,
+                definition: 0,
+                player_index,
+                team,
+                position,
+                z: 0,
+                velocity: (0, 0),
+                facing: 0,
+                health: 200,
+                max_health: 200,
+                alive: true,
+                controllable: true,
+                invisible: false,
+                perceivable_by_enemy: true,
+                submerged: false,
+                in_melee_swing: false,
+                has_target_order: false,
+                target_slot: None,
+                has_attack_location_order: false,
+                attack_location: (0, 0),
+                skip_ranged_squad_move: false,
+                auto_engage_range: 2 * WORLD_UNITS_PER_CELL,
+            };
+
+        let world = SyntheticWorld {
+            tick: 60,
+            units: vec![
+                make_unit(
+                    0,
+                    10,
+                    0,
+                    0,
+                    (4 * WORLD_UNITS_PER_CELL, 4 * WORLD_UNITS_PER_CELL),
+                ),
+                make_unit(
+                    1,
+                    11,
+                    0,
+                    0,
+                    (5 * WORLD_UNITS_PER_CELL, 4 * WORLD_UNITS_PER_CELL),
+                ),
+                make_unit(
+                    2,
+                    20,
+                    1,
+                    1,
+                    (16 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL),
+                ),
+            ],
+        };
+
+        let mut roster = BotMatchRoster::from_world_view(&world, 1234, &[1]);
+        let cmds = roster.tick_view(&world, &NoSyncFormationEncoder);
+        assert!(
+            cmds.iter()
+                .all(|c| c.packet.command_type != CommandType::SyncFormation),
+            "encoder with default encode_sync_formation must not emit SyncFormation"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.packet.command_type == CommandType::Movement),
+            "bot should issue a movement order toward the enemy cluster"
+        );
+    }
+}

@@ -2,18 +2,19 @@ pub mod arena;
 pub mod commands;
 pub mod imitation;
 pub mod micro;
+pub mod myth2;
 pub mod params;
 pub mod policy;
 pub mod rng;
 pub mod roles;
 pub mod strategy;
 pub mod terrain;
+pub mod world;
 
 use std::collections::VecDeque;
 
 use mandrake_rec::CommandPacket;
 use mandrake_sim::Simulation;
-use mandrake_sim::formations::FormationDefinition;
 
 pub use commands::{
     FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
@@ -26,6 +27,7 @@ pub use micro::{
     flight_tracking_key, friendly_fire_score, friendly_fire_score_with_weights,
     projected_impact_point,
 };
+pub use myth2::{Myth2EngineWorldView, Myth2WorldView};
 pub use params::{BotDifficulty, BotParams, ParamSpec, TUNABLE_I32_PARAMS};
 pub use policy::{
     FormationChoice, MASKED_LOGIT, MacroAction, POLICY_FEATURES, POLICY_FORMATIONS, POLICY_HIDDEN,
@@ -49,6 +51,10 @@ pub use strategy::{
 pub use terrain::{
     CoarseTile, InfluenceGrid, MediaDepth, TILE_CELLS, TILE_WORLD_UNITS, TerrainGrid,
     has_clear_ballistic_los, is_point_wet_for_explosives, sample_ground_z,
+};
+pub use world::{
+    BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
+    ObjectiveFlagView, ProjectileFlightView, UnitView,
 };
 
 pub const STRATEGIC_CADENCE_TICKS: u32 = 60;
@@ -94,7 +100,6 @@ pub struct BotBrain {
     rng: BotRng,
     roles: RoleCache,
     terrain: Option<TerrainGrid>,
-    formation_definition: FormationDefinition,
     sync_formation_sent: bool,
     sent_command_ticks: VecDeque<u32>,
     strategic_plan: Option<StrategicPlan>,
@@ -168,7 +173,6 @@ impl BotBrain {
             rng: BotRng::new(game_seed, bot_net_id),
             roles: RoleCache::default(),
             terrain: None,
-            formation_definition: FormationDefinition::STATIC_DEFAULT,
             sync_formation_sent: false,
             sent_command_ticks: VecDeque::with_capacity(MAX_COMMANDS_PER_SECOND + 1),
             strategic_plan: None,
@@ -213,79 +217,93 @@ impl BotBrain {
         self.strategic_plan.as_ref()
     }
 
-    pub fn resolve_identity(&self, sim: &Simulation) -> Option<BotIdentity> {
-        let target_id = i32::from(self.bot_net_id);
-        let player_index = sim
-            .engine
-            .players
-            .players
-            .iter()
-            .position(|pl| pl.id == target_id)?;
-        let team = i16::from(sim.engine.players.players[player_index].team);
+    pub fn resolve_identity_view<W: BotWorldView + ?Sized>(
+        &self,
+        world: &W,
+    ) -> Option<BotIdentity> {
+        let info = world.resolve_player(self.bot_net_id)?;
         Some(BotIdentity {
             net_id: self.bot_net_id,
-            player_index: player_index as i16,
-            team,
+            player_index: info.player_index,
+            team: info.team,
         })
     }
 
-    pub fn tick(&mut self, sim: &Simulation) -> Vec<CommandPacket> {
-        self.tick_at(sim, sim.current_tick)
+    pub fn resolve_identity(&self, sim: &Simulation) -> Option<BotIdentity> {
+        self.resolve_identity_view(&Myth2WorldView::new(sim))
     }
 
-    pub fn tick_wire(&mut self, sim: &Simulation) -> Vec<(u8, Vec<u8>)> {
-        self.tick(sim)
+    pub fn tick_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+        &mut self,
+        world: &W,
+        encoder: &E,
+    ) -> Vec<CommandPacket> {
+        self.tick_view_at(world, encoder, world.current_tick())
+    }
+
+    pub fn tick_view_wire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+        &mut self,
+        world: &W,
+        encoder: &E,
+    ) -> Vec<(u8, Vec<u8>)> {
+        self.tick_view(world, encoder)
             .into_iter()
             .map(|pkt| (pkt.command_type.to_u8(), pkt.raw_payload))
             .collect()
     }
 
-    pub fn tick_at(&mut self, sim: &Simulation, tick: u32) -> Vec<CommandPacket> {
+    pub fn tick_view_at<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+        &mut self,
+        world: &W,
+        encoder: &E,
+        tick: u32,
+    ) -> Vec<CommandPacket> {
         let need_rebuild = self
             .terrain
             .as_ref()
-            .is_none_or(|g| !g.matches_world(&sim.engine));
+            .is_none_or(|g| !g.matches_world_view(world));
         if need_rebuild {
-            self.terrain = Some(TerrainGrid::from_world(&sim.engine));
+            self.terrain = Some(TerrainGrid::from_world_view(world));
         }
         let shared = self.terrain.take().expect("initialized terrain grid");
-        let packets = self.tick_with_terrain(sim, tick, &shared);
+        let packets = self.tick_view_with_terrain(world, encoder, tick, &shared);
         self.terrain = Some(shared);
         packets
     }
 
-    pub fn tick_with_terrain(
+    pub fn tick_view_with_terrain<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
         &mut self,
-        sim: &Simulation,
+        world: &W,
+        encoder: &E,
         tick: u32,
         terrain: &TerrainGrid,
     ) -> Vec<CommandPacket> {
-        if sim.engine.game.game_over || sim.engine.game.state == 5 {
+        if world.is_game_over() {
             return Vec::new();
         }
-        let Some(identity) = self.resolve_identity(sim) else {
+        let Some(identity) = self.resolve_identity_view(world) else {
             return Vec::new();
         };
         if identity.team < 0 {
             return Vec::new();
         }
 
-        self.prune_rate_window(tick);
+        let rate_window = world.ticks_per_second().max(1);
+        self.prune_rate_window(tick, rate_window);
         let mut emitted = Vec::new();
 
         if !self.sync_formation_sent && self.remaining_budget() > 0 {
-            let def = commands::sanitize_formation_definition(sim.engine.formation_definition);
-            self.formation_definition = def;
             self.sync_formation_sent = true;
-            let pkt = encode_sync_formation(self.bot_net_id, def);
-            self.record_emitted(tick, &mut emitted, pkt);
+            if let Some(pkt) = encoder.encode_sync_formation(self.bot_net_id) {
+                self.record_emitted(tick, &mut emitted, pkt);
+            }
         }
 
-        if sim.pre_game || sim.engine.game.state == 0 {
+        if world.is_pre_game() {
             return emitted;
         }
 
-        self.micro_memory.sync_active_flights(sim, tick);
+        self.micro_memory.sync_active_flights_view(world, tick);
 
         let offset = self.stagger_offset();
         if tick < offset {
@@ -294,8 +312,8 @@ impl BotBrain {
         let elapsed = tick - offset;
         let urgent_flight = self.params.juke_chance_pct > 0
             && self.remaining_budget() > 0
-            && self.micro_memory.has_newly_matured_flight(
-                sim,
+            && self.micro_memory.has_newly_matured_flight_view(
+                world,
                 tick,
                 self.params.reaction_delay_ticks,
             );
@@ -311,8 +329,8 @@ impl BotBrain {
             return emitted;
         }
 
-        let snapshot = strategy::build_world_snapshot(
-            sim,
+        let snapshot = strategy::build_world_snapshot_view(
+            world,
             &mut self.roles,
             identity.player_index,
             identity.team,
@@ -320,8 +338,8 @@ impl BotBrain {
         let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
 
         if due_strategic {
-            self.strategic_plan = Some(strategy::evaluate_strategic_plan_with_policy(
-                sim,
+            self.strategic_plan = Some(strategy::evaluate_strategic_plan_view(
+                world,
                 tick,
                 identity.team,
                 &self.params,
@@ -336,12 +354,12 @@ impl BotBrain {
 
         if due_micro {
             let budget = self.remaining_budget();
-            let orders = micro::issue_micro_orders_with_policy(
-                sim,
+            let orders = micro::issue_micro_orders_view(
+                world,
+                encoder,
                 tick,
                 self.bot_net_id,
                 identity.team,
-                &self.formation_definition,
                 &self.params,
                 &self.policy,
                 terrain,
@@ -369,11 +387,11 @@ impl BotBrain {
             && squad_budget > 0
             && let Some(plan) = self.strategic_plan.as_ref()
         {
-            let orders = strategy::issue_squad_tactical_orders(
-                sim,
+            let orders = strategy::issue_squad_tactical_orders_view(
+                world,
+                encoder,
                 tick,
                 self.bot_net_id,
-                &self.formation_definition,
                 &self.params,
                 &mut self.roles,
                 plan,
@@ -395,15 +413,40 @@ impl BotBrain {
         emitted
     }
 
+    pub fn tick(&mut self, sim: &Simulation) -> Vec<CommandPacket> {
+        let view = Myth2WorldView::new(sim);
+        self.tick_view(&view, &view)
+    }
+
+    pub fn tick_wire(&mut self, sim: &Simulation) -> Vec<(u8, Vec<u8>)> {
+        let view = Myth2WorldView::new(sim);
+        self.tick_view_wire(&view, &view)
+    }
+
+    pub fn tick_at(&mut self, sim: &Simulation, tick: u32) -> Vec<CommandPacket> {
+        let view = Myth2WorldView::new(sim);
+        self.tick_view_at(&view, &view, tick)
+    }
+
+    pub fn tick_with_terrain(
+        &mut self,
+        sim: &Simulation,
+        tick: u32,
+        terrain: &TerrainGrid,
+    ) -> Vec<CommandPacket> {
+        let view = Myth2WorldView::new(sim);
+        self.tick_view_with_terrain(&view, &view, tick, terrain)
+    }
+
     fn command_cap(&self) -> usize {
         self.params
             .max_commands_per_second
             .clamp(1, MAX_COMMANDS_PER_SECOND as i32) as usize
     }
 
-    fn prune_rate_window(&mut self, tick: u32) {
+    fn prune_rate_window(&mut self, tick: u32, rate_window: u32) {
         while let Some(&front) = self.sent_command_ticks.front() {
-            if tick.saturating_sub(front) >= RATE_WINDOW_TICKS {
+            if tick.saturating_sub(front) >= rate_window {
                 self.sent_command_ticks.pop_front();
             } else {
                 break;
@@ -484,8 +527,47 @@ impl BotMatchRoster {
         }
     }
 
+    pub fn from_world_view<W: BotWorldView + ?Sized>(
+        world: &W,
+        game_seed: u32,
+        bot_net_ids: &[u8],
+    ) -> Self {
+        Self::from_world_view_with_difficulty(world, game_seed, bot_net_ids, BotDifficulty::Normal)
+    }
+
+    pub fn from_world_view_with_difficulty<W: BotWorldView + ?Sized>(
+        world: &W,
+        game_seed: u32,
+        bot_net_ids: &[u8],
+        difficulty: BotDifficulty,
+    ) -> Self {
+        let mut roster = Self::with_difficulty(game_seed, bot_net_ids, difficulty);
+        roster.terrain = Some(TerrainGrid::from_world_view(world));
+        roster
+    }
+
+    pub fn from_world_view_with_bot_params<W: BotWorldView + ?Sized>(
+        world: &W,
+        game_seed: u32,
+        bot_configs: &[(u8, BotParams)],
+    ) -> Self {
+        let mut roster = Self::with_bot_params(game_seed, bot_configs);
+        roster.terrain = Some(TerrainGrid::from_world_view(world));
+        roster
+    }
+
+    pub fn from_world_view_with_bot_policies<W: BotWorldView + ?Sized>(
+        world: &W,
+        game_seed: u32,
+        bot_configs: &[(u8, BotParams, TacticalPolicyNet)],
+    ) -> Self {
+        let mut roster = Self::with_bot_policies(game_seed, bot_configs);
+        roster.terrain = Some(TerrainGrid::from_world_view(world));
+        roster
+    }
+
     pub fn from_sim(sim: &Simulation, game_seed: u32, bot_net_ids: &[u8]) -> Self {
-        Self::from_sim_with_difficulty(sim, game_seed, bot_net_ids, BotDifficulty::Normal)
+        Self::from_world_view(&Myth2WorldView::new(sim), game_seed, bot_net_ids)
     }
 
     pub fn from_sim_with_difficulty(
@@ -494,9 +576,12 @@ impl BotMatchRoster {
         bot_net_ids: &[u8],
         difficulty: BotDifficulty,
     ) -> Self {
-        let mut roster = Self::with_difficulty(game_seed, bot_net_ids, difficulty);
-        roster.terrain = Some(TerrainGrid::from_world(&sim.engine));
-        roster
+        Self::from_world_view_with_difficulty(
+            &Myth2WorldView::new(sim),
+            game_seed,
+            bot_net_ids,
+            difficulty,
+        )
     }
 
     pub fn from_sim_with_bot_params(
@@ -504,9 +589,7 @@ impl BotMatchRoster {
         game_seed: u32,
         bot_configs: &[(u8, BotParams)],
     ) -> Self {
-        let mut roster = Self::with_bot_params(game_seed, bot_configs);
-        roster.terrain = Some(TerrainGrid::from_world(&sim.engine));
-        roster
+        Self::from_world_view_with_bot_params(&Myth2WorldView::new(sim), game_seed, bot_configs)
     }
 
     pub fn from_sim_with_bot_policies(
@@ -514,9 +597,7 @@ impl BotMatchRoster {
         game_seed: u32,
         bot_configs: &[(u8, BotParams, TacticalPolicyNet)],
     ) -> Self {
-        let mut roster = Self::with_bot_policies(game_seed, bot_configs);
-        roster.terrain = Some(TerrainGrid::from_world(&sim.engine));
-        roster
+        Self::from_world_view_with_bot_policies(&Myth2WorldView::new(sim), game_seed, bot_configs)
     }
 
     pub fn game_seed(&self) -> u32 {
@@ -539,34 +620,47 @@ impl BotMatchRoster {
         self.terrain.as_ref()
     }
 
-    pub fn tick(&mut self, sim: &Simulation) -> Vec<BotCommand> {
-        self.tick_at(sim, sim.current_tick)
+    pub fn tick_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+        &mut self,
+        world: &W,
+        encoder: &E,
+    ) -> Vec<BotCommand> {
+        self.tick_view_at(world, encoder, world.current_tick())
     }
 
-    pub fn tick_at(&mut self, sim: &Simulation, tick: u32) -> Vec<BotCommand> {
+    pub fn tick_view_at<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+        &mut self,
+        world: &W,
+        encoder: &E,
+        tick: u32,
+    ) -> Vec<BotCommand> {
         if self.bots.is_empty() {
             return Vec::new();
         }
         let need_rebuild = self
             .terrain
             .as_ref()
-            .is_none_or(|g| !g.matches_world(&sim.engine));
+            .is_none_or(|g| !g.matches_world_view(world));
         if need_rebuild {
-            self.terrain = Some(TerrainGrid::from_world(&sim.engine));
+            self.terrain = Some(TerrainGrid::from_world_view(world));
         }
         let terrain = self.terrain.as_ref().expect("initialized terrain grid");
         let mut out = Vec::new();
         for bot in &mut self.bots {
             let bot_net_id = bot.net_id();
-            for packet in bot.tick_with_terrain(sim, tick, terrain) {
+            for packet in bot.tick_view_with_terrain(world, encoder, tick, terrain) {
                 out.push(BotCommand { bot_net_id, packet });
             }
         }
         out
     }
 
-    pub fn tick_wire(&mut self, sim: &Simulation) -> Vec<(u8, u8, Vec<u8>)> {
-        self.tick(sim)
+    pub fn tick_view_wire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+        &mut self,
+        world: &W,
+        encoder: &E,
+    ) -> Vec<(u8, u8, Vec<u8>)> {
+        self.tick_view(world, encoder)
             .into_iter()
             .map(|cmd| {
                 let net_id = cmd.bot_net_id;
@@ -574,5 +668,20 @@ impl BotMatchRoster {
                 (net_id, kind, raw)
             })
             .collect()
+    }
+
+    pub fn tick(&mut self, sim: &Simulation) -> Vec<BotCommand> {
+        let view = Myth2WorldView::new(sim);
+        self.tick_view(&view, &view)
+    }
+
+    pub fn tick_at(&mut self, sim: &Simulation, tick: u32) -> Vec<BotCommand> {
+        let view = Myth2WorldView::new(sim);
+        self.tick_view_at(&view, &view, tick)
+    }
+
+    pub fn tick_wire(&mut self, sim: &Simulation) -> Vec<(u8, u8, Vec<u8>)> {
+        let view = Myth2WorldView::new(sim);
+        self.tick_view_wire(&view, &view)
     }
 }
