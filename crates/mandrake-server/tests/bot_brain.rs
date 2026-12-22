@@ -7,16 +7,16 @@ use mandrake_server::bot::roles::{
 };
 use mandrake_server::bot::{
     BotBrain, BotCommandEncoder, BotDifficulty, BotMatchRoster, BotParams, BotWorldView,
-    FORMATION_LOOSE_LINE, FORMATION_STAGGERED_LINE, GAME_TYPE_ASSASSIN, GAME_TYPE_BODY_COUNT,
-    GAME_TYPE_CAPTURES, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL,
-    GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STAMPEDE,
-    GAME_TYPE_STEAL_THE_BACON, GAME_TYPE_TERRITORIES, GENERAL_SCATTER, GENERAL_SPECIAL,
-    GENERAL_STOP, GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
-    MAX_COMMANDS_PER_SECOND, MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, MediaDepth,
-    Myth2WorldView, PROJECTILE_FLAG_MEDIA_EXTINGUISHED, RATE_WINDOW_TICKS, STAMPEDE_CAPTURE_RADIUS,
-    StrategicPosture, TARGET_FLAG_SPECIAL, TerrainGrid, UnitRole, classify_definition,
-    classify_monster, has_clear_ballistic_los, is_enemy_perceivable, is_friendly_controllable,
-    is_point_wet_for_explosives, is_valid_dedicated_myth2_command,
+    FORMATION_LOOSE_LINE, FORMATION_STAGGERED_LINE, GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE,
+    GAME_TYPE_BODY_COUNT, GAME_TYPE_CAPTURE_THE_FLAG, GAME_TYPE_CAPTURES, GAME_TYPE_FLAG_RALLY,
+    GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL,
+    GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STAMPEDE, GAME_TYPE_STEAL_THE_BACON, GAME_TYPE_TERRITORIES,
+    GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP, GameModeKind, KOTH_CAPTURE_RADIUS,
+    LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS, MAX_COMMANDS_PER_SECOND, MONSTER_FLAG_INVISIBLE,
+    MONSTER_FLAG_UNCONTROLLABLE, MediaDepth, Myth2WorldView, PROJECTILE_FLAG_MEDIA_EXTINGUISHED,
+    RATE_WINDOW_TICKS, STAMPEDE_CAPTURE_RADIUS, StrategicPosture, TARGET_FLAG_SPECIAL, TerrainGrid,
+    UnitRole, classify_definition, classify_monster, has_clear_ballistic_los, is_enemy_perceivable,
+    is_friendly_controllable, is_point_wet_for_explosives, is_valid_dedicated_myth2_command,
 };
 use mandrake_sim::engine_move::{EngineMover, MoveMode, MovementDefinition, distance2d};
 use mandrake_sim::engine_rng::{
@@ -3533,5 +3533,270 @@ fn assassin_protects_and_heals_friendly_vip_while_hunting_enemy_vip() {
     assert!(
         focused_enemy_vip,
         "friendly attackers must focus-fire the enemy VIP over closer regular enemies: {orders:?}"
+    );
+}
+
+#[test]
+fn capture_the_flag_splits_defense_and_attack_and_pulls_back_under_threat() {
+    let home_flag_pos = (10 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let weak_enemy_flag = (32 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let strong_enemy_flag = (32 * WORLD_UNITS_PER_CELL, 38 * WORLD_UNITS_PER_CELL);
+
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim.engine.game_type = GAME_TYPE_CAPTURE_THE_FLAG;
+    sim.engine
+        .flag_data
+        .new_flag(10, None, 0, 0, 0, 0, home_flag_pos);
+    sim.engine
+        .flag_data
+        .new_flag(11, None, 1, 1, 1, 0, weak_enemy_flag);
+    sim.engine
+        .flag_data
+        .new_flag(12, None, 2, 2, 2, 0, strong_enemy_flag);
+
+    for i in 0..4 {
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (13 + i, 24), 400, 400);
+    }
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (34, 24), 400, 400);
+    for i in 0..3 {
+        spawn_unit(&mut sim, defs.warrior, 3, 2, (32 + i, 38), 400, 400);
+    }
+
+    let mut bot = BotBrain::new(430, 1, 0);
+    let mut orders = bot.tick_at(&sim, 0);
+    orders.extend(bot.tick_at(&sim, 20));
+    orders.extend(bot.tick_at(&sim, 40));
+    let plan = bot.strategic_plan().expect("ctf plan");
+    assert_eq!(plan.mode, GameModeKind::CaptureTheFlag);
+    assert!(matches!(
+        plan.posture,
+        StrategicPosture::CaptureTheFlag {
+            home_flag: Some(hf),
+            attack_flag: Some(af),
+            home_under_threat: false,
+            ..
+        } if hf == home_flag_pos && af == weak_enemy_flag
+    ));
+
+    let mut normal_defenders = 0usize;
+    let mut normal_attackers = 0usize;
+    for pkt in &orders {
+        if let CommandPayload::Movement(m) = &pkt.payload
+            && let Some(wp) = m.waypoints.first()
+        {
+            if mandrake_sim::engine_move::distance2d(wp.x - home_flag_pos.0, wp.y - home_flag_pos.1)
+                <= 4 * WORLD_UNITS_PER_CELL
+            {
+                normal_defenders += m.unit_ids.len();
+            } else if wp.x > 18 * WORLD_UNITS_PER_CELL {
+                normal_attackers += m.unit_ids.len();
+            }
+        }
+    }
+    assert_eq!(
+        normal_defenders, 1,
+        "normal CTF posture should hold 1 of 4 units on home defense: {orders:?}"
+    );
+    assert_eq!(
+        normal_attackers, 3,
+        "normal CTF posture should send 3 of 4 units toward weakest enemy flag: {orders:?}"
+    );
+
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (14, 24), 400, 400);
+    let mut urgent_bot = BotBrain::new(431, 1, 0);
+    let mut urgent_orders = urgent_bot.tick_at(&sim, 0);
+    urgent_orders.extend(urgent_bot.tick_at(&sim, 20));
+    urgent_orders.extend(urgent_bot.tick_at(&sim, 40));
+    let urgent_plan = urgent_bot.strategic_plan().expect("urgent ctf plan");
+    assert!(matches!(
+        urgent_plan.posture,
+        StrategicPosture::CaptureTheFlag {
+            home_under_threat: true,
+            ..
+        }
+    ));
+
+    let urgent_defenders: usize = urgent_orders
+        .iter()
+        .filter_map(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m)
+                if m.waypoints.first().is_some_and(|wp| {
+                    mandrake_sim::engine_move::distance2d(
+                        wp.x - home_flag_pos.0,
+                        wp.y - home_flag_pos.1,
+                    ) <= 4 * WORLD_UNITS_PER_CELL
+                }) =>
+            {
+                Some(m.unit_ids.len())
+            }
+            _ => None,
+        })
+        .sum();
+    assert!(
+        urgent_defenders > normal_defenders,
+        "approaching enemy must pull more units back to defend home flag (normal={normal_defenders}, urgent={urgent_defenders})"
+    );
+}
+
+#[test]
+fn balls_on_parade_recovers_home_ball_raids_enemy_ball_and_focuses_enemy_carrier() {
+    let goal_min = (6 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL);
+    let goal_max = (10 * WORLD_UNITS_PER_CELL, 28 * WORLD_UNITS_PER_CELL);
+    let home_center = (8 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let displaced_home_ball = (15 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let enemy_ball_pos = (30 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_BALLS_ON_PARADE;
+    sim.engine.flag_data.new_goal(0, &[goal_min, goal_max]);
+
+    let mut home_obj = EngineObject::new(95, COLL_TAG);
+    home_obj.identifier = 701;
+    home_obj.kind = 6;
+    sim.engine
+        .scenery
+        .push(mandrake_sim::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 701,
+            first_draw: 0,
+            object: home_obj,
+            position: displaced_home_ball,
+            facing: 0,
+            projectile: Some(FourCC::new(*b"ball")),
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 0,
+        });
+    sim.engine.flag_data.new_flag(
+        95,
+        Some(FourCC::new(*b"ball")),
+        0,
+        -1,
+        0,
+        0,
+        displaced_home_ball,
+    );
+    sim.engine.flag_data.records[0].as_mut().unwrap().team = -1;
+
+    let mut enemy_obj = EngineObject::new(96, COLL_TAG);
+    enemy_obj.identifier = 702;
+    enemy_obj.kind = 6;
+    sim.engine
+        .scenery
+        .push(mandrake_sim::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 702,
+            first_draw: 0,
+            object: enemy_obj,
+            position: enemy_ball_pos,
+            facing: 0,
+            projectile: Some(FourCC::new(*b"ball")),
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 0,
+        });
+    sim.engine
+        .flag_data
+        .new_flag(96, Some(FourCC::new(*b"ball")), 1, 1, 1, 0, enemy_ball_pos);
+
+    let (rec_slot, rec_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (13, 24), 400, 400);
+    sim.engine.monsters[rec_slot].speed = 95;
+    let (raid_slot, raid_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (12, 24), 400, 400);
+    sim.engine.monsters[raid_slot].speed = 90;
+    let (_, def_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (9, 24), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (38, 24), 400, 400);
+
+    let mut bot = BotBrain::with_params(440, 1, 0, BotParams::HARD);
+    let mut orders = bot.tick_at(&sim, 0);
+    orders.extend(bot.tick_at(&sim, 20));
+    orders.extend(bot.tick_at(&sim, 40));
+
+    let plan = bot.strategic_plan().expect("balls on parade plan");
+    assert_eq!(plan.mode, GameModeKind::BallsOnParade);
+    assert!(matches!(
+        plan.posture,
+        StrategicPosture::BallsOnParade {
+            home_center: hc,
+            home_recovery_pos: Some(rp),
+            home_recovery_object: Some((95, 701)),
+            raid_ball_pos: Some(bp),
+            raid_ball_object: Some((96, 702)),
+            ..
+        } if hc == home_center && rp == displaced_home_ball && bp == enemy_ball_pos
+    ));
+
+    let picked_up_home = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::PickUp(pu) => {
+            pu.object_index == 95 && pu.object_identifier == 701 && pu.unit_ids == vec![rec_id]
+        }
+        _ => false,
+    });
+    assert!(
+        picked_up_home,
+        "fastest runner must PickUp displaced home ball: {orders:?}"
+    );
+    let raided_enemy_ball = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::PickUp(pu) => {
+            pu.object_index == 96 && pu.object_identifier == 702 && pu.unit_ids == vec![raid_id]
+        }
+        _ => false,
+    });
+    assert!(
+        raided_enemy_ball,
+        "raider must PickUp enemy ball: {orders:?}"
+    );
+    assert!(
+        orders.iter().any(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m) => m.unit_ids.contains(&def_id),
+            _ => false,
+        }),
+        "remaining unit must defend home zone: {orders:?}"
+    );
+
+    // Focus-fire test: enemy ball carrier vs closer non-carrying enemy.
+    let (mut ff_sim, ff_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    ff_sim.engine.game_type = GAME_TYPE_BALLS_ON_PARADE;
+    let (_, archer_id) = spawn_unit(&mut ff_sim, ff_defs.archer, 1, 0, (12, 24), 250, 250);
+    spawn_unit(&mut ff_sim, ff_defs.warrior, 2, 1, (15, 24), 400, 400);
+    let (_, carrier_id) = spawn_unit(&mut ff_sim, ff_defs.warrior, 2, 1, (18, 24), 400, 400);
+    let carrier_pos = (
+        18 * WORLD_UNITS_PER_CELL + 256,
+        24 * WORLD_UNITS_PER_CELL + 256,
+    );
+    let mut carried_obj = EngineObject::new(97, COLL_TAG);
+    carried_obj.identifier = 703;
+    carried_obj.kind = 6;
+    ff_sim
+        .engine
+        .scenery
+        .push(mandrake_sim::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 703,
+            first_draw: 0,
+            object: carried_obj,
+            position: carrier_pos,
+            facing: 0,
+            projectile: Some(FourCC::new(*b"ball")),
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 0,
+        });
+    ff_sim
+        .engine
+        .flag_data
+        .new_flag(97, Some(FourCC::new(*b"ball")), 1, 0, 0, 0, carrier_pos);
+
+    let mut ff_bot = BotBrain::with_params(441, 1, 0, BotParams::HARD);
+    let mut ff_orders = ff_bot.tick_at(&ff_sim, 0);
+    ff_orders.extend(ff_bot.tick_at(&ff_sim, 20));
+    let focused_carrier = ff_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags == 0 && t.unit_ids.contains(&archer_id) && t.target_ids.contains(&carrier_id)
+        }
+        _ => false,
+    });
+    assert!(
+        focused_carrier,
+        "Balls on Parade archers must prioritize enemy ball carrier over closer enemy: {ff_orders:?}"
     );
 }

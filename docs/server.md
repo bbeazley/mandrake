@@ -214,9 +214,12 @@ film formats:
   lobby, any human player may run `.bot <num>` / `!bot <num>`. Autohost still requires at least
   one ready human player to start, a lobby with zero humans clears all bots (and reports `0` active
   players to `RoomManager`), and a running match deserted by all humans ends normally.
-- **Supported modes**: non-cooperative Myth II, TFL, and Myth III games in **Body Count** (`0`),
-  **Last Man on the Hill** (`2`), and **King of the Hill** (`9`). Switching to another mode or
-  enabling Co-op removes existing bots with a lobby chat notice.
+- **Supported modes**: all 13 non-cooperative multiplayer game types (`0..=12`) across Myth II,
+  TFL, and Myth III — **Body Count** (`0`), **Steal the Bacon** (`1`), **Last Man on the Hill**
+  (`2`), **Scavenger Hunt** (`3`), **Flag Rally** (`4`), **Capture the Flag** (`5`), **Balls on
+  Parade** (`6`), **Territories** (`7`), **Captures** (`8`), **King of the Hill** (`9`),
+  **Stampede** (`10`), **Assassin** (`11`), and **Hunting** (`12`). Enabling Co-op removes existing
+  bots with a lobby chat notice.
 - **Map capacity and post-auth eviction**: `owner::effective_playable_cap_for_policy` resolves open
   army slots per game — `owner::map_army_slots` for Myth II (`MeshTag` palettes and
   `MeshMapActions` reserved teams), `tfl_game::map_army_slots` for TFL (`TflMesh` unit palettes),
@@ -253,8 +256,12 @@ film formats:
   (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`, active
   on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH endgame hill override),
   mode, outnumbered-FFA, and trade postures (`FlankAttack`, `PokeAndScreen`, `HoldHighGround`,
-  KOTH/LMOTH hill control), learned 4-class and anti-AoE loose formations, wet-dud and
-  friendly-fire splash gating, shoot-step ranged kiting (`Hard`), and healer/detonator specials.
+  KOTH/LMOTH hill control, Territories, Flag Rally/Scavenger Hunt, Stampede escort, Hunting prey,
+  Steal the Bacon, Captures, Assassin VIP protection/hunt, Capture the Flag defense/attack split,
+  and Balls on Parade home-ball defense/recovery & enemy-ball raiding), learned 4-class and
+  anti-AoE loose formations, squad spacing, wet-dud and friendly-fire splash gating, shoot-step
+  ranged kiting (`Hard`), `PickUp` scavenging (pus packets, explosives, and artifacts),
+  undead-safe non-duplicate healing, satchel/bottle avoidance, and detonator flanking/specials.
 - **Headless benchmark, behavioral cloning, and trainer (`mandrake-bot-arena`)**: runs
   multi-threaded socket-free lockstep `Simulation` (Myth II), `TflSim` (TFL), and `M3Sim`
   (Myth III) matches plus Myth II `.m2rec` film replays. `bench`, `train`, and `refine-policy`

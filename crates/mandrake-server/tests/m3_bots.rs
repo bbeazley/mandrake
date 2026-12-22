@@ -1007,14 +1007,37 @@ fn m3_lobby_bot_commands_reserved_slots_mode_filter_and_eviction() {
     wait_joined_and_described(&mut owner_ctf, clock_ctf, true);
     assert!(owner_ctf.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
     owner_ctf.flush();
-    let rejected = wait_for_chat_matching(&mut owner_ctf, clock_ctf, |t| {
-        t == "Bots are not supported in this game mode."
-    });
-    assert_eq!(rejected, "Bots are not supported in this game mode.");
-    assert_eq!(listed_bots(&owner_ctf).len(), 0);
+    wait_for_bot_count(&mut owner_ctf, clock_ctf, 2);
     signal_ctf.stop.store(true, Ordering::Release);
     owner_ctf.leave();
     assert!(handle_ctf.join().unwrap().is_ok());
+
+    let mut coop_server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
+    coop_server.description.parameters.options |= mandrake_common::game_options::COOPERATIVE;
+    let (addr_coop, signal_coop, handle_coop) =
+        spawn_lobby_server(coop_server, Duration::from_secs(10));
+    let clock_coop = Instant::now();
+    let mut owner_coop = Endpoint::join_as(
+        GameKind::Myth3,
+        addr_coop,
+        m3_join_request(b"Owner", b""),
+        0,
+    )
+    .unwrap();
+    wait_joined_and_described(&mut owner_coop, clock_coop, true);
+    assert!(owner_coop.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
+    owner_coop.flush();
+    let rejected = wait_for_chat_matching(&mut owner_coop, clock_coop, |t| {
+        t == "Bots are only supported in non-cooperative multiplayer modes."
+    });
+    assert_eq!(
+        rejected,
+        "Bots are only supported in non-cooperative multiplayer modes."
+    );
+    assert_eq!(listed_bots(&owner_coop).len(), 0);
+    signal_coop.stop.store(true, Ordering::Release);
+    owner_coop.leave();
+    assert!(handle_coop.join().unwrap().is_ok());
 }
 
 #[test]

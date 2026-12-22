@@ -948,9 +948,7 @@ fn owner_boot_and_description_changes_drop_excess_or_unsupported_bots_and_keep_r
     assert_eq!(surviving.data.team, -1);
     assert_eq!(surviving.data.team_locked, 1);
 
-    for supported_type in [
-        1i16, 2i16, 3i16, 4i16, 7i16, 8i16, 9i16, 10i16, 11i16, 12i16,
-    ] {
+    for supported_type in 1i16..=12i16 {
         let mut d = owner.joiner().description().unwrap().clone();
         d.parameters.game_type = supported_type;
         assert!(
@@ -961,36 +959,48 @@ fn owner_boot_and_description_changes_drop_excess_or_unsupported_bots_and_keep_r
         owner.flush();
         let _ = drain_events_for(&mut [&mut owner], clock, Duration::from_millis(50));
         let bots = listed_bots(&owner);
-        assert_eq!(bots.len(), 1);
+        assert_eq!(
+            bots.len(),
+            1,
+            "game_type {supported_type} must keep active bot"
+        );
         assert_eq!(bots[0].data.ready, 1);
     }
 
-    let mut ctf_desc = owner.joiner().description().unwrap().clone();
-    ctf_desc.parameters.game_type = 5;
+    let mut out_of_range = owner.joiner().description().unwrap().clone();
+    out_of_range.parameters.game_type = 13;
+    assert!(!mandrake_server::owner::bots_mode_supported(&out_of_range));
+
+    let mut coop_desc = owner.joiner().description().unwrap().clone();
+    coop_desc.parameters.game_type = 0;
+    coop_desc.parameters.options |= COOPERATIVE;
     assert!(
         owner
             .joiner_mut()
-            .send_ours(Ours::Description(ctf_desc.to_bytes()))
+            .send_ours(Ours::Description(coop_desc.to_bytes()))
     );
     owner.flush();
     let removed_msg = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Bots removed:"));
     assert_eq!(
         removed_msg,
-        "Bots removed: bots are not supported in this game mode."
+        "Bots removed: bots are only supported in non-cooperative multiplayer modes."
     );
     wait_for_bot_count(&mut owner, clock, 0);
 
     assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 1"));
     owner.flush();
     let refused_mode = wait_for_chat_matching(&mut owner, clock, |t| {
-        t == "Bots are not supported in this game mode."
+        t == "Bots are only supported in non-cooperative multiplayer modes."
     });
-    assert_eq!(refused_mode, "Bots are not supported in this game mode.");
+    assert_eq!(
+        refused_mode,
+        "Bots are only supported in non-cooperative multiplayer modes."
+    );
     assert_eq!(listed_bots(&owner).len(), 0);
 
     let mut bc_desc = owner.joiner().description().unwrap().clone();
     bc_desc.parameters.mesh = *b"4arm";
-    bc_desc.parameters.game_type = 0;
+    bc_desc.parameters.game_type = 5;
     bc_desc.parameters.options &= !COOPERATIVE;
     assert!(
         owner
@@ -1002,17 +1012,6 @@ fn owner_boot_and_description_changes_drop_excess_or_unsupported_bots_and_keep_r
     assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
     owner.flush();
     wait_for_bot_count(&mut owner, clock, 2);
-
-    let mut coop_desc = owner.joiner().description().unwrap().clone();
-    coop_desc.parameters.options |= COOPERATIVE;
-    assert!(
-        owner
-            .joiner_mut()
-            .send_ours(Ours::Description(coop_desc.to_bytes()))
-    );
-    owner.flush();
-    let _ = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Bots removed:"));
-    wait_for_bot_count(&mut owner, clock, 0);
 
     signal.stop.store(true, Ordering::Release);
     owner.leave();

@@ -16,8 +16,8 @@ use crate::bot::policy::{TacticalPolicyNet, extract_target_features_view};
 use crate::bot::rng::BotRng;
 use crate::bot::roles::{RoleCache, UnitProfile, UnitRole};
 use crate::bot::strategy::{
-    GAME_TYPE_ASSASSIN, GAME_TYPE_CAPTURES, GAME_TYPE_HUNTING, GAME_TYPE_STEAL_THE_BACON,
-    WorldSnapshot,
+    GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE, GAME_TYPE_CAPTURES, GAME_TYPE_HUNTING,
+    GAME_TYPE_STEAL_THE_BACON, WorldSnapshot,
 };
 use crate::bot::terrain::{MediaDepth, TerrainGrid};
 use crate::bot::world::{
@@ -2407,7 +2407,7 @@ fn enemy_ball_carrier_bonus<W: BotWorldView + ?Sized>(
 ) -> i32 {
     if !matches!(
         world.game_type(),
-        GAME_TYPE_STEAL_THE_BACON | GAME_TYPE_CAPTURES
+        GAME_TYPE_STEAL_THE_BACON | GAME_TYPE_BALLS_ON_PARADE | GAME_TYPE_CAPTURES
     ) {
         return 0;
     }
