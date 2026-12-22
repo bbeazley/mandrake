@@ -19,7 +19,7 @@ use mandrake_m3_sim::physics::{
 };
 use mandrake_rec::m3::{
     M3_WIRE_ATTACK_LOCATION, M3_WIRE_DETACH, M3_WIRE_MOVEMENT, M3_WIRE_PICK_UP, M3_WIRE_TARGET,
-    encode_m3_detach_payload, encode_m3_sync_formation,
+    encode_m3_detach_payload, encode_m3_sync_formation, encode_m3_unit_adjustment,
 };
 use mandrake_rec::{CommandPacket, MAX_WAYPOINTS, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::trig_tables;
@@ -33,7 +33,8 @@ use crate::bot::roles::{
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitTradeRowView,
+    UnitTradingView, UnitView,
 };
 
 const M3_MAX_COMMAND_UNITS: usize = 0x7e;
@@ -764,6 +765,43 @@ impl BotWorldView for M3WorldView<'_> {
         );
         bits != 0 && bits != 3
     }
+
+    fn unit_trading_view(&self, bot_team: i16) -> Option<UnitTradingView> {
+        let state = self.sim.unit_trading_state(bot_team)?;
+        if !state.allowed && !state.unit_trading_applied {
+            return None;
+        }
+        let rows: Vec<UnitTradeRowView> = state
+            .rows
+            .iter()
+            .map(|row| {
+                let monster_def_index = self
+                    .sim
+                    .data
+                    .unit_defs
+                    .get(&row.unit_tag)
+                    .map_or(self.definitions.len(), |u| {
+                        self.definition_index(u.monster_tag)
+                    });
+                UnitTradeRowView {
+                    monster_def_index,
+                    cost: i32::from(row.cost.max(0)),
+                    initial_count: row.current,
+                    min_count: row.minimum,
+                    max_count: row.maximum,
+                    tradable: row.adjustable,
+                }
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(UnitTradingView {
+            available_points: (state.budget - state.spent).max(0),
+            rows,
+            already_applied: state.unit_trading_applied,
+        })
+    }
 }
 
 impl BotCommandEncoder for M3WorldView<'_> {
@@ -961,6 +999,13 @@ impl BotCommandEncoder for M3WorldView<'_> {
         }
         let raw = encode_m3_detach_payload(0, target_player_index, &valid_units);
         Some(CommandPacket::parse(0, bot_net_id, M3_WIRE_DETACH, &raw))
+    }
+
+    fn encode_unit_adjustment(&self, bot_net_id: u8, counts: &[i16]) -> Option<CommandPacket> {
+        if counts.is_empty() || counts.len() > 16 {
+            return None;
+        }
+        Some(encode_m3_unit_adjustment(0, bot_net_id, 0, counts))
     }
 }
 

@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
 
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, game_options};
 use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
 use mandrake_sim::Simulation;
 use mandrake_sim::attack_ai::AttackDefinition;
 use mandrake_sim::engine_move::trig_tables;
-use mandrake_sim::engine_rng::{EngineMonster, EngineObject, EngineWorld, MonsterDefinition};
+use mandrake_sim::engine_rng::{
+    EngineMonster, EngineObject, EngineWorld, MonsterDefinition, TagSource,
+};
 use mandrake_sim::flight::DormantObject;
 use mandrake_sim::formations::FormationDefinition;
 use mandrake_sim::passability::{
@@ -29,7 +31,8 @@ use crate::bot::strategy::{GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING};
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitTradeRowView,
+    UnitTradingView, UnitView,
 };
 
 pub const MONSTER_FLAG_UNCONTROLLABLE: u32 = 0x1000_0000;
@@ -307,6 +310,10 @@ impl BotWorldView for Myth2WorldView<'_> {
         );
         matches!(fallback, Ok(bits) if bits != 0 && bits != 3)
     }
+
+    fn unit_trading_view(&self, bot_team: i16) -> Option<UnitTradingView> {
+        engine_unit_trading_view(&self.sim.engine, bot_team)
+    }
 }
 
 impl BotCommandEncoder for Myth2WorldView<'_> {
@@ -404,6 +411,10 @@ impl BotCommandEncoder for Myth2WorldView<'_> {
         unit_ids: &[u16],
     ) -> Option<CommandPacket> {
         commands::encode_detach(&self.sim.engine, bot_net_id, target_player_index, unit_ids)
+    }
+
+    fn encode_unit_adjustment(&self, bot_net_id: u8, counts: &[i16]) -> Option<CommandPacket> {
+        commands::encode_unit_adjustment(bot_net_id, counts)
     }
 }
 
@@ -561,6 +572,194 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
             Ok(bits) if bits != 0 && bits != 3
         )
     }
+
+    fn unit_trading_view(&self, bot_team: i16) -> Option<UnitTradingView> {
+        engine_unit_trading_view(self.world, bot_team)
+    }
+}
+
+fn engine_unit_trading_view(world: &EngineWorld, bot_team: i16) -> Option<UnitTradingView> {
+    if world.game_options & game_options::UNIT_TRADING == 0 || world.game.state != 0 || bot_team < 0
+    {
+        return None;
+    }
+    let team_rec = world.players.teams.get(bot_team as usize)?;
+    let already_applied = team_rec.flags & 4 != 0;
+    let creation = world.marker_creation.as_ref()?;
+    let version = world.formation_globals.gameplay_version;
+    let difficulty = world.difficulty;
+    let captain = team_rec.player;
+
+    #[derive(Clone, Copy)]
+    struct PlacementRow {
+        palette: i16,
+        row: (u32, i16),
+        monster_def_index: usize,
+        cost: i32,
+        adjustable: bool,
+        placed: i16,
+        minimum: i16,
+        maximum: i16,
+    }
+
+    let palettes: Vec<_> = creation
+        .mesh
+        .palettes
+        .iter()
+        .filter(|p| p.marker_type == 3)
+        .collect();
+    let mut list: Vec<PlacementRow> = Vec::new();
+
+    for (index, p) in palettes.iter().enumerate() {
+        let p_flags = p.flags as u16;
+        let tag = u32::from_be_bytes(p.tag_id.0);
+        let (entry_team, entry_owner) = if p_flags & 0x10 != 0 {
+            let t = world
+                .players
+                .players
+                .first()
+                .map_or(-1, |pl| i16::from(pl.team));
+            (t, -1)
+        } else {
+            let t = p.team_index();
+            if t == -1 {
+                continue;
+            }
+            let owner = if p_flags & 1 != 0 && world.game_type == 13 {
+                -1
+            } else {
+                world.unit_rows.get(&(tag, captain)).map_or(-1, |r| r.owner)
+            };
+            (t, owner)
+        };
+        if entry_team != bot_team || p_flags & 8 != 0 {
+            continue;
+        }
+        let Some(unit_bytes) = creation.tag(*b"unit", p.tag_id).filter(|u| u.len() >= 8) else {
+            continue;
+        };
+        let mons_tag = FourCC([unit_bytes[0], unit_bytes[1], unit_bytes[2], unit_bytes[3]]);
+        let (monster_def_index, cost) =
+            if let Some(&def_idx) = world.monster_def_index.get(&mons_tag) {
+                let c = i32::from(world.monster_definitions[def_idx].ai.word(0x1f6).max(0));
+                (def_idx, c)
+            } else {
+                let c = creation
+                    .tag(*b"mons", mons_tag)
+                    .and_then(|raw| {
+                        raw.get(0x1f6..0x1f8)
+                            .map(|b| i16::from_be_bytes([b[0], b[1]]))
+                    })
+                    .map_or(0, |v| i32::from(v.max(0)));
+                (world.monster_definitions.len(), c)
+            };
+
+        let row_key = (tag, entry_owner);
+        let at = match list.iter().position(|e| e.row == row_key) {
+            Some(at) => at,
+            None if list.len() > 0xf => continue,
+            None => {
+                list.push(PlacementRow {
+                    palette: index as i16,
+                    row: row_key,
+                    monster_def_index,
+                    cost,
+                    adjustable: false,
+                    placed: 0,
+                    minimum: 0,
+                    maximum: 0,
+                });
+                list.len() - 1
+            }
+        };
+
+        let compatible = if world.mode == 1 && world.game_options & game_options::COOPERATIVE == 0 {
+            let mask = match world.game_type {
+                14 => 0x200,
+                15 => 0x80,
+                t => 1u32.checked_shl(t as u32).unwrap_or(0),
+            };
+            let types = u32::from_be_bytes([
+                p.user_data[4],
+                p.user_data[5],
+                p.user_data[6],
+                p.user_data[7],
+            ]);
+            types & mask != 0
+        } else {
+            true
+        };
+
+        for m in creation
+            .mesh
+            .markers
+            .iter()
+            .filter(|m| m.marker_type == 3 && m.palette_index == index as i16)
+        {
+            let e = &mut list[at];
+            if p_flags & 2 != 0 {
+                e.adjustable = true;
+            }
+            if (version < 0x515 || m.difficulty_flags <= difficulty) && compatible {
+                e.maximum = e.maximum.saturating_add(1);
+                let unplaced = world
+                    .marker_unplaced
+                    .get(&m.marker_id)
+                    .copied()
+                    .unwrap_or(m.flags & 1 != 0);
+                if !unplaced {
+                    e.placed = e.placed.saturating_add(1);
+                    if p_flags & 0x12 != 2 {
+                        e.minimum = e.minimum.saturating_add(1);
+                    }
+                }
+            }
+            if e.maximum == e.minimum {
+                e.adjustable = false;
+            }
+        }
+        if version > 0x6ad
+            && (list[at].maximum == 0
+                || (version != game_options::GAMEPLAY_1_7_1 && !list[at].adjustable))
+        {
+            list.pop();
+        }
+    }
+
+    list.sort_by(|a, b| {
+        b.adjustable
+            .cmp(&a.adjustable)
+            .then(b.cost.cmp(&a.cost))
+            .then(b.maximum.cmp(&a.maximum))
+            .then(if version > game_options::GAMEPLAY_1_6 {
+                b.palette.cmp(&a.palette)
+            } else {
+                std::cmp::Ordering::Equal
+            })
+    });
+    list.truncate(8);
+
+    if list.is_empty() {
+        return None;
+    }
+
+    let rows = list
+        .into_iter()
+        .map(|e| UnitTradeRowView {
+            monster_def_index: e.monster_def_index,
+            cost: e.cost,
+            initial_count: e.placed,
+            min_count: e.minimum,
+            max_count: e.maximum,
+            tradable: e.adjustable,
+        })
+        .collect();
+
+    Some(UnitTradingView {
+        available_points: 0,
+        rows,
+        already_applied,
+    })
 }
 
 fn world_has_coverage_spans(world: &EngineWorld) -> bool {

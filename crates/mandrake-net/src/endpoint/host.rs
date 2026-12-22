@@ -399,7 +399,7 @@ fn valid_dedicated_command(
             7 => skip_counted_array(p, 2, 2).is_some(),
             9 => p.len() >= 2,
             10 => valid_detach_target(p, sim_players),
-            11 => skip_counted_array(p, 2, 2).is_some(),
+            11 => !sender_is_observer && skip_counted_array(p, 2, 2).is_some(),
             12 => skip_counted_array(p, 2, 2).is_some(),
             _ => false,
         },
@@ -1991,6 +1991,45 @@ mod tests {
                 "negative unit count for kind {kind} must fail"
             );
         }
+    }
+
+    #[test]
+    fn tfl_dedicated_validates_unit_adjustment_command() {
+        let mut valid_payload = vec![0u8, 0];
+        valid_payload.extend_from_slice(&2i16.to_be_bytes());
+        valid_payload.extend_from_slice(&4i16.to_be_bytes());
+        valid_payload.extend_from_slice(&2i16.to_be_bytes());
+        let valid = cmd(11, valid_payload);
+        assert!(valid_dedicated_command(
+            GameKind::Tfl,
+            &valid,
+            false,
+            true,
+            2
+        ));
+        assert!(!valid_dedicated_command(
+            GameKind::Tfl,
+            &valid,
+            true,
+            true,
+            2
+        ));
+        let truncated = cmd(11, vec![0, 0, 0, 2, 0, 4]);
+        assert!(!valid_dedicated_command(
+            GameKind::Tfl,
+            &truncated,
+            false,
+            true,
+            2
+        ));
+        let negative = cmd(11, vec![0, 0, 0xff, 0xff]);
+        assert!(!valid_dedicated_command(
+            GameKind::Tfl,
+            &negative,
+            false,
+            true,
+            2
+        ));
     }
 
     #[test]

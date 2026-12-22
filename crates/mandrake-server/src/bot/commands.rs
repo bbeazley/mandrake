@@ -340,6 +340,24 @@ pub fn encode_detach(
     ))
 }
 
+pub fn encode_unit_adjustment(bot_net_id: u8, counts: &[i16]) -> Option<CommandPacket> {
+    if counts.is_empty() || counts.len() >= 16 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(4 + 2 * counts.len());
+    raw.extend_from_slice(&0u16.to_be_bytes());
+    raw.extend_from_slice(&(counts.len() as i16).to_be_bytes());
+    for &count in counts {
+        raw.extend_from_slice(&count.to_be_bytes());
+    }
+    Some(CommandPacket::parse(
+        0,
+        bot_net_id,
+        CommandType::UnitAdjustment.to_u8(),
+        &raw,
+    ))
+}
+
 pub fn is_valid_formation_id(formation: i16) -> bool {
     matches!(formation, 0..=11 | 13)
 }
@@ -383,6 +401,7 @@ pub fn is_valid_dedicated_myth2_command(kind: u8, payload: &[u8], sim_players: u
             }
             skip_counted_array(payload, 4, 2).is_some()
         }
+        12 => skip_counted_array(payload, 2, 2).is_some(),
         13 => skip_counted_array(payload, 2, 2).is_some(),
         14 => payload.len() >= 8,
         15 => skip_counted_array(payload, 2, 2).is_some(),

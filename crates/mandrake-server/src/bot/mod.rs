@@ -12,6 +12,7 @@ pub mod strategy;
 pub mod terrain;
 pub mod tfl;
 pub mod trace;
+pub mod trading;
 pub mod world;
 
 use std::collections::VecDeque;
@@ -24,7 +25,7 @@ pub use commands::{
     FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
     GENERAL_HOLD, GENERAL_RETREAT, GENERAL_SCATTER, GENERAL_SPECIAL, GENERAL_STOP,
     TARGET_FLAG_SPECIAL, encode_attack_location, encode_detach, encode_general, encode_inventory,
-    encode_movement, encode_pick_up, encode_sync_formation, encode_target,
+    encode_movement, encode_pick_up, encode_sync_formation, encode_target, encode_unit_adjustment,
     is_valid_dedicated_myth2_command, is_valid_formation_id,
 };
 pub use m3::{M3WorldView, sanitize_m3_formation_definition};
@@ -62,9 +63,11 @@ pub use terrain::{
     has_clear_ballistic_los, is_point_wet_for_explosives, sample_ground_z,
 };
 pub use tfl::TflWorldView;
+pub use trading::{plan_unit_trade, verify_trade_invariants};
 pub use world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitTradeRowView,
+    UnitTradingView, UnitView,
 };
 
 pub const STRATEGIC_CADENCE_TICKS: u32 = 60;
@@ -111,6 +114,7 @@ pub struct BotBrain {
     roles: RoleCache,
     terrain: Option<TerrainGrid>,
     sync_formation_sent: bool,
+    unit_trade_sent: bool,
     delegation_planned: bool,
     delegation_queue: VecDeque<(i16, Vec<u16>)>,
     sent_command_ticks: VecDeque<u32>,
@@ -196,6 +200,7 @@ impl BotBrain {
             roles: RoleCache::default(),
             terrain: None,
             sync_formation_sent: false,
+            unit_trade_sent: false,
             delegation_planned: false,
             delegation_queue: VecDeque::new(),
             sent_command_ticks: VecDeque::with_capacity(MAX_COMMANDS_PER_SECOND + 1),
@@ -324,6 +329,25 @@ impl BotBrain {
         }
 
         if world.is_pre_game() {
+            if !self.unit_trade_sent && self.remaining_budget() > 0 {
+                if !world.is_team_captain(identity.player_index, identity.team) {
+                    self.unit_trade_sent = true;
+                } else if let Some(view) = world.unit_trading_view(identity.team) {
+                    self.unit_trade_sent = true;
+                    if !view.already_applied
+                        && let Some(counts) = trading::plan_unit_trade(
+                            world,
+                            &mut self.roles,
+                            &view,
+                            self.difficulty,
+                            &mut self.rng,
+                        )
+                        && let Some(pkt) = encoder.encode_unit_adjustment(self.bot_net_id, &counts)
+                    {
+                        self.record_emitted(tick, &mut emitted, pkt);
+                    }
+                }
+            }
             return emitted;
         }
 

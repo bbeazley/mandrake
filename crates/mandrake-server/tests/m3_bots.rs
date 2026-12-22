@@ -1349,3 +1349,124 @@ fn m3_world_view_resolves_satchel_scavenged_and_combat_specials() {
         })
     ));
 }
+
+#[test]
+fn m3_bot_submits_and_applies_pre_game_unit_trading() {
+    use mandrake_rec::m3::M3_WIRE_UNIT_ADJUSTMENT;
+
+    let dir = SynthM3GameDir::new("unit-trading");
+    let checksum = mandrake_session::m3::m3_dir_foundation_checksum(&dir.root);
+    let mut desc = mandrake_session::net::m3_host_description(
+        &mandrake_session::Text(b"M3 Trading".to_vec()),
+        &mandrake_session::Text::default(),
+        checksum,
+        Some((FourCC(*b"4arm"), b"Four Armies")),
+        PluginList::default(),
+    );
+    desc.parameters.options |= mandrake_common::game_options::UNIT_TRADING;
+    desc.parameters.planning_time = 600;
+    desc.parameters.time_limit = 9_000;
+    let mut server = PlayerData::new(b"Server", b"Server", [0; 8]);
+    server.net_id = 0;
+    server.flags = mandrake_net::lobby::FLAG_NO_TEAM_CHANGE;
+    server.field_22 = mandrake_net::ours::SERVER_MARK;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 1;
+    let mut b1 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    b1.net_id = 2;
+    b1.field_22 = BOT_MARK;
+    let header = mandrake_net::m3::new_game(&desc, &[server, p1, b1], 0).unwrap();
+    let archive = mandrake_tag::m3::open_m3_tags(&dir.root).unwrap();
+    let mut sim = M3Sim::new_network(&archive, header).unwrap();
+
+    let bot_info = M3WorldView::new(&sim).resolve_player(2).unwrap();
+    let bot_team = bot_info.team;
+
+    for p in &mut sim.data.mesh.mesh.palettes {
+        if p.marker_type == 3 && p.team_index() == bot_team {
+            p.flags |= 2;
+        }
+    }
+    let dwarf_pal = sim
+        .data
+        .mesh
+        .mesh
+        .palettes
+        .iter()
+        .filter(|p| p.marker_type == 3)
+        .position(|p| p.team_index() == bot_team && p.tag_id == UNIT_DWARF);
+    let melee_pal = sim
+        .data
+        .mesh
+        .mesh
+        .palettes
+        .iter()
+        .filter(|p| p.marker_type == 3)
+        .position(|p| p.team_index() == bot_team && p.tag_id == UNIT_MELEE);
+    if let (Some(dp), Some(mp)) = (dwarf_pal, melee_pal) {
+        for m in &mut sim.data.mesh.mesh.markers {
+            if m.marker_type == 3 && m.palette_index as usize == dp {
+                m.flags |= 1;
+            }
+        }
+        let template = sim
+            .data
+            .mesh
+            .mesh
+            .markers
+            .iter()
+            .find(|m| m.marker_type == 3 && m.palette_index as usize == mp)
+            .cloned()
+            .unwrap();
+        for extra in 0..4 {
+            let mut m = template.clone();
+            m.marker_id = 500 + extra;
+            m.flags = 0;
+            sim.data.mesh.mesh.markers.push(m);
+        }
+        let mut extra_dwarf = template;
+        extra_dwarf.palette_index = dp as i16;
+        extra_dwarf.marker_id = 520;
+        extra_dwarf.flags = 1;
+        sim.data.mesh.mesh.markers.push(extra_dwarf);
+    }
+    sim.mp_state.init_unit_trading(&sim.data);
+
+    let view = M3WorldView::new(&sim);
+    assert!(view.is_pre_game());
+    let trade_view = view
+        .unit_trading_view(bot_team)
+        .expect("M3 pre-game unit trading view should be available");
+    assert!(!trade_view.already_applied);
+
+    let mut roster =
+        BotMatchRoster::with_game_difficulty(42, &[2], GameKind::Myth3, BotDifficulty::Hard);
+    let cmds = roster.tick_view(&view, &view);
+    let trade_cmd = cmds
+        .iter()
+        .find(|c| c.kind() == M3_WIRE_UNIT_ADJUSTMENT)
+        .expect("hard M3 bot should emit cmd 13 unit adjustment during pre-game");
+    assert!(
+        cmds.iter()
+            .all(|c| c.kind() == M3_WIRE_SYNC_FORMATION || c.kind() == M3_WIRE_UNIT_ADJUSTMENT),
+        "only sync formation and unit adjustment are allowed during pre-game"
+    );
+
+    let decoded =
+        decode_m3_command(&trade_cmd.packet).expect("M3 unit adjustment payload must decode");
+    assert!(matches!(decoded, M3Command::UnitAdjustment(_)));
+
+    let mut net = NetGame::new(0, 100);
+    let mut pkt = trade_cmd.packet.clone();
+    pkt.tick = sim.tick;
+    pkt.player_index = bot_info.player_index as u8;
+    net.queue_incoming_command(pkt);
+    net.body(&mut sim)
+        .expect("M3 sim should apply bot unit adjustment cleanly");
+
+    let state_after = sim.unit_trading_state(bot_team).unwrap();
+    assert!(
+        state_after.unit_trading_applied,
+        "M3 sim should mark unit_trading_applied after executing bot trade"
+    );
+}

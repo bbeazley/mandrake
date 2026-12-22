@@ -1073,3 +1073,120 @@ fn tfl_world_view_resolves_scavenged_satchel_and_combat_specials() {
         }
     }
 }
+
+#[test]
+fn tfl_bot_submits_and_applies_pre_game_unit_trading() {
+    let dir = SynthTflGameDir::new("unit-trading");
+    let words = mandrake_tag::tag_files::tfl_data_checksums(&dir.root, None).unwrap();
+    let mut desc = mandrake_session::net::tfl_host_description(
+        &mandrake_session::Text(b"TFL Trading".to_vec()),
+        &mandrake_session::Text::default(),
+        words,
+    );
+    desc.parameters.mesh = *b"4arm";
+    desc.parameters.game_type = 0;
+    desc.parameters.options |= mandrake_common::game_options::UNIT_TRADING;
+    desc.parameters.time_limit = 9_000;
+    desc.parameters.planning_time = 600;
+    let mut b1 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    b1.net_id = 1;
+    b1.field_22 = BOT_MARK;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 2;
+    let game = mandrake_net::tfl::new_game(&desc, &[b1, p1], 0).unwrap();
+    let film_bytes = mandrake_server::tfl_game::film(&game, words, b"", 0, &[], &[]);
+    let mut sim = TflSim::network_game(&dir.root, &film_bytes).unwrap();
+
+    let bot_team = sim.player_team_for_net_id(1).unwrap().1;
+    let bot_player_idx = sim.player_team_for_net_id(1).unwrap().0;
+
+    for p in &mut sim.data.mesh.palettes {
+        if p.marker_type == 3 && p.team_index() == bot_team {
+            p.flags |= 2;
+        }
+    }
+
+    let dwarf_pal = sim
+        .data
+        .mesh
+        .palettes
+        .iter()
+        .filter(|p| p.marker_type == 3)
+        .position(|p| p.team_index() == bot_team && p.tag_id == UNIT_DWARF);
+    let melee_pal = sim
+        .data
+        .mesh
+        .palettes
+        .iter()
+        .filter(|p| p.marker_type == 3)
+        .position(|p| p.team_index() == bot_team && p.tag_id == UNIT_MELEE);
+    if let (Some(dp), Some(mp)) = (dwarf_pal, melee_pal) {
+        for m in &mut sim.data.mesh.markers {
+            if m.marker_type == 3 && m.palette_index as usize == dp {
+                m.flags |= 1;
+            }
+        }
+        let template = sim
+            .data
+            .mesh
+            .markers
+            .iter()
+            .find(|m| m.marker_type == 3 && m.palette_index as usize == mp)
+            .cloned()
+            .unwrap();
+        for extra in 0..4 {
+            let mut m = template.clone();
+            m.marker_id = 400 + extra;
+            m.flags = 0;
+            sim.data.mesh.markers.push(m);
+        }
+        let mut extra_dwarf = template;
+        extra_dwarf.palette_index = dp as i16;
+        extra_dwarf.marker_id = 420;
+        extra_dwarf.flags = 1;
+        sim.data.mesh.markers.push(extra_dwarf);
+    }
+
+    let sim_rows = sim.monster_placement_data(bot_team).unwrap().unwrap();
+    let view = TflWorldView::new(&sim);
+    assert!(view.is_pre_game());
+    let trade_view = view
+        .unit_trading_view(bot_team)
+        .expect("TFL pre-game unit trading view should be available");
+    assert_eq!(trade_view.rows.len(), sim_rows.len());
+    for (vr, sr) in trade_view.rows.iter().zip(&sim_rows) {
+        assert_eq!(vr.cost, i32::from(sr.cost));
+        assert_eq!(vr.initial_count, sr.placed);
+        assert_eq!(vr.min_count, sr.minimum);
+        assert_eq!(vr.max_count, sr.maximum);
+    }
+
+    let mut roster =
+        BotMatchRoster::with_game_difficulty(42, &[1], GameKind::Tfl, BotDifficulty::Hard);
+    let cmds = roster.tick_view(&view, &view);
+    let trade_cmd = cmds
+        .iter()
+        .find(|c| c.kind() == mandrake_tfl_sim::net_game::UNIT_ADJUSTMENT)
+        .expect("hard TFL bot should emit cmd 11 unit adjustment during pre-game");
+    assert!(
+        cmds.iter()
+            .all(|c| c.kind() == mandrake_tfl_sim::net_game::UNIT_ADJUSTMENT),
+        "no movement or combat commands should be emitted during pre-game"
+    );
+
+    let mut net = NetGame::new(0, 100);
+    let mut pkt = trade_cmd.packet.clone();
+    pkt.tick = sim.tick;
+    pkt.player_index = bot_player_idx as u8;
+    net.queue_incoming_command(pkt);
+    net.body(&mut sim)
+        .expect("TFL sim should apply bot unit adjustment cleanly");
+    assert!(!net.out_of_sync_flag);
+
+    let view_after = TflWorldView::new(&sim);
+    let second_cmds = roster.tick_view(&view_after, &view_after);
+    assert!(
+        second_cmds.is_empty(),
+        "bot must not re-submit unit adjustment on subsequent pre-game ticks"
+    );
+}

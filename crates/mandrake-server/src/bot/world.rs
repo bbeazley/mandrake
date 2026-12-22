@@ -163,6 +163,23 @@ pub struct PickableItemView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitTradeRowView {
+    pub monster_def_index: usize,
+    pub cost: i32,
+    pub initial_count: i16,
+    pub min_count: i16,
+    pub max_count: i16,
+    pub tradable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitTradingView {
+    pub available_points: i32,
+    pub rows: Vec<UnitTradeRowView>,
+    pub already_applied: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealerAction {
     Ready {
         untargeted: bool,
@@ -347,6 +364,10 @@ pub trait BotWorldView {
     fn can_unit_pick_up(&self, _unit_slot: usize, _item: &PickableItemView) -> bool {
         false
     }
+
+    fn unit_trading_view(&self, _bot_team: i16) -> Option<UnitTradingView> {
+        None
+    }
 }
 
 pub trait BotCommandEncoder {
@@ -410,6 +431,10 @@ pub trait BotCommandEncoder {
         _target_player_index: i16,
         _unit_ids: &[u16],
     ) -> Option<CommandPacket> {
+        None
+    }
+
+    fn encode_unit_adjustment(&self, _bot_net_id: u8, _counts: &[i16]) -> Option<CommandPacket> {
         None
     }
 }

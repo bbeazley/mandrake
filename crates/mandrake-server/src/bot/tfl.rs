@@ -1,11 +1,13 @@
 use std::ops::Deref;
 
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, game_options};
 use mandrake_rec::{CommandPacket, CommandType, WORLD_UNITS_PER_CELL};
 use mandrake_tfl_sim::TflSim;
 use mandrake_tfl_sim::combat::Attack;
+use mandrake_tfl_sim::commands::heapsort;
 use mandrake_tfl_sim::damage::DamageDef;
 use mandrake_tfl_sim::data::Def;
+use mandrake_tfl_sim::net_game::UNIT_ADJUSTMENT as TFL_WIRE_UNIT_ADJUSTMENT;
 
 use crate::bot::commands;
 use crate::bot::roles::{
@@ -16,7 +18,8 @@ use crate::bot::roles::{
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitTradeRowView,
+    UnitTradingView, UnitView,
 };
 
 const TFL_MAX_COMMAND_UNITS: usize = 90;
@@ -713,6 +716,104 @@ impl BotWorldView for TflWorldView<'_> {
         }
         self.sim.could_take_object(unit_slot, obj_idx)
     }
+
+    fn unit_trading_view(&self, bot_team: i16) -> Option<UnitTradingView> {
+        if self.sim.game_options & game_options::UNIT_TRADING == 0
+            || self.sim.game_state().0 != 0
+            || bot_team < 0
+        {
+            return None;
+        }
+
+        #[derive(Clone, Copy)]
+        struct TflPlacementRow {
+            entry: (FourCC, bool),
+            monster_def_index: usize,
+            cost: i16,
+            placed: i16,
+            minimum: i16,
+            maximum: i16,
+        }
+
+        let unit_palettes: Vec<(usize, &mandrake_tag::mesh::MarkerPaletteEntry)> = self
+            .sim
+            .data
+            .mesh
+            .palettes
+            .iter()
+            .filter(|p| p.marker_type == 3)
+            .enumerate()
+            .collect();
+
+        let mut rows: Vec<TflPlacementRow> = Vec::new();
+        for (index, p) in unit_palettes {
+            if p.team_index() != bot_team || p.flags & 8 != 0 {
+                continue;
+            }
+            let key = (p.tag_id, p.flags & 1 != 0);
+            let at = match rows.iter().position(|r| r.entry == key) {
+                Some(at) => at,
+                None if rows.len() < 16 => {
+                    let unit = read_tfl_def(self.sim, b"unit", p.tag_id)?;
+                    let mons = unit.tag(0)?;
+                    let cost = read_tfl_def(self.sim, b"mons", mons)?.i16(0x19e).max(0);
+                    rows.push(TflPlacementRow {
+                        entry: key,
+                        monster_def_index: self.definition_index(mons),
+                        cost,
+                        placed: 0,
+                        minimum: 0,
+                        maximum: 0,
+                    });
+                    rows.len() - 1
+                }
+                None => continue,
+            };
+            for m in &self.sim.data.mesh.markers {
+                if m.marker_type == 3 && m.palette_index as i32 == index as i32 {
+                    let r = &mut rows[at];
+                    r.maximum = r.maximum.wrapping_add(1);
+                    if m.flags & 1 == 0 {
+                        r.placed = r.placed.wrapping_add(1);
+                        if p.flags & 2 == 0 {
+                            r.minimum = r.minimum.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if rows.is_empty() || rows.len() >= 16 {
+            return None;
+        }
+
+        heapsort(&mut rows, |a, b| {
+            let d = i32::from(b.cost) - i32::from(a.cost);
+            if d != 0 {
+                d
+            } else {
+                i32::from(b.maximum) - i32::from(a.maximum)
+            }
+        });
+
+        let view_rows = rows
+            .into_iter()
+            .map(|r| UnitTradeRowView {
+                monster_def_index: r.monster_def_index,
+                cost: i32::from(r.cost.max(0)),
+                initial_count: r.placed,
+                min_count: r.minimum,
+                max_count: r.maximum,
+                tradable: r.minimum < r.maximum,
+            })
+            .collect();
+
+        Some(UnitTradingView {
+            available_points: 0,
+            rows: view_rows,
+            already_applied: false,
+        })
+    }
 }
 
 impl BotCommandEncoder for TflWorldView<'_> {
@@ -912,6 +1013,24 @@ impl BotCommandEncoder for TflWorldView<'_> {
         raw.extend_from_slice(&target_player_index.to_be_bytes());
         write_u16_array(&mut raw, &valid_units);
         Some(CommandPacket::parse(0, bot_net_id, TFL_WIRE_DETACH, &raw))
+    }
+
+    fn encode_unit_adjustment(&self, bot_net_id: u8, counts: &[i16]) -> Option<CommandPacket> {
+        if counts.is_empty() || counts.len() >= 16 {
+            return None;
+        }
+        let mut raw = Vec::with_capacity(4 + 2 * counts.len());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&(counts.len() as i16).to_be_bytes());
+        for &count in counts {
+            raw.extend_from_slice(&count.to_be_bytes());
+        }
+        Some(CommandPacket::parse(
+            0,
+            bot_net_id,
+            TFL_WIRE_UNIT_ADJUSTMENT,
+            &raw,
+        ))
     }
 }
 
