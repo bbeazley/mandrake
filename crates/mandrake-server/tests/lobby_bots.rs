@@ -1761,3 +1761,173 @@ fn bot_teams_cap_humans_vs_bots_chat_commands_captain_promotion_and_teams_toggle
     guest.leave();
     assert!(handle.join().unwrap().is_ok());
 }
+
+#[test]
+fn lobby_chat_ux_auto_add_bot_help_mode_map_and_lobby_message() {
+    use mandrake_server::game::{BOT_WELCOME_CHAT, LOBBY_HELP_CHAT};
+
+    let dir = SynthGameDir::new("lobby-chat-ux");
+    let mut cfg = dir.config("4arm", 0, 16, "");
+    cfg.lobby_message = Some("Welcome to Mandrake!".to_owned());
+    let server = Server::new(cfg).unwrap();
+    let (addr, signal, handle) = spawn_lobby_server(server, Duration::from_secs(15));
+    let clock = Instant::now();
+
+    let mut owner = Endpoint::join(addr, join_request(b"Owner", b""), 0).unwrap();
+    let mut joined = false;
+    let mut described = false;
+    let mut owned = false;
+    let mut welcome_lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !(joined && described && owned && welcome_lines.len() >= 2) {
+        for ev in owner.poll(clock.elapsed().as_millis() as u64) {
+            match ev {
+                Event::Joined { .. } => joined = true,
+                Event::Description(_) => described = true,
+                Event::Owner => owned = true,
+                Event::Chat { chat, .. } => {
+                    welcome_lines.push(String::from_utf8_lossy(&chat.text).into_owned());
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert_eq!(
+        welcome_lines,
+        vec![
+            BOT_WELCOME_CHAT.to_owned(),
+            "Welcome to Mandrake!".to_owned()
+        ]
+    );
+
+    let mut guest = Endpoint::join(addr, join_request(b"Guest", b""), 0).unwrap();
+    wait_joined_and_described(&mut guest, clock, false);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(50),
+    );
+
+    // .bot hard with 0 bots auto-spawns 1 hard bot.
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot hard"));
+    owner.flush();
+    let spawned = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 1 (hard).");
+    assert_eq!(spawned, "Bots set to 1 (hard).");
+    wait_for_bot_count(&mut owner, clock, 1);
+
+    // .help / !help whispers concise help to requester.
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".help"));
+    guest.flush();
+    let help = wait_for_chat_matching(&mut guest, clock, |t| t == LOBBY_HELP_CHAT);
+    assert_eq!(help, LOBBY_HELP_CHAT);
+    assert!(!help.contains('|'));
+
+    // Bare .mode and .map queries work for non-owners.
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".mode"));
+    guest.flush();
+    let mode_status = wait_for_chat_matching(&mut guest, clock, |t| {
+        t.starts_with("Current mode: Body Count.")
+    });
+    assert!(mode_status.contains("lmoth"));
+
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".map ?"));
+    guest.flush();
+    let map_status = wait_for_chat_matching(&mut guest, clock, |t| {
+        t.starts_with("Current map: Four Armies (4arm).")
+    });
+    assert!(map_status.contains(".map <4cc>"));
+
+    // Non-owner cannot change mode or map when an owner is present.
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".mode lmoth"));
+    guest.flush();
+    let _ = wait_for_chat_matching(&mut guest, clock, |t| {
+        t == "Only the game owner can change the game mode."
+    });
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".map 2arm"));
+    guest.flush();
+    let _ = wait_for_chat_matching(&mut guest, clock, |t| {
+        t == "Only the game owner can change the map."
+    });
+
+    // Owner changes mode via alias and rejects invalid mode.
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".mode nope"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Unknown mode."));
+
+    assert!(owner.joiner_mut().chat(ChatTo::All, b"!mode lmoth"));
+    owner.flush();
+    let mode_set = wait_for_chat_matching(&mut owner, clock, |t| {
+        t == "Game type set to Last Man on the Hill."
+    });
+    assert_eq!(mode_set, "Game type set to Last Man on the Hill.");
+    let _ = drain_events_for(&mut [&mut owner], clock, Duration::from_millis(50));
+    assert_eq!(
+        owner.joiner().description().unwrap().parameters.game_type,
+        2
+    );
+
+    // Owner adds 2 bots then switches map to 2arm; excess bots reconcile to 0 (2 humans fill 2 armies).
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
+    owner.flush();
+    wait_for_bot_count(&mut owner, clock, 2);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".map bad"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Usage: .map <4cc>"));
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".map zzzz"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Cannot set map:"));
+
+    assert!(owner.joiner_mut().chat(ChatTo::All, b"!map 2arm"));
+    owner.flush();
+    let map_set =
+        wait_for_chat_matching(&mut owner, clock, |t| t == "Map set to Two Armies (2arm).");
+    assert_eq!(map_set, "Map set to Two Armies (2arm).");
+    wait_for_bot_count(&mut owner, clock, 0);
+    let _ = drain_events_for(&mut [&mut owner], clock, Duration::from_millis(50));
+    assert_eq!(
+        &owner.joiner().description().unwrap().parameters.mesh,
+        b"2arm"
+    );
+
+    signal.stop.store(true, Ordering::Release);
+    owner.leave();
+    guest.leave();
+    assert!(handle.join().unwrap().is_ok());
+
+    // Ownerless autohost allows !mode, !map, and !bot easy auto-add from any human player.
+    let mut autohost_server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
+    autohost_server.ownerless = true;
+    let (addr2, signal2, handle2) = spawn_lobby_server(autohost_server, Duration::from_secs(10));
+    let clock2 = Instant::now();
+
+    let mut player = Endpoint::join(addr2, join_request(b"AutoPlayer", b""), 0).unwrap();
+    wait_joined_and_described(&mut player, clock2, false);
+
+    assert!(player.joiner_mut().chat(ChatTo::All, b"!bot easy"));
+    player.flush();
+    let _ = wait_for_chat_matching(&mut player, clock2, |t| t == "Bots set to 1 (easy).");
+    wait_for_bot_count(&mut player, clock2, 1);
+
+    assert!(player.joiner_mut().chat(ChatTo::All, b"!mode koth"));
+    player.flush();
+    let _ = wait_for_chat_matching(&mut player, clock2, |t| {
+        t == "Game type set to King of the Hill."
+    });
+
+    assert!(player.joiner_mut().chat(ChatTo::All, b"!map 2arm"));
+    player.flush();
+    let _ = wait_for_chat_matching(&mut player, clock2, |t| {
+        t == "Map set to Two Armies (2arm)."
+    });
+    let _ = drain_events_for(&mut [&mut player], clock2, Duration::from_millis(50));
+    let desc2 = player.joiner().description().unwrap();
+    assert_eq!(desc2.parameters.game_type, 9);
+    assert_eq!(&desc2.parameters.mesh, b"2arm");
+
+    signal2.stop.store(true, Ordering::Release);
+    player.leave();
+    assert!(handle2.join().unwrap().is_ok());
+}

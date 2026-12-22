@@ -592,13 +592,18 @@ resolution) and `Replay Film...` quick-launching without altering `extra_args`.
 `editor_game` = `"myth3"` | `"myth2"`, `m2_target_mode`, `myth2_dir`; overridden per invocation by
 `--game`, `--m2-data`, `--m2-target`, `--theme`).
 
-### Dedicated server bot profiles (`server.toml` & `.bot.toml` / `.policy.toml` sidecars)
+### Dedicated server settings & bot profiles (`server.toml` & `.bot.toml` / `.policy.toml` sidecars)
 
-`mandrake-server` supports optional top-level `bot_params` and `bot_policy` TOML paths in
-`server.toml` (overridden by `--bot-params <PATH>` and `--bot-policy <PATH>` on the command line).
-When unset or unreadable, the server also checks plugin sidecars next to active plugins in reverse
-load order (`<plugin_path>.bot.toml`, `<plugin_dir>/<plugin_stem>.bot.toml`, and `.policy.toml`)
-followed by per-map sidecars under `<game_dir>/bots/<mesh>.bot.toml` and `<mesh>.policy.toml`,
-falling back to built-in game defaults on missing or invalid files. See
+`mandrake-server` supports optional top-level `lobby_message` (trimmed, non-empty string whispered
+to each human player upon joining the lobby alongside the bot welcome line), `bot_params`, and
+`bot_policy` TOML paths in `server.toml` (with `bot_params` and `bot_policy` overridden by
+`--bot-params <PATH>` and `--bot-policy <PATH>` on the command line). Under `[game]`, optional
+`unit_trading` (`true`/`false`) sets or clears the `UNIT_TRADING` option flag and optional
+`planning_time_seconds` (`0..=600`) sets the pre-game planning timer (converted to 30 Hz ticks).
+When `bot_params` or `bot_policy` is unset or unreadable, the server also checks plugin sidecars
+next to active plugins in reverse load order (`<plugin_path>.bot.toml`,
+`<plugin_dir>/<plugin_stem>.bot.toml`, and `.policy.toml`) followed by per-map sidecars under
+`<game_dir>/bots/<mesh>.bot.toml` and `<mesh>.policy.toml`, falling back to built-in game defaults
+on missing or invalid files. See
 [server.md](server.md#dedicated-server-bots-mandrake_serverbot) for the full `mandrake-bot-arena`
 mod-training workflow.

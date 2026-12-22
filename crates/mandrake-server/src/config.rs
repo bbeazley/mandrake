@@ -4,7 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use mandrake_common::game_options::{CARRY_VETERANS, COOPERATIVE, HOST_OBSERVER, VETERANS};
+use mandrake_common::game_options::{
+    CARRY_VETERANS, COOPERATIVE, HOST_OBSERVER, UNIT_TRADING, VETERANS,
+};
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, PluginList};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::m3::M3_HOST_OBSERVER;
@@ -49,7 +51,9 @@ pub const DEFAULT_ROOM_EMPTY_REAP_SECS: u64 = 30;
 pub const DEFAULT_ROOM_CREATE_RATE_LIMIT: u32 = 5;
 pub const DEFAULT_SERVER_MAX_DOWNLOAD_MB: u64 = 512;
 pub const MAX_SERVER_DOWNLOAD_MB: u64 = 4096;
+const TICKS_A_SECOND: i32 = 30;
 const TICKS_A_MINUTE: i32 = 1800;
+const MAX_PLANNING_TIME_SECONDS: i64 = 600;
 pub const DEFAULT_TFL_DATA_WORDS: DataChecksums = [0x1841_8fcf, 0x22cb_50e1];
 
 pub(crate) struct TableKeys<'a> {
@@ -106,6 +110,7 @@ pub struct Config {
     pub m3_assets_dir: PathBuf,
     pub bot_params: Option<PathBuf>,
     pub bot_policy: Option<PathBuf>,
+    pub lobby_message: Option<String>,
     pub game: GameConfig,
     pub metaserver: Option<MetaserverHostConfig>,
     pub rooms: RoomsConfig,
@@ -430,9 +435,11 @@ pub struct GameConfig {
     pub map: Option<[u8; 4]>,
     pub game_type: Option<i16>,
     pub time_limit_minutes: Option<i32>,
+    pub planning_time_seconds: Option<i32>,
     pub difficulty: Option<i16>,
     pub max_players: Option<i16>,
     pub cooperative: Option<bool>,
+    pub unit_trading: Option<bool>,
     pub veterans: Option<bool>,
     pub password: String,
 }
@@ -508,14 +515,17 @@ impl Config {
             m3_assets_dir: base_dir.join(mandrake_m3_in_m2::M3_ASSETS_SUBDIR),
             bot_params: None,
             bot_policy: None,
+            lobby_message: None,
             game: GameConfig {
                 description_file: None,
                 map: Some(DEFAULT_MYTH2_MAP),
                 game_type: Some(DEFAULT_MYTH2_GAME_TYPE),
                 time_limit_minutes: Some(DEFAULT_MYTH2_TIME_LIMIT_MINUTES),
+                planning_time_seconds: None,
                 difficulty: None,
                 max_players: Some(DEFAULT_MYTH2_MAX_PLAYERS),
                 cooperative: None,
+                unit_trading: None,
                 veterans: None,
                 password: String::new(),
             },
@@ -766,6 +776,9 @@ impl Config {
         let bot_policy = string(root.get("bot_policy"), "bot_policy")?
             .filter(|s| !s.trim().is_empty())
             .map(|s| base.join(s));
+        let lobby_message = string(root.get("lobby_message"), "lobby_message")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let name = string(root.get("name"), "name")?.unwrap_or_else(|| match kind {
             GameKind::Myth3 => "Myth III Server".into(),
             GameKind::Myth2 | GameKind::Tfl => "Myth II Server".into(),
@@ -851,6 +864,7 @@ impl Config {
             m3_assets_dir,
             bot_params,
             bot_policy,
+            lobby_message,
             plugins_dir,
             port,
             name,
@@ -1022,6 +1036,9 @@ impl Config {
                 .checked_mul(TICKS_A_MINUTE)
                 .ok_or_else(|| anyhow!("[game] time_limit_minutes {m} overflows ticks"))?;
         }
+        if let Some(s) = g.planning_time_seconds {
+            d.parameters.planning_time = s * TICKS_A_SECOND;
+        }
         if let Some(v) = g.difficulty {
             d.parameters.difficulty = v;
         }
@@ -1031,6 +1048,11 @@ impl Config {
         match g.cooperative {
             Some(true) => d.parameters.options |= COOPERATIVE,
             Some(false) => d.parameters.options &= !COOPERATIVE,
+            None => {}
+        }
+        match g.unit_trading {
+            Some(true) => d.parameters.options |= UNIT_TRADING,
+            Some(false) => d.parameters.options &= !UNIT_TRADING,
             None => {}
         }
         match g.veterans {
@@ -1126,6 +1148,13 @@ impl GameConfig {
                     .ok_or_else(|| anyhow!("[game] cooperative: not true or false"))?,
             ),
         };
+        let unit_trading = match keys.get("unit_trading") {
+            None => None,
+            Some(i) => Some(
+                i.as_bool()
+                    .ok_or_else(|| anyhow!("[game] unit_trading: not true or false"))?,
+            ),
+        };
         let veterans = match keys.get("veterans") {
             None => None,
             Some(i) => Some(
@@ -1139,6 +1168,17 @@ impl GameConfig {
         let time_limit_minutes = integer(keys.get("time_limit_minutes"), "time_limit_minutes")?
             .map(|v| i32::try_from(v).map_err(|_| anyhow!("time_limit_minutes {v}")))
             .transpose()?;
+        let planning_time_seconds =
+            match integer(keys.get("planning_time_seconds"), "planning_time_seconds")? {
+                None => None,
+                Some(v) => {
+                    ensure!(
+                        (0..=MAX_PLANNING_TIME_SECONDS).contains(&v),
+                        "[game] planning_time_seconds {v}: must be 0..={MAX_PLANNING_TIME_SECONDS}"
+                    );
+                    Some(v as i32)
+                }
+            };
         let difficulty = short(&mut keys, "difficulty")?;
         let max_players = short(&mut keys, "max_players")?;
         let password = string(keys.get("password"), "password")?.unwrap_or_default();
@@ -1148,9 +1188,11 @@ impl GameConfig {
             map,
             game_type,
             time_limit_minutes,
+            planning_time_seconds,
             difficulty,
             max_players,
             cooperative,
+            unit_trading,
             veterans,
             password,
         })
@@ -2101,5 +2143,78 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn unit_trading_planning_time_and_lobby_message_parse_and_apply() {
+        let base = Path::new(".");
+
+        let default_cfg =
+            Config::parse("data_dir = \"d\"\n[game]\nmap = \"85gi\"\n", base).unwrap();
+        assert_eq!(default_cfg.lobby_message, None);
+        assert_eq!(default_cfg.game.unit_trading, None);
+        assert_eq!(default_cfg.game.planning_time_seconds, None);
+
+        let blank_msg = Config::parse(
+            "data_dir = \"d\"\nlobby_message = \"   \"\n[game]\nmap = \"85gi\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(blank_msg.lobby_message, None);
+
+        let enabled = Config::parse(
+            "data_dir = \"d\"\nlobby_message = \"  Mandrake client: https://example.com  \"\n\
+             [game]\nmap = \"85gi\"\nunit_trading = true\nplanning_time_seconds = 45\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            enabled.lobby_message.as_deref(),
+            Some("Mandrake client: https://example.com")
+        );
+        assert_eq!(enabled.game.unit_trading, Some(true));
+        assert_eq!(enabled.game.planning_time_seconds, Some(45));
+        let d_enabled = enabled.description().unwrap();
+        assert_ne!(d_enabled.parameters.options & UNIT_TRADING, 0);
+        assert_eq!(d_enabled.parameters.planning_time, 45 * 30);
+
+        let disabled = Config::parse(
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nunit_trading = false\nplanning_time_seconds = 0\n",
+            base,
+        )
+        .unwrap();
+        let d_disabled = disabled.description().unwrap();
+        assert_eq!(d_disabled.parameters.options & UNIT_TRADING, 0);
+        assert_eq!(d_disabled.parameters.planning_time, 0);
+
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nunit_trading = \"yes\"\n",
+                base,
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplanning_time_seconds = -1\n",
+                base,
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplanning_time_seconds = 601\n",
+                base,
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplanning_time_seconds = \"30\"\n",
+                base,
+            )
+            .is_err()
+        );
+        assert!(Config::parse("data_dir = \"d\"\nlobby_message = 42\n", base).is_err());
     }
 }

@@ -126,6 +126,7 @@ impl RoomInviteInfo {
 
 pub const BOT_WELCOME_CHAT: &str = "AI Bots: type \".bot <num> (easy/normal/hard) (team/ffa)\" (or \"!bot ...\") in chat (.bot 0 to clear).";
 pub const BOT_USAGE_CHAT: &str = "Usage: .bot <num> (easy/normal/hard) (team/ffa)";
+pub const LOBBY_HELP_CHAT: &str = "Commands: .bot <num/max> (easy/normal/hard) (team/ffa), .mode <bc/koth/lmoth/stb/ter/ctf/...>, .map <4cc> (or !bot, !mode, !map).";
 
 fn format_bot_status_chat(
     count: usize,
@@ -1014,6 +1015,30 @@ impl Server {
                             {
                                 meta_dirty = true;
                             }
+                        } else if !started
+                            && autohost_start.is_none()
+                            && self.control.is_none()
+                            && parse_help_chat_command(chat)
+                        {
+                            self.handle_lobby_help_chat(host, from);
+                        } else if !started
+                            && autohost_start.is_none()
+                            && self.control.is_none()
+                            && let Some(arg) = parse_mode_chat_command(chat)
+                        {
+                            if self.handle_lobby_mode_chat(host, owner, &mut rule, from, &arg) {
+                                meta_dirty = true;
+                                plugins_dirty = true;
+                            }
+                        } else if !started
+                            && autohost_start.is_none()
+                            && self.control.is_none()
+                            && let Some(arg) = parse_map_chat_command(chat)
+                        {
+                            if self.handle_lobby_map_chat(host, owner, &mut rule, from, &arg) {
+                                meta_dirty = true;
+                                plugins_dirty = true;
+                            }
                         } else {
                             log_host_event("", &e, None);
                             if let Some(control) = &self.control {
@@ -1860,6 +1885,214 @@ impl Server {
         if crate::owner::bots_supported_for_kind(self.config.kind) {
             host.chat_as_to(crate::owner::SERVER_NAME, to, BOT_WELCOME_CHAT.as_bytes());
         }
+        if let Some(msg) = &self.config.lobby_message {
+            let encoded = mandrake_rec::mac_roman::encode(msg);
+            host.chat_as_to(crate::owner::SERVER_NAME, to, &encoded);
+        }
+    }
+
+    fn check_lobby_description(&self, d: &GameDescription) -> Result<Vec<u8>, String> {
+        match self.config.kind {
+            GameKind::Myth2 => crate::owner::check_description_with_name_and_m3(
+                &self.game_dir,
+                d,
+                self.m3_in_m2_catalog.as_deref(),
+            ),
+            GameKind::Tfl => crate::tfl_game::check_description_with_name(
+                &self.game_dir,
+                self.config.tfl_data_words,
+                d,
+            ),
+            GameKind::Myth3 => crate::m3_game::check_description_with_name(
+                &self.game_dir,
+                self.m3_foundation_checksum,
+                d,
+            ),
+        }
+    }
+
+    fn handle_lobby_help_chat(&self, host: &mut mandrake_net::endpoint::Host, from: u8) {
+        let is_human = host
+            .topology()
+            .player(from)
+            .is_some_and(|p| p.id != 0 && !is_bot_record(&p.data));
+        if !is_human {
+            return;
+        }
+        host.chat_as_to(
+            crate::owner::SERVER_NAME,
+            ChatTo::Player(u16::from(from)),
+            LOBBY_HELP_CHAT.as_bytes(),
+        );
+    }
+
+    fn handle_lobby_mode_chat(
+        &mut self,
+        host: &mut mandrake_net::endpoint::Host,
+        owner: &Owner,
+        autohost: &mut Autohost,
+        from: u8,
+        arg: &str,
+    ) -> bool {
+        let is_human = host
+            .topology()
+            .player(from)
+            .is_some_and(|p| p.id != 0 && !is_bot_record(&p.data));
+        if !is_human {
+            return false;
+        }
+        let whisper = ChatTo::Player(u16::from(from));
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || is_bot_help_token(trimmed) {
+            let current =
+                crate::bot::trace::game_type_name(host.lobby().description().parameters.game_type);
+            let line = format!(
+                "Current mode: {current}. Modes: bc, stb, lmoth, scav, rally, ctf, bop, ter, cap, koth, stampede, ass, hunt."
+            );
+            host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
+            return false;
+        }
+        if owner.id().is_some() && !owner.is(from) {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                b"Only the game owner can change the game mode.",
+            );
+            return false;
+        }
+        let Some(mode_id) = parse_game_mode(trimmed) else {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                b"Unknown mode. Modes: bc, stb, lmoth, scav, rally, ctf, bop, ter, cap, koth, stampede, ass, hunt (or 0-12).",
+            );
+            return false;
+        };
+        let mut d = host.lobby().description().clone();
+        d.parameters.game_type = mode_id;
+        match self.check_lobby_description(&d) {
+            Ok(map_name) => {
+                if !map_name.is_empty() {
+                    d.map_name = map_name;
+                }
+                self.description = d;
+                self.set_password_flag();
+                host.set_options(self.description.clone());
+                let policy = self.policy();
+                crate::owner::reconcile_bots_for_description(
+                    host,
+                    &self.game_dir,
+                    &self.description,
+                    &policy,
+                    true,
+                );
+                if let Some(Action::Say(text)) = autohost.abort() {
+                    info!("lobby: Autohost: {text}");
+                    host.chat_as(autohost::NAME, text.as_bytes());
+                }
+                let name = crate::bot::trace::game_type_name(mode_id);
+                let line = format!("Game type set to {name}.");
+                info!("lobby: player {from} set mode to {name} ({mode_id})");
+                host.chat_as(crate::owner::SERVER_NAME, line.as_bytes());
+                true
+            }
+            Err(err) => {
+                let line = format!("Cannot set mode: {err}");
+                let encoded = mandrake_rec::mac_roman::encode(&line);
+                host.chat_as_to(crate::owner::SERVER_NAME, whisper, &encoded);
+                false
+            }
+        }
+    }
+
+    fn handle_lobby_map_chat(
+        &mut self,
+        host: &mut mandrake_net::endpoint::Host,
+        owner: &Owner,
+        autohost: &mut Autohost,
+        from: u8,
+        arg: &str,
+    ) -> bool {
+        let is_human = host
+            .topology()
+            .player(from)
+            .is_some_and(|p| p.id != 0 && !is_bot_record(&p.data));
+        if !is_human {
+            return false;
+        }
+        let whisper = ChatTo::Player(u16::from(from));
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || is_bot_help_token(trimmed) {
+            let desc = host.lobby().description();
+            let fourcc = String::from_utf8_lossy(&desc.parameters.mesh);
+            let map_name = crate::stats::decode_myth2_text(&desc.map_name);
+            let line = if map_name.is_empty() {
+                format!("Current map: {fourcc}. Use .map <4cc> (e.g. 85gi, 10ph, 50gu, 87lb).")
+            } else {
+                format!(
+                    "Current map: {map_name} ({fourcc}). Use .map <4cc> (e.g. 85gi, 10ph, 50gu, 87lb)."
+                )
+            };
+            let encoded = mandrake_rec::mac_roman::encode(&line);
+            host.chat_as_to(crate::owner::SERVER_NAME, whisper, &encoded);
+            return false;
+        }
+        if owner.id().is_some() && !owner.is(from) {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                b"Only the game owner can change the map.",
+            );
+            return false;
+        }
+        let Some(fourcc) = parse_map_fourcc(trimmed) else {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                b"Usage: .map <4cc> (4-character map tag, e.g. 85gi, 10ph, 50gu, 87lb).",
+            );
+            return false;
+        };
+        let mut d = host.lobby().description().clone();
+        d.parameters.mesh = fourcc;
+        d.map_name = Vec::new();
+        match self.check_lobby_description(&d) {
+            Ok(map_name) => {
+                d.map_name = map_name;
+                let display_name = crate::stats::decode_myth2_text(&d.map_name);
+                let tag_str = String::from_utf8_lossy(&fourcc).into_owned();
+                self.description = d;
+                self.set_password_flag();
+                host.set_options(self.description.clone());
+                let policy = self.policy();
+                crate::owner::reconcile_bots_for_description(
+                    host,
+                    &self.game_dir,
+                    &self.description,
+                    &policy,
+                    true,
+                );
+                if let Some(Action::Say(text)) = autohost.abort() {
+                    info!("lobby: Autohost: {text}");
+                    host.chat_as(autohost::NAME, text.as_bytes());
+                }
+                let line = if display_name.is_empty() {
+                    format!("Map set to {tag_str}.")
+                } else {
+                    format!("Map set to {display_name} ({tag_str}).")
+                };
+                info!("lobby: player {from} set map to {display_name} ({tag_str})");
+                let encoded = mandrake_rec::mac_roman::encode(&line);
+                host.chat_as(crate::owner::SERVER_NAME, &encoded);
+                true
+            }
+            Err(err) => {
+                let line = format!("Cannot set map: {err}");
+                let encoded = mandrake_rec::mac_roman::encode(&line);
+                host.chat_as_to(crate::owner::SERVER_NAME, whisper, &encoded);
+                false
+            }
+        }
     }
 
     fn handle_lobby_bot_chat(
@@ -2000,7 +2233,13 @@ impl Server {
             Some(BotCountArg::Clear) => 0,
             Some(BotCountArg::Add(delta)) => before.saturating_add(delta),
             Some(BotCountArg::Sub(delta)) => before.saturating_sub(delta),
-            None => before,
+            None => {
+                if before == 0 && requested_diff.is_some() && max_bots >= 1 {
+                    1
+                } else {
+                    before
+                }
+            }
         };
 
         let prev_diff = self.bot_difficulty;
@@ -2211,7 +2450,7 @@ fn next_bot_appearance(host: &mandrake_net::endpoint::Host) -> (&'static [u8], [
     (BOT_NAMES[idx], BOT_COLORS[idx])
 }
 
-fn parse_bot_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
+fn extract_server_chat_text(chat: &mandrake_net::wire::Chat) -> Option<String> {
     let mode = chat.words[5];
     let target = chat.words[6];
     let to_server = mode == lobby_chat::PLAYER && target == 0;
@@ -2222,18 +2461,81 @@ fn parse_bot_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
     let raw = mandrake_net::player_data::until_nul(&chat.text);
     let cleaned = strip_myth2_font_codes(raw);
     let decoded = mandrake_rec::mac_roman::decode(&cleaned);
-    let trimmed = decoded.trim();
-    let prefix = trimmed.get(..4)?;
-    if !prefix.eq_ignore_ascii_case(".bot") && !prefix.eq_ignore_ascii_case("!bot") {
+    Some(decoded.trim().to_owned())
+}
+
+fn parse_dot_bang_command(trimmed: &str, command: &str) -> Option<String> {
+    let first = trimmed.as_bytes().first().copied()?;
+    if first != b'.' && first != b'!' {
         return None;
     }
-    let rest = &trimmed[4..];
-    if let Some(first) = rest.chars().next()
-        && !first.is_whitespace()
+    let after_prefix = &trimmed[1..];
+    let cmd_len = command.len();
+    let head = after_prefix.get(..cmd_len)?;
+    if !head.eq_ignore_ascii_case(command) {
+        return None;
+    }
+    let rest = &after_prefix[cmd_len..];
+    if let Some(ch) = rest.chars().next()
+        && !ch.is_whitespace()
     {
         return None;
     }
     Some(rest.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn parse_bot_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
+    let text = extract_server_chat_text(chat)?;
+    parse_dot_bang_command(&text, "bot")
+}
+
+fn parse_help_chat_command(chat: &mandrake_net::wire::Chat) -> bool {
+    extract_server_chat_text(chat)
+        .and_then(|t| parse_dot_bang_command(&t, "help"))
+        .is_some()
+}
+
+fn parse_mode_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
+    let text = extract_server_chat_text(chat)?;
+    parse_dot_bang_command(&text, "mode")
+}
+
+fn parse_map_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
+    let text = extract_server_chat_text(chat)?;
+    parse_dot_bang_command(&text, "map")
+}
+
+fn parse_game_mode(raw: &str) -> Option<i16> {
+    let token = raw.trim().to_ascii_lowercase();
+    match token.as_str() {
+        "0" | "bc" | "bodycount" => Some(0),
+        "1" | "stb" | "bacon" => Some(1),
+        "2" | "lmoth" => Some(2),
+        "3" | "scav" => Some(3),
+        "4" | "rally" => Some(4),
+        "5" | "ctf" => Some(5),
+        "6" | "bop" | "balls" => Some(6),
+        "7" | "ter" | "territories" => Some(7),
+        "8" | "cap" | "captures" => Some(8),
+        "9" | "koth" => Some(9),
+        "10" | "stampede" => Some(10),
+        "11" | "ass" | "assassin" => Some(11),
+        "12" | "hunt" | "hunting" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_map_fourcc(raw: &str) -> Option<[u8; 4]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 4
+        || !raw.is_ascii()
+        || bytes
+            .iter()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 impl GameResult {
@@ -3096,6 +3398,7 @@ mod tests {
         let lines = [
             BOT_WELCOME_CHAT.to_owned(),
             BOT_USAGE_CHAT.to_owned(),
+            LOBBY_HELP_CHAT.to_owned(),
             format_bot_status_chat(0, 3, crate::bot::BotDifficulty::Normal, false),
             format_bot_status_chat(2, 4, crate::bot::BotDifficulty::Hard, true),
             format_room_invite_chat("dwarves42", Some("play.example.com")),
@@ -3161,6 +3464,110 @@ mod tests {
             parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 2, b".bot 2")),
             None
         );
+    }
+
+    #[test]
+    fn parse_help_mode_and_map_chat_commands() {
+        let make_chat = |mode: u16, target: u16, text: &[u8]| mandrake_net::wire::Chat {
+            name: [0; 32],
+            words: [0, 0, 0, 0, 0, mode, target, 0],
+            text: text.to_vec(),
+        };
+
+        assert!(parse_help_chat_command(&make_chat(
+            lobby_chat::PLAYER,
+            0,
+            b".help"
+        )));
+        assert!(parse_help_chat_command(&make_chat(
+            lobby_chat::ALL,
+            0,
+            b"|i!HELP\xca"
+        )));
+        assert!(!parse_help_chat_command(&make_chat(
+            lobby_chat::ALL,
+            0,
+            b".helper"
+        )));
+        assert!(!parse_help_chat_command(&make_chat(
+            lobby_chat::PLAYER,
+            2,
+            b".help"
+        )));
+
+        assert_eq!(
+            parse_mode_chat_command(&make_chat(lobby_chat::ALL, 0, b"!mode\xcalMoth")),
+            Some(String::from("lMoth"))
+        );
+        assert_eq!(
+            parse_mode_chat_command(&make_chat(lobby_chat::PLAYER, 0, b".mode")),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_mode_chat_command(&make_chat(lobby_chat::ALL, 0, b".modes koth")),
+            None
+        );
+
+        assert_eq!(
+            parse_map_chat_command(&make_chat(lobby_chat::ALL, 0, b"!map |b85gi|p")),
+            Some(String::from("85gi"))
+        );
+        assert_eq!(
+            parse_map_chat_command(&make_chat(lobby_chat::PLAYER, 0, b".map")),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_map_chat_command(&make_chat(lobby_chat::ALL, 0, b".maps 85gi")),
+            None
+        );
+
+        for (alias, expected) in [
+            ("bc", 0),
+            ("bodycount", 0),
+            ("0", 0),
+            ("stb", 1),
+            ("bacon", 1),
+            ("1", 1),
+            ("lmoth", 2),
+            ("2", 2),
+            ("scav", 3),
+            ("3", 3),
+            ("rally", 4),
+            ("4", 4),
+            ("ctf", 5),
+            ("5", 5),
+            ("bop", 6),
+            ("balls", 6),
+            ("6", 6),
+            ("ter", 7),
+            ("territories", 7),
+            ("7", 7),
+            ("cap", 8),
+            ("captures", 8),
+            ("8", 8),
+            ("koth", 9),
+            ("9", 9),
+            ("stampede", 10),
+            ("10", 10),
+            ("ass", 11),
+            ("assassin", 11),
+            ("11", 11),
+            ("hunt", 12),
+            ("hunting", 12),
+            ("12", 12),
+            ("KOTH", 9),
+        ] {
+            assert_eq!(parse_game_mode(alias), Some(expected), "alias {alias}");
+        }
+        for bad in ["", "13", "-1", "coop", "unknown", "bc 2"] {
+            assert_eq!(parse_game_mode(bad), None, "bad mode {bad}");
+        }
+
+        assert_eq!(parse_map_fourcc("85gi"), Some(*b"85gi"));
+        assert_eq!(parse_map_fourcc("4arm"), Some(*b"4arm"));
+        for bad in ["", "85g", "85gii", "85 g", "85\tg", "85g\n", "85g\u{00e9}"] {
+            assert_eq!(parse_map_fourcc(bad), None, "bad map {bad:?}");
+        }
     }
 
     #[test]
