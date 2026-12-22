@@ -14,8 +14,9 @@ use crate::bot::commands::{
 use crate::bot::myth2::{Myth2EngineWorldView, Myth2WorldView};
 use crate::bot::roles::{RoleCache, UnitRole};
 use crate::bot::strategy::{
-    GAME_TYPE_BODY_COUNT, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING, GAME_TYPE_LAST_MAN_ON_THE_HILL,
-    GAME_TYPE_SCAVENGER_HUNT, LMOTH_ENDGAME_TICKS, WorldSnapshot,
+    GAME_TYPE_ASSASSIN, GAME_TYPE_BODY_COUNT, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STEAL_THE_BACON,
+    LMOTH_ENDGAME_TICKS, WorldSnapshot,
 };
 use crate::bot::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
 use crate::bot::world::BotWorldView;
@@ -533,7 +534,10 @@ pub fn select_primary_objective_flag_view<W: BotWorldView + ?Sized>(
     army_center: (i32, i32),
 ) -> Option<((i32, i32), i16)> {
     let game_type = world.game_type();
-    if matches!(game_type, GAME_TYPE_BODY_COUNT | GAME_TYPE_HUNTING) {
+    if matches!(
+        game_type,
+        GAME_TYPE_BODY_COUNT | GAME_TYPE_HUNTING | GAME_TYPE_ASSASSIN
+    ) {
         return None;
     }
     let is_rally = matches!(game_type, GAME_TYPE_SCAVENGER_HUNT | GAME_TYPE_FLAG_RALLY);
@@ -784,7 +788,8 @@ pub fn extract_policy_features_view<W: BotWorldView + ?Sized>(
         + snapshot.friendly_ranged.len()
         + snapshot.friendly_artillery.len()
         + snapshot.friendly_healers.len()
-        + snapshot.friendly_detonators.len();
+        + snapshot.friendly_detonators.len()
+        + snapshot.friendly_vips.len();
     let (f12_melee_frac, f13_ranged_frac, f14_wounded_frac) = if total_friendly > 0 {
         let denom = total_friendly as i32;
         let melee = ((snapshot.friendly_vanguard.len() as i32 * POLICY_Q8_ONE) / denom)
@@ -800,6 +805,7 @@ pub fn extract_policy_features_view<W: BotWorldView + ?Sized>(
             .chain(snapshot.friendly_artillery.iter())
             .chain(snapshot.friendly_healers.iter())
             .chain(snapshot.friendly_detonators.iter())
+            .chain(snapshot.friendly_vips.iter())
             .filter(|&&idx| world.unit(idx).is_some_and(|u| u.hp_percent() < 60))
             .count() as i32;
         let wounded = ((wounded_count * POLICY_Q8_ONE) / denom).clamp(0, POLICY_Q8_ONE) as i16;
@@ -990,7 +996,10 @@ fn compute_endgame_urgency_q8<W: BotWorldView + ?Sized>(world: &W) -> i16 {
     match world.game_state() {
         3 | 4 => POLICY_Q8_ONE as i16,
         1 => {
-            if game_type == GAME_TYPE_LAST_MAN_ON_THE_HILL {
+            if matches!(
+                game_type,
+                GAME_TYPE_LAST_MAN_ON_THE_HILL | GAME_TYPE_STEAL_THE_BACON
+            ) {
                 POLICY_Q8_ONE as i16
             } else {
                 0
@@ -999,7 +1008,10 @@ fn compute_endgame_urgency_q8<W: BotWorldView + ?Sized>(world: &W) -> i16 {
         2 => {
             let timer = world.game_timer().max(0);
             let game_time = world.game_time();
-            if game_type == GAME_TYPE_LAST_MAN_ON_THE_HILL {
+            if matches!(
+                game_type,
+                GAME_TYPE_LAST_MAN_ON_THE_HILL | GAME_TYPE_STEAL_THE_BACON
+            ) {
                 if timer <= LMOTH_ENDGAME_TICKS {
                     POLICY_Q8_ONE as i16
                 } else if timer <= 3 * LMOTH_ENDGAME_TICKS {

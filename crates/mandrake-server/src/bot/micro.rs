@@ -15,7 +15,10 @@ use crate::bot::params::BotParams;
 use crate::bot::policy::{TacticalPolicyNet, extract_target_features_view};
 use crate::bot::rng::BotRng;
 use crate::bot::roles::{RoleCache, UnitProfile, UnitRole};
-use crate::bot::strategy::{GAME_TYPE_HUNTING, WorldSnapshot};
+use crate::bot::strategy::{
+    GAME_TYPE_ASSASSIN, GAME_TYPE_CAPTURES, GAME_TYPE_HUNTING, GAME_TYPE_STEAL_THE_BACON,
+    WorldSnapshot,
+};
 use crate::bot::terrain::{MediaDepth, TerrainGrid};
 use crate::bot::world::{
     BotCommandEncoder, BotWorldView, HealerAction, PickableItemView, ProjectileFlightView,
@@ -557,6 +560,24 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
         ));
     }
 
+    if world.game_type() == GAME_TYPE_ASSASSIN
+        && !snapshot.friendly_vips.is_empty()
+        && out.len() < budget_left
+    {
+        out.extend(handle_assassin_vip_retreat(
+            world,
+            encoder,
+            tick,
+            bot_net_id,
+            bot_team,
+            params,
+            terrain,
+            snapshot,
+            memory,
+            budget_left - out.len(),
+        ));
+    }
+
     if out.len() < budget_left {
         out.extend(handle_healer_specials(
             world,
@@ -951,7 +972,10 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
         } else {
             0
         };
-        let total_score = ff + role_bonus + prey_bonus + policy_bonus - (dist / 32) - wet_pen;
+        let objective_bonus = prey_bonus
+            + enemy_vip_bonus(world, enemy.is_vip, 2_000)
+            + enemy_ball_carrier_bonus(world, bot_team, enemy.position, 1_000);
+        let total_score = ff + role_bonus + objective_bonus + policy_bonus - (dist / 32) - wet_pen;
         if best.is_none_or(|(b, _)| total_score > b) {
             best = Some((total_score, idx));
         }
@@ -1105,6 +1129,98 @@ fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>
     Vec::new()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_assassin_vip_retreat<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
+    tick: u32,
+    bot_net_id: u8,
+    bot_team: i16,
+    params: &BotParams,
+    terrain: &TerrainGrid,
+    snapshot: &WorldSnapshot,
+    memory: &mut MicroMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
+    if budget_left == 0 || snapshot.friendly_vips.is_empty() {
+        return Vec::new();
+    }
+    let trigger_wu = (6 * WORLD_UNITS_PER_CELL).max(params.kite_trigger_wu);
+    let mut threatened: Vec<(usize, (i32, i32))> = Vec::new();
+
+    for &vip_idx in &snapshot.friendly_vips {
+        let Some(u) = world.unit(vip_idx) else {
+            continue;
+        };
+        if tick < memory.kite_until.get(&u.id).copied().unwrap_or(0)
+            || memory.is_unit_micro_moving(u.id, tick)
+        {
+            continue;
+        }
+        let mut nearest_enemy: Option<(i32, (i32, i32))> = None;
+        for idx in 0..world.unit_count() {
+            let Some(enemy) = world.unit(idx) else {
+                continue;
+            };
+            if !enemy.is_enemy_perceivable(world, bot_team) {
+                continue;
+            }
+            let d = distance2d(
+                enemy.position.0 - u.position.0,
+                enemy.position.1 - u.position.1,
+            );
+            if d <= trigger_wu && nearest_enemy.is_none_or(|(bd, _)| d < bd) {
+                nearest_enemy = Some((d, enemy.position));
+            }
+        }
+        if let Some((_, epos)) = nearest_enemy {
+            threatened.push((vip_idx, epos));
+        }
+    }
+
+    if threatened.is_empty() {
+        return Vec::new();
+    }
+
+    let unit_indices: Vec<usize> = threatened.iter().map(|&(idx, _)| idx).collect();
+    let group_center = unit_centerpoint(world, &unit_indices);
+    let threat_pos = threatened[0].1;
+    let dx = group_center.0 - threat_pos.0;
+    let dy = group_center.1 - threat_pos.1;
+    let len = distance2d(dx, dy).max(1);
+    let step_wu = (5 * WORLD_UNITS_PER_CELL).max(params.kite_step_wu);
+    let raw_dest = if dx == 0 && dy == 0 {
+        (group_center.0 + step_wu, group_center.1)
+    } else {
+        (
+            group_center.0 + ((i64::from(dx) * i64::from(step_wu)) / i64::from(len)) as i32,
+            group_center.1 + ((i64::from(dy) * i64::from(step_wu)) / i64::from(len)) as i32,
+        )
+    };
+    let dest = choose_best_kite_destination(terrain, group_center, raw_dest, threat_pos);
+    let facing = arctangent(
+        threat_pos.0.wrapping_sub(dest.0),
+        threat_pos.1.wrapping_sub(dest.1),
+    );
+    let ids: Vec<u16> = unit_indices
+        .iter()
+        .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+        .collect();
+
+    if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[dest], None, Some(facing)) {
+        let cooldown = params.kite_cooldown_ticks.max(20) as u32;
+        for &id in &ids {
+            memory.kite_until.insert(id, tick + cooldown);
+            memory
+                .kite_move_until
+                .insert(id, tick + KITE_MOVE_PROTECT_TICKS.min(cooldown));
+        }
+        return vec![pkt];
+    }
+
+    Vec::new()
+}
+
 fn choose_best_kite_destination(
     terrain: &TerrainGrid,
     origin: (i32, i32),
@@ -1224,8 +1340,11 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         } else {
             0
         };
+        let objective_bonus = prey_bonus
+            + enemy_vip_bonus(world, enemy.is_vip, 3_000)
+            + enemy_ball_carrier_bonus(world, bot_team, enemy.position, 1_500);
         let heuristic_score =
-            role_priority + prey_bonus + low_hp_bonus + in_range_bonus - (dist / 8);
+            role_priority + objective_bonus + low_hp_bonus + in_range_bonus - (dist / 8);
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
             let t_feats = extract_target_features_view(
@@ -1322,7 +1441,7 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
             {
                 return false;
             }
-            if u.in_melee_swing {
+            if u.in_melee_swing || (world.game_type() == GAME_TYPE_ASSASSIN && u.is_vip) {
                 return false;
             }
             if u.has_target_order
@@ -1377,13 +1496,16 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         } else {
             0
         };
+        let objective_bonus = prey_bonus
+            + enemy_vip_bonus(world, enemy.is_vip, 2_500)
+            + enemy_ball_carrier_bonus(world, bot_team, enemy.position, 1_200);
         let role_bonus = match ep.role {
             UnitRole::ExplosiveArtillery => 1_400,
             UnitRole::HealerSupport => 1_100,
             UnitRole::RangedDirect => 850,
             UnitRole::MeleeVanguard => 250,
             UnitRole::Detonator => -5_000,
-        } + prey_bonus;
+        } + objective_bonus;
         let wounded_bonus = (100 - enemy.hp_percent()).clamp(0, 100) * 5;
         if role_bonus <= 250 && wounded_bonus < 150 && dist > 3 * WORLD_UNITS_PER_CELL {
             continue;
@@ -1560,6 +1682,7 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
         .chain(snapshot.friendly_ranged.iter())
         .chain(snapshot.friendly_artillery.iter())
         .chain(snapshot.friendly_healers.iter())
+        .chain(snapshot.friendly_vips.iter())
         .copied();
 
     let mut threatened_by_flight: Vec<usize> = Vec::new();
@@ -1935,11 +2058,18 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
         .chain(snapshot.friendly_ranged.iter())
         .chain(snapshot.friendly_artillery.iter())
         .chain(snapshot.friendly_healers.iter())
+        .chain(snapshot.friendly_vips.iter())
         .copied()
         .filter_map(|idx| {
             let u = world.unit(idx)?;
             let pct = u.hp_percent();
-            if pct >= hp_threshold {
+            let is_assassin_vip = world.game_type() == GAME_TYPE_ASSASSIN && u.is_vip;
+            let unit_threshold = if is_assassin_vip {
+                hp_threshold.max(90)
+            } else {
+                hp_threshold
+            };
+            if pct >= unit_threshold {
                 return None;
             }
             let profile = roles.unit_profile(world, idx);
@@ -1949,7 +2079,8 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
             if tick < memory.healed_target_until.get(&u.id).copied().unwrap_or(0) {
                 return None;
             }
-            let missing_priority = (100 - pct) * (profile.unit_weight / 10).max(10);
+            let vip_bonus = if is_assassin_vip { 10_000 } else { 0 };
+            let missing_priority = (100 - pct) * (profile.unit_weight / 10).max(10) + vip_bonus;
             Some((idx, u.id, missing_priority))
         })
         .collect();
@@ -2258,6 +2389,46 @@ fn is_pickup_surrounded_by_enemies<W: BotWorldView + ?Sized>(
     (enemy_count >= 2 && enemy_value > ally_value.saturating_mul(2))
         || (enemy_count >= 3 && enemy_value > ally_value)
         || (close_enemy_count >= 1 && enemy_value > ally_value)
+}
+
+fn enemy_vip_bonus<W: BotWorldView + ?Sized>(world: &W, is_vip: bool, bonus: i32) -> i32 {
+    if world.game_type() == GAME_TYPE_ASSASSIN && is_vip {
+        bonus
+    } else {
+        0
+    }
+}
+
+fn enemy_ball_carrier_bonus<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    enemy_pos: (i32, i32),
+    bonus: i32,
+) -> i32 {
+    if !matches!(
+        world.game_type(),
+        GAME_TYPE_STEAL_THE_BACON | GAME_TYPE_CAPTURES
+    ) {
+        return 0;
+    }
+    for idx in 0..world.objective_flag_count() {
+        let Some(flag) = world.objective_flag(idx) else {
+            continue;
+        };
+        if !flag.is_movable_ball {
+            continue;
+        }
+        let enemy_held = flag.holder_team >= 0
+            && flag.holder_team != bot_team
+            && !world.teams_are_allied(bot_team, flag.holder_team);
+        if enemy_held
+            && distance2d(enemy_pos.0 - flag.position.0, enemy_pos.1 - flag.position.1)
+                <= 2 * WORLD_UNITS_PER_CELL
+        {
+            return bonus;
+        }
+    }
+    0
 }
 
 #[allow(clippy::too_many_arguments)]

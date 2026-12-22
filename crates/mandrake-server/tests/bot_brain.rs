@@ -7,15 +7,16 @@ use mandrake_server::bot::roles::{
 };
 use mandrake_server::bot::{
     BotBrain, BotCommandEncoder, BotDifficulty, BotMatchRoster, BotParams, BotWorldView,
-    FORMATION_LOOSE_LINE, FORMATION_STAGGERED_LINE, GAME_TYPE_BODY_COUNT, GAME_TYPE_FLAG_RALLY,
-    GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL,
-    GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STAMPEDE, GAME_TYPE_TERRITORIES, GENERAL_SCATTER,
-    GENERAL_SPECIAL, GENERAL_STOP, GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS,
-    LMOTH_ENDGAME_TICKS, MAX_COMMANDS_PER_SECOND, MONSTER_FLAG_INVISIBLE,
-    MONSTER_FLAG_UNCONTROLLABLE, MediaDepth, Myth2WorldView, PROJECTILE_FLAG_MEDIA_EXTINGUISHED,
-    RATE_WINDOW_TICKS, STAMPEDE_CAPTURE_RADIUS, StrategicPosture, TARGET_FLAG_SPECIAL, TerrainGrid,
-    UnitRole, classify_definition, classify_monster, has_clear_ballistic_los, is_enemy_perceivable,
-    is_friendly_controllable, is_point_wet_for_explosives, is_valid_dedicated_myth2_command,
+    FORMATION_LOOSE_LINE, FORMATION_STAGGERED_LINE, GAME_TYPE_ASSASSIN, GAME_TYPE_BODY_COUNT,
+    GAME_TYPE_CAPTURES, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STAMPEDE,
+    GAME_TYPE_STEAL_THE_BACON, GAME_TYPE_TERRITORIES, GENERAL_SCATTER, GENERAL_SPECIAL,
+    GENERAL_STOP, GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
+    MAX_COMMANDS_PER_SECOND, MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, MediaDepth,
+    Myth2WorldView, PROJECTILE_FLAG_MEDIA_EXTINGUISHED, RATE_WINDOW_TICKS, STAMPEDE_CAPTURE_RADIUS,
+    StrategicPosture, TARGET_FLAG_SPECIAL, TerrainGrid, UnitRole, classify_definition,
+    classify_monster, has_clear_ballistic_los, is_enemy_perceivable, is_friendly_controllable,
+    is_point_wet_for_explosives, is_valid_dedicated_myth2_command,
 };
 use mandrake_sim::engine_move::{EngineMover, MoveMode, MovementDefinition, distance2d};
 use mandrake_sim::engine_rng::{
@@ -3196,5 +3197,341 @@ fn hunting_prioritizes_neutral_prey_clusters_in_strategy_and_focus_fire() {
     assert!(
         focused_prey,
         "hunting focus fire must prioritize neutral prey over enemy hunters: {orders:?}"
+    );
+}
+
+#[test]
+fn steal_the_bacon_picks_up_neutral_ball_escorts_friendly_carrier_and_chases_enemy_carrier() {
+    let ball_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_STEAL_THE_BACON;
+
+    let mut ball_obj = EngineObject::new(81, COLL_TAG);
+    ball_obj.identifier = 501;
+    ball_obj.kind = 6;
+    sim.engine
+        .scenery
+        .push(mandrake_sim::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 501,
+            first_draw: 0,
+            object: ball_obj,
+            position: ball_pos,
+            facing: 0,
+            projectile: Some(FourCC::new(*b"ball")),
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 0,
+        });
+    sim.engine
+        .flag_data
+        .new_flag(81, Some(FourCC::new(*b"ball")), -1, -1, 0, 0, ball_pos);
+
+    let (fast_slot, fast_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (14, 24), 400, 400);
+    sim.engine.monsters[fast_slot].speed = 90;
+    let (_, escort_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (12, 24), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (36, 24), 400, 400);
+
+    let mut bot = BotBrain::new(401, 1, 0);
+    let mut orders = bot.tick_at(&sim, 0);
+    orders.extend(bot.tick_at(&sim, 20));
+    orders.extend(bot.tick_at(&sim, 40));
+    let plan = bot.strategic_plan().expect("steal the bacon plan");
+    assert_eq!(plan.mode, GameModeKind::StealTheBacon);
+    assert!(matches!(
+        plan.posture,
+        StrategicPosture::StealTheBacon {
+            ball_pos: bp,
+            holder_team: -1,
+            we_hold: false,
+            ..
+        } if bp == ball_pos
+    ));
+    let picked_up = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::PickUp(pu) => {
+            pu.object_index == 81 && pu.object_identifier == 501 && pu.unit_ids == vec![fast_id]
+        }
+        _ => false,
+    });
+    assert!(
+        picked_up,
+        "fast carrier must be ordered to PickUp the neutral ball: {orders:?}"
+    );
+    assert!(
+        orders.iter().any(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m) => m.unit_ids.contains(&escort_id),
+            _ => false,
+        }),
+        "escort unit must screen around the ball"
+    );
+
+    // Friendly team now holds the ball at (20, 24) while enemy is at (36, 24).
+    let held_pos = (20 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    sim.engine.monsters[fast_slot].position = held_pos;
+    sim.engine.flag_data.records[0].as_mut().unwrap().team = 0;
+    sim.engine.flag_data.records[0].as_mut().unwrap().position = held_pos;
+    let mut hold_bot = BotBrain::new(402, 1, 0);
+    let mut hold_orders = hold_bot.tick_at(&sim, 0);
+    hold_orders.extend(hold_bot.tick_at(&sim, 20));
+    let hold_plan = hold_bot.strategic_plan().expect("held plan");
+    match hold_plan.posture {
+        StrategicPosture::StealTheBacon {
+            we_hold,
+            keep_away_pos,
+            escort_pos,
+            ..
+        } => {
+            assert!(we_hold);
+            assert!(
+                keep_away_pos.0 < held_pos.0,
+                "carrier keep-away {keep_away_pos:?} must retreat away from east enemy"
+            );
+            assert!(
+                escort_pos.0 > held_pos.0,
+                "escort {escort_pos:?} must screen between carrier and east enemy"
+            );
+        }
+        other => panic!("expected held StealTheBacon posture, got {other:?}"),
+    }
+    let carrier_keep_away = hold_orders.iter().find_map(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) if m.unit_ids == vec![fast_id] => m.waypoints.first().copied(),
+        _ => None,
+    });
+    assert!(
+        carrier_keep_away.is_some_and(|wp| wp.x < held_pos.0),
+        "friendly carrier must move away from enemies: {hold_orders:?}"
+    );
+
+    // Enemy holds the ball in endgame: push directly onto ball position.
+    let enemy_ball_pos = (36 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    sim.engine.flag_data.records[0].as_mut().unwrap().team = 1;
+    sim.engine.flag_data.records[0].as_mut().unwrap().position = enemy_ball_pos;
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = LMOTH_ENDGAME_TICKS - 100;
+    let mut chase_bot = BotBrain::new(403, 1, 0);
+    let _ = chase_bot.tick_at(&sim, 0);
+    let chase_plan = chase_bot.strategic_plan().expect("endgame chase plan");
+    assert!(matches!(
+        chase_plan.posture,
+        StrategicPosture::StealTheBacon {
+            we_hold: false,
+            endgame: true,
+            escort_pos,
+            ..
+        } if escort_pos == enemy_ball_pos
+    ));
+}
+
+#[test]
+fn captures_picks_up_uncaptured_ball_and_carries_it_into_team_goal_zone() {
+    let goal_min = (6 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL);
+    let goal_max = (10 * WORLD_UNITS_PER_CELL, 28 * WORLD_UNITS_PER_CELL);
+    let expected_goal_center = (8 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let ball_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let scored_ball_pos = (8 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_CAPTURES;
+    sim.engine.flag_data.new_goal(0, &[goal_min, goal_max]);
+
+    let mut scored_obj = EngineObject::new(90, COLL_TAG);
+    scored_obj.identifier = 600;
+    scored_obj.kind = 6;
+    sim.engine
+        .scenery
+        .push(mandrake_sim::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 600,
+            first_draw: 0,
+            object: scored_obj,
+            position: scored_ball_pos,
+            facing: 0,
+            projectile: Some(FourCC::new(*b"ball")),
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 0,
+        });
+    sim.engine.flag_data.new_flag(
+        90,
+        Some(FourCC::new(*b"ball")),
+        0,
+        -1,
+        0,
+        0,
+        scored_ball_pos,
+    );
+
+    let mut loose_obj = EngineObject::new(91, COLL_TAG);
+    loose_obj.identifier = 601;
+    loose_obj.kind = 6;
+    sim.engine
+        .scenery
+        .push(mandrake_sim::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 601,
+            first_draw: 0,
+            object: loose_obj,
+            position: ball_pos,
+            facing: 0,
+            projectile: Some(FourCC::new(*b"ball")),
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 0,
+        });
+    sim.engine
+        .flag_data
+        .new_flag(91, Some(FourCC::new(*b"ball")), -1, -1, 1, 0, ball_pos);
+
+    let (runner_slot, runner_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (14, 24), 400, 400);
+    sim.engine.monsters[runner_slot].speed = 90;
+    let (_, defender_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 24), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (38, 24), 400, 400);
+
+    let mut bot = BotBrain::new(410, 1, 0);
+    let mut orders = bot.tick_at(&sim, 0);
+    orders.extend(bot.tick_at(&sim, 20));
+    orders.extend(bot.tick_at(&sim, 40));
+    let plan = bot.strategic_plan().expect("captures plan");
+    assert_eq!(plan.mode, GameModeKind::Captures);
+    assert!(matches!(
+        plan.posture,
+        StrategicPosture::CaptureBalls {
+            goal_center,
+            pickup_ball_pos: Some(p),
+            pickup_ball_object: Some((91, 601)),
+            ..
+        } if goal_center == expected_goal_center && p == ball_pos
+    ));
+    let picked_up_loose = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::PickUp(pu) => {
+            pu.object_index == 91 && pu.object_identifier == 601 && pu.unit_ids == vec![runner_id]
+        }
+        _ => false,
+    });
+    assert!(
+        picked_up_loose,
+        "captures runner must PickUp the uncaptured ball outside our goal zone: {orders:?}"
+    );
+    assert!(
+        orders.iter().any(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m) => m.unit_ids.contains(&defender_id),
+            _ => false,
+        }),
+        "captures defender must receive defense movement order"
+    );
+
+    // Runner now carries the ball at (24, 24) and must bring it back to our goal zone.
+    sim.engine.monsters[runner_slot].position = ball_pos;
+    sim.engine.flag_data.records[1].as_mut().unwrap().team = 0;
+    let mut carry_bot = BotBrain::new(411, 1, 0);
+    let mut carry_orders = carry_bot.tick_at(&sim, 0);
+    carry_orders.extend(carry_bot.tick_at(&sim, 20));
+    let carry_wp = carry_orders
+        .iter()
+        .find_map(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m) if m.unit_ids == vec![runner_id] => {
+                m.waypoints.first().copied()
+            }
+            _ => None,
+        })
+        .expect("ball carrier must receive movement order to team goal zone");
+    assert_eq!(
+        (carry_wp.x, carry_wp.y),
+        expected_goal_center,
+        "carrier must return ball directly into our team's goal zone"
+    );
+}
+
+#[test]
+fn assassin_protects_and_heals_friendly_vip_while_hunting_enemy_vip() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_ASSASSIN;
+
+    let (vip_slot, vip_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (16, 24), 320, 400);
+    sim.engine.monsters[vip_slot].flags_8 |= 0x800;
+    let (_, guard_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (17, 24), 120, 400);
+    let (_, archer_id) = spawn_unit(&mut sim, defs.archer, 1, 0, (15, 24), 250, 250);
+    let (_, healer_id) = spawn_unit(&mut sim, defs.innate_healer, 1, 0, (14, 24), 300, 300);
+
+    // Closer normal enemy warrior, slightly farther enemy VIP.
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (20, 24), 400, 400);
+    let (enemy_vip_slot, enemy_vip_id) =
+        spawn_unit(&mut sim, defs.warrior, 2, 1, (22, 24), 400, 400);
+    sim.engine.monsters[enemy_vip_slot].flags_8 |= 0x800;
+
+    let mut bot = BotBrain::with_params(420, 1, 0, BotParams::HARD);
+    let mut orders = bot.tick_at(&sim, 0);
+    orders.extend(bot.tick_at(&sim, 20));
+    orders.extend(bot.tick_at(&sim, 40));
+
+    let plan = bot.strategic_plan().expect("assassin plan");
+    assert_eq!(plan.mode, GameModeKind::Assassin);
+    let (enemy_vip_pos, vip_safe_pos) = match plan.posture {
+        StrategicPosture::AssassinHunt {
+            enemy_vip_pos,
+            vip_safe_pos,
+            ..
+        } => (enemy_vip_pos, vip_safe_pos),
+        other => panic!("expected AssassinHunt posture, got {other:?}"),
+    };
+    assert_eq!(
+        enemy_vip_pos,
+        (
+            22 * WORLD_UNITS_PER_CELL + 256,
+            24 * WORLD_UNITS_PER_CELL + 256
+        )
+    );
+    assert!(
+        vip_safe_pos.0 < 16 * WORLD_UNITS_PER_CELL,
+        "friendly VIP safe position {vip_safe_pos:?} must be behind our army away from enemies"
+    );
+
+    let vip_moved_safely = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids == vec![vip_id]
+                && m.waypoints
+                    .first()
+                    .is_some_and(|wp| wp.x < 16 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(
+        vip_moved_safely,
+        "friendly VIP must be routed to safe rear position: {orders:?}"
+    );
+
+    let vip_pounced = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => t.unit_ids.contains(&vip_id),
+        _ => false,
+    });
+    assert!(
+        !vip_pounced,
+        "friendly VIP must NEVER be committed to frontline attack/pounce orders: {orders:?}"
+    );
+
+    let healed_vip = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags == TARGET_FLAG_SPECIAL
+                && t.unit_ids.contains(&healer_id)
+                && t.target_ids.contains(&vip_id)
+        }
+        _ => false,
+    });
+    assert!(
+        healed_vip,
+        "healer must prioritize wounded friendly VIP over more-wounded regular guard: {orders:?}"
+    );
+
+    let focused_enemy_vip = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags == 0
+                && (t.unit_ids.contains(&archer_id) || t.unit_ids.contains(&guard_id))
+                && t.target_ids.contains(&enemy_vip_id)
+        }
+        _ => false,
+    });
+    assert!(
+        focused_enemy_vip,
+        "friendly attackers must focus-fire the enemy VIP over closer regular enemies: {orders:?}"
     );
 }

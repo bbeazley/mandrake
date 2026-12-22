@@ -948,7 +948,9 @@ fn owner_boot_and_description_changes_drop_excess_or_unsupported_bots_and_keep_r
     assert_eq!(surviving.data.team, -1);
     assert_eq!(surviving.data.team_locked, 1);
 
-    for supported_type in [9i16, 2i16, 3i16, 4i16, 7i16, 10i16, 12i16] {
+    for supported_type in [
+        1i16, 2i16, 3i16, 4i16, 7i16, 8i16, 9i16, 10i16, 11i16, 12i16,
+    ] {
         let mut d = owner.joiner().description().unwrap().clone();
         d.parameters.game_type = supported_type;
         assert!(

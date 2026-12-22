@@ -254,7 +254,10 @@ pub fn bots_supported_for_kind(kind: GameKind) -> bool {
 
 pub fn bots_mode_supported(d: &GameDescription) -> bool {
     d.parameters.options & COOPERATIVE == 0
-        && matches!(d.parameters.game_type, 0 | 2 | 3 | 4 | 7 | 9 | 10 | 12)
+        && matches!(
+            d.parameters.game_type,
+            0 | 1 | 2 | 3 | 4 | 7 | 8 | 9 | 10 | 11 | 12
+        )
 }
 
 pub(crate) fn human_count_on_host(host: &Host) -> usize {

@@ -21,12 +21,15 @@ use crate::bot::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
 use crate::bot::world::{BotCommandEncoder, BotWorldView};
 
 pub const GAME_TYPE_BODY_COUNT: i16 = 0;
+pub const GAME_TYPE_STEAL_THE_BACON: i16 = 1;
 pub const GAME_TYPE_LAST_MAN_ON_THE_HILL: i16 = 2;
 pub const GAME_TYPE_SCAVENGER_HUNT: i16 = 3;
 pub const GAME_TYPE_FLAG_RALLY: i16 = 4;
 pub const GAME_TYPE_TERRITORIES: i16 = 7;
+pub const GAME_TYPE_CAPTURES: i16 = 8;
 pub const GAME_TYPE_KING_OF_THE_HILL: i16 = 9;
 pub const GAME_TYPE_STAMPEDE: i16 = 10;
+pub const GAME_TYPE_ASSASSIN: i16 = 11;
 pub const GAME_TYPE_HUNTING: i16 = 12;
 
 pub const KOTH_CAPTURE_RADIUS: i32 = 0x0800;
@@ -41,12 +44,15 @@ const MAX_ADVANCE_STEP_WU: i32 = 16 * WORLD_UNITS_PER_CELL;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameModeKind {
     BodyCount,
+    StealTheBacon,
     KingOfTheHill,
     LastManOnTheHill,
     Territories,
+    Captures,
     ScavengerHunt,
     FlagRally,
     Stampede,
+    Assassin,
     Hunting,
 }
 
@@ -108,6 +114,29 @@ pub enum StrategicPosture {
         prey_pos: (i32, i32),
         threat_pos: (i32, i32),
     },
+    StealTheBacon {
+        ball_pos: (i32, i32),
+        ball_object: Option<(i16, i16)>,
+        holder_team: i16,
+        we_hold: bool,
+        escort_pos: (i32, i32),
+        keep_away_pos: (i32, i32),
+        endgame: bool,
+        threat_pos: (i32, i32),
+    },
+    CaptureBalls {
+        goal_center: (i32, i32),
+        pickup_ball_pos: Option<(i32, i32)>,
+        pickup_ball_object: Option<(i16, i16)>,
+        carried_ball_pos: Option<(i32, i32)>,
+        defend_pos: (i32, i32),
+        threat_pos: (i32, i32),
+    },
+    AssassinHunt {
+        enemy_vip_pos: (i32, i32),
+        vip_safe_pos: (i32, i32),
+        threat_pos: (i32, i32),
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +186,7 @@ pub struct SquadMemoryState {
     pub artillery: SquadOrderMemory,
     pub healer: SquadOrderMemory,
     pub detonator: SquadOrderMemory,
+    pub vip: SquadOrderMemory,
 }
 
 pub struct WorldSnapshot {
@@ -172,6 +202,8 @@ pub struct WorldSnapshot {
     pub friendly_artillery: Vec<usize>,
     pub friendly_healers: Vec<usize>,
     pub friendly_detonators: Vec<usize>,
+    pub friendly_vips: Vec<usize>,
+    pub enemy_vips: Vec<(usize, (i32, i32))>,
     pub friendly_points: Vec<((i32, i32), i32)>,
     pub enemy_points: Vec<((i32, i32), i32)>,
     pub prey_points: Vec<((i32, i32), i32)>,
@@ -200,6 +232,8 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
     let mut friendly_artillery = Vec::new();
     let mut friendly_healers = Vec::new();
     let mut friendly_detonators = Vec::new();
+    let mut friendly_vips = Vec::new();
+    let mut enemy_vips = Vec::new();
     let mut friendly_points = Vec::new();
     let mut enemy_points = Vec::new();
     let mut prey_points = Vec::new();
@@ -208,6 +242,7 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
     let mut raw_enemies: Vec<(usize, i16, (i32, i32), i32)> = Vec::new();
     let mut raw_prey: Vec<(usize, i16, (i32, i32), i32)> = Vec::new();
     let is_hunting = world.game_type() == GAME_TYPE_HUNTING;
+    let is_assassin = world.game_type() == GAME_TYPE_ASSASSIN;
 
     let mut sum_x = 0i64;
     let mut sum_y = 0i64;
@@ -234,30 +269,37 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
             all_sum_y += i64::from(u.position.1);
             all_count += 1;
 
-            if profile.role != UnitRole::Detonator {
-                sum_x += i64::from(u.position.0);
-                sum_y += i64::from(u.position.1);
-                count_core += 1;
-            }
-            if matches!(
-                profile.role,
-                UnitRole::RangedDirect | UnitRole::ExplosiveArtillery
-            ) {
-                our_ranged_value = our_ranged_value.saturating_add(val);
-                our_max_range_wu = our_max_range_wu.max(profile.max_range);
-            }
+            if is_assassin && u.is_vip {
+                friendly_vips.push(idx);
+            } else {
+                if profile.role != UnitRole::Detonator {
+                    sum_x += i64::from(u.position.0);
+                    sum_y += i64::from(u.position.1);
+                    count_core += 1;
+                }
+                if matches!(
+                    profile.role,
+                    UnitRole::RangedDirect | UnitRole::ExplosiveArtillery
+                ) {
+                    our_ranged_value = our_ranged_value.saturating_add(val);
+                    our_max_range_wu = our_max_range_wu.max(profile.max_range);
+                }
 
-            match profile.role {
-                UnitRole::MeleeVanguard => friendly_vanguard.push(idx),
-                UnitRole::RangedDirect => friendly_ranged.push(idx),
-                UnitRole::ExplosiveArtillery => friendly_artillery.push(idx),
-                UnitRole::HealerSupport => friendly_healers.push(idx),
-                UnitRole::Detonator => friendly_detonators.push(idx),
+                match profile.role {
+                    UnitRole::MeleeVanguard => friendly_vanguard.push(idx),
+                    UnitRole::RangedDirect => friendly_ranged.push(idx),
+                    UnitRole::ExplosiveArtillery => friendly_artillery.push(idx),
+                    UnitRole::HealerSupport => friendly_healers.push(idx),
+                    UnitRole::Detonator => friendly_detonators.push(idx),
+                }
             }
         } else if u.is_enemy_perceivable(world, bot_team) {
             let profile = roles.unit_profile(world, idx);
             let val = u.combat_value(&profile);
             enemy_points.push((u.position, val));
+            if is_assassin && u.is_vip {
+                enemy_vips.push((idx, u.position));
+            }
             if matches!(
                 profile.role,
                 UnitRole::RangedDirect | UnitRole::ExplosiveArtillery
@@ -308,6 +350,8 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
         friendly_artillery,
         friendly_healers,
         friendly_detonators,
+        friendly_vips,
+        enemy_vips,
         friendly_points,
         enemy_points,
         prey_points,
@@ -439,12 +483,15 @@ pub fn evaluate_strategic_plan_view<W: BotWorldView + ?Sized>(
 ) -> StrategicPlan {
     let raw_game_type = world.game_type();
     let mode = match raw_game_type {
+        GAME_TYPE_STEAL_THE_BACON => GameModeKind::StealTheBacon,
         GAME_TYPE_KING_OF_THE_HILL => GameModeKind::KingOfTheHill,
         GAME_TYPE_LAST_MAN_ON_THE_HILL => GameModeKind::LastManOnTheHill,
         GAME_TYPE_TERRITORIES => GameModeKind::Territories,
+        GAME_TYPE_CAPTURES => GameModeKind::Captures,
         GAME_TYPE_SCAVENGER_HUNT => GameModeKind::ScavengerHunt,
         GAME_TYPE_FLAG_RALLY => GameModeKind::FlagRally,
         GAME_TYPE_STAMPEDE => GameModeKind::Stampede,
+        GAME_TYPE_ASSASSIN => GameModeKind::Assassin,
         GAME_TYPE_HUNTING => GameModeKind::Hunting,
         _ => GameModeKind::BodyCount,
     };
@@ -452,8 +499,10 @@ pub fn evaluate_strategic_plan_view<W: BotWorldView + ?Sized>(
     let policy_eval = if params.use_learned_policy && params.policy_weight_pct > 0 {
         let feats =
             extract_policy_features_view(world, bot_team, snapshot, terrain, influence, roles);
-        let has_obj = !matches!(mode, GameModeKind::BodyCount | GameModeKind::Hunting)
-            && has_active_objective_flag_view(world, bot_team, snapshot.army_center);
+        let has_obj = !matches!(
+            mode,
+            GameModeKind::BodyCount | GameModeKind::Hunting | GameModeKind::Assassin
+        ) && has_active_objective_flag_view(world, bot_team, snapshot.army_center);
         Some(policy.evaluate(&feats, has_obj))
     } else {
         None
@@ -467,6 +516,18 @@ pub fn evaluate_strategic_plan_view<W: BotWorldView + ?Sized>(
     let posture = match mode {
         GameModeKind::BodyCount => evaluate_body_count_posture(
             world,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval.as_ref(),
+            rng,
+        ),
+        GameModeKind::StealTheBacon => evaluate_steal_the_bacon_posture(
+            world,
+            bot_team,
             params,
             snapshot,
             terrain,
@@ -512,6 +573,18 @@ pub fn evaluate_strategic_plan_view<W: BotWorldView + ?Sized>(
             policy_eval.as_ref(),
             rng,
         ),
+        GameModeKind::Captures => evaluate_captures_posture(
+            world,
+            bot_team,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval.as_ref(),
+            rng,
+        ),
         GameModeKind::ScavengerHunt | GameModeKind::FlagRally => evaluate_rally_posture(
             world,
             bot_team,
@@ -534,6 +607,15 @@ pub fn evaluate_strategic_plan_view<W: BotWorldView + ?Sized>(
             primary_threat,
             active_enemy_teams,
             policy_eval.as_ref(),
+            rng,
+        ),
+        GameModeKind::Assassin => evaluate_assassin_posture(
+            world,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
             rng,
         ),
         GameModeKind::Hunting => evaluate_hunting_posture(
@@ -713,7 +795,76 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             );
             (anchor, threat_pos, false, None)
         }
+        StrategicPosture::StealTheBacon {
+            we_hold,
+            escort_pos,
+            endgame,
+            threat_pos,
+            ..
+        } => (escort_pos, threat_pos, endgame || !we_hold, None),
+        StrategicPosture::CaptureBalls {
+            defend_pos,
+            threat_pos,
+            ..
+        } => (defend_pos, threat_pos, true, None),
+        StrategicPosture::AssassinHunt { enemy_vip_pos, .. } => {
+            let anchor = terrain.choose_vanguard_anchor(
+                snapshot.army_center,
+                enemy_vip_pos,
+                MAX_ADVANCE_STEP_WU,
+                influence,
+            );
+            (anchor, enemy_vip_pos, false, None)
+        }
     };
+
+    if let StrategicPosture::AssassinHunt {
+        vip_safe_pos,
+        threat_pos: vip_threat,
+        ..
+    } = plan.posture
+        && !snapshot.friendly_vips.is_empty()
+        && out.len() < budget_left
+    {
+        let vip_ids: Vec<u16> = snapshot
+            .friendly_vips
+            .iter()
+            .copied()
+            .filter_map(|idx| {
+                let u = world.unit(idx)?;
+                (!micro_memory.is_unit_micro_moving(u.id, tick)).then_some(u.id)
+            })
+            .collect();
+        if !vip_ids.is_empty() {
+            let vip_facing = arctangent(
+                vip_threat.0.wrapping_sub(vip_safe_pos.0),
+                vip_threat.1.wrapping_sub(vip_safe_pos.1),
+            );
+            if should_send_squad_move(
+                &memory.vip,
+                vip_safe_pos,
+                vip_facing,
+                vip_ids.len(),
+                tick,
+                hysteresis_wu,
+            ) && let Some(pkt) = encoder.encode_movement(
+                bot_net_id,
+                &vip_ids,
+                &[vip_safe_pos],
+                None,
+                Some(vip_facing),
+            ) {
+                record_squad_move(
+                    &mut memory.vip,
+                    vip_safe_pos,
+                    vip_facing,
+                    vip_ids.len(),
+                    tick,
+                );
+                out.push(pkt);
+            }
+        }
+    }
 
     let aoe_nearby = is_enemy_aoe_nearby(
         snapshot,
@@ -1126,6 +1277,316 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     out.push(pkt);
                 }
             }
+        } else if let StrategicPosture::StealTheBacon {
+            ball_pos,
+            ball_object,
+            holder_team,
+            we_hold,
+            escort_pos,
+            keep_away_pos,
+            threat_pos,
+            ..
+        } = plan.posture
+            && !free_indices.is_empty()
+        {
+            let mut remaining = free_indices;
+            if holder_team < 0 {
+                let best_pos = remaining
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, &idx)| {
+                        let p = roles.unit_profile(world, idx);
+                        let (hp, dist) = world.unit(idx).map_or((0, i32::MAX), |u| {
+                            (
+                                u.health,
+                                distance2d(u.position.0 - ball_pos.0, u.position.1 - ball_pos.1),
+                            )
+                        });
+                        p.base_speed * 2 + hp / 4 - dist / 16
+                    })
+                    .map(|(pos, _)| pos);
+                if let Some(pos) = best_pos {
+                    let carrier_idx = remaining.remove(pos);
+                    if let Some(u) = world.unit(carrier_idx)
+                        && out.len() < budget_left
+                    {
+                        let facing = arctangent(
+                            ball_pos.0.wrapping_sub(u.position.0),
+                            ball_pos.1.wrapping_sub(u.position.1),
+                        );
+                        if should_send_squad_move(
+                            &memory.vanguard_scout,
+                            ball_pos,
+                            facing,
+                            1,
+                            tick,
+                            hysteresis_wu,
+                        ) {
+                            let pkt = ball_object
+                                .and_then(|(obj_idx, obj_id)| {
+                                    encoder.encode_pick_up(bot_net_id, obj_idx, obj_id, &[u.id])
+                                })
+                                .or_else(|| {
+                                    encoder.encode_movement(
+                                        bot_net_id,
+                                        &[u.id],
+                                        &[ball_pos],
+                                        None,
+                                        Some(facing),
+                                    )
+                                });
+                            if let Some(pkt) = pkt {
+                                record_squad_move(
+                                    &mut memory.vanguard_scout,
+                                    ball_pos,
+                                    facing,
+                                    1,
+                                    tick,
+                                );
+                                out.push(pkt);
+                            }
+                        }
+                    }
+                }
+            } else if we_hold {
+                let carrier_pos = remaining
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, &idx)| {
+                        let u = world.unit(idx)?;
+                        let d = distance2d(u.position.0 - ball_pos.0, u.position.1 - ball_pos.1);
+                        (d <= 2 * WORLD_UNITS_PER_CELL).then_some((d, pos))
+                    })
+                    .min_by_key(|&(d, _)| d)
+                    .map(|(_, pos)| pos);
+                if let Some(pos) = carrier_pos {
+                    let carrier_idx = remaining.remove(pos);
+                    if let Some(u) = world.unit(carrier_idx)
+                        && out.len() < budget_left
+                    {
+                        let facing = arctangent(
+                            threat_pos.0.wrapping_sub(keep_away_pos.0),
+                            threat_pos.1.wrapping_sub(keep_away_pos.1),
+                        );
+                        if should_send_squad_move(
+                            &memory.vanguard_scout,
+                            keep_away_pos,
+                            facing,
+                            1,
+                            tick,
+                            hysteresis_wu,
+                        ) && let Some(pkt) = encoder.encode_movement(
+                            bot_net_id,
+                            &[u.id],
+                            &[keep_away_pos],
+                            None,
+                            Some(facing),
+                        ) {
+                            record_squad_move(
+                                &mut memory.vanguard_scout,
+                                keep_away_pos,
+                                facing,
+                                1,
+                                tick,
+                            );
+                            out.push(pkt);
+                        }
+                    }
+                }
+            }
+
+            let escort_ids: Vec<u16> = remaining
+                .into_iter()
+                .filter_map(|idx| world.unit(idx).map(|u| u.id))
+                .collect();
+            if !escort_ids.is_empty() && out.len() < budget_left {
+                let escort_facing = arctangent(
+                    threat_pos.0.wrapping_sub(escort_pos.0),
+                    threat_pos.1.wrapping_sub(escort_pos.1),
+                );
+                let form = if escort_ids.len() <= 5 {
+                    FORMATION_SHORT_LINE
+                } else {
+                    FORMATION_LONG_LINE
+                };
+                if should_send_squad_move(
+                    &memory.vanguard,
+                    escort_pos,
+                    escort_facing,
+                    escort_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                ) && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &escort_ids,
+                    &[escort_pos],
+                    Some(form),
+                    Some(escort_facing),
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard,
+                        escort_pos,
+                        escort_facing,
+                        escort_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
+            }
+        } else if let StrategicPosture::CaptureBalls {
+            goal_center,
+            pickup_ball_pos,
+            pickup_ball_object,
+            carried_ball_pos,
+            defend_pos,
+            threat_pos,
+        } = plan.posture
+            && !free_indices.is_empty()
+        {
+            let mut remaining = free_indices;
+            if let Some(cpos) = carried_ball_pos {
+                let carrier_pos = remaining
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, &idx)| {
+                        let u = world.unit(idx)?;
+                        let d = distance2d(u.position.0 - cpos.0, u.position.1 - cpos.1);
+                        (d <= 2 * WORLD_UNITS_PER_CELL).then_some((d, pos))
+                    })
+                    .min_by_key(|&(d, _)| d)
+                    .map(|(_, pos)| pos);
+                if let Some(pos) = carrier_pos {
+                    let carrier_idx = remaining.remove(pos);
+                    if let Some(u) = world.unit(carrier_idx)
+                        && out.len() < budget_left
+                    {
+                        let facing = arctangent(
+                            goal_center.0.wrapping_sub(u.position.0),
+                            goal_center.1.wrapping_sub(u.position.1),
+                        );
+                        if should_send_squad_move(
+                            &memory.vanguard_flank,
+                            goal_center,
+                            facing,
+                            1,
+                            tick,
+                            hysteresis_wu,
+                        ) && let Some(pkt) = encoder.encode_movement(
+                            bot_net_id,
+                            &[u.id],
+                            &[goal_center],
+                            None,
+                            Some(facing),
+                        ) {
+                            record_squad_move(
+                                &mut memory.vanguard_flank,
+                                goal_center,
+                                facing,
+                                1,
+                                tick,
+                            );
+                            out.push(pkt);
+                        }
+                    }
+                }
+            }
+
+            if let Some(ppos) = pickup_ball_pos
+                && !remaining.is_empty()
+                && out.len() < budget_left
+            {
+                let runner_pos = remaining
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, &idx)| {
+                        let p = roles.unit_profile(world, idx);
+                        let dist = world.unit(idx).map_or(i32::MAX, |u| {
+                            distance2d(u.position.0 - ppos.0, u.position.1 - ppos.1)
+                        });
+                        p.base_speed * 2 - dist / 16
+                    })
+                    .map(|(pos, _)| pos);
+                if let Some(pos) = runner_pos {
+                    let runner_idx = remaining.remove(pos);
+                    if let Some(u) = world.unit(runner_idx) {
+                        let facing = arctangent(
+                            ppos.0.wrapping_sub(u.position.0),
+                            ppos.1.wrapping_sub(u.position.1),
+                        );
+                        if should_send_squad_move(
+                            &memory.vanguard_scout,
+                            ppos,
+                            facing,
+                            1,
+                            tick,
+                            hysteresis_wu,
+                        ) {
+                            let pkt = pickup_ball_object
+                                .and_then(|(obj_idx, obj_id)| {
+                                    encoder.encode_pick_up(bot_net_id, obj_idx, obj_id, &[u.id])
+                                })
+                                .or_else(|| {
+                                    encoder.encode_movement(
+                                        bot_net_id,
+                                        &[u.id],
+                                        &[ppos],
+                                        None,
+                                        Some(facing),
+                                    )
+                                });
+                            if let Some(pkt) = pkt {
+                                record_squad_move(
+                                    &mut memory.vanguard_scout,
+                                    ppos,
+                                    facing,
+                                    1,
+                                    tick,
+                                );
+                                out.push(pkt);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let defend_ids: Vec<u16> = remaining
+                .into_iter()
+                .filter_map(|idx| world.unit(idx).map(|u| u.id))
+                .collect();
+            if !defend_ids.is_empty() && out.len() < budget_left {
+                let defend_facing = arctangent(
+                    threat_pos.0.wrapping_sub(defend_pos.0),
+                    threat_pos.1.wrapping_sub(defend_pos.1),
+                );
+                let form = if defend_ids.len() <= 5 {
+                    FORMATION_SHORT_LINE
+                } else {
+                    FORMATION_LONG_LINE
+                };
+                if should_send_squad_move(
+                    &memory.vanguard,
+                    defend_pos,
+                    defend_facing,
+                    defend_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                ) && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &defend_ids,
+                    &[defend_pos],
+                    Some(form),
+                    Some(defend_facing),
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard,
+                        defend_pos,
+                        defend_facing,
+                        defend_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
+            }
         } else if !free_indices.is_empty() {
             let free_vanguard: Vec<u16> = free_indices
                 .into_iter()
@@ -1397,8 +1858,19 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
         } else {
             0
         };
-        let raw_healer_goal =
-            offset_relative_to_axis(front_anchor, threat_pos, healer_standoff, healer_lateral);
+        let raw_healer_goal = if let StrategicPosture::AssassinHunt { vip_safe_pos, .. } =
+            plan.posture
+            && !snapshot.friendly_vips.is_empty()
+        {
+            offset_relative_to_axis(
+                vip_safe_pos,
+                threat_pos,
+                -WORLD_UNITS_PER_CELL,
+                healer_lateral,
+            )
+        } else {
+            offset_relative_to_axis(front_anchor, threat_pos, healer_standoff, healer_lateral)
+        };
         let healer_goal = separate_squad_goal(
             raw_healer_goal,
             front_anchor,
@@ -2367,6 +2839,378 @@ fn evaluate_hunting_posture<W: BotWorldView + ?Sized>(
     StrategicPosture::HuntPrey {
         prey_pos,
         threat_pos: close_hunter.unwrap_or(prey_pos),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_steal_the_bacon_posture<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    primary_threat: (i32, i32),
+    active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
+    rng: &mut BotRng,
+) -> StrategicPosture {
+    let mut best_ball = None;
+    for idx in 0..world.objective_flag_count() {
+        let Some(flag) = world.objective_flag(idx) else {
+            continue;
+        };
+        let ball_bonus = if flag.is_movable_ball { 100_000i64 } else { 0 };
+        let held_bonus = if flag.holder_team == bot_team {
+            2_000i64
+        } else {
+            0
+        };
+        let dist = distance2d(
+            flag.position.0 - snapshot.army_center.0,
+            flag.position.1 - snapshot.army_center.1,
+        );
+        let score = ball_bonus + held_bonus - i64::from(dist);
+        if best_ball.is_none_or(|(b, _)| score > b) {
+            best_ball = Some((score, flag));
+        }
+    }
+    let Some((_, ball)) = best_ball else {
+        return evaluate_body_count_posture(
+            world,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval,
+            rng,
+        );
+    };
+
+    let ball_pos = ball.position;
+    let ball_object = (ball.object_index >= 0 && ball.object_identifier != 0)
+        .then_some((ball.object_index, ball.object_identifier));
+    let we_hold = ball.holder_team == bot_team
+        || (ball.holder_team >= 0 && world.teams_are_allied(bot_team, ball.holder_team));
+    let endgame = match world.game_state() {
+        2 => world.game_timer() <= LMOTH_ENDGAME_TICKS,
+        1 | 3 | 4 => true,
+        _ => false,
+    };
+    let threat_pos = nearest_enemy_position(snapshot, ball_pos).unwrap_or(primary_threat);
+
+    let keep_away_pos = if we_hold && !snapshot.enemy_points.is_empty() {
+        let raw = offset_relative_to_axis(ball_pos, threat_pos, 6 * WORLD_UNITS_PER_CELL, 0);
+        let tile = terrain.tile_at_world(raw.0, raw.1);
+        if tile.is_walkable() && tile.media != MediaDepth::Deep {
+            raw
+        } else {
+            terrain.choose_high_ground_staging(
+                ball_pos,
+                threat_pos,
+                6 * WORLD_UNITS_PER_CELL,
+                14 * WORLD_UNITS_PER_CELL,
+                influence,
+            )
+        }
+    } else {
+        ball_pos
+    };
+
+    let escort_pos = if we_hold {
+        if snapshot.enemy_points.is_empty() {
+            ball_pos
+        } else {
+            let dx = threat_pos.0 - ball_pos.0;
+            let dy = threat_pos.1 - ball_pos.1;
+            let d = distance2d(dx, dy).max(1);
+            let lead = (3 * WORLD_UNITS_PER_CELL).min(d / 2);
+            let raw = (
+                ball_pos.0 + ((i64::from(dx) * i64::from(lead)) / i64::from(d)) as i32,
+                ball_pos.1 + ((i64::from(dy) * i64::from(lead)) / i64::from(d)) as i32,
+            );
+            terrain.choose_vanguard_anchor(
+                snapshot.army_center,
+                raw,
+                MAX_ADVANCE_STEP_WU,
+                influence,
+            )
+        }
+    } else if ball.holder_team < 0 {
+        if snapshot.enemy_points.is_empty() {
+            ball_pos
+        } else {
+            let dx = threat_pos.0 - ball_pos.0;
+            let dy = threat_pos.1 - ball_pos.1;
+            let d = distance2d(dx, dy).max(1);
+            let lead = (2 * WORLD_UNITS_PER_CELL).min(d / 2);
+            let raw = (
+                ball_pos.0 + ((i64::from(dx) * i64::from(lead)) / i64::from(d)) as i32,
+                ball_pos.1 + ((i64::from(dy) * i64::from(lead)) / i64::from(d)) as i32,
+            );
+            terrain.choose_vanguard_anchor(
+                snapshot.army_center,
+                raw,
+                MAX_ADVANCE_STEP_WU,
+                influence,
+            )
+        }
+    } else if endgame || active_enemy_teams <= 1 {
+        ball_pos
+    } else {
+        let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
+        let outnumbered = i64::from(snapshot.our_value) * 100
+            < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct);
+        if outnumbered {
+            terrain.choose_high_ground_staging(
+                snapshot.army_center,
+                ball_pos,
+                LMOTH_CAPTURE_RADIUS + 2 * WORLD_UNITS_PER_CELL,
+                LMOTH_CAPTURE_RADIUS + 6 * WORLD_UNITS_PER_CELL,
+                influence,
+            )
+        } else {
+            ball_pos
+        }
+    };
+
+    StrategicPosture::StealTheBacon {
+        ball_pos,
+        ball_object,
+        holder_team: ball.holder_team,
+        we_hold,
+        escort_pos,
+        keep_away_pos,
+        endgame,
+        threat_pos,
+    }
+}
+
+fn point_in_goal_zone(pos: (i32, i32), zone: [i32; 4]) -> bool {
+    let min_x = zone[0].min(zone[2]);
+    let max_x = zone[0].max(zone[2]);
+    let min_y = zone[1].min(zone[3]);
+    let max_y = zone[1].max(zone[3]);
+    pos.0 >= min_x && pos.0 <= max_x && pos.1 >= min_y && pos.1 <= max_y
+}
+
+fn goal_zone_center(zone: [i32; 4]) -> (i32, i32) {
+    (
+        ((i64::from(zone[0]) + i64::from(zone[2])) / 2) as i32,
+        ((i64::from(zone[1]) + i64::from(zone[3])) / 2) as i32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_captures_posture<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    primary_threat: (i32, i32),
+    active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
+    rng: &mut BotRng,
+) -> StrategicPosture {
+    let mut balls = Vec::new();
+    for idx in 0..world.objective_flag_count() {
+        let Some(flag) = world.objective_flag(idx) else {
+            continue;
+        };
+        if flag.is_movable_ball {
+            balls.push(flag);
+        }
+    }
+    if balls.is_empty() {
+        for idx in 0..world.objective_flag_count() {
+            if let Some(flag) = world.objective_flag(idx) {
+                balls.push(flag);
+            }
+        }
+    }
+    if balls.is_empty() {
+        return evaluate_body_count_posture(
+            world,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval,
+            rng,
+        );
+    }
+
+    let our_goal_zone = world.goal_zone_for_team(bot_team);
+    let goal_center = our_goal_zone.map_or_else(
+        || {
+            terrain.choose_high_ground_staging(
+                snapshot.army_center,
+                primary_threat,
+                5 * WORLD_UNITS_PER_CELL,
+                10 * WORLD_UNITS_PER_CELL,
+                influence,
+            )
+        },
+        goal_zone_center,
+    );
+
+    let mut carried_ball_pos: Option<(i32, i32)> = None;
+    let mut best_pickup: Option<(i64, usize)> = None;
+    let mut nearest_enemy_carrier: Option<(i32, (i32, i32))> = None;
+
+    for (ball_idx, ball) in balls.iter().enumerate() {
+        if our_goal_zone.is_some_and(|z| point_in_goal_zone(ball.position, z)) {
+            continue;
+        }
+        let held_by_us = ball.holder_team == bot_team
+            || (ball.holder_team >= 0 && world.teams_are_allied(bot_team, ball.holder_team));
+        let friendly_adjacent = snapshot.friendly_points.iter().any(|&(fp, _)| {
+            distance2d(fp.0 - ball.position.0, fp.1 - ball.position.1) <= 2 * WORLD_UNITS_PER_CELL
+        });
+
+        if held_by_us && friendly_adjacent {
+            if carried_ball_pos.is_none() {
+                carried_ball_pos = Some(ball.position);
+            }
+            continue;
+        }
+
+        let enemy_held = ball.holder_team >= 0
+            && ball.holder_team != bot_team
+            && !world.teams_are_allied(bot_team, ball.holder_team);
+        if enemy_held {
+            let d_goal = distance2d(
+                ball.position.0 - goal_center.0,
+                ball.position.1 - goal_center.1,
+            );
+            if nearest_enemy_carrier.is_none_or(|(bd, _)| d_goal < bd) {
+                nearest_enemy_carrier = Some((d_goal, ball.position));
+            }
+        }
+
+        let neutral_bonus = if ball.holder_team < 0 { 2_000i64 } else { 0 };
+        let dist = distance2d(
+            ball.position.0 - snapshot.army_center.0,
+            ball.position.1 - snapshot.army_center.1,
+        );
+        let score = neutral_bonus - i64::from(dist);
+        if best_pickup.is_none_or(|(b, _)| score > b) {
+            best_pickup = Some((score, ball_idx));
+        }
+    }
+
+    let (pickup_ball_pos, pickup_ball_object) = match best_pickup {
+        Some((_, idx)) => {
+            let b = balls[idx];
+            let obj = (b.object_index >= 0 && b.object_identifier != 0)
+                .then_some((b.object_index, b.object_identifier));
+            (Some(b.position), obj)
+        }
+        None => (None, None),
+    };
+
+    let threat_pos = nearest_enemy_carrier
+        .map(|(_, pos)| pos)
+        .or_else(|| nearest_enemy_position(snapshot, goal_center))
+        .unwrap_or(primary_threat);
+
+    let defend_pos = if let Some((_, carrier_pos)) = nearest_enemy_carrier
+        && distance2d(carrier_pos.0 - goal_center.0, carrier_pos.1 - goal_center.1)
+            <= 12 * WORLD_UNITS_PER_CELL
+    {
+        terrain.choose_vanguard_anchor(
+            snapshot.army_center,
+            carrier_pos,
+            MAX_ADVANCE_STEP_WU,
+            influence,
+        )
+    } else if snapshot.enemy_points.is_empty() {
+        goal_center
+    } else {
+        let dx = threat_pos.0 - goal_center.0;
+        let dy = threat_pos.1 - goal_center.1;
+        let d = distance2d(dx, dy).max(1);
+        let lead = (3 * WORLD_UNITS_PER_CELL).min(d / 2);
+        let raw = (
+            goal_center.0 + ((i64::from(dx) * i64::from(lead)) / i64::from(d)) as i32,
+            goal_center.1 + ((i64::from(dy) * i64::from(lead)) / i64::from(d)) as i32,
+        );
+        terrain.choose_vanguard_anchor(snapshot.army_center, raw, MAX_ADVANCE_STEP_WU, influence)
+    };
+
+    StrategicPosture::CaptureBalls {
+        goal_center,
+        pickup_ball_pos,
+        pickup_ball_object,
+        carried_ball_pos,
+        defend_pos,
+        threat_pos,
+    }
+}
+
+fn evaluate_assassin_posture<W: BotWorldView + ?Sized>(
+    world: &W,
+    _params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    primary_threat: (i32, i32),
+    rng: &mut BotRng,
+) -> StrategicPosture {
+    let enemy_vip_pos = snapshot
+        .enemy_vips
+        .iter()
+        .min_by_key(|&&(_, pos)| {
+            distance2d(
+                pos.0 - snapshot.army_center.0,
+                pos.1 - snapshot.army_center.1,
+            )
+        })
+        .map(|&(_, pos)| pos)
+        .unwrap_or_else(|| {
+            if snapshot.enemy_points.is_empty() {
+                roam_waypoint(world, snapshot.army_center, rng)
+            } else {
+                primary_threat
+            }
+        });
+
+    let vip_threat = snapshot
+        .friendly_vips
+        .first()
+        .and_then(|&slot| world.unit(slot))
+        .and_then(|u| nearest_enemy_position(snapshot, u.position))
+        .unwrap_or(enemy_vip_pos);
+
+    let raw_vip_safe = offset_relative_to_axis(
+        snapshot.army_center,
+        vip_threat,
+        6 * WORLD_UNITS_PER_CELL,
+        0,
+    );
+    let safe_tile = terrain.tile_at_world(raw_vip_safe.0, raw_vip_safe.1);
+    let vip_safe_pos = if safe_tile.is_walkable() && safe_tile.media != MediaDepth::Deep {
+        raw_vip_safe
+    } else {
+        terrain.choose_high_ground_staging(
+            snapshot.army_center,
+            vip_threat,
+            6 * WORLD_UNITS_PER_CELL,
+            12 * WORLD_UNITS_PER_CELL,
+            influence,
+        )
+    };
+
+    StrategicPosture::AssassinHunt {
+        enemy_vip_pos,
+        vip_safe_pos,
+        threat_pos: vip_threat,
     }
 }
 
