@@ -2,9 +2,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
 use mandrake_common::FourCC;
+use mandrake_net::game_kind::GameKind;
 use mandrake_server::bot::arena::{
-    ArenaEnvironment, BenchConfig, RefinePolicyConfig, TrainConfig, run_mirrored_policy_benchmark,
-    run_nes_training, run_policy_refinement,
+    ArenaEnvironment, BenchConfig, RefinePolicyConfig, TrainConfig, default_arena_maps,
+    default_arena_modes, game_slug, params_const_name_for_game, parse_arena_game_kind,
+    policy_const_name_for_game, run_mirrored_policy_benchmark_with_films, run_nes_training,
+    run_policy_refinement,
 };
 use mandrake_server::bot::imitation::{
     ImitationTrainConfig, extract_imitation_dataset, train_imitation_policy,
@@ -36,9 +39,10 @@ fn print_usage() {
     println!(
         "Usage:\n\
          \x20 mandrake-bot-arena bench [options]\n\
-         \x20   --data-dir <PATH>          Myth II folder (defaults to MYTH2_DATA_DIR / auto-detect)\n\
-         \x20   --myth3-dir <PATH>         Optional Myth III folder for M3-in-M2 maps\n\
-         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu)\n\
+         \x20   --game <myth2|tfl|myth3>   Game engine (default: myth2)\n\
+         \x20   --data-dir <PATH>          Game folder (defaults to MYTH2/TFL/MYTH3_DATA_DIR / auto-detect)\n\
+         \x20   --myth3-dir <PATH>         Optional Myth III folder for M3-in-M2 maps (myth2 only)\n\
+         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu / 58cm / 20ca)\n\
          \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
          \x20   --pairs <N>                Mirrored-seed pairs (default: 30 -> 60 matches)\n\
          \x20   --max-ticks <T>            Match time limit in ticks (default: 5400)\n\
@@ -47,11 +51,13 @@ fn print_usage() {
          \x20   --candidate <TIER|TOML>    easy | normal | hard | path/to/params.toml (default: hard)\n\
          \x20   --baseline <TIER|TOML>     easy | normal | hard | path/to/params.toml (default: normal)\n\
          \x20   --candidate-policy <SPEC>  baked | off | path/to/policy.toml (default: baked)\n\
-         \x20   --baseline-policy <SPEC>   baked | off | path/to/policy.toml (default: baked)\n\n\
+         \x20   --baseline-policy <SPEC>   baked | off | path/to/policy.toml (default: baked)\n\
+         \x20   --films-dir <PATH>         Optional directory to write recorded .m2rec/.tflrec/.m3rec films\n\n\
          \x20 mandrake-bot-arena train [options]\n\
-         \x20   --data-dir <PATH>          Myth II folder\n\
-         \x20   --myth3-dir <PATH>         Optional Myth III folder\n\
-         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu)\n\
+         \x20   --game <myth2|tfl|myth3>   Game engine (default: myth2)\n\
+         \x20   --data-dir <PATH>          Game folder (defaults to MYTH2/TFL/MYTH3_DATA_DIR / auto-detect)\n\
+         \x20   --myth3-dir <PATH>         Optional Myth III folder (myth2 only)\n\
+         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu / 58cm / 20ca)\n\
          \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
          \x20   --generations <N>          NES generations (default: 8)\n\
          \x20   --population <N>           Antithetic candidates per generation (default: 8)\n\
@@ -73,10 +79,11 @@ fn print_usage() {
          \x20   --threads <N>              Worker threads for parallel film replay (default: 0)\n\
          \x20   --out <PATH.toml>          Output TOML path for quantized Q8 TacticalPolicyNet\n\n\
          \x20 mandrake-bot-arena refine-policy [options]\n\
-         \x20   --init <PATH.toml>         Behavioral-cloned TacticalPolicyNet TOML checkpoint\n\
-         \x20   --data-dir <PATH>          Myth II folder (defaults to MYTH2_DATA_DIR / auto-detect)\n\
-         \x20   --myth3-dir <PATH>         Optional Myth III folder\n\
-         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu)\n\
+         \x20   --game <myth2|tfl|myth3>   Game engine (default: myth2)\n\
+         \x20   --init <baked|PATH.toml>   Starting TacticalPolicyNet prior (default: baked)\n\
+         \x20   --data-dir <PATH>          Game folder (defaults to MYTH2/TFL/MYTH3_DATA_DIR / auto-detect)\n\
+         \x20   --myth3-dir <PATH>         Optional Myth III folder (myth2 only)\n\
+         \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu / 58cm / 20ca)\n\
          \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
          \x20   --generations <N>          Self-play NES generations (default: 12)\n\
          \x20   --population <N>           Antithetic candidates per generation (default: 8)\n\
@@ -91,10 +98,11 @@ fn print_usage() {
 }
 
 fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
+    let mut game = GameKind::Myth2;
     let mut data_dir: Option<PathBuf> = None;
     let mut myth3_dir: Option<PathBuf> = None;
-    let mut maps_raw = String::from("85gi,10ph,50gu");
-    let mut modes_raw = String::from("0,2,9");
+    let mut maps_raw: Option<String> = None;
+    let mut modes_raw: Option<String> = None;
     let mut pairs = 30usize;
     let mut max_ticks = 5_400u32;
     let mut seed_base = 20_261_221u32;
@@ -103,6 +111,7 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
     let mut baseline_spec = String::from("normal");
     let mut candidate_policy_spec = String::from("baked");
     let mut baseline_policy_spec = String::from("baked");
+    let mut films_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -115,10 +124,11 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
             .get(i + 1)
             .with_context(|| format!("missing value for {flag}"))?;
         match flag {
+            "--game" => game = parse_arena_game_kind(val)?,
             "--data-dir" => data_dir = Some(PathBuf::from(val)),
             "--myth3-dir" => myth3_dir = Some(PathBuf::from(val)),
-            "--maps" => maps_raw = val.clone(),
-            "--modes" => modes_raw = val.clone(),
+            "--maps" => maps_raw = Some(val.clone()),
+            "--modes" => modes_raw = Some(val.clone()),
             "--pairs" => pairs = val.parse().context("invalid --pairs")?,
             "--max-ticks" => max_ticks = val.parse().context("invalid --max-ticks")?,
             "--seed" => seed_base = val.parse().context("invalid --seed")?,
@@ -127,30 +137,34 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
             "--baseline" => baseline_spec = val.clone(),
             "--candidate-policy" => candidate_policy_spec = val.clone(),
             "--baseline-policy" => baseline_policy_spec = val.clone(),
+            "--films-dir" => films_dir = Some(PathBuf::from(val)),
             other => bail!("unknown bench option {other:?}"),
         }
         i += 2;
     }
 
-    let resolved_dir = resolve_myth2_dir(data_dir)?;
-    let maps = parse_maps(&maps_raw)?;
-    let modes = parse_modes(&modes_raw)?;
-    let mut candidate = parse_params_spec(&candidate_spec)?;
-    let mut baseline = parse_params_spec(&baseline_spec)?;
-    let candidate_policy = apply_policy_spec(&mut candidate, &candidate_policy_spec)?;
-    let baseline_policy = apply_policy_spec(&mut baseline, &baseline_policy_spec)?;
+    let resolved_dir = resolve_game_dir(game, data_dir)?;
+    let maps_str = maps_raw.unwrap_or_else(|| default_arena_maps(game).to_owned());
+    let modes_str = modes_raw.unwrap_or_else(|| default_arena_modes(game).to_owned());
+    let maps = parse_maps(&maps_str)?;
+    let modes = parse_modes(&modes_str)?;
+    let mut candidate = parse_params_spec(&candidate_spec, game)?;
+    let mut baseline = parse_params_spec(&baseline_spec, game)?;
+    let candidate_policy = apply_policy_spec(&mut candidate, &candidate_policy_spec, game)?;
+    let baseline_policy = apply_policy_spec(&mut baseline, &baseline_policy_spec, game)?;
 
-    let env = ArenaEnvironment::load(&resolved_dir, myth3_dir.as_deref(), &maps)?;
+    let env = ArenaEnvironment::load_for_game(game, &resolved_dir, myth3_dir.as_deref(), &maps)?;
     println!(
-        "Running mirrored benchmark: {} ({candidate_spec}, policy={candidate_policy_spec}) vs {} ({baseline_spec}, policy={baseline_policy_spec}) | {} pairs ({} games) | maps={} | modes={modes:?} | max_ticks={max_ticks}",
-        describe_tier(&candidate),
-        describe_tier(&baseline),
+        "Running {} mirrored benchmark: {} ({candidate_spec}, policy={candidate_policy_spec}) vs {} ({baseline_spec}, policy={baseline_policy_spec}) | {} pairs ({} games) | maps={} | modes={modes:?} | max_ticks={max_ticks}",
+        game_slug(game),
+        describe_tier(&candidate, game),
+        describe_tier(&baseline, game),
         pairs,
         pairs * 2,
-        maps_raw,
+        maps_str,
     );
 
-    let summary = run_mirrored_policy_benchmark(
+    let summary = run_mirrored_policy_benchmark_with_films(
         &env,
         &BenchConfig {
             maps,
@@ -164,6 +178,7 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
         },
         candidate_policy,
         baseline_policy,
+        films_dir.as_deref(),
     )?;
 
     print_bench_summary(&candidate_spec, &baseline_spec, &summary);
@@ -178,10 +193,11 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
 }
 
 fn cmd_train(args: &[String]) -> anyhow::Result<()> {
+    let mut game = GameKind::Myth2;
     let mut data_dir: Option<PathBuf> = None;
     let mut myth3_dir: Option<PathBuf> = None;
-    let mut maps_raw = String::from("85gi,10ph,50gu");
-    let mut modes_raw = String::from("0,2,9");
+    let mut maps_raw: Option<String> = None;
+    let mut modes_raw: Option<String> = None;
     let mut generations = 8usize;
     let mut population = 8usize;
     let mut eval_pairs = 6usize;
@@ -203,10 +219,11 @@ fn cmd_train(args: &[String]) -> anyhow::Result<()> {
             .get(i + 1)
             .with_context(|| format!("missing value for {flag}"))?;
         match flag {
+            "--game" => game = parse_arena_game_kind(val)?,
             "--data-dir" => data_dir = Some(PathBuf::from(val)),
             "--myth3-dir" => myth3_dir = Some(PathBuf::from(val)),
-            "--maps" => maps_raw = val.clone(),
-            "--modes" => modes_raw = val.clone(),
+            "--maps" => maps_raw = Some(val.clone()),
+            "--modes" => modes_raw = Some(val.clone()),
             "--generations" => generations = val.parse().context("invalid --generations")?,
             "--population" => population = val.parse().context("invalid --population")?,
             "--eval-pairs" => eval_pairs = val.parse().context("invalid --eval-pairs")?,
@@ -221,14 +238,17 @@ fn cmd_train(args: &[String]) -> anyhow::Result<()> {
         i += 2;
     }
 
-    let resolved_dir = resolve_myth2_dir(data_dir)?;
-    let maps = parse_maps(&maps_raw)?;
-    let modes = parse_modes(&modes_raw)?;
-    let initial = parse_params_spec(&init_spec)?.clamped_for_hard_training();
-    let env = ArenaEnvironment::load(&resolved_dir, myth3_dir.as_deref(), &maps)?;
+    let resolved_dir = resolve_game_dir(game, data_dir)?;
+    let maps_str = maps_raw.unwrap_or_else(|| default_arena_maps(game).to_owned());
+    let modes_str = modes_raw.unwrap_or_else(|| default_arena_modes(game).to_owned());
+    let maps = parse_maps(&maps_str)?;
+    let modes = parse_modes(&modes_str)?;
+    let initial = parse_params_spec(&init_spec, game)?.clamped_for_hard_training();
+    let env = ArenaEnvironment::load_for_game(game, &resolved_dir, myth3_dir.as_deref(), &maps)?;
 
     println!(
-        "Starting NES training: generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} maps={maps_raw} modes={modes:?} max_ticks={max_ticks}"
+        "Starting {} NES training: generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} maps={maps_str} modes={modes:?} max_ticks={max_ticks}",
+        game_slug(game)
     );
 
     let outcome = run_nes_training(
@@ -274,7 +294,9 @@ fn cmd_train(args: &[String]) -> anyhow::Result<()> {
 
     println!(
         "\nRust constant literal:\n{}",
-        outcome.best_params.to_rust_const("HARD")
+        outcome
+            .best_params
+            .to_rust_const(params_const_name_for_game(game))
     );
     Ok(())
 }
@@ -424,11 +446,12 @@ fn cmd_imitate(args: &[String]) -> anyhow::Result<()> {
 }
 
 fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
-    let mut init_path: Option<PathBuf> = None;
+    let mut game = GameKind::Myth2;
+    let mut init_spec = String::from("baked");
     let mut data_dir: Option<PathBuf> = None;
     let mut myth3_dir: Option<PathBuf> = None;
-    let mut maps_raw = String::from("85gi,10ph,50gu");
-    let mut modes_raw = String::from("0,2,9");
+    let mut maps_raw: Option<String> = None;
+    let mut modes_raw: Option<String> = None;
     let mut generations = 12usize;
     let mut population = 8usize;
     let mut eval_pairs = 6usize;
@@ -450,11 +473,12 @@ fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
             .get(i + 1)
             .with_context(|| format!("missing value for {flag}"))?;
         match flag {
-            "--init" => init_path = Some(PathBuf::from(val)),
+            "--game" => game = parse_arena_game_kind(val)?,
+            "--init" => init_spec = val.clone(),
             "--data-dir" => data_dir = Some(PathBuf::from(val)),
             "--myth3-dir" => myth3_dir = Some(PathBuf::from(val)),
-            "--maps" => maps_raw = val.clone(),
-            "--modes" => modes_raw = val.clone(),
+            "--maps" => maps_raw = Some(val.clone()),
+            "--modes" => modes_raw = Some(val.clone()),
             "--generations" => generations = val.parse().context("invalid --generations")?,
             "--population" => population = val.parse().context("invalid --population")?,
             "--eval-pairs" => eval_pairs = val.parse().context("invalid --eval-pairs")?,
@@ -469,15 +493,21 @@ fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
         i += 2;
     }
 
-    let init_path = init_path.context("--init <PATH.toml> is required for refine-policy")?;
-    let initial = TacticalPolicyNet::load_toml(&init_path).map_err(|e| anyhow!("{e}"))?;
-    let resolved_dir = resolve_myth2_dir(data_dir)?;
-    let maps = parse_maps(&maps_raw)?;
-    let modes = parse_modes(&modes_raw)?;
-    let env = ArenaEnvironment::load(&resolved_dir, myth3_dir.as_deref(), &maps)?;
+    let initial = if init_spec.eq_ignore_ascii_case("baked") {
+        TacticalPolicyNet::default_for(game)
+    } else {
+        TacticalPolicyNet::load_toml(Path::new(&init_spec)).map_err(|e| anyhow!("{e}"))?
+    };
+    let resolved_dir = resolve_game_dir(game, data_dir)?;
+    let maps_str = maps_raw.unwrap_or_else(|| default_arena_maps(game).to_owned());
+    let modes_str = modes_raw.unwrap_or_else(|| default_arena_modes(game).to_owned());
+    let maps = parse_maps(&maps_str)?;
+    let modes = parse_modes(&modes_str)?;
+    let env = ArenaEnvironment::load_for_game(game, &resolved_dir, myth3_dir.as_deref(), &maps)?;
 
     println!(
-        "Starting human-anchored policy refinement: generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} anchor_l2={anchor_l2} maps={maps_raw} modes={modes:?} max_ticks={max_ticks}"
+        "Starting {} human-anchored policy refinement: init={init_spec} generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} anchor_l2={anchor_l2} maps={maps_str} modes={modes:?} max_ticks={max_ticks}",
+        game_slug(game)
     );
 
     let outcome = run_policy_refinement(
@@ -513,10 +543,10 @@ fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
     }
 
     println!(
-        "\nRefined policy vs behavioral-cloned anchor (RMS drift {:.4}):",
+        "\nRefined policy vs anchor (RMS drift {:.4}):",
         outcome.anchor_rms_drift
     );
-    print_bench_summary("refined-v3", "imitated-anchor", &outcome.final_vs_initial);
+    print_bench_summary("refined-v3", "anchor", &outcome.final_vs_initial);
 
     if let Some(path) = &out_path {
         outcome
@@ -531,7 +561,9 @@ fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
 
     println!(
         "\nRust constant literal:\n{}",
-        outcome.best_policy.to_rust_const("TRAINED_V3")
+        outcome
+            .best_policy
+            .to_rust_const(policy_const_name_for_game(game))
     );
     Ok(())
 }
@@ -572,6 +604,61 @@ fn print_bench_summary(
         s.elapsed_secs,
         s.ticks_per_sec,
     );
+}
+
+fn resolve_game_dir(game: GameKind, explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    match game {
+        GameKind::Myth2 => resolve_myth2_dir(explicit),
+        GameKind::Tfl => resolve_env_or_conf_dir(explicit, "TFL_DATA_DIR", |p| p.tfl_data, "TFL"),
+        GameKind::Myth3 => {
+            resolve_env_or_conf_dir(explicit, "MYTH3_DATA_DIR", |p| p.myth3_data, "Myth III")
+        }
+    }
+}
+
+fn resolve_env_or_conf_dir(
+    explicit: Option<PathBuf>,
+    env_var: &str,
+    extract: impl Fn(mandrake_conf::toml_patch::ConfiguredGamePaths) -> Option<PathBuf>,
+    label: &str,
+) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    if let Some(env_dir) = std::env::var_os(env_var)
+        && !env_dir.is_empty()
+    {
+        return Ok(PathBuf::from(env_dir));
+    }
+    let home_dir = mandrake_common::user_dirs::home_dir();
+    let conf_name = mandrake_common::user_dirs::DEFAULT_CONF_NAME;
+    let mut conf_paths = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        conf_paths.push(cwd.join(conf_name));
+    }
+    if let Some(exe_dir) = mandrake_common::data_dirs::portable_exe_dir() {
+        conf_paths.push(exe_dir.join(conf_name));
+    }
+    if let Some(os_base) = mandrake_common::user_dirs::os_config_base() {
+        conf_paths.push(
+            os_base
+                .join(mandrake_common::user_dirs::APP_DIR)
+                .join(conf_name),
+        );
+    }
+    for conf_path in conf_paths {
+        if let Ok(text) = std::fs::read_to_string(&conf_path) {
+            let paths = mandrake_conf::toml_patch::read_game_paths(
+                &text,
+                conf_path.parent(),
+                home_dir.as_deref(),
+            );
+            if let Some(dir) = extract(paths) {
+                return Ok(dir);
+            }
+        }
+    }
+    bail!("could not locate {label} game data directory; pass --data-dir <PATH> or set {env_var}")
 }
 
 fn resolve_myth2_dir(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
@@ -629,16 +716,20 @@ fn parse_modes(raw: &str) -> anyhow::Result<Vec<i16>> {
     Ok(out)
 }
 
-fn parse_params_spec(spec: &str) -> anyhow::Result<BotParams> {
+fn parse_params_spec(spec: &str, game: GameKind) -> anyhow::Result<BotParams> {
     if let Some(diff) = BotDifficulty::parse(spec) {
-        return Ok(diff.params());
+        return Ok(diff.params_for(game));
     }
     BotParams::load_toml(Path::new(spec)).map_err(|e| anyhow!("{e}"))
 }
 
-fn apply_policy_spec(params: &mut BotParams, spec: &str) -> anyhow::Result<TacticalPolicyNet> {
+fn apply_policy_spec(
+    params: &mut BotParams,
+    spec: &str,
+    game: GameKind,
+) -> anyhow::Result<TacticalPolicyNet> {
     if spec.eq_ignore_ascii_case("baked") {
-        Ok(TacticalPolicyNet::TRAINED_V3)
+        Ok(TacticalPolicyNet::default_for(game))
     } else if spec.eq_ignore_ascii_case("off") {
         params.use_learned_policy = false;
         params.policy_weight_pct = 0;
@@ -652,12 +743,12 @@ fn apply_policy_spec(params: &mut BotParams, spec: &str) -> anyhow::Result<Tacti
     }
 }
 
-fn describe_tier(p: &BotParams) -> &'static str {
-    if *p == BotParams::EASY {
+fn describe_tier(p: &BotParams, game: GameKind) -> &'static str {
+    if *p == BotDifficulty::Easy.params_for(game) {
         "Easy"
-    } else if *p == BotParams::NORMAL {
+    } else if *p == BotDifficulty::Normal.params_for(game) {
         "Normal"
-    } else if *p == BotParams::HARD {
+    } else if *p == BotDifficulty::Hard.params_for(game) {
         "Hard"
     } else {
         "Custom"

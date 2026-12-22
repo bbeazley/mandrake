@@ -15,6 +15,7 @@ pub mod world;
 
 use std::collections::VecDeque;
 
+use mandrake_net::game_kind::GameKind;
 use mandrake_rec::CommandPacket;
 use mandrake_sim::Simulation;
 
@@ -122,13 +123,23 @@ impl BotBrain {
         bot_slot: usize,
         difficulty: BotDifficulty,
     ) -> Self {
+        Self::with_game_difficulty(game_seed, bot_net_id, bot_slot, GameKind::Myth2, difficulty)
+    }
+
+    pub fn with_game_difficulty(
+        game_seed: u32,
+        bot_net_id: u8,
+        bot_slot: usize,
+        game: GameKind,
+        difficulty: BotDifficulty,
+    ) -> Self {
         Self::new_internal(
             game_seed,
             bot_net_id,
             bot_slot,
             difficulty,
-            difficulty.params(),
-            TacticalPolicyNet::TRAINED_V3,
+            difficulty.params_for(game),
+            TacticalPolicyNet::default_for(game),
         )
     }
 
@@ -487,13 +498,24 @@ impl BotMatchRoster {
     }
 
     pub fn with_difficulty(game_seed: u32, bot_net_ids: &[u8], difficulty: BotDifficulty) -> Self {
+        Self::with_game_difficulty(game_seed, bot_net_ids, GameKind::Myth2, difficulty)
+    }
+
+    pub fn with_game_difficulty(
+        game_seed: u32,
+        bot_net_ids: &[u8],
+        game: GameKind,
+        difficulty: BotDifficulty,
+    ) -> Self {
         let mut sorted_ids: Vec<u8> = bot_net_ids.to_vec();
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
         let bots = sorted_ids
             .into_iter()
             .enumerate()
-            .map(|(slot, net_id)| BotBrain::with_difficulty(game_seed, net_id, slot, difficulty))
+            .map(|(slot, net_id)| {
+                BotBrain::with_game_difficulty(game_seed, net_id, slot, game, difficulty)
+            })
             .collect();
         Self {
             game_seed,
@@ -545,7 +567,23 @@ impl BotMatchRoster {
         bot_net_ids: &[u8],
         difficulty: BotDifficulty,
     ) -> Self {
-        let mut roster = Self::with_difficulty(game_seed, bot_net_ids, difficulty);
+        Self::from_world_view_with_game_difficulty(
+            world,
+            game_seed,
+            bot_net_ids,
+            GameKind::Myth2,
+            difficulty,
+        )
+    }
+
+    pub fn from_world_view_with_game_difficulty<W: BotWorldView + ?Sized>(
+        world: &W,
+        game_seed: u32,
+        bot_net_ids: &[u8],
+        game: GameKind,
+        difficulty: BotDifficulty,
+    ) -> Self {
+        let mut roster = Self::with_game_difficulty(game_seed, bot_net_ids, game, difficulty);
         roster.terrain = Some(TerrainGrid::from_world_view(world));
         roster
     }

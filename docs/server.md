@@ -29,8 +29,8 @@ host with **"Server is Observer"** on:
 
 The binaries: `mandrake-server` (the dedicated game server), `mandrake-metaserver` (the standalone
 Myth II / TFL / Myth III metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge,
-and web site), `mandrake-ws-tunnel` (a test aid), and `mandrake-bot-arena` (the headless Myth II
-bot Elo benchmark and evolutionary parameter trainer). Module map:
+and web site), `mandrake-ws-tunnel` (a test aid), and `mandrake-bot-arena` (the headless Myth II /
+TFL / Myth III bot Elo benchmark and evolutionary parameter trainer). Module map:
 
 | Module | What |
 |-|-|
@@ -256,13 +256,18 @@ film formats:
   KOTH/LMOTH hill control), learned 4-class and anti-AoE loose formations, wet-dud and
   friendly-fire splash gating, shoot-step ranged kiting (`Hard`), and healer/detonator specials.
 - **Headless benchmark, behavioral cloning, and trainer (`mandrake-bot-arena`)**: runs
-  multi-threaded socket-free lockstep `Simulation` matches and `.m2rec` film replays
-  (`mandrake-bot-arena bench` for mirrored-seed W/L/D, Elo + 95% CI, damage trade, friendly-fire,
-  wet-dud, and projectile dodge rates; `mandrake-bot-arena imitate` for pure-Rust `.m2rec`
+  multi-threaded socket-free lockstep `Simulation` (Myth II), `TflSim` (TFL), and `M3Sim`
+  (Myth III) matches plus Myth II `.m2rec` film replays. `bench`, `train`, and `refine-policy`
+  accept `--game <myth2|tfl|myth3>` (default `myth2`, resolving `MYTH2_DATA_DIR`, `TFL_DATA_DIR`,
+  or `MYTH3_DATA_DIR` / `--data-dir` and default maps `85gi,10ph,50gu`, `58cm`, or `20ca`):
+  `mandrake-bot-arena bench` computes mirrored-seed W/L/D, Elo + 95% CI, damage trade,
+  friendly-fire, wet-dud, and projectile dodge rates (with optional `--films-dir` to write
+  `.m2rec`/`.tflrec`/`.m3rec` films); `mandrake-bot-arena imitate` performs pure-Rust `.m2rec`
   behavioral cloning of macro postures, formations, and pairwise focus-fire target priority into a
-  quantized `Q8` `TacticalPolicyNet`; `mandrake-bot-arena refine-policy` for L2-anchored mirrored
-  self-play output-head refinement; `mandrake-bot-arena train` for antithetic rank-weighted
-  diagonal NES `BotParams` tuning within humanization clamps).
+  quantized `Q8` `TacticalPolicyNet`; `mandrake-bot-arena refine-policy` runs L2-anchored mirrored
+  self-play output-head refinement (defaulting `--init baked` to `TacticalPolicyNet::default_for`);
+  `mandrake-bot-arena train` runs antithetic rank-weighted diagonal NES `BotParams` tuning within
+  humanization clamps using per-game presets (`BotDifficulty::params_for`).
 
 ## One lobby and its games (`mandrake_server::game`)
 

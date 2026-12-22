@@ -6,20 +6,34 @@ use std::time::Instant;
 use anyhow::{Context, anyhow, bail};
 use mandrake_common::{FourCC, NativeVfs};
 use mandrake_m3_in_m2::{M3MapsetCatalog, discover_m3_assets};
+use mandrake_m3_sim::M3Sim;
+use mandrake_m3_sim::net_game::NetGame as M3NetGame;
+use mandrake_m3_sim::statistics::M3_MAX_STAT_TEAMS;
 use mandrake_net::endpoint::{Host, HostOptions};
 use mandrake_net::game_description::{GameDescription, Plugin, PluginList};
-use mandrake_net::player_data::{JoinRequest, PlayerData};
+use mandrake_net::game_kind::GameKind;
+use mandrake_net::m3::M3_HOST_OBSERVER;
+use mandrake_net::ours::BOT_MARK;
+use mandrake_net::player_data::{
+    JoinRequest, M3_BUILD_NUMBER, M3_PLAYER_VERSION, PlayerData, TFL_BUILD_NUMBER,
+    TFL_PLAYER_VERSION,
+};
+use mandrake_net::tfl::DataChecksums;
 use mandrake_rec::writer::{NewGameData, Recorder};
 use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::distance2d;
 use mandrake_sim::engine_rng::GameParameters;
 use mandrake_sim::net_game::NetRole;
 use mandrake_sim::{MapSource, Simulation};
+use mandrake_tag::m3::M3MeshTag;
 use mandrake_tag::{MeshMapActions, MeshTag, TagArchive, engine_tag_files};
+use mandrake_tfl_sim::TflSim;
+use mandrake_tfl_sim::net_game::NetGame as TflNetGame;
 
 use crate::bot::BotMatchRoster;
+use crate::bot::m3::M3WorldView;
 use crate::bot::micro::flight_tracking_key;
-use crate::bot::params::{BotParams, TUNABLE_I32_PARAMS};
+use crate::bot::params::{BotDifficulty, BotParams, TUNABLE_I32_PARAMS};
 use crate::bot::policy::{
     POLICY_FORMATIONS, POLICY_HIDDEN, POLICY_MACRO_ACTIONS, POLICY_TARGET_FEATURES,
     TacticalPolicyNet,
@@ -28,6 +42,8 @@ use crate::bot::roles::{
     is_explosive_projectile, is_high_damage_linear_projectile, is_projectile_extinguished_by_media,
 };
 use crate::bot::terrain::{is_point_wet_for_explosives, sample_ground_z};
+use crate::bot::tfl::TflWorldView;
+use crate::bot::world::{BotWorldView, ProjectileFlightView};
 
 const ARENA_BOT_NAMES: [&[u8]; 4] = [
     b"[Bot] Alpha",
@@ -43,6 +59,66 @@ const ARENA_BOT_COLORS: [[u16; 8]; 4] = [
     [0xe800, 0xb800, 0x1800, 0, 0x3800, 0x2800, 0x1800, 0],
 ];
 
+pub fn parse_arena_game_kind(raw: &str) -> anyhow::Result<GameKind> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("myth2") || trimmed.eq_ignore_ascii_case("m2") {
+        Ok(GameKind::Myth2)
+    } else if trimmed.eq_ignore_ascii_case("tfl")
+        || trimmed.eq_ignore_ascii_case("myth1")
+        || trimmed.eq_ignore_ascii_case("m1")
+    {
+        Ok(GameKind::Tfl)
+    } else if trimmed.eq_ignore_ascii_case("myth3") || trimmed.eq_ignore_ascii_case("m3") {
+        Ok(GameKind::Myth3)
+    } else {
+        bail!("unknown --game {raw:?} (expected myth2, tfl, or myth3)")
+    }
+}
+
+pub const fn game_slug(game: GameKind) -> &'static str {
+    match game {
+        GameKind::Myth2 => "myth2",
+        GameKind::Tfl => "tfl",
+        GameKind::Myth3 => "myth3",
+    }
+}
+
+pub const fn default_arena_maps(game: GameKind) -> &'static str {
+    match game {
+        GameKind::Myth2 => "85gi,10ph,50gu",
+        GameKind::Tfl => "58cm",
+        GameKind::Myth3 => "20ca",
+    }
+}
+
+pub const fn default_arena_modes(_game: GameKind) -> &'static str {
+    "0,2,9"
+}
+
+pub const fn film_extension_for_game(game: GameKind) -> &'static str {
+    match game {
+        GameKind::Myth2 => "m2rec",
+        GameKind::Tfl => "tflrec",
+        GameKind::Myth3 => "m3rec",
+    }
+}
+
+pub const fn params_const_name_for_game(game: GameKind) -> &'static str {
+    match game {
+        GameKind::Myth2 => "HARD",
+        GameKind::Tfl => "TFL_HARD",
+        GameKind::Myth3 => "M3_HARD",
+    }
+}
+
+pub const fn policy_const_name_for_game(game: GameKind) -> &'static str {
+    match game {
+        GameKind::Myth2 => "TRAINED_V3",
+        GameKind::Tfl => "TFL_TRAINED_V3",
+        GameKind::Myth3 => "M3_TRAINED_V3",
+    }
+}
+
 struct PreloadedMap {
     mesh_id: FourCC,
     map_name: Vec<u8>,
@@ -54,12 +130,52 @@ struct PreloadedMap {
     plugins: PluginList,
 }
 
-pub struct ArenaEnvironment {
-    game_dir: PathBuf,
+struct Myth2ArenaEnv {
     foundation_checksum: u32,
     base_archives: Vec<TagArchive>,
     default_maps_archive: Option<TagArchive>,
     maps: BTreeMap<FourCC, PreloadedMap>,
+}
+
+struct PreloadedTflMap {
+    mesh_id: FourCC,
+    map_name: Vec<u8>,
+    team_count: usize,
+    level_flags: u32,
+    has_lmoth_flag: bool,
+    has_koth_flag: bool,
+}
+
+struct TflArenaEnv {
+    data_words: DataChecksums,
+    maps: BTreeMap<FourCC, PreloadedTflMap>,
+}
+
+struct PreloadedM3Map {
+    mesh_id: FourCC,
+    map_name: Vec<u8>,
+    starting_slots: usize,
+    level_flags: u32,
+    actions: Option<MeshMapActions>,
+    has_lmoth_flag: bool,
+    has_koth_flag: bool,
+}
+
+struct M3ArenaEnv {
+    foundation_checksum: u32,
+    archive: TagArchive,
+    maps: BTreeMap<FourCC, PreloadedM3Map>,
+}
+
+enum ArenaBackend {
+    Myth2(Myth2ArenaEnv),
+    Tfl(TflArenaEnv),
+    Myth3(M3ArenaEnv),
+}
+
+pub struct ArenaEnvironment {
+    game_dir: PathBuf,
+    backend: ArenaBackend,
 }
 
 impl ArenaEnvironment {
@@ -68,162 +184,23 @@ impl ArenaEnvironment {
         myth3_dir: Option<&Path>,
         map_ids: &[FourCC],
     ) -> anyhow::Result<Self> {
-        let base_files = engine_tag_files(game_dir, &[]);
-        if base_files.paths.is_empty() {
-            bail!("no Myth II tag archives found in {}", game_dir.display());
-        }
-        let vfs = NativeVfs::new(".");
-        let mut base_archives = Vec::with_capacity(base_files.paths.len());
-        for p in &base_files.paths {
-            let arch = TagArchive::open(&vfs, &p.to_string_lossy())
-                .map_err(|e| anyhow!("opening {}: {e}", p.display()))?;
-            base_archives.push(arch);
-        }
+        Self::load_for_game(GameKind::Myth2, game_dir, myth3_dir, map_ids)
+    }
 
-        let mut default_maps_archive: Option<TagArchive> = None;
-        let mut default_maps_plugin: Option<Plugin> = None;
-        let dm_files = engine_tag_files(game_dir, &[mandrake_session::catalog::DEFAULT_MAPS]);
-        if dm_files.missing_plugins.is_empty()
-            && dm_files.paths.len() > base_files.paths.len()
-            && let Some(dm_path) = dm_files.paths.last()
-            && let Ok(dm_arch) = TagArchive::open(&vfs, &dm_path.to_string_lossy())
-        {
-            let header = dm_arch.header();
-            let plugin_name = mandrake_tag::tag_files::plugin_name(dm_path)
-                .map(|n| mandrake_rec::mac_roman::encode(&n))
-                .unwrap_or_else(|| mandrake_session::catalog::DEFAULT_MAPS.as_bytes().to_vec());
-            default_maps_plugin = Some(Plugin {
-                checksum: u32::from_be_bytes(header.checksum),
-                name: plugin_name,
-                url: mandrake_net::player_data::until_nul(&header.description).to_vec(),
-            });
-            default_maps_archive = Some(dm_arch);
-        }
-
-        let m3_sources = discover_m3_assets(game_dir, myth3_dir);
-        let m3_catalog = if m3_sources.has_base() || !m3_sources.plugins.is_empty() {
-            M3MapsetCatalog::build(m3_sources).ok()
-        } else {
-            None
+    pub fn load_for_game(
+        game: GameKind,
+        game_dir: &Path,
+        myth3_dir: Option<&Path>,
+        map_ids: &[FourCC],
+    ) -> anyhow::Result<Self> {
+        let backend = match game {
+            GameKind::Myth2 => ArenaBackend::Myth2(load_myth2_env(game_dir, myth3_dir, map_ids)?),
+            GameKind::Tfl => ArenaBackend::Tfl(load_tfl_env(game_dir, map_ids)?),
+            GameKind::Myth3 => ArenaBackend::Myth3(load_m3_env(game_dir, map_ids)?),
         };
-
-        let foundation_checksum =
-            mandrake_tag::tagset::foundation_checksum_with_metaserver(game_dir, None)
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-
-        let gameplay = Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16);
-        let stock_plugins = PluginList::for_entry_point(gameplay, &[]);
-
-        let mut maps = BTreeMap::new();
-        for &mesh_id in map_ids {
-            if maps.contains_key(&mesh_id) {
-                continue;
-            }
-            if let Some(data) = base_archives.iter().rev().find_map(|a| {
-                a.find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
-                    .and_then(|e| a.get_tag_data(e).ok())
-            }) {
-                let mesh =
-                    MeshTag::from_bytes(&data).map_err(|e| anyhow!("mesh {mesh_id}: {e}"))?;
-                let actions = MeshMapActions::from_mesh_bytes(&data).ok();
-                maps.insert(
-                    mesh_id,
-                    PreloadedMap {
-                        mesh_id,
-                        map_name: mesh_id.0.to_vec(),
-                        mesh_data: data,
-                        mesh,
-                        actions,
-                        mesh_override: false,
-                        use_default_maps: false,
-                        plugins: stock_plugins.clone(),
-                    },
-                );
-                continue;
-            }
-
-            if let (Some(dm_arch), Some(dm_plug)) = (&default_maps_archive, &default_maps_plugin)
-                && let Some(data) = dm_arch
-                    .find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
-                    .and_then(|e| dm_arch.get_tag_data(e).ok())
-            {
-                let mesh =
-                    MeshTag::from_bytes(&data).map_err(|e| anyhow!("mesh {mesh_id}: {e}"))?;
-                let actions = MeshMapActions::from_mesh_bytes(&data).ok();
-                let plugins = PluginList::for_entry_point(gameplay, std::slice::from_ref(dm_plug));
-                maps.insert(
-                    mesh_id,
-                    PreloadedMap {
-                        mesh_id,
-                        map_name: mesh_id.0.to_vec(),
-                        mesh_data: data,
-                        mesh,
-                        actions,
-                        mesh_override: false,
-                        use_default_maps: true,
-                        plugins,
-                    },
-                );
-                continue;
-            }
-
-            if let Some(catalog) = &m3_catalog
-                && let Some((mapset, map_entry)) = catalog
-                    .mapsets
-                    .iter()
-                    .find_map(|ms| ms.maps.iter().find(|m| m.id == mesh_id).map(|m| (ms, m)))
-            {
-                let base_path = base_files
-                    .paths
-                    .first()
-                    .ok_or_else(|| anyhow!("missing Myth II foundation archive"))?;
-                let overrides: Vec<TagArchive> = base_files.paths[1..]
-                    .iter()
-                    .filter_map(|p| TagArchive::open(&vfs, &p.to_string_lossy()).ok())
-                    .collect();
-                let m2_layered = TagArchive::open(&vfs, &base_path.to_string_lossy())
-                    .map_err(|e| anyhow!("opening {}: {e}", base_path.display()))?
-                    .with_overrides(overrides);
-                let m3_map = mandrake_m3_in_m2::load_m3_in_m2_map_from_catalog(
-                    catalog,
-                    mapset,
-                    mesh_id,
-                    &m2_layered,
-                )
-                .map_err(|e| anyhow!("loading Myth III map {mesh_id}: {e}"))?;
-                let actions = MeshMapActions::from_mesh_bytes(&m3_map.patched_m2_bytes).ok();
-                let virtual_plugin = mandrake_session::m3_in_m2::virtual_plugin_for_mapset(mapset);
-                let plugins = PluginList::for_entry_point(gameplay, &[virtual_plugin]);
-                maps.insert(
-                    mesh_id,
-                    PreloadedMap {
-                        mesh_id,
-                        map_name: mandrake_rec::mac_roman::encode(&map_entry.name),
-                        mesh_data: m3_map.patched_m2_bytes,
-                        mesh: m3_map.patched_m2_mesh,
-                        actions,
-                        mesh_override: true,
-                        use_default_maps: false,
-                        plugins,
-                    },
-                );
-                continue;
-            }
-
-            bail!(
-                "map {mesh_id} not found in {} (checked stock archives, Patch 1.8.5 Maps, and Myth III mapsets)",
-                game_dir.display()
-            );
-        }
-
         Ok(Self {
             game_dir: game_dir.to_path_buf(),
-            foundation_checksum,
-            base_archives,
-            default_maps_archive,
-            maps,
+            backend,
         })
     }
 
@@ -231,7 +208,384 @@ impl ArenaEnvironment {
         &self.game_dir
     }
 
+    pub fn game_kind(&self) -> GameKind {
+        match &self.backend {
+            ArenaBackend::Myth2(_) => GameKind::Myth2,
+            ArenaBackend::Tfl(_) => GameKind::Tfl,
+            ArenaBackend::Myth3(_) => GameKind::Myth3,
+        }
+    }
+
     pub fn map_supports_mode(&self, map_id: FourCC, game_type: i16, teams_needed: usize) -> bool {
+        match &self.backend {
+            ArenaBackend::Myth2(env) => env.map_supports_mode(map_id, game_type, teams_needed),
+            ArenaBackend::Tfl(env) => env.map_supports_mode(map_id, game_type, teams_needed),
+            ArenaBackend::Myth3(env) => env.map_supports_mode(map_id, game_type, teams_needed),
+        }
+    }
+}
+
+fn load_myth2_env(
+    game_dir: &Path,
+    myth3_dir: Option<&Path>,
+    map_ids: &[FourCC],
+) -> anyhow::Result<Myth2ArenaEnv> {
+    let base_files = engine_tag_files(game_dir, &[]);
+    if base_files.paths.is_empty() {
+        bail!("no Myth II tag archives found in {}", game_dir.display());
+    }
+    let vfs = NativeVfs::new(".");
+    let mut base_archives = Vec::with_capacity(base_files.paths.len());
+    for p in &base_files.paths {
+        let arch = TagArchive::open(&vfs, &p.to_string_lossy())
+            .map_err(|e| anyhow!("opening {}: {e}", p.display()))?;
+        base_archives.push(arch);
+    }
+
+    let mut default_maps_archive: Option<TagArchive> = None;
+    let mut default_maps_plugin: Option<Plugin> = None;
+    let dm_files = engine_tag_files(game_dir, &[mandrake_session::catalog::DEFAULT_MAPS]);
+    if dm_files.missing_plugins.is_empty()
+        && dm_files.paths.len() > base_files.paths.len()
+        && let Some(dm_path) = dm_files.paths.last()
+        && let Ok(dm_arch) = TagArchive::open(&vfs, &dm_path.to_string_lossy())
+    {
+        let header = dm_arch.header();
+        let plugin_name = mandrake_tag::tag_files::plugin_name(dm_path)
+            .map(|n| mandrake_rec::mac_roman::encode(&n))
+            .unwrap_or_else(|| mandrake_session::catalog::DEFAULT_MAPS.as_bytes().to_vec());
+        default_maps_plugin = Some(Plugin {
+            checksum: u32::from_be_bytes(header.checksum),
+            name: plugin_name,
+            url: mandrake_net::player_data::until_nul(&header.description).to_vec(),
+        });
+        default_maps_archive = Some(dm_arch);
+    }
+
+    let m3_sources = discover_m3_assets(game_dir, myth3_dir);
+    let m3_catalog = if m3_sources.has_base() || !m3_sources.plugins.is_empty() {
+        M3MapsetCatalog::build(m3_sources).ok()
+    } else {
+        None
+    };
+
+    let foundation_checksum =
+        mandrake_tag::tagset::foundation_checksum_with_metaserver(game_dir, None)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+
+    let gameplay = Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16);
+    let stock_plugins = PluginList::for_entry_point(gameplay, &[]);
+
+    let mut maps = BTreeMap::new();
+    for &mesh_id in map_ids {
+        if maps.contains_key(&mesh_id) {
+            continue;
+        }
+        if let Some(data) = base_archives.iter().rev().find_map(|a| {
+            a.find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
+                .and_then(|e| a.get_tag_data(e).ok())
+        }) {
+            let mesh = MeshTag::from_bytes(&data).map_err(|e| anyhow!("mesh {mesh_id}: {e}"))?;
+            let actions = MeshMapActions::from_mesh_bytes(&data).ok();
+            maps.insert(
+                mesh_id,
+                PreloadedMap {
+                    mesh_id,
+                    map_name: mesh_id.0.to_vec(),
+                    mesh_data: data,
+                    mesh,
+                    actions,
+                    mesh_override: false,
+                    use_default_maps: false,
+                    plugins: stock_plugins.clone(),
+                },
+            );
+            continue;
+        }
+
+        if let (Some(dm_arch), Some(dm_plug)) = (&default_maps_archive, &default_maps_plugin)
+            && let Some(data) = dm_arch
+                .find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
+                .and_then(|e| dm_arch.get_tag_data(e).ok())
+        {
+            let mesh = MeshTag::from_bytes(&data).map_err(|e| anyhow!("mesh {mesh_id}: {e}"))?;
+            let actions = MeshMapActions::from_mesh_bytes(&data).ok();
+            let plugins = PluginList::for_entry_point(gameplay, std::slice::from_ref(dm_plug));
+            maps.insert(
+                mesh_id,
+                PreloadedMap {
+                    mesh_id,
+                    map_name: mesh_id.0.to_vec(),
+                    mesh_data: data,
+                    mesh,
+                    actions,
+                    mesh_override: false,
+                    use_default_maps: true,
+                    plugins,
+                },
+            );
+            continue;
+        }
+
+        if let Some(catalog) = &m3_catalog
+            && let Some((mapset, map_entry)) = catalog
+                .mapsets
+                .iter()
+                .find_map(|ms| ms.maps.iter().find(|m| m.id == mesh_id).map(|m| (ms, m)))
+        {
+            let base_path = base_files
+                .paths
+                .first()
+                .ok_or_else(|| anyhow!("missing Myth II foundation archive"))?;
+            let overrides: Vec<TagArchive> = base_files.paths[1..]
+                .iter()
+                .filter_map(|p| TagArchive::open(&vfs, &p.to_string_lossy()).ok())
+                .collect();
+            let m2_layered = TagArchive::open(&vfs, &base_path.to_string_lossy())
+                .map_err(|e| anyhow!("opening {}: {e}", base_path.display()))?
+                .with_overrides(overrides);
+            let m3_map = mandrake_m3_in_m2::load_m3_in_m2_map_from_catalog(
+                catalog,
+                mapset,
+                mesh_id,
+                &m2_layered,
+            )
+            .map_err(|e| anyhow!("loading Myth III map {mesh_id}: {e}"))?;
+            let actions = MeshMapActions::from_mesh_bytes(&m3_map.patched_m2_bytes).ok();
+            let virtual_plugin = mandrake_session::m3_in_m2::virtual_plugin_for_mapset(mapset);
+            let plugins = PluginList::for_entry_point(gameplay, &[virtual_plugin]);
+            maps.insert(
+                mesh_id,
+                PreloadedMap {
+                    mesh_id,
+                    map_name: mandrake_rec::mac_roman::encode(&map_entry.name),
+                    mesh_data: m3_map.patched_m2_bytes,
+                    mesh: m3_map.patched_m2_mesh,
+                    actions,
+                    mesh_override: true,
+                    use_default_maps: false,
+                    plugins,
+                },
+            );
+            continue;
+        }
+
+        bail!(
+            "map {mesh_id} not found in {} (checked stock archives, Patch 1.8.5 Maps, and Myth III mapsets)",
+            game_dir.display()
+        );
+    }
+
+    Ok(Myth2ArenaEnv {
+        foundation_checksum,
+        base_archives,
+        default_maps_archive,
+        maps,
+    })
+}
+
+fn load_tfl_env(game_dir: &Path, map_ids: &[FourCC]) -> anyhow::Result<TflArenaEnv> {
+    let tags = mandrake_tag::tag_files::open_tfl_tags(game_dir)
+        .map_err(|e| anyhow!("opening TFL tags in {}: {e}", game_dir.display()))?;
+    let data_words = mandrake_tag::tag_files::tfl_data_checksums(game_dir, None)
+        .unwrap_or(crate::config::DEFAULT_TFL_DATA_WORDS);
+
+    let mut maps = BTreeMap::new();
+    for &mesh_id in map_ids {
+        if maps.contains_key(&mesh_id) {
+            continue;
+        }
+        let entry = tags
+            .find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
+            .ok_or_else(|| anyhow!("TFL map {mesh_id} not found in {}", game_dir.display()))?;
+        let data = tags
+            .get_tag_data(entry)
+            .map_err(|e| anyhow!("reading TFL mesh {mesh_id}: {e}"))?;
+        let mesh = mandrake_tag::tfl::TflMesh::from_bytes(&data)
+            .map_err(|e| anyhow!("parsing TFL mesh {mesh_id}: {e}"))?;
+        let level_header = mandrake_session::tfl::TflLevelHeader::from_mesh(&data);
+        let map_name = level_header
+            .as_ref()
+            .map(|h| mandrake_session::tfl::level_name(&tags, mesh_id, h))
+            .unwrap_or_else(|| mesh_id.0.to_vec());
+        let level_flags = level_header.as_ref().map_or(0, |h| h.flags);
+        let team_count = mesh
+            .palettes
+            .iter()
+            .filter(|p| p.marker_type == 3)
+            .fold(0i32, |n, p| n.max(i32::from(p.team_index()) + 1))
+            .max(0) as usize;
+        let has_flag = |flag_type: i16| {
+            mesh.palettes
+                .iter()
+                .filter(|p| p.marker_type == 1)
+                .any(|p| {
+                    tags.find_tag_by_id(FourCC::new(*b"scen"), p.tag_id)
+                        .and_then(|e| tags.get_tag_data(e).ok())
+                        .is_some_and(|scen| {
+                            scen.len() >= 0x12
+                                && i16::from_be_bytes([scen[0x10], scen[0x11]]) == flag_type
+                        })
+                })
+        };
+        maps.insert(
+            mesh_id,
+            PreloadedTflMap {
+                mesh_id,
+                map_name,
+                team_count,
+                level_flags,
+                has_lmoth_flag: has_flag(2),
+                has_koth_flag: has_flag(9),
+            },
+        );
+    }
+
+    Ok(TflArenaEnv { data_words, maps })
+}
+
+fn load_m3_env(game_dir: &Path, map_ids: &[FourCC]) -> anyhow::Result<M3ArenaEnv> {
+    let archive = mandrake_tag::m3::open_m3_tags(game_dir)
+        .map_err(|e| anyhow!("opening Myth III tags in {}: {e}", game_dir.display()))?;
+    let foundation_checksum = mandrake_session::m3::m3_dir_foundation_checksum(game_dir);
+
+    let mut maps = BTreeMap::new();
+    for &mesh_id in map_ids {
+        if maps.contains_key(&mesh_id) {
+            continue;
+        }
+        let entry = archive
+            .find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
+            .ok_or_else(|| anyhow!("Myth III map {mesh_id} not found in {}", game_dir.display()))?;
+        let data = archive
+            .get_tag_data(entry)
+            .map_err(|e| anyhow!("reading Myth III mesh {mesh_id}: {e}"))?;
+        let mesh = M3MeshTag::from_bytes(&data)
+            .map_err(|e| anyhow!("parsing Myth III mesh {mesh_id}: {e}"))?;
+        let map_name = mandrake_session::m3::level_header(&archive, mesh_id)
+            .map(|h| mandrake_session::m3::level_name(&archive, mesh_id, &h))
+            .unwrap_or_else(|| mesh_id.0.to_vec());
+        let palette_team_count = mesh
+            .mesh
+            .palettes
+            .iter()
+            .filter(|p| p.marker_type == 3 && (p.flags & 0x10) == 0)
+            .filter_map(|p| usize::try_from(p.team_index()).ok())
+            .map(|t| t + 1)
+            .max()
+            .unwrap_or(0)
+            .min(16);
+        let raw_starts = mesh.header.starting_locations.clamp(0, 16) as usize;
+        let starting_slots = if raw_starts > 0 {
+            raw_starts
+        } else {
+            palette_team_count
+        };
+        let actions = MeshMapActions::from_mesh_bytes(&data).ok();
+        let has_flag = |flag_type: i16| {
+            mesh.mesh
+                .palettes
+                .iter()
+                .filter(|p| p.marker_type == 1)
+                .any(|p| {
+                    archive
+                        .find_tag_by_id(FourCC::new(*b"scen"), p.tag_id)
+                        .and_then(|e| archive.get_tag_data(e).ok())
+                        .is_some_and(|scen| {
+                            scen.len() >= 0x12
+                                && i16::from_be_bytes([scen[0x10], scen[0x11]]) == flag_type
+                        })
+                })
+        };
+        maps.insert(
+            mesh_id,
+            PreloadedM3Map {
+                mesh_id,
+                map_name,
+                starting_slots,
+                level_flags: mesh.header.flags,
+                actions,
+                has_lmoth_flag: has_flag(2),
+                has_koth_flag: has_flag(9),
+            },
+        );
+    }
+
+    Ok(M3ArenaEnv {
+        foundation_checksum,
+        archive,
+        maps,
+    })
+}
+
+fn m3_reserved_teams_mask(actions: &MeshMapActions, game_type: i16) -> u32 {
+    let mut mask = 0u32;
+    let prta = u32::from_be_bytes(*b"prta");
+    for a in actions
+        .actions
+        .iter()
+        .filter(|a| a.identifier != 0 && a.tag == prta)
+    {
+        for p in &a.parameters {
+            if p.kind != 5
+                || p.count <= 1
+                || p.values.first().copied() != Some(i32::from(game_type))
+            {
+                continue;
+            }
+            for &t in p.values.iter().take(p.count as usize).skip(1) {
+                if (0..16).contains(&t) {
+                    mask |= 1u32 << (t as u32);
+                }
+            }
+        }
+    }
+    mask
+}
+
+impl TflArenaEnv {
+    fn map_supports_mode(&self, map_id: FourCC, game_type: i16, teams_needed: usize) -> bool {
+        let Some(pre) = self.maps.get(&map_id) else {
+            return false;
+        };
+        if pre.team_count < teams_needed {
+            return false;
+        }
+        match game_type {
+            2 => pre.has_lmoth_flag || (pre.level_flags & (1u32 << 2)) != 0,
+            9 => pre.has_koth_flag || (pre.level_flags & (1u32 << 9)) != 0,
+            _ => true,
+        }
+    }
+}
+
+impl M3ArenaEnv {
+    fn map_supports_mode(&self, map_id: FourCC, game_type: i16, teams_needed: usize) -> bool {
+        let Some(pre) = self.maps.get(&map_id) else {
+            return false;
+        };
+        let reserved_mask = pre
+            .actions
+            .as_ref()
+            .map_or(0, |a| m3_reserved_teams_mask(a, game_type));
+        let open = (0..pre.starting_slots)
+            .filter(|&t| (reserved_mask & (1u32 << (t as u32))) == 0)
+            .count();
+        if open < teams_needed {
+            return false;
+        }
+        match game_type {
+            2 => pre.has_lmoth_flag || (pre.level_flags & (1u32 << 2)) != 0,
+            9 => pre.has_koth_flag || (pre.level_flags & (1u32 << 9)) != 0,
+            _ => true,
+        }
+    }
+}
+
+impl Myth2ArenaEnv {
+    fn map_supports_mode(&self, map_id: FourCC, game_type: i16, teams_needed: usize) -> bool {
         let Some(pre) = self.maps.get(&map_id) else {
             return false;
         };
@@ -456,6 +810,18 @@ pub fn run_bot_match_with_policies(
     spec: &ArenaMatchSpec,
     side_policies: Option<&[TacticalPolicyNet]>,
 ) -> anyhow::Result<ArenaMatchOutcome> {
+    match &env.backend {
+        ArenaBackend::Myth2(m2) => run_myth2_bot_match(m2, spec, side_policies),
+        ArenaBackend::Tfl(tfl) => run_tfl_bot_match(&env.game_dir, tfl, spec, side_policies),
+        ArenaBackend::Myth3(m3) => run_m3_bot_match(m3, spec, side_policies),
+    }
+}
+
+fn run_myth2_bot_match(
+    env: &Myth2ArenaEnv,
+    spec: &ArenaMatchSpec,
+    side_policies: Option<&[TacticalPolicyNet]>,
+) -> anyhow::Result<ArenaMatchOutcome> {
     let (game_data, _film_hdr, mut sim) = env.build_match_sim(spec)?;
     if spec.record_film {
         sim.recorded_commands = Some(Vec::new());
@@ -468,7 +834,7 @@ pub fn run_bot_match_with_policies(
         .map(|(idx, &params)| {
             let pol = side_policies
                 .and_then(|p| p.get(idx).copied())
-                .unwrap_or(TacticalPolicyNet::TRAINED_V3);
+                .unwrap_or(TacticalPolicyNet::default_for(GameKind::Myth2));
             ((idx + 1) as u8, params, pol)
         })
         .collect();
@@ -561,6 +927,347 @@ pub fn run_bot_match_with_policies(
         winner_side,
         out_of_sync: sim.out_of_sync.len(),
         stopped: sim.engine_stop.as_ref().map(ToString::to_string),
+        sides: side_info,
+        film_bytes,
+    })
+}
+
+fn run_tfl_bot_match(
+    game_dir: &Path,
+    env: &TflArenaEnv,
+    spec: &ArenaMatchSpec,
+    side_policies: Option<&[TacticalPolicyNet]>,
+) -> anyhow::Result<ArenaMatchOutcome> {
+    let pre = env
+        .maps
+        .get(&spec.map)
+        .ok_or_else(|| anyhow!("TFL map {} was not preloaded", spec.map))?;
+    anyhow::ensure!(
+        spec.sides.len() >= 2 && spec.sides.len() <= ARENA_BOT_NAMES.len(),
+        "arena match requires 2..=4 bot sides, got {}",
+        spec.sides.len()
+    );
+
+    let mut desc = mandrake_session::net::tfl_host_description(
+        &mandrake_session::Text(b"Bot Arena".to_vec()),
+        &mandrake_session::Text::default(),
+        env.data_words,
+    );
+    desc.parameters.mesh = pre.mesh_id.0;
+    desc.parameters.game_type = spec.game_type;
+    desc.parameters.time_limit = spec.max_ticks.clamp(120, 108_000) as i32;
+    desc.parameters.max_players = 16;
+    desc.parameters.options |= mandrake_common::game_options::HOST_OBSERVER;
+    desc.parameters.planning_time = 0;
+    desc.map_name = pre.map_name.clone();
+
+    let mut players = Vec::with_capacity(spec.sides.len());
+    for idx in 0..spec.sides.len() {
+        let mut pl = PlayerData::new(
+            ARENA_BOT_NAMES[idx],
+            ARENA_BOT_NAMES[idx],
+            ARENA_BOT_COLORS[idx],
+        );
+        pl.net_id = (idx + 1) as i32;
+        pl.field_22 = BOT_MARK;
+        pl.version = TFL_PLAYER_VERSION;
+        pl.build = TFL_BUILD_NUMBER;
+        players.push(pl);
+    }
+
+    let mut game = mandrake_net::tfl::new_game(&desc, &players, 0)
+        .map_err(|e| anyhow!("building TFL new game on {}: {e:?}", spec.map))?;
+    game.parameters.seed = spec.seed;
+    let init_film = crate::tfl_game::film(&game, env.data_words, b"", 0, &[], &[]);
+    let mut sim = TflSim::network_game(game_dir, &init_film)
+        .map_err(|e| anyhow!("starting TFL sim on {}: {e}", spec.map))?;
+
+    let bot_configs: Vec<(u8, BotParams, TacticalPolicyNet)> = spec
+        .sides
+        .iter()
+        .enumerate()
+        .map(|(idx, &params)| {
+            let pol = side_policies
+                .and_then(|p| p.get(idx).copied())
+                .unwrap_or(TacticalPolicyNet::default_for(GameKind::Tfl));
+            ((idx + 1) as u8, params, pol)
+        })
+        .collect();
+    let init_view = TflWorldView::new(&sim);
+    let mut roster = BotMatchRoster::from_world_view_with_bot_policies(
+        &init_view,
+        game.parameters.seed,
+        &bot_configs,
+    );
+
+    let mut side_info: Vec<SideTelemetry> = roster
+        .bots()
+        .iter()
+        .map(|bot| {
+            let ident = bot
+                .resolve_identity_view(&init_view)
+                .expect("arena bot net_id present in TFL sim players");
+            SideTelemetry {
+                net_id: ident.net_id,
+                player_index: ident.player_index,
+                sim_team: ident.team,
+                ..SideTelemetry::default()
+            }
+        })
+        .collect();
+
+    let mut net = TflNetGame::new(0, 0);
+    let mut active_media_throws: BTreeMap<i32, ActiveMediaThrow> = BTreeMap::new();
+    let mut active_threats: BTreeMap<i32, ActiveProjectileThreat> = BTreeMap::new();
+    let mut stopped: Option<String> = None;
+
+    let hard_tick_cap = spec.max_ticks.saturating_add(360);
+    while !sim.game_over() && stopped.is_none() && sim.tick < hard_tick_cap {
+        let tick = sim.tick;
+        {
+            let view = TflWorldView::new(&sim);
+            for (bot_net_id, kind, payload) in roster.tick_view_wire(&view, &view) {
+                if let Some(st) = side_info.iter_mut().find(|s| s.net_id == bot_net_id) {
+                    st.commands_sent += 1;
+                    net.queue_incoming_command(CommandPacket::parse(
+                        tick + 1,
+                        st.player_index as u8,
+                        kind,
+                        &payload,
+                    ));
+                }
+            }
+            observe_flights_before_step_view(
+                &view,
+                &mut side_info,
+                &mut active_media_throws,
+                &mut active_threats,
+            );
+        }
+        net.queue_incoming_command(CommandPacket::parse(tick + 1, 0, 0, &[]));
+
+        if let Err(stop) = net.body(&mut sim) {
+            stopped = Some(stop.to_string());
+            break;
+        }
+
+        let view_after = TflWorldView::new(&sim);
+        resolve_finished_flights_after_step_view(
+            &view_after,
+            &mut side_info,
+            &mut active_media_throws,
+            &mut active_threats,
+        );
+    }
+
+    populate_final_statistics_tfl(&sim, &mut side_info);
+    let held_flag_team = TflWorldView::new(&sim)
+        .objective_flag(0)
+        .map(|f| f.holder_team);
+    let winner_side = determine_winner_side_common(
+        sim.game_over(),
+        (sim.winning_team >= 0).then_some(sim.winning_team),
+        held_flag_team,
+        spec.game_type,
+        &side_info,
+    );
+
+    let film_bytes = if spec.record_film {
+        let ran: Vec<CommandPacket> = net
+            .recorded
+            .iter()
+            .filter(|c| c.tick < sim.tick)
+            .cloned()
+            .collect();
+        Some(crate::tfl_game::film(
+            &game,
+            env.data_words,
+            b"Bot Arena Match",
+            sim.tick,
+            &[],
+            &ran,
+        ))
+    } else {
+        None
+    };
+
+    Ok(ArenaMatchOutcome {
+        map: spec.map,
+        game_type: spec.game_type,
+        seed: spec.seed,
+        end_tick: sim.tick,
+        game_over: sim.game_over(),
+        winner_side,
+        out_of_sync: net.out_of_sync.len(),
+        stopped,
+        sides: side_info,
+        film_bytes,
+    })
+}
+
+fn run_m3_bot_match(
+    env: &M3ArenaEnv,
+    spec: &ArenaMatchSpec,
+    side_policies: Option<&[TacticalPolicyNet]>,
+) -> anyhow::Result<ArenaMatchOutcome> {
+    let pre = env
+        .maps
+        .get(&spec.map)
+        .ok_or_else(|| anyhow!("Myth III map {} was not preloaded", spec.map))?;
+    anyhow::ensure!(
+        spec.sides.len() >= 2 && spec.sides.len() <= ARENA_BOT_NAMES.len(),
+        "arena match requires 2..=4 bot sides, got {}",
+        spec.sides.len()
+    );
+
+    let mut desc = mandrake_session::net::m3_host_description(
+        &mandrake_session::Text(b"Bot Arena".to_vec()),
+        &mandrake_session::Text::default(),
+        env.foundation_checksum,
+        Some((pre.mesh_id, &pre.map_name)),
+        PluginList::default(),
+    );
+    desc.parameters.game_type = spec.game_type;
+    desc.parameters.time_limit = spec.max_ticks.clamp(120, 108_000) as i32;
+    desc.parameters.max_players = 16;
+    desc.parameters.options |= M3_HOST_OBSERVER;
+    desc.parameters.planning_time = 0;
+
+    let mut players = Vec::with_capacity(spec.sides.len() + 1);
+    let mut server_player = PlayerData::new(b"Bot Arena", b"Bot Arena", [0; 8]);
+    server_player.net_id = 0;
+    server_player.field_22 = mandrake_net::ours::SERVER_MARK;
+    players.push(server_player);
+    for idx in 0..spec.sides.len() {
+        let mut pl = PlayerData::new(
+            ARENA_BOT_NAMES[idx],
+            ARENA_BOT_NAMES[idx],
+            ARENA_BOT_COLORS[idx],
+        );
+        pl.net_id = (idx + 1) as i32;
+        pl.field_22 = BOT_MARK;
+        pl.version = M3_PLAYER_VERSION;
+        pl.build = M3_BUILD_NUMBER;
+        players.push(pl);
+    }
+
+    let mut header = mandrake_net::m3::new_game(&desc, &players, 0)
+        .map_err(|e| anyhow!("building Myth III new game on {}: {e:?}", spec.map))?;
+    header.initial_seed = spec.seed;
+    let mut sim = M3Sim::new_network(&env.archive, header.clone())
+        .map_err(|e| anyhow!("starting Myth III sim on {}: {e}", spec.map))?;
+
+    let bot_configs: Vec<(u8, BotParams, TacticalPolicyNet)> = spec
+        .sides
+        .iter()
+        .enumerate()
+        .map(|(idx, &params)| {
+            let pol = side_policies
+                .and_then(|p| p.get(idx).copied())
+                .unwrap_or(TacticalPolicyNet::default_for(GameKind::Myth3));
+            ((idx + 1) as u8, params, pol)
+        })
+        .collect();
+    let init_view = M3WorldView::new(&sim);
+    let mut roster = BotMatchRoster::from_world_view_with_bot_policies(
+        &init_view,
+        header.initial_seed,
+        &bot_configs,
+    );
+
+    let mut side_info: Vec<SideTelemetry> = roster
+        .bots()
+        .iter()
+        .map(|bot| {
+            let ident = bot
+                .resolve_identity_view(&init_view)
+                .expect("arena bot net_id present in Myth III sim players");
+            SideTelemetry {
+                net_id: ident.net_id,
+                player_index: ident.player_index,
+                sim_team: ident.team,
+                ..SideTelemetry::default()
+            }
+        })
+        .collect();
+
+    let mut net = M3NetGame::new(0, 0);
+    let mut active_media_throws: BTreeMap<i32, ActiveMediaThrow> = BTreeMap::new();
+    let mut active_threats: BTreeMap<i32, ActiveProjectileThreat> = BTreeMap::new();
+    let mut stopped: Option<String> = None;
+
+    let hard_tick_cap = spec.max_ticks.saturating_add(360);
+    while !sim.game_over() && stopped.is_none() && sim.tick < hard_tick_cap {
+        let tick = sim.tick;
+        {
+            let view = M3WorldView::new(&sim);
+            for (bot_net_id, kind, payload) in roster.tick_view_wire(&view, &view) {
+                if let Some(st) = side_info.iter_mut().find(|s| s.net_id == bot_net_id) {
+                    st.commands_sent += 1;
+                    net.queue_incoming_command(CommandPacket::parse(
+                        tick + 1,
+                        st.player_index as u8,
+                        kind,
+                        &payload,
+                    ));
+                }
+            }
+            observe_flights_before_step_view(
+                &view,
+                &mut side_info,
+                &mut active_media_throws,
+                &mut active_threats,
+            );
+        }
+        net.queue_incoming_command(CommandPacket::parse(tick + 1, 0, 0, &[]));
+
+        if let Err(stop) = net.body(&mut sim) {
+            stopped = Some(stop.to_string());
+            break;
+        }
+
+        let view_after = M3WorldView::new(&sim);
+        resolve_finished_flights_after_step_view(
+            &view_after,
+            &mut side_info,
+            &mut active_media_throws,
+            &mut active_threats,
+        );
+    }
+
+    populate_final_statistics_m3(&sim, &mut side_info);
+    let held_flag_team = M3WorldView::new(&sim)
+        .objective_flag(0)
+        .map(|f| f.holder_team);
+    let winner_side = determine_winner_side_common(
+        sim.game_over(),
+        sim.mp_state.winning_team,
+        held_flag_team,
+        spec.game_type,
+        &side_info,
+    );
+
+    let film_bytes = if spec.record_film {
+        let ran: Vec<CommandPacket> = net
+            .recorded
+            .iter()
+            .filter(|c| c.tick < sim.tick)
+            .cloned()
+            .collect();
+        crate::m3_game::film(&header, "Bot Arena Match", sim.tick, &ran).ok()
+    } else {
+        None
+    };
+
+    Ok(ArenaMatchOutcome {
+        map: spec.map,
+        game_type: spec.game_type,
+        seed: spec.seed,
+        end_tick: sim.tick,
+        game_over: sim.game_over(),
+        winner_side,
+        out_of_sync: net.out_of_sync.len(),
+        stopped,
         sides: side_info,
         film_bytes,
     })
@@ -782,6 +1489,289 @@ fn estimate_ballistic_landing(
     (x, y)
 }
 
+fn observe_flights_before_step_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    sides: &mut [SideTelemetry],
+    active_media: &mut BTreeMap<i32, ActiveMediaThrow>,
+    active_threats: &mut BTreeMap<i32, ActiveProjectileThreat>,
+) {
+    for threat in active_threats.values_mut() {
+        for u in &mut threat.units {
+            if let Some(unit) = world.unit(u.monster_idx) {
+                u.prev_tick_hp = unit.health.max(0);
+            }
+        }
+    }
+
+    for idx in 0..world.flight_count() {
+        let Some(flight) = world.flight(idx) else {
+            continue;
+        };
+        let key = flight.tracking_key;
+        let pos = flight.position;
+        let z = flight.z;
+        let wet_now =
+            world.is_point_wet_for_explosives(pos) && z <= world.sample_ground_z(pos) + 128;
+
+        if let Some(mt) = active_media.get_mut(&key) {
+            mt.last_pos = pos;
+            mt.last_z = z;
+            mt.touched_wet |= wet_now;
+        } else if let Some(owner_team) = flight.owner_team
+            && let Some(side_idx) = sides.iter().position(|s| s.sim_team == owner_team)
+            && flight.explosive_blast_radius.is_some()
+            && flight.media_extinguished
+        {
+            sides[side_idx].media_sensitive_throws += 1;
+            active_media.insert(
+                key,
+                ActiveMediaThrow {
+                    side: side_idx,
+                    last_pos: pos,
+                    last_z: z,
+                    touched_wet: wet_now,
+                },
+            );
+        }
+
+        if let Some(th) = active_threats.get_mut(&key) {
+            th.last_pos = pos;
+            continue;
+        }
+
+        if flight.velocity.0 == 0 && flight.velocity.1 == 0 {
+            continue;
+        }
+        let blast = if let Some(b) = flight.explosive_blast_radius {
+            b.max(2 * WORLD_UNITS_PER_CELL)
+        } else if flight.is_high_damage_linear {
+            WORLD_UNITS_PER_CELL + 256
+        } else {
+            continue;
+        };
+
+        let attacker_team = flight.owner_team.unwrap_or(-1);
+        let aimed = estimate_ballistic_landing_view(world, &flight);
+
+        for (def_side, def_info) in sides.iter_mut().enumerate() {
+            if def_info.sim_team == attacker_team || def_info.sim_team < 0 {
+                continue;
+            }
+            let mut threatened_units = Vec::new();
+            for m_idx in 0..world.unit_count() {
+                let Some(u) = world.unit(m_idx) else {
+                    continue;
+                };
+                if !u.alive || u.team != def_info.sim_team || u.health <= 0 {
+                    continue;
+                }
+                if distance2d(u.position.0 - aimed.0, u.position.1 - aimed.1) <= blast {
+                    threatened_units.push(ThreatenedUnitState {
+                        monster_idx: m_idx,
+                        start_pos: u.position,
+                        prev_tick_hp: u.health.max(0),
+                    });
+                }
+            }
+            if !threatened_units.is_empty() {
+                def_info.incoming_projectile_threats += 1;
+                active_threats.insert(
+                    key,
+                    ActiveProjectileThreat {
+                        defender_side: def_side,
+                        last_pos: pos,
+                        threat_radius: blast,
+                        units: threatened_units,
+                    },
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn resolve_finished_flights_after_step_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    sides: &mut [SideTelemetry],
+    active_media: &mut BTreeMap<i32, ActiveMediaThrow>,
+    active_threats: &mut BTreeMap<i32, ActiveProjectileThreat>,
+) {
+    let mut still_alive = std::collections::BTreeSet::new();
+    for idx in 0..world.flight_count() {
+        if let Some(flight) = world.flight(idx) {
+            still_alive.insert(flight.tracking_key);
+        }
+    }
+
+    let finished_media: Vec<i32> = active_media
+        .keys()
+        .copied()
+        .filter(|k| !still_alive.contains(k))
+        .collect();
+    for key in finished_media {
+        if let Some(mt) = active_media.remove(&key) {
+            let landed_in_media = world.is_point_wet_for_explosives(mt.last_pos)
+                && mt.last_z <= world.sample_ground_z(mt.last_pos) + 128;
+            if mt.touched_wet || landed_in_media {
+                sides[mt.side].wet_dud_throws += 1;
+            }
+        }
+    }
+
+    let finished_threats: Vec<i32> = active_threats
+        .keys()
+        .copied()
+        .filter(|k| !still_alive.contains(k))
+        .collect();
+    for key in finished_threats {
+        let Some(th) = active_threats.remove(&key) else {
+            continue;
+        };
+        let clear_dist = (th.threat_radius * 3) / 4;
+        let mut any_displaced = false;
+        let mut all_unscathed = true;
+        for u in &th.units {
+            let Some(unit) = world.unit(u.monster_idx) else {
+                all_unscathed = false;
+                break;
+            };
+            let hp_now = if unit.alive { unit.health.max(0) } else { 0 };
+            if u.prev_tick_hp - hp_now >= 64 || hp_now <= 0 {
+                all_unscathed = false;
+                break;
+            }
+            let moved = distance2d(
+                unit.position.0 - u.start_pos.0,
+                unit.position.1 - u.start_pos.1,
+            );
+            let from_impact = distance2d(
+                unit.position.0 - th.last_pos.0,
+                unit.position.1 - th.last_pos.1,
+            );
+            if moved >= 256 && from_impact >= clear_dist {
+                any_displaced = true;
+            }
+        }
+        if all_unscathed && any_displaced {
+            sides[th.defender_side].dodged_projectiles += 1;
+        }
+    }
+}
+
+fn estimate_ballistic_landing_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    flight: &ProjectileFlightView,
+) -> (i32, i32) {
+    let mut x = flight.position.0;
+    let mut y = flight.position.1;
+    let mut z = flight.z;
+    let vx = flight.velocity.0;
+    let vy = flight.velocity.1;
+    let mut vz = flight.velocity.2;
+    let g = if flight.gravity == 0 {
+        -2
+    } else {
+        flight.gravity
+    };
+    for _ in 0..60 {
+        x = x.saturating_add(vx);
+        y = y.saturating_add(vy);
+        vz = vz.saturating_add(g);
+        z = z.saturating_add(vz);
+        if z <= world.sample_ground_z((x, y)) {
+            break;
+        }
+    }
+    (x, y)
+}
+
+fn populate_final_statistics_tfl(sim: &TflSim, sides: &mut [SideTelemetry]) {
+    let player_teams: Vec<(i16, i16)> =
+        sides.iter().map(|s| (s.player_index, s.sim_team)).collect();
+    let view = TflWorldView::new(sim);
+    for st in sides.iter_mut() {
+        let mut dmg = 0i32;
+        let mut kills = 0i32;
+        let mut ff = 0i32;
+        if let Ok(p_idx) = usize::try_from(st.player_index)
+            && let Some(row) = sim.statistics.totals.rows.get(p_idx)
+        {
+            for vic_p in 0..16usize {
+                let d = row[vic_p];
+                let k = row[16 + vic_p];
+                let same_team = vic_p == p_idx
+                    || player_teams
+                        .iter()
+                        .any(|&(pi, tm)| pi == vic_p as i16 && tm == st.sim_team);
+                if same_team {
+                    ff = ff.saturating_add(d);
+                } else {
+                    dmg = dmg.saturating_add(d);
+                    kills = kills.saturating_add(k);
+                }
+            }
+        }
+        if let Some(tr) = sim.statistics.teams.iter().find(|r| r.team == st.sim_team) {
+            dmg = dmg.max(tr.damage);
+            kills = kills.max(tr.kills);
+        }
+        st.enemy_damage_dealt = dmg;
+        st.kills = kills;
+        st.own_friendly_fire_damage = ff;
+        if let Ok(t_idx) = usize::try_from(st.sim_team)
+            && let Some(td) = sim.statistics.team_data.get(t_idx)
+        {
+            st.flag_score = td.flag_time.max(i32::from(td.score));
+        }
+        st.remaining_vitality = (0..view.unit_count())
+            .filter_map(|i| view.unit(i))
+            .filter(|u| u.alive && u.team == st.sim_team && u.health > 0)
+            .map(|u| u.health)
+            .sum();
+    }
+}
+
+fn populate_final_statistics_m3(sim: &M3Sim, sides: &mut [SideTelemetry]) {
+    let view = M3WorldView::new(sim);
+    for st in sides.iter_mut() {
+        let mut dmg = 0i32;
+        let mut kills = 0i32;
+        let mut ff = 0i32;
+        if let Ok(att) = usize::try_from(st.sim_team)
+            && att < M3_MAX_STAT_TEAMS
+        {
+            for vic in 0..M3_MAX_STAT_TEAMS {
+                if vic == att {
+                    ff = ff.saturating_add(sim.statistics.totals.damage[att][att]);
+                } else {
+                    dmg = dmg.saturating_add(sim.statistics.totals.damage[att][vic]);
+                    kills = kills.saturating_add(sim.statistics.totals.kills[att][vic]);
+                }
+            }
+        }
+        if let Some(tr) = sim
+            .mp_state
+            .team_rankings
+            .iter()
+            .find(|r| r.team == st.sim_team)
+        {
+            dmg = dmg.max(tr.damage_dealt as i32);
+            kills = kills.max(tr.kills as i32);
+        }
+        st.enemy_damage_dealt = dmg;
+        st.kills = kills;
+        st.own_friendly_fire_damage = ff;
+        if let Some(tm) = sim.mp_state.teams.iter().find(|t| t.team == st.sim_team) {
+            st.flag_score = tm.flag_time.max(tm.score);
+        }
+        st.remaining_vitality = (0..view.unit_count())
+            .filter_map(|i| view.unit(i))
+            .filter(|u| u.alive && u.team == st.sim_team && u.health > 0)
+            .map(|u| u.health)
+            .sum();
+    }
+}
+
 fn populate_final_statistics(sim: &Simulation, sides: &mut [SideTelemetry]) {
     let world = &sim.engine;
     let stats = &world.statistics;
@@ -833,9 +1823,35 @@ fn determine_winner_side(
     game_type: i16,
     sides: &[SideTelemetry],
 ) -> Option<usize> {
-    let winner_team = sim.engine.game.winner;
-    if sim.engine.game.game_over && winner_team >= 0 {
-        return sides.iter().position(|s| s.sim_team == winner_team);
+    let held_flag_team = sim
+        .engine
+        .flag_data
+        .records
+        .iter()
+        .flatten()
+        .next()
+        .map(|f| f.team);
+    determine_winner_side_common(
+        sim.engine.game.game_over,
+        (sim.engine.game.winner >= 0).then_some(sim.engine.game.winner),
+        held_flag_team,
+        game_type,
+        sides,
+    )
+}
+
+pub(crate) fn determine_winner_side_common(
+    game_over: bool,
+    winning_team: Option<i16>,
+    held_flag_team: Option<i16>,
+    game_type: i16,
+    sides: &[SideTelemetry],
+) -> Option<usize> {
+    if game_over
+        && let Some(wt) = winning_team
+        && wt >= 0
+    {
+        return sides.iter().position(|s| s.sim_team == wt);
     }
     if sides.len() != 2 {
         return None;
@@ -859,14 +1875,7 @@ fn determine_winner_side(
             }
         }
         2 => {
-            let held_team = sim
-                .engine
-                .flag_data
-                .records
-                .iter()
-                .flatten()
-                .next()
-                .map_or(-1, |f| f.team);
+            let held_team = held_flag_team.unwrap_or(-1);
             sides.iter().position(|s| s.sim_team == held_team)
         }
         _ => {
@@ -925,12 +1934,8 @@ pub fn run_mirrored_benchmark(
     env: &ArenaEnvironment,
     cfg: &BenchConfig,
 ) -> anyhow::Result<BenchSummary> {
-    run_mirrored_policy_benchmark(
-        env,
-        cfg,
-        TacticalPolicyNet::TRAINED_V3,
-        TacticalPolicyNet::TRAINED_V3,
-    )
+    let default_policy = TacticalPolicyNet::default_for(env.game_kind());
+    run_mirrored_policy_benchmark_with_films(env, cfg, default_policy, default_policy, None)
 }
 
 pub fn run_mirrored_policy_benchmark(
@@ -938,6 +1943,16 @@ pub fn run_mirrored_policy_benchmark(
     cfg: &BenchConfig,
     candidate_policy: TacticalPolicyNet,
     baseline_policy: TacticalPolicyNet,
+) -> anyhow::Result<BenchSummary> {
+    run_mirrored_policy_benchmark_with_films(env, cfg, candidate_policy, baseline_policy, None)
+}
+
+pub fn run_mirrored_policy_benchmark_with_films(
+    env: &ArenaEnvironment,
+    cfg: &BenchConfig,
+    candidate_policy: TacticalPolicyNet,
+    baseline_policy: TacticalPolicyNet,
+    films_dir: Option<&Path>,
 ) -> anyhow::Result<BenchSummary> {
     let mut active_combos: Vec<(FourCC, i16)> = Vec::new();
     for &map in &cfg.maps {
@@ -955,6 +1970,12 @@ pub fn run_mirrored_policy_benchmark(
         );
     }
 
+    if let Some(dir) = films_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating films directory {}", dir.display()))?;
+    }
+    let record_film = films_dir.is_some();
+
     let pairs = cfg.pairs.max(1);
     let mut jobs: Vec<(usize, bool, ArenaMatchSpec, [TacticalPolicyNet; 2])> =
         Vec::with_capacity(pairs * 2);
@@ -970,7 +1991,7 @@ pub fn run_mirrored_policy_benchmark(
                 seed,
                 max_ticks: cfg.max_ticks,
                 sides: vec![cfg.candidate, cfg.baseline],
-                record_film: false,
+                record_film,
             },
             [candidate_policy, baseline_policy],
         ));
@@ -983,7 +2004,7 @@ pub fn run_mirrored_policy_benchmark(
                 seed,
                 max_ticks: cfg.max_ticks,
                 sides: vec![cfg.baseline, cfg.candidate],
-                record_film: false,
+                record_film,
             },
             [baseline_policy, candidate_policy],
         ));
@@ -992,6 +2013,32 @@ pub fn run_mirrored_policy_benchmark(
     let started = Instant::now();
     let results = execute_policy_jobs_parallel(env, &jobs, cfg.threads)?;
     let elapsed_secs = started.elapsed().as_secs_f64().max(1e-6);
+
+    if let Some(dir) = films_dir {
+        let slug = game_slug(env.game_kind());
+        let ext = film_extension_for_game(env.game_kind());
+        for ((pair_idx, swapped, spec, _), outcome) in jobs.iter().zip(results.iter()) {
+            if let Some(bytes) = &outcome.film_bytes {
+                let map_tag: String = spec
+                    .map
+                    .0
+                    .iter()
+                    .map(|&b| {
+                        let ch = b as char;
+                        if ch.is_ascii_alphanumeric() { ch } else { '_' }
+                    })
+                    .collect();
+                let filename = format!(
+                    "{slug}-{map_tag}-m{}-p{pair_idx:03}-s{}.{ext}",
+                    spec.game_type,
+                    usize::from(*swapped)
+                );
+                let out_path = dir.join(filename);
+                std::fs::write(&out_path, bytes)
+                    .with_context(|| format!("writing film {}", out_path.display()))?;
+            }
+        }
+    }
 
     let mut wins = 0usize;
     let mut losses = 0usize;
@@ -1118,7 +2165,8 @@ fn execute_jobs_parallel(
     jobs: &[(usize, bool, ArenaMatchSpec)],
     requested_threads: usize,
 ) -> anyhow::Result<Vec<ArenaMatchOutcome>> {
-    let default_policies = [TacticalPolicyNet::TRAINED_V3, TacticalPolicyNet::TRAINED_V3];
+    let default_policy = TacticalPolicyNet::default_for(env.game_kind());
+    let default_policies = [default_policy, default_policy];
     let policy_jobs: Vec<(usize, bool, ArenaMatchSpec, [TacticalPolicyNet; 2])> = jobs
         .iter()
         .map(|(a, b, spec)| (*a, *b, spec.clone(), default_policies))
@@ -1306,7 +2354,7 @@ pub fn run_nes_training(env: &ArenaEnvironment, cfg: &TrainConfig) -> anyhow::Re
             for p in 0..eval_pairs {
                 let (map, game_type) = active_combos[(gen_idx + p) % active_combos.len()];
                 let opponent = if p % 3 == 2 {
-                    BotParams::NORMAL
+                    BotDifficulty::Normal.params_for(env.game_kind())
                 } else {
                     incumbent
                 };
@@ -1538,10 +2586,12 @@ pub fn run_policy_refinement(
     let eta_mu = 0.22f64;
     let eta_sigma = 0.08f64;
     let anchor_l2 = cfg.anchor_l2.max(0.0);
+    let hard_params = BotDifficulty::Hard.params_for(env.game_kind());
+    let normal_params = BotDifficulty::Normal.params_for(env.game_kind());
     let hard_v2 = BotParams {
         use_learned_policy: false,
         policy_weight_pct: 0,
-        ..BotParams::HARD
+        ..hard_params
     };
 
     let mut history = Vec::with_capacity(cfg.generations);
@@ -1582,9 +2632,9 @@ pub fn run_policy_refinement(
             for p in 0..eval_pairs {
                 let (map, game_type) = active_combos[(gen_idx + p) % active_combos.len()];
                 let (opp_params, opp_pol) = match p % 3 {
-                    0 => (BotParams::HARD, incumbent),
+                    0 => (hard_params, incumbent),
                     1 => (hard_v2, TacticalPolicyNet::ZERO),
-                    _ => (BotParams::NORMAL, anchor),
+                    _ => (normal_params, anchor),
                 };
                 let seed = mix_pair_seed(gen_seed_base, p as u32);
                 jobs.push((
@@ -1595,7 +2645,7 @@ pub fn run_policy_refinement(
                         game_type,
                         seed,
                         max_ticks: cfg.max_ticks,
-                        sides: vec![BotParams::HARD, opp_params],
+                        sides: vec![hard_params, opp_params],
                         record_film: false,
                     },
                     [cand_pol, opp_pol],
@@ -1608,7 +2658,7 @@ pub fn run_policy_refinement(
                         game_type,
                         seed,
                         max_ticks: cfg.max_ticks,
-                        sides: vec![opp_params, BotParams::HARD],
+                        sides: vec![opp_params, hard_params],
                         record_film: false,
                     },
                     [opp_pol, cand_pol],
@@ -1689,8 +2739,8 @@ pub fn run_policy_refinement(
                     seed_base: gen_seed_base.wrapping_add(0x6161),
                     max_ticks: cfg.max_ticks,
                     threads: cfg.threads,
-                    candidate: BotParams::HARD,
-                    baseline: BotParams::HARD,
+                    candidate: hard_params,
+                    baseline: hard_params,
                 },
                 challenger,
                 incumbent,
@@ -1738,8 +2788,8 @@ pub fn run_policy_refinement(
             seed_base: 0x5353_8888,
             max_ticks: cfg.max_ticks,
             threads: cfg.threads,
-            candidate: BotParams::HARD,
-            baseline: BotParams::HARD,
+            candidate: hard_params,
+            baseline: hard_params,
         },
         incumbent,
         anchor,
@@ -1760,8 +2810,8 @@ pub fn run_policy_refinement(
                 seed_base: 0x5353_8888,
                 max_ticks: cfg.max_ticks,
                 threads: cfg.threads,
-                candidate: BotParams::HARD,
-                baseline: BotParams::HARD,
+                candidate: hard_params,
+                baseline: hard_params,
             },
             incumbent,
             anchor,

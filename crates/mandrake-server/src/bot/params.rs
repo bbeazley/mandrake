@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
+use mandrake_net::game_kind::GameKind;
 use mandrake_rec::WORLD_UNITS_PER_CELL;
 use toml_edit::{DocumentMut, Item, Value};
 
@@ -48,11 +49,11 @@ impl BotDifficulty {
     }
 
     pub fn params(&self) -> BotParams {
-        match self {
-            Self::Easy => BotParams::EASY,
-            Self::Normal => BotParams::NORMAL,
-            Self::Hard => BotParams::HARD,
-        }
+        self.params_for(GameKind::Myth2)
+    }
+
+    pub fn params_for(&self, game: GameKind) -> BotParams {
+        BotParams::for_game(game, *self)
     }
 }
 
@@ -520,6 +521,28 @@ impl BotParams {
         heal_hp_threshold_pct: 55,
         detonator_worth_ratio_pct: 162,
     };
+
+    pub const TFL_EASY: Self = Self::EASY;
+    pub const TFL_NORMAL: Self = Self::NORMAL;
+    pub const TFL_HARD: Self = Self::HARD;
+
+    pub const M3_EASY: Self = Self::EASY;
+    pub const M3_NORMAL: Self = Self::NORMAL;
+    pub const M3_HARD: Self = Self::HARD;
+
+    pub const fn for_game(game: GameKind, difficulty: BotDifficulty) -> Self {
+        match (game, difficulty) {
+            (GameKind::Myth2, BotDifficulty::Easy) => Self::EASY,
+            (GameKind::Myth2, BotDifficulty::Normal) => Self::NORMAL,
+            (GameKind::Myth2, BotDifficulty::Hard) => Self::HARD,
+            (GameKind::Tfl, BotDifficulty::Easy) => Self::TFL_EASY,
+            (GameKind::Tfl, BotDifficulty::Normal) => Self::TFL_NORMAL,
+            (GameKind::Tfl, BotDifficulty::Hard) => Self::TFL_HARD,
+            (GameKind::Myth3, BotDifficulty::Easy) => Self::M3_EASY,
+            (GameKind::Myth3, BotDifficulty::Normal) => Self::M3_NORMAL,
+            (GameKind::Myth3, BotDifficulty::Hard) => Self::M3_HARD,
+        }
+    }
 
     pub fn clamped(mut self) -> Self {
         self.max_commands_per_second = self.max_commands_per_second.clamp(1, 3);

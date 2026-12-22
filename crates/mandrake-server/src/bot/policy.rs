@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use mandrake_net::game_kind::GameKind;
 use mandrake_rec::WORLD_UNITS_PER_CELL;
 use mandrake_sim::Simulation;
 use mandrake_sim::engine_move::distance2d;
@@ -328,6 +329,17 @@ impl TacticalPolicyNet {
         form_b: [40615, -30706, 5967, -29785],
         target_w: [71, 606, 87, 223, 135, 1156, 12, -30],
     };
+
+    pub const TFL_TRAINED_V3: Self = Self::TRAINED_V3;
+    pub const M3_TRAINED_V3: Self = Self::TRAINED_V3;
+
+    pub const fn default_for(game: GameKind) -> Self {
+        match game {
+            GameKind::Myth2 => Self::TRAINED_V3,
+            GameKind::Tfl => Self::TFL_TRAINED_V3,
+            GameKind::Myth3 => Self::M3_TRAINED_V3,
+        }
+    }
 
     pub fn evaluate(
         &self,
