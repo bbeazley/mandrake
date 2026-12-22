@@ -56,6 +56,12 @@ pub enum Command {
     End,
     Lobby,
     Close,
+    /// A player's `.bot` command (`arg` is what follows it), which the controller allows. With a
+    /// controller, players' own `.bot` commands go to it as chat and do nothing by themselves.
+    Bots {
+        player: u8,
+        arg: String,
+    },
     /// Shows the players as these aliases, dealt in join order, or with none as themselves.
     Anonymous {
         #[serde(default)]
@@ -564,6 +570,19 @@ pub fn chat_text(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bots_runs_a_players_bot_command() {
+        let c: Command =
+            serde_json::from_str(r#"{"cmd":"bots","player":3,"arg":"2 hard"}"#).unwrap();
+        assert_eq!(
+            c,
+            Command::Bots {
+                player: 3,
+                arg: "2 hard".to_owned()
+            }
+        );
+    }
 
     #[test]
     fn anonymous_takes_aliases_or_none() {

@@ -969,7 +969,10 @@ impl Server {
                             && autohost_start.is_none()
                             && let Some(arg) = parse_bot_chat_command(chat)
                         {
-                            if self.handle_lobby_bot_chat(host, owner, from, &arg, now) {
+                            if let Some(control) = &self.control {
+                                // The controller decides who may: it answers with Command::Bots.
+                                lobby_chat(control, from, chat);
+                            } else if self.handle_lobby_bot_chat(host, owner, from, &arg, now) {
                                 meta_dirty = true;
                             }
                         } else {
@@ -1024,6 +1027,12 @@ impl Server {
                                 }
                             }
                         }
+                    }
+                    Command::Bots { player, arg } if !started => {
+                        if self.handle_lobby_bot_chat(host, &Owner::default(), *player, arg, now) {
+                            meta_dirty = true;
+                        }
+                        Ok(serde_json::Value::Null)
                     }
                     Command::Close if !started => {
                         if let Some(control) = &mut self.control {
@@ -1544,7 +1553,7 @@ impl Server {
                 host.set_aliases(aliases);
             }
             Command::End | Command::Lobby => return Err("no game is running".to_owned()),
-            Command::Maps | Command::Start { .. } | Command::Close => {
+            Command::Maps | Command::Start { .. } | Command::Close | Command::Bots { .. } => {
                 return Err("not now".to_owned());
             }
         }
