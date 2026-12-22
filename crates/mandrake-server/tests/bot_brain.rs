@@ -2321,3 +2321,378 @@ fn learned_policy_v3_features_body_count_masking_lmoth_endgame_override_and_tier
         "LMOTH endgame hard override must enforce CommitHill regardless of policy logits"
     );
 }
+
+#[test]
+fn healer_skips_friendly_undead_and_heals_living_ally() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let mut undead_def = sim.engine.monster_definitions[defs.warrior].clone();
+    undead_def.flags |= 0x0000_0400;
+    let undead_def_idx = sim.engine.monster_definitions.len();
+    sim.engine.monster_definitions.push(undead_def);
+
+    assert!(
+        classify_definition(&sim.engine, undead_def_idx).is_undead,
+        "monster definition with 0x0400 flag must be classified as undead"
+    );
+    assert!(
+        !classify_definition(&sim.engine, defs.warrior).is_undead,
+        "living warrior must not be classified as undead"
+    );
+
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (42, 42), 400, 400);
+    let (_, undead_id) = spawn_unit(&mut sim, undead_def_idx, 1, 0, (16, 16), 40, 400);
+    let (_, healer_id) = spawn_unit(&mut sim, defs.innate_healer, 1, 0, (14, 16), 300, 300);
+
+    let mut bot = BotBrain::with_params(1001, 1, 0, BotParams::HARD);
+    let step0 = bot.tick_at(&sim, 0);
+    let healed_undead = step0.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags == TARGET_FLAG_SPECIAL
+                && t.unit_ids.contains(&healer_id)
+                && t.target_ids.contains(&undead_id)
+        }
+        _ => false,
+    });
+    assert!(
+        !healed_undead,
+        "healer must never cast heal on a friendly undead unit: step0={step0:?}"
+    );
+
+    let (_, living_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (15, 17), 120, 400);
+    let step30 = bot.tick_at(&sim, 30);
+    let healed_living = step30.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags == TARGET_FLAG_SPECIAL
+                && t.unit_ids == vec![healer_id]
+                && t.target_ids == vec![living_id]
+        }
+        _ => false,
+    });
+    assert!(
+        healed_living,
+        "healer must still heal wounded living friendlies while ignoring undead: step30={step30:?}"
+    );
+}
+
+#[test]
+fn healers_do_not_double_heal_same_wounded_unit() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (42, 42), 400, 400);
+    let (_, wounded1_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (16, 16), 120, 400);
+    let (_, h1_id) = spawn_unit(&mut sim, defs.innate_healer, 1, 0, (14, 16), 300, 300);
+    let (h2_idx, h2_id) = spawn_unit(&mut sim, defs.innate_healer, 1, 0, (14, 17), 300, 300);
+
+    let mut bot = BotBrain::with_params(1002, 1, 0, BotParams::HARD);
+    let step0 = bot.tick_at(&sim, 0);
+    let heal_cmds_t0: Vec<&mandrake_rec::TargetCommand> = step0
+        .iter()
+        .filter_map(|pkt| match &pkt.payload {
+            CommandPayload::Target(t) if t.flags == TARGET_FLAG_SPECIAL => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        heal_cmds_t0.len(),
+        1,
+        "two healers must not double-heal the same wounded unit on the same tick: {heal_cmds_t0:?}"
+    );
+    assert_eq!(heal_cmds_t0[0].target_ids, vec![wounded1_id]);
+
+    let step30 = bot.tick_at(&sim, 30);
+    let rehealed_same = step30.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags == TARGET_FLAG_SPECIAL && t.target_ids.contains(&wounded1_id)
+        }
+        _ => false,
+    });
+    assert!(
+        !rehealed_same,
+        "neither healer may re-heal the same unit while its heal reservation is active: {step30:?}"
+    );
+
+    let (_, wounded2_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (16, 18), 110, 400);
+    let step40 = bot.tick_at(&sim, 40);
+    let healed_second = step40.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags == TARGET_FLAG_SPECIAL
+                && (t.unit_ids == vec![h1_id] || t.unit_ids == vec![h2_id])
+                && t.target_ids == vec![wounded2_id]
+        }
+        _ => false,
+    });
+    assert!(
+        healed_second,
+        "available healer must heal a second unreserved wounded ally: {step40:?}"
+    );
+
+    sim.engine.monsters[h2_idx].flags |= 0x08;
+    let (_, wounded3_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (15, 18), 100, 400);
+    let step70 = bot.tick_at(&sim, 70);
+    let h2_healed_while_busy = step70.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.flags == TARGET_FLAG_SPECIAL
+                && t.unit_ids.contains(&h2_id)
+                && t.target_ids.contains(&wounded3_id)
+        }
+        _ => false,
+    });
+    assert!(
+        !h2_healed_while_busy,
+        "healer with an active target order must not be interrupted with a new heal target"
+    );
+}
+
+#[test]
+fn melee_avoids_stationary_satchel_charge_bouncing_bottle_and_hazard_pounce() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, ghol_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (20, 20), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (42, 20), 400, 400);
+
+    let charge_pos = (
+        20 * WORLD_UNITS_PER_CELL + 256,
+        20 * WORLD_UNITS_PER_CELL + 256,
+    );
+    let flight_def = std::sync::Arc::clone(&sim.engine.catalog.flights[&defs.bomb_proj]);
+    let desc = mandrake_sim::projectiles::LaunchDescriptor {
+        flags: 0,
+        position: [charge_pos.0, charge_pos.1, 0],
+        velocity: [0, 0, 0],
+        facing: 0,
+        elevation: 0,
+        owner_object: -1,
+    };
+    let mut satchel =
+        FlightProjectile::launch(91, &flight_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+    satchel.countdown = 0;
+    satchel.object.shape_flags |= mandrake_sim::projectiles::OBJECT_AT_REST;
+    sim.engine.projectile_records.push(Box::new(satchel));
+
+    let mut normal_bot = BotBrain::with_params(1003, 1, 0, BotParams::NORMAL);
+    let pkts = normal_bot.tick_at(&sim, 0);
+    let evaded_satchel = pkts.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids == vec![ghol_id]
+                && m.waypoints.first().is_some_and(|wp| {
+                    distance2d(wp.x - charge_pos.0, wp.y - charge_pos.1) >= 2 * WORLD_UNITS_PER_CELL
+                })
+        }
+        _ => false,
+    });
+    assert!(
+        evaded_satchel,
+        "melee unit on Normal must move away from a stationary armed satchel charge: pkts={pkts:?}"
+    );
+
+    let (mut roll_sim, rdefs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, runner_id) = spawn_unit(&mut roll_sim, rdefs.warrior, 1, 0, (22, 20), 400, 400);
+    spawn_unit(&mut roll_sim, rdefs.warrior, 2, 1, (42, 20), 400, 400);
+    let mut roll_bot = BotBrain::with_params(
+        1004,
+        1,
+        0,
+        BotParams {
+            juke_chance_pct: 100,
+            ..BotParams::HARD
+        },
+    );
+    let _ = roll_bot.tick_at(&roll_sim, 0);
+    let r_def = std::sync::Arc::clone(&roll_sim.engine.catalog.flights[&rdefs.bomb_proj]);
+    let r_desc = mandrake_sim::projectiles::LaunchDescriptor {
+        flags: 0,
+        position: [
+            19 * WORLD_UNITS_PER_CELL + 256,
+            20 * WORLD_UNITS_PER_CELL + 256,
+            0,
+        ],
+        velocity: [220, 0, 0],
+        facing: 0,
+        elevation: 0,
+        owner_object: -1,
+    };
+    let mut rolling_bottle =
+        FlightProjectile::launch(92, &r_def, 0, None, &r_desc, 0, &mut |_| 0).unwrap();
+    rolling_bottle.countdown = 16;
+    roll_sim
+        .engine
+        .projectile_records
+        .push(Box::new(rolling_bottle));
+    let _ = roll_bot.tick_at(&roll_sim, 10);
+    let r19 = roll_bot.tick_at(&roll_sim, 19);
+    let juked_rolling = r19.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids == vec![runner_id]
+                && m.waypoints.first().is_some_and(|wp| {
+                    (wp.y - (20 * WORLD_UNITS_PER_CELL + 256)).abs() >= 2 * WORLD_UNITS_PER_CELL
+                })
+        }
+        _ => false,
+    });
+    assert!(
+        juked_rolling,
+        "melee unit must juke perpendicularly out of a ground-level rolling dwarf bottle path: r19={r19:?}"
+    );
+
+    let (mut pounce_sim, pdefs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, pouncer_id) = spawn_unit(&mut pounce_sim, pdefs.warrior, 1, 0, (16, 20), 400, 400);
+    let (_, trapped_archer_id) =
+        spawn_unit(&mut pounce_sim, pdefs.archer, 2, 1, (20, 20), 200, 200);
+    let p_def = std::sync::Arc::clone(&pounce_sim.engine.catalog.flights[&pdefs.bomb_proj]);
+    let p_desc = mandrake_sim::projectiles::LaunchDescriptor {
+        flags: 0,
+        position: [
+            20 * WORLD_UNITS_PER_CELL + 256,
+            20 * WORLD_UNITS_PER_CELL + 256,
+            0,
+        ],
+        velocity: [0, 0, 0],
+        facing: 0,
+        elevation: 0,
+        owner_object: -1,
+    };
+    let mut trap_charge =
+        FlightProjectile::launch(93, &p_def, 0, None, &p_desc, 0, &mut |_| 0).unwrap();
+    trap_charge.countdown = 0;
+    trap_charge.object.shape_flags |= mandrake_sim::projectiles::OBJECT_AT_REST;
+    pounce_sim
+        .engine
+        .projectile_records
+        .push(Box::new(trap_charge));
+
+    let mut pounce_bot = BotBrain::with_params(1005, 1, 0, BotParams::HARD);
+    let p_cmds = pounce_bot.tick_at(&pounce_sim, 0);
+    let pounced_into_charge = p_cmds.iter().any(|p| match &p.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&pouncer_id) && t.target_ids.contains(&trapped_archer_id)
+        }
+        _ => false,
+    });
+    assert!(
+        !pounced_into_charge,
+        "melee pounce must not charge an enemy standing inside an active satchel charge blast radius: {p_cmds:?}"
+    );
+}
+
+#[test]
+fn detonator_wight_stages_and_approaches_away_from_friendly_squads() {
+    let (mut sim, defs) = build_base_sim(64, 64, &[(1, 0), (2, 1)]);
+    let (_, w1) = spawn_unit(&mut sim, defs.warrior, 1, 0, (14, 32), 400, 400);
+    let (_, w2) = spawn_unit(&mut sim, defs.warrior, 1, 0, (14, 33), 400, 400);
+    let (_, a1) = spawn_unit(&mut sim, defs.archer, 1, 0, (11, 32), 250, 250);
+    let (_, det_id) = spawn_unit(&mut sim, defs.detonator, 1, 0, (13, 34), 200, 200);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (44, 32), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (45, 33), 400, 400);
+
+    let mut bot = BotBrain::with_params(1006, 1, 0, BotParams::NORMAL);
+    let mut vanguard_wp = None;
+    let mut ranged_wp = None;
+    let mut det_wp = None;
+    for tick in [0u32, 40, 80, 120] {
+        for pkt in bot.tick_at(&sim, tick) {
+            if let CommandPayload::Movement(m) = pkt.payload
+                && let Some(wp) = m.waypoints.first()
+            {
+                if m.unit_ids.contains(&w1) || m.unit_ids.contains(&w2) {
+                    vanguard_wp = Some((wp.x, wp.y));
+                }
+                if m.unit_ids.contains(&a1) {
+                    ranged_wp = Some((wp.x, wp.y));
+                }
+                if m.unit_ids.contains(&det_id) {
+                    det_wp = Some((wp.x, wp.y));
+                }
+            }
+        }
+    }
+
+    let v_goal = vanguard_wp.expect("vanguard must receive a movement waypoint");
+    let r_goal = ranged_wp.expect("ranged must receive a movement waypoint");
+    let d_goal = det_wp.expect("detonator must receive a movement waypoint");
+    let det_blast = classify_definition(&sim.engine, defs.detonator)
+        .blast_radius
+        .max(3 * WORLD_UNITS_PER_CELL);
+    let min_safe = det_blast + 2 * WORLD_UNITS_PER_CELL;
+
+    assert!(
+        distance2d(d_goal.0 - v_goal.0, d_goal.1 - v_goal.1) >= min_safe,
+        "detonator goal {d_goal:?} must stay at least {min_safe} WU from vanguard goal {v_goal:?}"
+    );
+    assert!(
+        distance2d(d_goal.0 - r_goal.0, d_goal.1 - r_goal.1) >= min_safe,
+        "detonator goal {d_goal:?} must stay at least {min_safe} WU from ranged goal {r_goal:?}"
+    );
+}
+
+#[test]
+fn squad_orders_maintain_distinct_depth_and_lateral_spacing() {
+    let (mut sim, defs) = build_base_sim(64, 64, &[(1, 0), (2, 1)]);
+    let (_, w1) = spawn_unit(&mut sim, defs.warrior, 1, 0, (16, 32), 400, 400);
+    let (_, w2) = spawn_unit(&mut sim, defs.warrior, 1, 0, (16, 33), 400, 400);
+    let (_, a1) = spawn_unit(&mut sim, defs.archer, 1, 0, (14, 32), 250, 250);
+    let (_, b1) = spawn_unit(&mut sim, defs.bomber, 1, 0, (13, 32), 250, 250);
+    let (_, h1) = spawn_unit(&mut sim, defs.innate_healer, 1, 0, (14, 33), 300, 300);
+    let enemy_pos = (
+        44 * WORLD_UNITS_PER_CELL + 256,
+        32 * WORLD_UNITS_PER_CELL + 256,
+    );
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (44, 32), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (44, 33), 400, 400);
+
+    let mut bot = BotBrain::with_params(1007, 1, 0, BotParams::NORMAL);
+    let mut vanguard_wp = None;
+    let mut ranged_wp = None;
+    let mut artillery_wp = None;
+    let mut healer_wp = None;
+
+    for tick in [0u32, 40, 80, 120] {
+        for pkt in bot.tick_at(&sim, tick) {
+            if let CommandPayload::Movement(m) = pkt.payload
+                && let Some(wp) = m.waypoints.first()
+            {
+                if m.unit_ids.contains(&w1) || m.unit_ids.contains(&w2) {
+                    vanguard_wp = Some((wp.x, wp.y));
+                }
+                if m.unit_ids.contains(&a1) {
+                    ranged_wp = Some((wp.x, wp.y));
+                }
+                if m.unit_ids.contains(&b1) {
+                    artillery_wp = Some((wp.x, wp.y));
+                }
+                if m.unit_ids.contains(&h1) {
+                    healer_wp = Some((wp.x, wp.y));
+                }
+            }
+        }
+    }
+
+    let v = vanguard_wp.expect("vanguard must receive a movement goal");
+    let r = ranged_wp.expect("ranged must receive a movement goal");
+    let b = artillery_wp.expect("artillery must receive a movement goal");
+    let h = healer_wp.expect("healer must receive a movement goal");
+
+    let named = [
+        ("vanguard", v),
+        ("ranged", r),
+        ("artillery", b),
+        ("healer", h),
+    ];
+    for (i, &(n1, p1)) in named.iter().enumerate() {
+        for &(n2, p2) in named.iter().skip(i + 1) {
+            let d = distance2d(p1.0 - p2.0, p1.1 - p2.1);
+            assert!(
+                d >= 2 * WORLD_UNITS_PER_CELL,
+                "squads {n1} ({p1:?}) and {n2} ({p2:?}) must remain spaced apart (dist={d} WU)"
+            );
+        }
+    }
+
+    let d_vanguard_enemy = distance2d(v.0 - enemy_pos.0, v.1 - enemy_pos.1);
+    let d_ranged_enemy = distance2d(r.0 - enemy_pos.0, r.1 - enemy_pos.1);
+    let d_artillery_enemy = distance2d(b.0 - enemy_pos.0, b.1 - enemy_pos.1);
+    let d_healer_enemy = distance2d(h.0 - enemy_pos.0, h.1 - enemy_pos.1);
+    assert!(
+        d_vanguard_enemy < d_ranged_enemy
+            && d_vanguard_enemy < d_artillery_enemy
+            && d_vanguard_enemy < d_healer_enemy,
+        "vanguard must lead in front of ranged, artillery, and healers: v={d_vanguard_enemy} r={d_ranged_enemy} b={d_artillery_enemy} h={d_healer_enemy}"
+    );
+}

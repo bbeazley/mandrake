@@ -27,6 +27,7 @@ const EVASION_COOLDOWN_TICKS: u32 = 24;
 const EVASION_MOVE_PROTECT_TICKS: u32 = 16;
 const KITE_MOVE_PROTECT_TICKS: u32 = 14;
 const SPECIAL_COOLDOWN_TICKS: u32 = 25;
+const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
 const FF_STOP_COOLDOWN_TICKS: u32 = 10;
 const FOCUS_HYSTERESIS_TICKS: u32 = 20;
 
@@ -37,6 +38,7 @@ pub struct MicroMemoryState {
     kite_until: BTreeMap<u16, u32>,
     kite_move_until: BTreeMap<u16, u32>,
     special_until: BTreeMap<u16, u32>,
+    healed_target_until: BTreeMap<u16, u32>,
     ff_stop_until: BTreeMap<u16, u32>,
     last_ranged_target: Option<(u16, u32)>,
     last_melee_target: Option<(u16, u32)>,
@@ -1292,6 +1294,11 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
     let melee_center = unit_centerpoint(world, &ready_melee);
     let melee_z = world.sample_ground_z(melee_center);
     let pounce_window = 5 * WORLD_UNITS_PER_CELL + 256;
+    let explosive_hazards: Vec<FlightHazard> = (0..world.flight_count())
+        .filter_map(|idx| world.flight(idx))
+        .filter(|proj| proj.explosive_blast_radius.is_some())
+        .filter_map(|proj| inspect_flight_hazard(world, &proj))
+        .collect();
     let mut best_target: Option<(i32, usize)> = None;
     for idx in 0..world.unit_count() {
         let Some(enemy) = world.unit(idx) else {
@@ -1302,6 +1309,9 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         }
         let ep = roles.unit_profile(world, idx);
         if ep.role == UnitRole::Detonator {
+            continue;
+        }
+        if point_in_any_hazard(enemy.position, &explosive_hazards) {
             continue;
         }
         let dist = distance2d(
@@ -1363,9 +1373,15 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         .into_iter()
         .filter_map(|idx| {
             let u = world.unit(idx)?;
-            (distance2d(u.position.0 - target_pos.0, u.position.1 - target_pos.1)
-                <= 6 * WORLD_UNITS_PER_CELL)
-                .then_some(u.id)
+            if distance2d(u.position.0 - target_pos.0, u.position.1 - target_pos.1)
+                > 6 * WORLD_UNITS_PER_CELL
+            {
+                return None;
+            }
+            if segment_hits_any_hazard(u.position, target_pos, &explosive_hazards) {
+                return None;
+            }
+            Some(u.id)
         })
         .take(5)
         .collect();
@@ -1389,6 +1405,23 @@ struct FlightHazard {
     velocity: (i32, i32),
     radius: i32,
     corridor_radius: i32,
+    is_explosive: bool,
+    is_stationary_explosive: bool,
+}
+
+fn point_in_any_hazard(pos: (i32, i32), hazards: &[FlightHazard]) -> bool {
+    hazards.iter().any(|fh| {
+        distance2d(pos.0 - fh.impact.0, pos.1 - fh.impact.1) <= fh.radius
+            || (fh.corridor_radius > 0
+                && point_to_segment_distance(pos, fh.low_corridor_start, fh.impact)
+                    <= fh.corridor_radius)
+    })
+}
+
+fn segment_hits_any_hazard(a: (i32, i32), b: (i32, i32), hazards: &[FlightHazard]) -> bool {
+    hazards
+        .iter()
+        .any(|fh| point_to_segment_distance(fh.impact, a, b) <= fh.radius)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1432,18 +1465,21 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             let Some(proj) = world.flight(idx) else {
                 continue;
             };
-            let first_seen = memory
-                .first_seen_flight_tick
-                .get(&proj.tracking_key)
-                .copied()
-                .unwrap_or(tick);
-            if tick.saturating_sub(first_seen) < min_flight_age {
+            let Some(mut fh) = inspect_flight_hazard(world, &proj) else {
                 continue;
+            };
+            if !fh.is_stationary_explosive {
+                let first_seen = memory
+                    .first_seen_flight_tick
+                    .get(&proj.tracking_key)
+                    .copied()
+                    .unwrap_or(tick);
+                if tick.saturating_sub(first_seen) < min_flight_age {
+                    continue;
+                }
             }
-            if let Some(mut fh) = inspect_flight_hazard(world, &proj) {
-                fh.key = proj.tracking_key;
-                flight_hazards.push(fh);
-            }
+            fh.key = proj.tracking_key;
+            flight_hazards.push(fh);
         }
     }
 
@@ -1484,26 +1520,27 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             });
 
         let mut hit_flight = None;
-        if !locked_in_swordfight {
-            for fh in &flight_hazards {
-                let in_impact =
-                    distance2d(u.position.0 - fh.impact.0, u.position.1 - fh.impact.1) <= fh.radius;
-                let in_corridor = fh.corridor_radius > 0
-                    && point_to_segment_distance(u.position, fh.low_corridor_start, fh.impact)
-                        <= fh.corridor_radius;
-                if in_impact || in_corridor {
-                    let will_juke = if params.juke_chance_pct >= 100 {
-                        true
-                    } else {
-                        *memory
-                            .flight_juke_rolls
-                            .entry((id, fh.key))
-                            .or_insert_with(|| rng.next_range(0, 100) < params.juke_chance_pct)
-                    };
-                    if will_juke {
-                        hit_flight = Some(*fh);
-                        break;
-                    }
+        for fh in &flight_hazards {
+            if locked_in_swordfight && !fh.is_explosive {
+                continue;
+            }
+            let in_impact =
+                distance2d(u.position.0 - fh.impact.0, u.position.1 - fh.impact.1) <= fh.radius;
+            let in_corridor = fh.corridor_radius > 0
+                && point_to_segment_distance(u.position, fh.low_corridor_start, fh.impact)
+                    <= fh.corridor_radius;
+            if in_impact || in_corridor {
+                let will_juke = if params.juke_chance_pct >= 100 || fh.is_stationary_explosive {
+                    true
+                } else {
+                    *memory
+                        .flight_juke_rolls
+                        .entry((id, fh.key))
+                        .or_insert_with(|| rng.next_range(0, 100) < params.juke_chance_pct)
+                };
+                if will_juke {
+                    hit_flight = Some(*fh);
+                    break;
                 }
             }
         }
@@ -1556,6 +1593,13 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
                 snapshot,
             );
             if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[juke_dest], None, None) {
+                return vec![pkt];
+            }
+        } else if fh.is_stationary_explosive {
+            let group_center = unit_centerpoint(world, &threatened_by_flight);
+            let step = params.juke_step_wu.max(fh.radius + WORLD_UNITS_PER_CELL);
+            let escape = radial_step_away(group_center, fh.impact, step);
+            if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[escape], None, None) {
                 return vec![pkt];
             }
         } else if ids.len() >= 2 {
@@ -1686,24 +1730,27 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
     world: &W,
     proj: &ProjectileFlightView,
 ) -> Option<FlightHazard> {
-    let (danger_radius, corridor_radius) = if let Some(blast) = proj.explosive_blast_radius {
-        let rad = blast.max(2 * WORLD_UNITS_PER_CELL) + WORLD_UNITS_PER_CELL;
-        (rad, WORLD_UNITS_PER_CELL + 128)
-    } else if proj.is_high_damage_linear {
-        let rad = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
-        (rad, WORLD_UNITS_PER_CELL + 128)
-    } else {
-        return None;
-    };
+    let (danger_radius, corridor_radius, is_explosive) =
+        if let Some(blast) = proj.explosive_blast_radius {
+            if proj.media_extinguished && world.is_point_wet_for_explosives(proj.position) {
+                return None;
+            }
+            let rad = blast.max(2 * WORLD_UNITS_PER_CELL) + WORLD_UNITS_PER_CELL;
+            (rad, blast.max(2 * WORLD_UNITS_PER_CELL), true)
+        } else if proj.is_high_damage_linear {
+            let rad = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
+            (rad, WORLD_UNITS_PER_CELL + 128, false)
+        } else {
+            return None;
+        };
 
     let (vx, vy, mut vz) = proj.velocity;
     let stationary = vx == 0 && vy == 0 && vz == 0;
-    if (proj.at_rest || stationary) && proj.countdown <= 0 {
-        return None;
-    }
-
-    let start = proj.position;
-    if stationary {
+    if proj.at_rest || stationary {
+        if !is_explosive && proj.countdown <= 0 {
+            return None;
+        }
+        let start = proj.position;
         return Some(FlightHazard {
             key: 0,
             start,
@@ -1712,9 +1759,12 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
             velocity: (0, 0),
             radius: danger_radius,
             corridor_radius: 0,
+            is_explosive,
+            is_stationary_explosive: is_explosive,
         });
     }
 
+    let start = proj.position;
     let mut x = start.0;
     let mut y = start.1;
     let mut z = proj.z;
@@ -1724,6 +1774,7 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
         low_corridor_start = Some(start);
     }
 
+    let mut hit_ground = false;
     for _ in 0..50 {
         x = x.saturating_add(vx);
         y = y.saturating_add(vy);
@@ -1734,9 +1785,33 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
             low_corridor_start = Some((x, y));
         }
         if z <= gz {
+            hit_ground = true;
             break;
         }
     }
+
+    if is_explosive && hit_ground && (vx != 0 || vy != 0) {
+        let mut rvx = vx;
+        let mut rvy = vy;
+        let roll_ticks = if proj.countdown > 0 {
+            proj.countdown.min(24)
+        } else {
+            8
+        };
+        for _ in 0..roll_ticks {
+            rvx = (rvx * 7) / 8;
+            rvy = (rvy * 7) / 8;
+            if rvx == 0 && rvy == 0 {
+                break;
+            }
+            x = x.saturating_add(rvx);
+            y = y.saturating_add(rvy);
+            if proj.media_extinguished && world.is_point_wet_for_explosives((x, y)) {
+                break;
+            }
+        }
+    }
+
     let impact = (x, y);
     Some(FlightHazard {
         key: 0,
@@ -1746,6 +1821,8 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
         velocity: (vx, vy),
         radius: danger_radius,
         corridor_radius,
+        is_explosive,
+        is_stationary_explosive: false,
     })
 }
 
@@ -1766,8 +1843,9 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
     }
     let mut out = Vec::new();
     let hp_threshold = params.heal_hp_threshold_pct.clamp(25, 90);
+    memory.healed_target_until.retain(|_, until| tick < *until);
 
-    let candidates: Vec<(usize, i32, i32)> = snapshot
+    let candidates: Vec<(usize, u16, i32)> = snapshot
         .friendly_vanguard
         .iter()
         .chain(snapshot.friendly_ranged.iter())
@@ -1781,8 +1859,14 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 return None;
             }
             let profile = roles.unit_profile(world, idx);
+            if profile.is_undead {
+                return None;
+            }
+            if tick < memory.healed_target_until.get(&u.id).copied().unwrap_or(0) {
+                return None;
+            }
             let missing_priority = (100 - pct) * (profile.unit_weight / 10).max(10);
-            Some((idx, pct, missing_priority))
+            Some((idx, u.id, missing_priority))
         })
         .collect();
 
@@ -1801,16 +1885,20 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
         if tick < memory.special_until.get(&healer_id).copied().unwrap_or(0) {
             continue;
         }
+        if healer.has_target_order {
+            continue;
+        }
 
-        let Some(&(wounded_idx, _, _)) = candidates
+        let Some(&(wounded_idx, wounded_id, _)) = candidates
             .iter()
-            .filter(|&&(idx, _, _)| {
-                world.unit(idx).is_some_and(|u| {
-                    distance2d(
-                        u.position.0 - healer.position.0,
-                        u.position.1 - healer.position.1,
-                    ) <= 14 * WORLD_UNITS_PER_CELL
-                })
+            .filter(|&&(idx, uid, _)| {
+                tick >= memory.healed_target_until.get(&uid).copied().unwrap_or(0)
+                    && world.unit(idx).is_some_and(|u| {
+                        distance2d(
+                            u.position.0 - healer.position.0,
+                            u.position.1 - healer.position.1,
+                        ) <= 14 * WORLD_UNITS_PER_CELL
+                    })
             })
             .max_by_key(|&&(idx, _, prio)| {
                 let pos = world.unit(idx).map_or(healer.position, |u| u.position);
@@ -1855,6 +1943,11 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     memory
                         .special_until
                         .insert(healer_id, tick + SPECIAL_COOLDOWN_TICKS);
+                    if !untargeted {
+                        memory
+                            .healed_target_until
+                            .insert(wounded_id, tick + HEAL_TARGET_RESERVATION_TICKS);
+                    }
                     out.push(pkt);
                 }
             }

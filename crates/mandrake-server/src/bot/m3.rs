@@ -3,9 +3,9 @@ use mandrake_m3_sim::M3Sim;
 use mandrake_m3_sim::commands::M3SpecialAbilityKind;
 use mandrake_m3_sim::data::{
     ATTACK_FLAG_ALWAYS_IN_RANGE, ATTACK_FLAG_USES_AMMO, DAMAGE_FLAG_AREA,
-    DAMAGE_FLAG_DELAYED_EXPLOSION, DAMAGE_TYPE_HEALING, M3Data, MonsterAttackDef,
-    PROJ_FLAG_DETONATES_AT_CREATION, PROJ_FLAG_DETONATES_WITHOUT_TARGET, PROJ_FLAG_LIGHTNING,
-    ProjectileDef,
+    DAMAGE_FLAG_DELAYED_EXPLOSION, DAMAGE_TYPE_HEALING, M3Data, MONS_DEF_FLAG_UNDEAD,
+    MonsterAttackDef, PROJ_FLAG_DETONATES_AT_CREATION, PROJ_FLAG_DETONATES_WITHOUT_TARGET,
+    PROJ_FLAG_LIGHTNING, ProjectileDef,
 };
 use mandrake_m3_sim::formations::FormationDefinition;
 use mandrake_m3_sim::monsters::{
@@ -887,6 +887,7 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
         duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
+        is_undead: mons.flags & MONS_DEF_FLAG_UNDEAD != 0,
     }
 }
 

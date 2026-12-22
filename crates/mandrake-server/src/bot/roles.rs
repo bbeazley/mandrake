@@ -44,6 +44,7 @@ pub struct UnitProfile {
     pub duds_in_water: bool,
     pub self_detonation_untargeted: bool,
     pub heal_untargeted: bool,
+    pub is_undead: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -112,5 +113,6 @@ pub fn default_melee_profile() -> UnitProfile {
         duds_in_water: false,
         self_detonation_untargeted: false,
         heal_untargeted: false,
+        is_undead: false,
     }
 }

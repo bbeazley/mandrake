@@ -28,6 +28,7 @@ const TFL_MONSTER_FLAG_INVISIBLE: u32 = 0x4000_0000;
 const TFL_MONSTER_FLAG_TARGET_ORDER: u32 = 0x0000_0008;
 const TFL_MONSTER_FLAG_ATTACK_LOCATION_ORDER: u32 = 0x0000_0010;
 const TFL_MONSTER_FLAG_SPECIAL_ORDER: u32 = 0x0080_0000;
+const TFL_MONSTER_DEF_FLAG_UNDEAD: u32 = 0x0000_0400;
 
 const TFL_OBJECT_FLAG_MEDIA_SUBMERGED: u32 = 0x0000_0080;
 const TFL_OBJECT_FLAG_AT_REST: u32 = 0x0000_0100;
@@ -822,6 +823,7 @@ fn classify_tfl_definition(sim: &TflSim, mons_id: FourCC) -> UnitProfile {
         duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
+        is_undead: mons.u32(0) & TFL_MONSTER_DEF_FLAG_UNDEAD != 0,
     }
 }
 

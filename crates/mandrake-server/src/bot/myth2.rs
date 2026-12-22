@@ -43,6 +43,7 @@ pub const MONSTER_MODE_DEAD: u8 = 14;
 const ATTACK_FLAG_SELF_UNTARGETED: u16 = 0x0040;
 const ATTACK_FLAG_SPECIAL: u16 = 0x0080;
 const ATTACK_FLAG3C_FRIENDLY_SPECIAL: u16 = 0x0001;
+const MONSTER_DEF_FLAG_UNDEAD: u32 = 0x0000_0400;
 const DEEP_MEDIA_THRESHOLD_WU: i32 = 96;
 const TERRAIN_DEEP_MEDIA_NIBBLE: usize = 3;
 
@@ -1156,6 +1157,7 @@ fn classify_from_attacks(
         duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
+        is_undead: def.flags & MONSTER_DEF_FLAG_UNDEAD != 0,
     }
 }
 

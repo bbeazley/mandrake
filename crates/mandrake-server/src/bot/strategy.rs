@@ -121,6 +121,7 @@ pub struct SquadMemoryState {
     pub vanguard_scout: SquadOrderMemory,
     pub ranged: SquadOrderMemory,
     pub artillery: SquadOrderMemory,
+    pub healer: SquadOrderMemory,
     pub detonator: SquadOrderMemory,
 }
 
@@ -762,6 +763,14 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
         }
     }
 
+    let mut friendly_anchors: Vec<(i32, i32)> = Vec::new();
+    if !snapshot.friendly_vanguard.is_empty() {
+        friendly_anchors.push(vanguard_goal);
+        if let StrategicPosture::FlankAttack { flank_goal, .. } = plan.posture {
+            friendly_anchors.push(flank_goal);
+        }
+    }
+
     let front_anchor = if !snapshot.friendly_vanguard.is_empty() {
         vanguard_goal
     } else if let Some(perch) = explicit_perch {
@@ -776,36 +785,63 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
         )
     };
 
-    let mut ranged_and_healers: Vec<usize> = snapshot.friendly_ranged.clone();
-    ranged_and_healers.extend(snapshot.friendly_healers.iter().copied());
-    if !ranged_and_healers.is_empty() && out.len() < budget_left {
-        let max_range = ranged_and_healers
+    let has_ranged_and_artillery =
+        !snapshot.friendly_ranged.is_empty() && !snapshot.friendly_artillery.is_empty();
+    let mut ranged_goal: Option<(i32, i32)> = None;
+    let mut artillery_goal: Option<(i32, i32)> = None;
+
+    if !snapshot.friendly_ranged.is_empty() && out.len() < budget_left {
+        let max_range = snapshot
+            .friendly_ranged
             .iter()
             .map(|&idx| roles.unit_profile(world, idx).max_range)
             .max()
             .unwrap_or(8 * WORLD_UNITS_PER_CELL);
-        let perch = if let Some(perch) = explicit_perch {
-            perch
+        let ranged_anchor = if has_ranged_and_artillery {
+            offset_relative_to_axis(front_anchor, threat_pos, 0, 3 * WORLD_UNITS_PER_CELL)
+        } else {
+            front_anchor
+        };
+        let ranged_standoff = params.support_standoff_wu.max(4 * WORLD_UNITS_PER_CELL);
+        let raw_perch = if let Some(perch) = explicit_perch {
+            if has_ranged_and_artillery {
+                offset_relative_to_axis(perch, threat_pos, 0, 2 * WORLD_UNITS_PER_CELL + 256)
+            } else {
+                perch
+            }
         } else if !snapshot.friendly_vanguard.is_empty() {
             terrain.choose_support_perch_with_los_view(
                 los_world,
-                front_anchor,
+                ranged_anchor,
                 threat_pos,
                 false,
                 max_range,
                 false,
-                params.support_standoff_wu,
+                ranged_standoff,
                 params.perch_elevation_weight,
                 influence,
             )
         } else {
-            front_anchor
+            ranged_anchor
         };
+        let perch = separate_squad_goal(
+            raw_perch,
+            front_anchor,
+            threat_pos,
+            &friendly_anchors,
+            3 * WORLD_UNITS_PER_CELL,
+            1,
+            false,
+            terrain,
+        );
+        ranged_goal = Some(perch);
+        friendly_anchors.push(perch);
         let facing = arctangent(
             threat_pos.0.wrapping_sub(perch.0),
             threat_pos.1.wrapping_sub(perch.1),
         );
-        let ids: Vec<u16> = ranged_and_healers
+        let ids: Vec<u16> = snapshot
+            .friendly_ranged
             .iter()
             .copied()
             .filter_map(|idx| {
@@ -850,19 +886,51 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             .map(|&idx| roles.unit_profile(world, idx).max_range)
             .max()
             .unwrap_or(7 * WORLD_UNITS_PER_CELL);
-        let perch = explicit_perch.unwrap_or_else(|| {
-            terrain.choose_support_perch_with_los_view(
-                los_world,
-                front_anchor,
-                threat_pos,
-                true,
-                max_range,
-                true,
-                params.support_standoff_wu,
-                params.perch_elevation_weight,
-                influence,
-            )
-        });
+        let art_anchor = if has_ranged_and_artillery {
+            offset_relative_to_axis(front_anchor, threat_pos, 0, -3 * WORLD_UNITS_PER_CELL)
+        } else {
+            front_anchor
+        };
+        let art_standoff = (params.support_standoff_wu + 2 * WORLD_UNITS_PER_CELL)
+            .clamp(6 * WORLD_UNITS_PER_CELL, 9 * WORLD_UNITS_PER_CELL);
+        let raw_perch = explicit_perch
+            .map(|p| {
+                if has_ranged_and_artillery {
+                    offset_relative_to_axis(
+                        p,
+                        threat_pos,
+                        WORLD_UNITS_PER_CELL,
+                        -(2 * WORLD_UNITS_PER_CELL + 256),
+                    )
+                } else {
+                    p
+                }
+            })
+            .unwrap_or_else(|| {
+                terrain.choose_support_perch_with_los_view(
+                    los_world,
+                    art_anchor,
+                    threat_pos,
+                    true,
+                    max_range,
+                    true,
+                    art_standoff,
+                    params.perch_elevation_weight,
+                    influence,
+                )
+            });
+        let perch = separate_squad_goal(
+            raw_perch,
+            front_anchor,
+            threat_pos,
+            &friendly_anchors,
+            3 * WORLD_UNITS_PER_CELL,
+            -1,
+            true,
+            terrain,
+        );
+        artillery_goal = Some(perch);
+        friendly_anchors.push(perch);
         let facing = arctangent(
             threat_pos.0.wrapping_sub(perch.0),
             threat_pos.1.wrapping_sub(perch.1),
@@ -904,6 +972,67 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
         }
     }
 
+    if !snapshot.friendly_healers.is_empty() && out.len() < budget_left {
+        let healer_standoff = (params.support_standoff_wu - WORLD_UNITS_PER_CELL)
+            .clamp(3 * WORLD_UNITS_PER_CELL, 5 * WORLD_UNITS_PER_CELL);
+        let healer_lateral = if ranged_goal.is_some() && artillery_goal.is_none() {
+            -(2 * WORLD_UNITS_PER_CELL + 256)
+        } else if artillery_goal.is_some() && ranged_goal.is_none() {
+            2 * WORLD_UNITS_PER_CELL + 256
+        } else {
+            0
+        };
+        let raw_healer_goal =
+            offset_relative_to_axis(front_anchor, threat_pos, healer_standoff, healer_lateral);
+        let healer_goal = separate_squad_goal(
+            raw_healer_goal,
+            front_anchor,
+            threat_pos,
+            &friendly_anchors,
+            2 * WORLD_UNITS_PER_CELL + 256,
+            if healer_lateral < 0 { -1 } else { 1 },
+            false,
+            terrain,
+        );
+        friendly_anchors.push(healer_goal);
+        let facing = arctangent(
+            threat_pos.0.wrapping_sub(healer_goal.0),
+            threat_pos.1.wrapping_sub(healer_goal.1),
+        );
+        let ids: Vec<u16> = snapshot
+            .friendly_healers
+            .iter()
+            .copied()
+            .filter_map(|idx| {
+                let u = world.unit(idx)?;
+                (!u.skip_ranged_squad_move
+                    && !u.has_target_order
+                    && !micro_memory.is_unit_micro_moving(u.id, tick))
+                .then_some(u.id)
+            })
+            .collect();
+        if !ids.is_empty()
+            && should_send_squad_move(
+                &memory.healer,
+                healer_goal,
+                facing,
+                ids.len(),
+                tick,
+                hysteresis_wu,
+            )
+            && let Some(pkt) = encoder.encode_movement(
+                bot_net_id,
+                &ids,
+                &[healer_goal],
+                Some(FORMATION_LOOSE_LINE),
+                Some(facing),
+            )
+        {
+            record_squad_move(&mut memory.healer, healer_goal, facing, ids.len(), tick);
+            out.push(pkt);
+        }
+    }
+
     if !snapshot.friendly_detonators.is_empty()
         && !snapshot.enemy_clusters.is_empty()
         && out.len() < budget_left
@@ -914,11 +1043,16 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 | StrategicPosture::StageOutsideHill { .. }
                 | StrategicPosture::PokeAndScreen { .. }
         );
-        let det_goal = if hold_detonators {
-            flank_standby_point(front_anchor, threat_pos, 5 * WORLD_UNITS_PER_CELL)
-        } else {
-            best_detonator_target_point(snapshot, front_anchor)
-        };
+        let det_goal = choose_detonator_goal(
+            world,
+            roles,
+            snapshot,
+            terrain,
+            front_anchor,
+            threat_pos,
+            &friendly_anchors,
+            hold_detonators,
+        );
         let det_facing = arctangent(
             threat_pos.0.wrapping_sub(det_goal.0),
             threat_pos.1.wrapping_sub(det_goal.1),
@@ -1688,13 +1822,226 @@ fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
     false
 }
 
-fn flank_standby_point(anchor: (i32, i32), threat: (i32, i32), lateral_wu: i32) -> (i32, i32) {
-    let dx = threat.0 - anchor.0;
-    let dy = threat.1 - anchor.1;
-    let len = distance2d(dx, dy).max(1);
-    let perp_x = (-i64::from(dy) * i64::from(lateral_wu) / i64::from(len)) as i32;
-    let perp_y = (i64::from(dx) * i64::from(lateral_wu) / i64::from(len)) as i32;
-    (anchor.0 + perp_x, anchor.1 + perp_y)
+fn offset_relative_to_axis(
+    anchor: (i32, i32),
+    threat: (i32, i32),
+    back_wu: i32,
+    lateral_wu: i32,
+) -> (i32, i32) {
+    let bx = anchor.0 - threat.0;
+    let by = anchor.1 - threat.1;
+    let len = distance2d(bx, by).max(1);
+    let back_x = ((i64::from(bx) * i64::from(back_wu)) / i64::from(len)) as i32;
+    let back_y = ((i64::from(by) * i64::from(back_wu)) / i64::from(len)) as i32;
+    let lat_x = ((-i64::from(by) * i64::from(lateral_wu)) / i64::from(len)) as i32;
+    let lat_y = ((i64::from(bx) * i64::from(lateral_wu)) / i64::from(len)) as i32;
+    (anchor.0 + back_x + lat_x, anchor.1 + back_y + lat_y)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn separate_squad_goal(
+    goal: (i32, i32),
+    anchor: (i32, i32),
+    threat: (i32, i32),
+    avoid: &[(i32, i32)],
+    min_sep_wu: i32,
+    preferred_lateral_sign: i32,
+    forbid_deep_media: bool,
+    terrain: &TerrainGrid,
+) -> (i32, i32) {
+    let is_clear = |pt: (i32, i32)| -> bool {
+        avoid
+            .iter()
+            .all(|&a| distance2d(pt.0 - a.0, pt.1 - a.1) >= min_sep_wu)
+    };
+    let tile_ok = |pt: (i32, i32)| -> bool {
+        let tile = terrain.tile_at_world(pt.0, pt.1);
+        tile.is_walkable() && (!forbid_deep_media || tile.media != MediaDepth::Deep)
+    };
+    if is_clear(goal) && tile_ok(goal) {
+        return goal;
+    }
+
+    let sign = if preferred_lateral_sign < 0 { -1 } else { 1 };
+    let step = min_sep_wu.max(2 * WORLD_UNITS_PER_CELL);
+    let wide = step + 2 * WORLD_UNITS_PER_CELL;
+    let offsets = [
+        (0, sign * step),
+        (step, sign * step),
+        (0, -sign * step),
+        (step, -sign * step),
+        (step, 0),
+        (0, sign * wide),
+        (wide, sign * step),
+        (0, -sign * wide),
+        (wide, 0),
+    ];
+
+    let mut best: Option<(i64, (i32, i32))> = None;
+    for &(back, lat) in &offsets {
+        let cand = offset_relative_to_axis(goal, threat, back, lat);
+        let tile = terrain.tile_at_world(cand.0, cand.1);
+        if !tile.is_walkable() || (forbid_deep_media && tile.media == MediaDepth::Deep) {
+            continue;
+        }
+        let min_d = avoid
+            .iter()
+            .map(|&a| distance2d(cand.0 - a.0, cand.1 - a.1))
+            .min()
+            .unwrap_or(min_sep_wu);
+        let clear_bonus = if min_d >= min_sep_wu {
+            10_000i64
+        } else {
+            i64::from(min_d) * 2
+        };
+        let media_bonus = match tile.media {
+            MediaDepth::Dry => 800i64,
+            MediaDepth::Shallow => -300,
+            MediaDepth::Deep => -8_000,
+        };
+        let dist_anchor = distance2d(cand.0 - anchor.0, cand.1 - anchor.1);
+        let score =
+            clear_bonus + media_bonus + i64::from(tile.mean_z) * 2 - i64::from(dist_anchor) / 4;
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, cand));
+        }
+    }
+
+    best.map_or(goal, |(_, pos)| pos)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_detonator_goal<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    front_anchor: (i32, i32),
+    threat_pos: (i32, i32),
+    friendly_anchors: &[(i32, i32)],
+    hold_detonators: bool,
+) -> (i32, i32) {
+    let max_blast = snapshot
+        .friendly_detonators
+        .iter()
+        .map(|&idx| roles.unit_profile(world, idx).blast_radius)
+        .max()
+        .unwrap_or(3 * WORLD_UNITS_PER_CELL)
+        .max(3 * WORLD_UNITS_PER_CELL);
+    let safe_sep = max_blast + 2 * WORLD_UNITS_PER_CELL;
+
+    let mut repel_points: Vec<(i32, i32)> = friendly_anchors.to_vec();
+    for squad in [
+        &snapshot.friendly_vanguard,
+        &snapshot.friendly_ranged,
+        &snapshot.friendly_artillery,
+        &snapshot.friendly_healers,
+    ] {
+        if !squad.is_empty() {
+            repel_points.push(crate::bot::world::unit_centerpoint(world, squad));
+        }
+    }
+
+    let det_center = crate::bot::world::unit_centerpoint(world, &snapshot.friendly_detonators);
+    let target_cluster = best_detonator_target_point(snapshot, front_anchor);
+    let dist_to_target = distance2d(
+        det_center.0 - target_cluster.0,
+        det_center.1 - target_cluster.1,
+    );
+    let min_clearance = |pt: (i32, i32)| -> i32 {
+        repel_points
+            .iter()
+            .map(|&fp| distance2d(pt.0 - fp.0, pt.1 - fp.1))
+            .min()
+            .unwrap_or(i32::MAX)
+    };
+
+    if !hold_detonators
+        && dist_to_target <= 6 * WORLD_UNITS_PER_CELL
+        && min_clearance(target_cluster) >= safe_sep
+    {
+        return target_cluster;
+    }
+
+    let flank_lat = safe_sep + 2 * WORLD_UNITS_PER_CELL;
+    let base_point = if hold_detonators {
+        front_anchor
+    } else {
+        (
+            (front_anchor.0 + target_cluster.0) / 2,
+            (front_anchor.1 + target_cluster.1) / 2,
+        )
+    };
+    let left_cand = offset_relative_to_axis(base_point, threat_pos, 0, flank_lat);
+    let right_cand = offset_relative_to_axis(base_point, threat_pos, 0, -flank_lat);
+
+    let score_flank = |pt: (i32, i32)| -> i64 {
+        let tile = terrain.tile_at_world(pt.0, pt.1);
+        let walk = if tile.is_walkable() { 0i64 } else { -20_000 };
+        let media = match tile.media {
+            MediaDepth::Dry => 800i64,
+            MediaDepth::Shallow => -400,
+            MediaDepth::Deep => -12_000,
+        };
+        let clearance = i64::from(min_clearance(pt).min(safe_sep + 4 * WORLD_UNITS_PER_CELL));
+        let dist_det = i64::from(distance2d(pt.0 - det_center.0, pt.1 - det_center.1));
+        walk + media + clearance * 3 - dist_det / 2
+    };
+
+    let (mut goal, preferred_sign) = if score_flank(left_cand) >= score_flank(right_cand) {
+        (left_cand, 1)
+    } else {
+        (right_cand, -1)
+    };
+
+    for _ in 0..3 {
+        let mut push_x = 0i64;
+        let mut push_y = 0i64;
+        let mut pushed = false;
+        for &fp in &repel_points {
+            let dx = goal.0 - fp.0;
+            let dy = goal.1 - fp.1;
+            let d = distance2d(dx, dy);
+            if d < safe_sep {
+                let deficit = safe_sep - d + WORLD_UNITS_PER_CELL / 2;
+                if d > 0 {
+                    push_x += (i64::from(dx) * i64::from(deficit)) / i64::from(d);
+                    push_y += (i64::from(dy) * i64::from(deficit)) / i64::from(d);
+                } else {
+                    let fallback =
+                        offset_relative_to_axis(fp, threat_pos, 0, preferred_sign * safe_sep);
+                    push_x += i64::from(fallback.0 - fp.0);
+                    push_y += i64::from(fallback.1 - fp.1);
+                }
+                pushed = true;
+            }
+        }
+        if !pushed {
+            break;
+        }
+        goal = (
+            goal.0.saturating_add(push_x as i32),
+            goal.1.saturating_add(push_y as i32),
+        );
+    }
+
+    if !terrain.tile_at_world(goal.0, goal.1).is_walkable()
+        || terrain.tile_at_world(goal.0, goal.1).media == MediaDepth::Deep
+        || min_clearance(goal) < safe_sep
+    {
+        goal = separate_squad_goal(
+            goal,
+            base_point,
+            threat_pos,
+            &repel_points,
+            safe_sep,
+            preferred_sign,
+            true,
+            terrain,
+        );
+    }
+
+    goal
 }
 
 fn best_detonator_target_point(
