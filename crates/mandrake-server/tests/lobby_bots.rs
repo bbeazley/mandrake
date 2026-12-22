@@ -1561,3 +1561,50 @@ fn forgiving_bot_syntax_accepts_reversed_order_aliases_deltas_and_mac_roman_nbsp
     owner.leave();
     assert!(handle.join().unwrap().is_ok());
 }
+
+/// With a program controlling the game, a player's `.bot` (whispered to the server, as clients
+/// send it) goes to the controller and does nothing by itself; the controller's `bots` adds them.
+#[test]
+fn a_controller_decides_who_may_add_bots() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = SynthGameDir::new("controlled");
+    let mut server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let control_addr = listener.local_addr().unwrap();
+    server.control =
+        Some(mandrake_server::control::Control::listen(listener, dir.root.clone()).unwrap());
+    let mut ctl = TcpStream::connect(control_addr).unwrap();
+    ctl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut events = BufReader::new(ctl.try_clone().unwrap());
+    let (addr, signal, handle) = spawn_lobby_server(server, Duration::from_secs(10));
+    let clock = Instant::now();
+
+    let mut guest = Endpoint::join(addr, join_request(b"Guest", b""), 0).unwrap();
+    wait_joined_and_described(&mut guest, clock, false);
+    let id = guest.joiner().local_id().unwrap();
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
+    guest.flush();
+
+    let mut heard = false;
+    let mut line = String::new();
+    while !heard {
+        line.clear();
+        assert!(events.read_line(&mut line).unwrap() > 0, "control closed");
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        heard = event["event"] == "chat" && event["text"] == ".bot 2" && event["player"] == id;
+    }
+    let _ = drain_events_for(&mut [&mut guest], clock, Duration::from_millis(200));
+    assert_eq!(
+        listed_bots(&guest).len(),
+        0,
+        "the player's .bot did something by itself"
+    );
+
+    writeln!(ctl, r#"{{"id":1,"cmd":"bots","player":{id},"arg":"2"}}"#).unwrap();
+    wait_for_bot_count(&mut guest, clock, 2);
+
+    signal.stop.store(true, Ordering::Release);
+    guest.leave();
+    drop(ctl);
+    assert!(handle.join().unwrap().is_ok());
+}
