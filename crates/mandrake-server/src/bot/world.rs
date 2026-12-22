@@ -173,6 +173,33 @@ pub enum HealerAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitSpecialAction {
+    EquipInventorySlot {
+        projectile_def_index: i16,
+        slot: i16,
+        range_wu: i32,
+        blast_radius_wu: i32,
+        media_extinguished: bool,
+        high_arc: bool,
+        untargeted: bool,
+    },
+    ReadyTargeted {
+        min_range_wu: i32,
+        range_wu: i32,
+        blast_radius_wu: i32,
+        projectile_speed: i32,
+        media_extinguished: bool,
+        high_arc: bool,
+        attack_location_only: bool,
+        use_special_flag: bool,
+    },
+    ReadyUntargeted {
+        effect_radius_wu: i32,
+        friendly_fire_hazard: bool,
+    },
+}
+
 pub trait BotWorldView {
     fn current_tick(&self) -> u32;
 
@@ -286,6 +313,18 @@ pub trait BotWorldView {
     fn unit(&self, slot: usize) -> Option<UnitView>;
 
     fn healer_action(&self, _unit_slot: usize) -> Option<HealerAction> {
+        None
+    }
+
+    fn scavenged_item_action(&self, _unit_slot: usize) -> Option<UnitSpecialAction> {
+        None
+    }
+
+    fn satchel_trap_action(&self, _unit_slot: usize) -> Option<UnitSpecialAction> {
+        None
+    }
+
+    fn combat_special_action(&self, _unit_slot: usize) -> Option<UnitSpecialAction> {
         None
     }
 

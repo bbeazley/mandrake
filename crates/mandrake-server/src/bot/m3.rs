@@ -33,7 +33,7 @@ use crate::bot::roles::{
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitView,
 };
 
 const M3_MAX_COMMAND_UNITS: usize = 0x7e;
@@ -487,6 +487,114 @@ impl BotWorldView for M3WorldView<'_> {
                     (atk.flags & ATTACK_FLAG_ALWAYS_IN_RANGE) != 0
                 };
                 return Some(HealerAction::Ready { untargeted });
+            }
+        }
+        None
+    }
+
+    fn scavenged_item_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        let m = self.sim.monsters.get(unit_slot)?;
+        if !m.alive || m.identifier == 0 || (m.flags & MONS_FLAG_INACTIVE) != 0 {
+            return None;
+        }
+        if let Some(arti_tag) = m.carried_artifact
+            && let Some(arti) = self.sim.data.artifact_defs.get(&arti_tag)
+            && !m3_attack_is_healing(&self.sim.data, &arti.attack)
+        {
+            let has_charges = arti.initial_charges == 0
+                || m.carried_object
+                    .and_then(|oi| self.sim.objects.get(oi))
+                    .is_some_and(|o| o.artifact_charges > 0)
+                || self
+                    .sim
+                    .objects
+                    .get(m.object_index)
+                    .is_some_and(|o| o.artifact_charges > 0);
+            if has_charges
+                && (arti.attack.mana_cost <= 0 || m.mana >= arti.attack.mana_cost)
+                && let Some(action) = m3_attack_to_action(&self.sim.data, &arti.attack, None, false)
+            {
+                return Some(action);
+            }
+        }
+        if m.carried_object.is_some()
+            && let Some(def) = self.sim.data.monster_defs.get(&m.monster_tag)
+        {
+            for atk in &def.attacks {
+                if !atk.is_valid() || (atk.flags & M3_ATTACK_FLAG_USES_CARRIED) == 0 {
+                    continue;
+                }
+                let ammo_ok = (atk.flags & ATTACK_FLAG_USES_AMMO) == 0 || m.ammo_remaining >= 1;
+                let mana_ok = atk.mana_cost <= 0 || m.mana >= atk.mana_cost;
+                if ammo_ok
+                    && mana_ok
+                    && let Some(action) = m3_attack_to_action(&self.sim.data, atk, None, false)
+                {
+                    return Some(action);
+                }
+            }
+        }
+        None
+    }
+
+    fn satchel_trap_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        let m = self.sim.monsters.get(unit_slot)?;
+        if !m.alive || m.identifier == 0 || (m.flags & MONS_FLAG_INACTIVE) != 0 {
+            return None;
+        }
+        let def = self.sim.data.monster_defs.get(&m.monster_tag)?;
+        for atk in &def.attacks {
+            if !atk.is_valid() {
+                continue;
+            }
+            let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+            let traits = atk
+                .projectile
+                .map(|p| inspect_m3_projectile_tree(&self.sim.data, p, 0, &mut visited))
+                .unwrap_or_default();
+            if m3_is_satchel_trap_attack(&self.sim.data, atk, traits)
+                && m.ammo_remaining >= 1
+                && ((atk.flags & M3_ATTACK_FLAG_USES_CARRIED) == 0 || m.carried_object.is_some())
+                && (atk.mana_cost <= 0 || m.mana >= atk.mana_cost)
+            {
+                return m3_attack_to_action(&self.sim.data, atk, None, true);
+            }
+        }
+        None
+    }
+
+    fn combat_special_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        let m = self.sim.monsters.get(unit_slot)?;
+        if !m.alive || m.identifier == 0 || (m.flags & MONS_FLAG_INACTIVE) != 0 {
+            return None;
+        }
+        let def = self.sim.data.monster_defs.get(&m.monster_tag)?;
+        let kind_override = match self.sim.special_ability_kind(&[m.identifier]) {
+            M3SpecialAbilityKind::Instant => Some(true),
+            M3SpecialAbilityKind::Targeted => Some(false),
+            M3SpecialAbilityKind::None => None,
+        };
+        for atk in &def.attacks {
+            if !atk.is_valid() || !atk.is_special() {
+                continue;
+            }
+            let carried_ok =
+                (atk.flags & M3_ATTACK_FLAG_USES_CARRIED) == 0 || m.carried_object.is_some();
+            let ammo_ok = (atk.flags & ATTACK_FLAG_USES_AMMO) == 0 || m.ammo_remaining >= 1;
+            let mana_ok = atk.mana_cost <= 0 || m.mana >= atk.mana_cost;
+            if !carried_ok || !ammo_ok || !mana_ok {
+                continue;
+            }
+            let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+            let traits = atk
+                .projectile
+                .map(|p| inspect_m3_projectile_tree(&self.sim.data, p, 0, &mut visited))
+                .unwrap_or_default();
+            if m3_is_satchel_trap_attack(&self.sim.data, atk, traits) {
+                continue;
+            }
+            if let Some(action) = m3_attack_to_action(&self.sim.data, atk, kind_override, false) {
+                return Some(action);
             }
         }
         None
@@ -1100,6 +1208,68 @@ fn m3_attack_is_healing(data: &M3Data, atk: &MonsterAttackDef) -> bool {
     dmg.is_healing()
         || dmg.damage_type == DAMAGE_TYPE_HEALING
         || (dmg.deals_damage() && dmg.damage_min < 0)
+}
+
+fn m3_is_satchel_trap_attack(
+    data: &M3Data,
+    atk: &MonsterAttackDef,
+    traits: M3ProjectileTraits,
+) -> bool {
+    atk.is_special()
+        && (atk.flags & ATTACK_FLAG_ALWAYS_IN_RANGE) == 0
+        && (atk.flags & ATTACK_FLAG_USES_AMMO) != 0
+        && i32::from(atk.max_range) <= 3 * WORLD_UNITS_PER_CELL
+        && !m3_attack_is_healing(data, atk)
+        && traits.is_explosive()
+}
+
+fn m3_attack_to_action(
+    data: &M3Data,
+    atk: &MonsterAttackDef,
+    instant_override: Option<bool>,
+    attack_location_only: bool,
+) -> Option<UnitSpecialAction> {
+    if m3_attack_is_healing(data, atk) {
+        return None;
+    }
+    let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+    let traits = atk
+        .projectile
+        .map(|p| inspect_m3_projectile_tree(data, p, 0, &mut visited))
+        .unwrap_or_default();
+    if !traits.deals_positive_damage && !traits.is_explosive() {
+        return None;
+    }
+    let media_extinguished = atk
+        .projectile
+        .is_some_and(|p| is_m3_projectile_media_extinguished(data, p));
+    let blast_radius_wu = if traits.is_explosive() {
+        traits.blast_radius.max(DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU)
+    } else {
+        traits.blast_radius.max(0)
+    };
+    let untargeted = instant_override.unwrap_or((atk.flags & ATTACK_FLAG_ALWAYS_IN_RANGE) != 0);
+    if untargeted {
+        return Some(UnitSpecialAction::ReadyUntargeted {
+            effect_radius_wu: blast_radius_wu
+                .max(i32::from(atk.max_range))
+                .max(2 * WORLD_UNITS_PER_CELL),
+            friendly_fire_hazard: traits.is_explosive() || blast_radius_wu > 0,
+        });
+    }
+    let projectile_speed = i32::from(atk.velocity)
+        .max(traits.speed)
+        .max(DEFAULT_PROJECTILE_SPEED_WU);
+    Some(UnitSpecialAction::ReadyTargeted {
+        min_range_wu: i32::from(atk.min_range).max(0),
+        range_wu: i32::from(atk.max_range).max(WORLD_UNITS_PER_CELL),
+        blast_radius_wu,
+        projectile_speed,
+        media_extinguished,
+        high_arc: traits.is_explosive() && !traits.has_chain_lightning && !attack_location_only,
+        attack_location_only,
+        use_special_flag: atk.is_special(),
+    })
 }
 
 fn is_m3_projectile_media_extinguished(data: &M3Data, proj_tag: FourCC) -> bool {

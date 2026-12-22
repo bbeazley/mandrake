@@ -14,7 +14,7 @@ use crate::bot::myth2::{self, Myth2EngineWorldView, Myth2WorldView, estimate_mon
 use crate::bot::params::BotParams;
 use crate::bot::policy::{TacticalPolicyNet, extract_target_features_view};
 use crate::bot::rng::BotRng;
-use crate::bot::roles::{RoleCache, UnitProfile, UnitRole};
+use crate::bot::roles::{DEFAULT_PROJECTILE_SPEED_WU, RoleCache, UnitProfile, UnitRole};
 use crate::bot::strategy::{
     GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE, GAME_TYPE_CAPTURES, GAME_TYPE_HUNTING,
     GAME_TYPE_STEAL_THE_BACON, WorldSnapshot,
@@ -22,7 +22,7 @@ use crate::bot::strategy::{
 use crate::bot::terrain::{MediaDepth, TerrainGrid};
 use crate::bot::world::{
     BotCommandEncoder, BotWorldView, HealerAction, PickableItemView, ProjectileFlightView,
-    unit_centerpoint,
+    UnitSpecialAction, unit_centerpoint,
 };
 
 const DEFAULT_FF_MARGIN_WU: i32 = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
@@ -31,6 +31,11 @@ const EVASION_COOLDOWN_TICKS: u32 = 24;
 const EVASION_MOVE_PROTECT_TICKS: u32 = 16;
 const KITE_MOVE_PROTECT_TICKS: u32 = 14;
 const SPECIAL_COOLDOWN_TICKS: u32 = 25;
+const SCAVENGED_EQUIP_COOLDOWN_TICKS: u32 = 12;
+const SCAVENGED_USE_COOLDOWN_TICKS: u32 = 45;
+const SATCHEL_TRAP_COOLDOWN_TICKS: u32 = 90;
+const SATCHEL_RETREAT_DELAY_TICKS: u32 = 10;
+const COMBAT_SPECIAL_COOLDOWN_TICKS: u32 = 60;
 const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
 const FF_STOP_COOLDOWN_TICKS: u32 = 10;
 const FOCUS_HYSTERESIS_TICKS: u32 = 20;
@@ -45,6 +50,13 @@ struct PickupReservation {
     position: (i32, i32),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SatchelRetreat {
+    execute_at: u32,
+    drop_pos: (i32, i32),
+    blast_radius: i32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MicroMemoryState {
     evasion_until: BTreeMap<u16, u32>,
@@ -52,6 +64,10 @@ pub struct MicroMemoryState {
     kite_until: BTreeMap<u16, u32>,
     kite_move_until: BTreeMap<u16, u32>,
     special_until: BTreeMap<u16, u32>,
+    satchel_cooldown_until: BTreeMap<u16, u32>,
+    scavenged_cooldown_until: BTreeMap<u16, u32>,
+    combat_special_cooldown_until: BTreeMap<u16, u32>,
+    pending_satchel_retreat: BTreeMap<u16, SatchelRetreat>,
     healed_target_until: BTreeMap<u16, u32>,
     ff_stop_until: BTreeMap<u16, u32>,
     pickup_until: BTreeMap<(i16, i16), u32>,
@@ -107,6 +123,10 @@ impl MicroMemoryState {
         tick < self.evasion_move_until.get(&unit_id).copied().unwrap_or(0)
             || tick < self.kite_move_until.get(&unit_id).copied().unwrap_or(0)
             || tick < self.pickup_move_until.get(&unit_id).map_or(0, |r| r.until)
+            || self
+                .pending_satchel_retreat
+                .get(&unit_id)
+                .is_some_and(|r| tick <= r.execute_at)
     }
 
     fn is_unit_picking_up_near(&self, unit_id: u16, pos: (i32, i32), tick: u32) -> bool {
@@ -585,6 +605,54 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
             tick,
             bot_net_id,
             params,
+            roles,
+            snapshot,
+            memory,
+            budget_left - out.len(),
+        ));
+    }
+
+    if params.max_commands_per_second >= 2 && out.len() < budget_left {
+        out.extend(handle_satchel_traps(
+            world,
+            encoder,
+            tick,
+            bot_net_id,
+            bot_team,
+            params,
+            focus_pos,
+            terrain,
+            snapshot,
+            memory,
+            budget_left - out.len(),
+        ));
+    }
+
+    if out.len() < budget_left {
+        out.extend(handle_scavenged_items(
+            world,
+            encoder,
+            tick,
+            bot_net_id,
+            bot_team,
+            params,
+            focus_pos,
+            roles,
+            snapshot,
+            memory,
+            budget_left - out.len(),
+        ));
+    }
+
+    if out.len() < budget_left {
+        out.extend(handle_combat_specials(
+            world,
+            encoder,
+            tick,
+            bot_net_id,
+            bot_team,
+            params,
+            focus_pos,
             roles,
             snapshot,
             memory,
@@ -2171,6 +2239,811 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
     }
 
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_satchel_traps<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
+    tick: u32,
+    bot_net_id: u8,
+    bot_team: i16,
+    params: &BotParams,
+    focus_pos: (i32, i32),
+    terrain: &TerrainGrid,
+    snapshot: &WorldSnapshot,
+    memory: &mut MicroMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
+    if budget_left == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    let due_retreats: Vec<(u16, SatchelRetreat)> = memory
+        .pending_satchel_retreat
+        .iter()
+        .filter(|&(_, r)| tick >= r.execute_at)
+        .map(|(&id, &r)| (id, r))
+        .collect();
+    for (unit_id, retreat) in due_retreats {
+        if out.len() >= budget_left {
+            break;
+        }
+        if tick >= retreat.execute_at + 40 {
+            memory.pending_satchel_retreat.remove(&unit_id);
+            continue;
+        }
+        let unit = (0..world.unit_count())
+            .filter_map(|idx| world.unit(idx))
+            .find(|u| u.id == unit_id && u.alive);
+        let Some(u) = unit else {
+            memory.pending_satchel_retreat.remove(&unit_id);
+            continue;
+        };
+        let dist = distance2d(
+            u.position.0 - retreat.drop_pos.0,
+            u.position.1 - retreat.drop_pos.1,
+        );
+        if dist > retreat.blast_radius + WORLD_UNITS_PER_CELL {
+            memory.pending_satchel_retreat.remove(&unit_id);
+            continue;
+        }
+        if u.in_melee_swing {
+            continue;
+        }
+        let step = (retreat.blast_radius + 2 * WORLD_UNITS_PER_CELL).max(params.kite_step_wu);
+        let raw_dest = radial_step_away(u.position, retreat.drop_pos, step);
+        let dest = choose_best_kite_destination(terrain, u.position, raw_dest, retreat.drop_pos);
+        if let Some(pkt) = encoder.encode_movement(bot_net_id, &[unit_id], &[dest], None, None) {
+            memory
+                .kite_move_until
+                .insert(unit_id, tick + KITE_MOVE_PROTECT_TICKS);
+            memory.pending_satchel_retreat.remove(&unit_id);
+            out.push(pkt);
+        }
+    }
+
+    if out.len() >= budget_left {
+        return out;
+    }
+
+    let objective_positions: Vec<(i32, i32)> = (0..world.objective_flag_count())
+        .filter_map(|idx| world.objective_flag(idx))
+        .map(|f| f.position)
+        .collect();
+
+    let candidates = snapshot
+        .friendly_artillery
+        .iter()
+        .chain(snapshot.friendly_ranged.iter())
+        .chain(snapshot.friendly_vanguard.iter())
+        .copied();
+
+    for u_idx in candidates {
+        if out.len() >= budget_left {
+            break;
+        }
+        let Some(u) = world.unit(u_idx) else {
+            continue;
+        };
+        if u.in_melee_swing
+            || memory.is_unit_micro_moving(u.id, tick)
+            || tick
+                < memory
+                    .satchel_cooldown_until
+                    .get(&u.id)
+                    .copied()
+                    .unwrap_or(0)
+        {
+            continue;
+        }
+        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+            > params.attention_radius_wu
+        {
+            continue;
+        }
+        let Some(action) = world.satchel_trap_action(u_idx) else {
+            continue;
+        };
+
+        let (deploy_range, blast_radius) = match action {
+            UnitSpecialAction::EquipInventorySlot {
+                range_wu,
+                blast_radius_wu,
+                ..
+            }
+            | UnitSpecialAction::ReadyTargeted {
+                range_wu,
+                blast_radius_wu,
+                ..
+            } => (
+                range_wu.max(WORLD_UNITS_PER_CELL),
+                blast_radius_wu.max(2 * WORLD_UNITS_PER_CELL),
+            ),
+            UnitSpecialAction::ReadyUntargeted {
+                effect_radius_wu, ..
+            } => (
+                WORLD_UNITS_PER_CELL,
+                effect_radius_wu.max(2 * WORLD_UNITS_PER_CELL),
+            ),
+        };
+
+        let mut nearest_enemy: Option<(i32, (i32, i32))> = None;
+        for idx in 0..world.unit_count() {
+            let Some(enemy) = world.unit(idx) else {
+                continue;
+            };
+            if !enemy.is_enemy_perceivable(world, bot_team) {
+                continue;
+            }
+            let d = distance2d(
+                enemy.position.0 - u.position.0,
+                enemy.position.1 - u.position.1,
+            );
+            if nearest_enemy.is_none_or(|(bd, _)| d < bd) {
+                nearest_enemy = Some((d, enemy.position));
+            }
+        }
+
+        let enemy_approaching = nearest_enemy.is_some_and(|(d, _)| {
+            (2 * WORLD_UNITS_PER_CELL..=7 * WORLD_UNITS_PER_CELL).contains(&d)
+        });
+        let near_contested_objective = objective_positions.iter().any(|&obj_pos| {
+            distance2d(u.position.0 - obj_pos.0, u.position.1 - obj_pos.1)
+                <= 4 * WORLD_UNITS_PER_CELL
+                && nearest_enemy.is_some_and(|(_, epos)| {
+                    distance2d(epos.0 - obj_pos.0, epos.1 - obj_pos.1) <= 12 * WORLD_UNITS_PER_CELL
+                })
+        });
+
+        if !enemy_approaching && !near_contested_objective {
+            continue;
+        }
+
+        let drop_pos = if let Some((edist, epos)) = nearest_enemy
+            && deploy_range >= WORLD_UNITS_PER_CELL
+            && edist > WORLD_UNITS_PER_CELL
+        {
+            let step = deploy_range.min(2 * WORLD_UNITS_PER_CELL).min(edist / 2);
+            let dx = epos.0 - u.position.0;
+            let dy = epos.1 - u.position.1;
+            let len = distance2d(dx, dy).max(1);
+            (
+                u.position.0 + ((i64::from(dx) * i64::from(step)) / i64::from(len)) as i32,
+                u.position.1 + ((i64::from(dy) * i64::from(step)) / i64::from(len)) as i32,
+            )
+        } else {
+            u.position
+        };
+
+        if world.is_point_wet_for_explosives(drop_pos) {
+            continue;
+        }
+
+        let safe_radius = blast_radius + WORLD_UNITS_PER_CELL;
+        let friendly_in_blast = (0..world.unit_count()).any(|idx| {
+            idx != u_idx
+                && world.unit(idx).is_some_and(|other| {
+                    other.is_friendly_or_allied_present(world, bot_team)
+                        && distance2d(other.position.0 - drop_pos.0, other.position.1 - drop_pos.1)
+                            <= safe_radius
+                })
+        });
+        if friendly_in_blast {
+            continue;
+        }
+
+        match action {
+            UnitSpecialAction::EquipInventorySlot {
+                projectile_def_index,
+                slot,
+                ..
+            } => {
+                if projectile_def_index >= 0
+                    && let Some(pkt) =
+                        encoder.encode_inventory(bot_net_id, projectile_def_index, slot, &[u.id])
+                {
+                    memory
+                        .satchel_cooldown_until
+                        .insert(u.id, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
+                    out.push(pkt);
+                }
+            }
+            UnitSpecialAction::ReadyTargeted {
+                use_special_flag, ..
+            } => {
+                if let Some(pkt) =
+                    encoder.encode_attack_location(bot_net_id, drop_pos, use_special_flag, &[u.id])
+                {
+                    memory
+                        .satchel_cooldown_until
+                        .insert(u.id, tick + SATCHEL_TRAP_COOLDOWN_TICKS);
+                    if distance2d(u.position.0 - drop_pos.0, u.position.1 - drop_pos.1)
+                        <= blast_radius + WORLD_UNITS_PER_CELL / 2
+                    {
+                        memory.pending_satchel_retreat.insert(
+                            u.id,
+                            SatchelRetreat {
+                                execute_at: tick + SATCHEL_RETREAT_DELAY_TICKS,
+                                drop_pos,
+                                blast_radius,
+                            },
+                        );
+                    }
+                    out.push(pkt);
+                }
+            }
+            UnitSpecialAction::ReadyUntargeted { .. } => {
+                if let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[u.id]) {
+                    memory
+                        .satchel_cooldown_until
+                        .insert(u.id, tick + SATCHEL_TRAP_COOLDOWN_TICKS);
+                    memory.pending_satchel_retreat.insert(
+                        u.id,
+                        SatchelRetreat {
+                            execute_at: tick + SATCHEL_RETREAT_DELAY_TICKS,
+                            drop_pos: u.position,
+                            blast_radius,
+                        },
+                    );
+                    out.push(pkt);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
+    tick: u32,
+    bot_net_id: u8,
+    bot_team: i16,
+    params: &BotParams,
+    focus_pos: (i32, i32),
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    memory: &mut MicroMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
+    if budget_left == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let candidates = snapshot
+        .friendly_vanguard
+        .iter()
+        .chain(snapshot.friendly_ranged.iter())
+        .chain(snapshot.friendly_artillery.iter())
+        .copied();
+
+    for u_idx in candidates {
+        if out.len() >= budget_left {
+            break;
+        }
+        let Some(u) = world.unit(u_idx) else {
+            continue;
+        };
+        if u.in_melee_swing
+            || memory.is_unit_micro_moving(u.id, tick)
+            || tick
+                < memory
+                    .scavenged_cooldown_until
+                    .get(&u.id)
+                    .copied()
+                    .unwrap_or(0)
+        {
+            continue;
+        }
+        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+            > params.attention_radius_wu
+        {
+            continue;
+        }
+        let Some(action) = world.scavenged_item_action(u_idx) else {
+            continue;
+        };
+
+        match action {
+            UnitSpecialAction::EquipInventorySlot {
+                projectile_def_index,
+                slot,
+                range_wu,
+                blast_radius_wu,
+                media_extinguished,
+                high_arc,
+                untargeted,
+            } => {
+                if projectile_def_index < 0 {
+                    continue;
+                }
+                let has_target = if untargeted {
+                    evaluate_untargeted_special(
+                        world,
+                        roles,
+                        bot_team,
+                        u_idx,
+                        u.position,
+                        range_wu.max(blast_radius_wu).max(2 * WORLD_UNITS_PER_CELL),
+                        blast_radius_wu > 0,
+                        params,
+                    )
+                    .is_some_and(|(val, _)| val > 0)
+                } else {
+                    find_best_safe_special_target(
+                        world,
+                        roles,
+                        bot_team,
+                        u_idx,
+                        0,
+                        range_wu,
+                        blast_radius_wu,
+                        DEFAULT_PROJECTILE_SPEED_WU,
+                        media_extinguished,
+                        high_arc,
+                        params,
+                        false,
+                        0,
+                    )
+                    .is_some()
+                };
+                if has_target
+                    && let Some(pkt) =
+                        encoder.encode_inventory(bot_net_id, projectile_def_index, slot, &[u.id])
+                {
+                    memory
+                        .scavenged_cooldown_until
+                        .insert(u.id, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
+                    out.push(pkt);
+                }
+            }
+            UnitSpecialAction::ReadyTargeted {
+                min_range_wu,
+                range_wu,
+                blast_radius_wu,
+                projectile_speed,
+                media_extinguished,
+                high_arc,
+                attack_location_only,
+                use_special_flag,
+            } => {
+                let Some((_target_idx, target_id, impact_pos)) = find_best_safe_special_target(
+                    world,
+                    roles,
+                    bot_team,
+                    u_idx,
+                    min_range_wu,
+                    range_wu,
+                    blast_radius_wu,
+                    projectile_speed,
+                    media_extinguished,
+                    high_arc,
+                    params,
+                    false,
+                    0,
+                ) else {
+                    continue;
+                };
+                let pkt = if attack_location_only {
+                    encoder.encode_attack_location(
+                        bot_net_id,
+                        impact_pos,
+                        use_special_flag,
+                        &[u.id],
+                    )
+                } else {
+                    let flags = if use_special_flag {
+                        TARGET_FLAG_SPECIAL
+                    } else {
+                        0
+                    };
+                    encoder
+                        .encode_target(bot_net_id, flags, &[u.id], &[target_id])
+                        .or_else(|| {
+                            encoder.encode_attack_location(
+                                bot_net_id,
+                                impact_pos,
+                                use_special_flag,
+                                &[u.id],
+                            )
+                        })
+                };
+                if let Some(pkt) = pkt {
+                    memory
+                        .scavenged_cooldown_until
+                        .insert(u.id, tick + SCAVENGED_USE_COOLDOWN_TICKS);
+                    out.push(pkt);
+                }
+            }
+            UnitSpecialAction::ReadyUntargeted {
+                effect_radius_wu,
+                friendly_fire_hazard,
+            } => {
+                if evaluate_untargeted_special(
+                    world,
+                    roles,
+                    bot_team,
+                    u_idx,
+                    u.position,
+                    effect_radius_wu,
+                    friendly_fire_hazard,
+                    params,
+                )
+                .is_some_and(|(val, _)| val > 0)
+                    && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[u.id])
+                {
+                    memory
+                        .scavenged_cooldown_until
+                        .insert(u.id, tick + SCAVENGED_USE_COOLDOWN_TICKS);
+                    out.push(pkt);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
+    tick: u32,
+    bot_net_id: u8,
+    bot_team: i16,
+    params: &BotParams,
+    focus_pos: (i32, i32),
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    memory: &mut MicroMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
+    if budget_left == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let conservative = params.max_commands_per_second < 2;
+    let min_value_threshold = if conservative { 500 } else { 300 };
+    let min_cluster_count = if conservative { 3 } else { 2 };
+
+    let candidates = snapshot
+        .friendly_vanguard
+        .iter()
+        .chain(snapshot.friendly_ranged.iter())
+        .chain(snapshot.friendly_artillery.iter())
+        .copied();
+
+    for u_idx in candidates {
+        if out.len() >= budget_left {
+            break;
+        }
+        let Some(u) = world.unit(u_idx) else {
+            continue;
+        };
+        if u.in_melee_swing
+            || memory.is_unit_micro_moving(u.id, tick)
+            || tick
+                < memory
+                    .combat_special_cooldown_until
+                    .get(&u.id)
+                    .copied()
+                    .unwrap_or(0)
+        {
+            continue;
+        }
+        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+            > params.attention_radius_wu
+        {
+            continue;
+        }
+        let Some(action) = world.combat_special_action(u_idx) else {
+            continue;
+        };
+
+        match action {
+            UnitSpecialAction::EquipInventorySlot {
+                projectile_def_index,
+                slot,
+                range_wu,
+                blast_radius_wu,
+                media_extinguished,
+                high_arc,
+                untargeted,
+            } => {
+                if projectile_def_index < 0 {
+                    continue;
+                }
+                let worthy = if untargeted {
+                    evaluate_untargeted_special(
+                        world,
+                        roles,
+                        bot_team,
+                        u_idx,
+                        u.position,
+                        range_wu.max(blast_radius_wu).max(2 * WORLD_UNITS_PER_CELL),
+                        blast_radius_wu > 0,
+                        params,
+                    )
+                    .is_some_and(|(val, cnt)| {
+                        val >= min_value_threshold || cnt >= min_cluster_count
+                    })
+                } else {
+                    find_best_safe_special_target(
+                        world,
+                        roles,
+                        bot_team,
+                        u_idx,
+                        0,
+                        range_wu,
+                        blast_radius_wu,
+                        DEFAULT_PROJECTILE_SPEED_WU,
+                        media_extinguished,
+                        high_arc,
+                        params,
+                        true,
+                        min_value_threshold,
+                    )
+                    .is_some()
+                };
+                if worthy
+                    && let Some(pkt) =
+                        encoder.encode_inventory(bot_net_id, projectile_def_index, slot, &[u.id])
+                {
+                    memory
+                        .combat_special_cooldown_until
+                        .insert(u.id, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
+                    out.push(pkt);
+                }
+            }
+            UnitSpecialAction::ReadyTargeted {
+                min_range_wu,
+                range_wu,
+                blast_radius_wu,
+                projectile_speed,
+                media_extinguished,
+                high_arc,
+                attack_location_only,
+                use_special_flag,
+            } => {
+                let Some((_target_idx, target_id, impact_pos)) = find_best_safe_special_target(
+                    world,
+                    roles,
+                    bot_team,
+                    u_idx,
+                    min_range_wu,
+                    range_wu,
+                    blast_radius_wu,
+                    projectile_speed,
+                    media_extinguished,
+                    high_arc,
+                    params,
+                    true,
+                    min_value_threshold,
+                ) else {
+                    continue;
+                };
+                let pkt = if attack_location_only {
+                    encoder.encode_attack_location(
+                        bot_net_id,
+                        impact_pos,
+                        use_special_flag,
+                        &[u.id],
+                    )
+                } else {
+                    let flags = if use_special_flag {
+                        TARGET_FLAG_SPECIAL
+                    } else {
+                        0
+                    };
+                    encoder
+                        .encode_target(bot_net_id, flags, &[u.id], &[target_id])
+                        .or_else(|| {
+                            encoder.encode_attack_location(
+                                bot_net_id,
+                                impact_pos,
+                                use_special_flag,
+                                &[u.id],
+                            )
+                        })
+                };
+                if let Some(pkt) = pkt {
+                    memory
+                        .combat_special_cooldown_until
+                        .insert(u.id, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
+                    out.push(pkt);
+                }
+            }
+            UnitSpecialAction::ReadyUntargeted {
+                effect_radius_wu,
+                friendly_fire_hazard,
+            } => {
+                if evaluate_untargeted_special(
+                    world,
+                    roles,
+                    bot_team,
+                    u_idx,
+                    u.position,
+                    effect_radius_wu,
+                    friendly_fire_hazard,
+                    params,
+                )
+                .is_some_and(|(val, cnt)| val >= min_value_threshold || cnt >= min_cluster_count)
+                    && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[u.id])
+                {
+                    memory
+                        .combat_special_cooldown_until
+                        .insert(u.id, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
+                    out.push(pkt);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    shooter_idx: usize,
+    min_range_wu: i32,
+    range_wu: i32,
+    blast_radius_wu: i32,
+    projectile_speed: i32,
+    media_extinguished: bool,
+    high_arc: bool,
+    params: &BotParams,
+    require_high_value_or_cluster: bool,
+    min_value_threshold: i32,
+) -> Option<(usize, u16, (i32, i32))> {
+    let shooter = world.unit(shooter_idx)?;
+    let shooter_pos = shooter.position;
+    let shooter_z = shooter.z.max(world.sample_ground_z(shooter_pos));
+    let max_reach = range_wu.max(WORLD_UNITS_PER_CELL);
+    let check_wet = media_extinguished && params.enable_wet_dud_gate;
+    let cluster_radius = blast_radius_wu.max(2 * WORLD_UNITS_PER_CELL);
+    let mut best: Option<(i32, usize, u16, (i32, i32))> = None;
+
+    for idx in 0..world.unit_count() {
+        let Some(enemy) = world.unit(idx) else {
+            continue;
+        };
+        if !enemy.is_enemy_perceivable(world, bot_team) {
+            continue;
+        }
+        let dist = distance2d(
+            enemy.position.0 - shooter_pos.0,
+            enemy.position.1 - shooter_pos.1,
+        );
+        if dist < min_range_wu || dist > max_reach {
+            continue;
+        }
+        let impact = projected_impact_point_view(
+            shooter_pos,
+            enemy.position,
+            enemy.velocity,
+            projectile_speed.max(DEFAULT_PROJECTILE_SPEED_WU),
+        );
+        if check_wet && is_impact_wet_with_roll(world, shooter_pos, impact) {
+            continue;
+        }
+        if params.enable_ballistic_los {
+            let target_z = enemy.z.max(world.sample_ground_z(impact));
+            if !world.has_clear_ballistic_los(shooter_pos, shooter_z, impact, target_z, high_arc) {
+                continue;
+            }
+        }
+
+        let ff = if blast_radius_wu > 0 {
+            let score = friendly_fire_score_with_weights_view(
+                world,
+                roles,
+                bot_team,
+                impact,
+                blast_radius_wu,
+                params.ff_margin_wu,
+                params.ff_ally_weight_pct,
+            );
+            if score <= 0 {
+                continue;
+            }
+            score
+        } else {
+            let ep = roles.unit_profile(world, idx);
+            enemy.combat_value(&ep)
+        };
+
+        let mut cluster_count = 0i32;
+        let mut cluster_value = 0i32;
+        for other_idx in 0..world.unit_count() {
+            let Some(other) = world.unit(other_idx) else {
+                continue;
+            };
+            if !other.is_enemy_perceivable(world, bot_team) {
+                continue;
+            }
+            if distance2d(other.position.0 - impact.0, other.position.1 - impact.1)
+                <= cluster_radius
+            {
+                let op = roles.unit_profile(world, other_idx);
+                cluster_count += 1;
+                cluster_value = cluster_value.saturating_add(other.combat_value(&op));
+            }
+        }
+
+        let objective_bonus = enemy_vip_bonus(world, enemy.is_vip, 2_000)
+            + enemy_ball_carrier_bonus(world, bot_team, enemy.position, 1_000);
+        if require_high_value_or_cluster
+            && cluster_count < 2
+            && cluster_value < min_value_threshold
+            && objective_bonus == 0
+        {
+            continue;
+        }
+
+        let total_score = ff + cluster_value + objective_bonus - (dist / 16);
+        if best.is_none_or(|(b, _, _, _)| total_score > b) {
+            best = Some((total_score, idx, enemy.id, impact));
+        }
+    }
+
+    best.map(|(_, idx, id, impact)| (idx, id, impact))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_untargeted_special<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    caster_idx: usize,
+    origin: (i32, i32),
+    effect_radius_wu: i32,
+    friendly_fire_hazard: bool,
+    params: &BotParams,
+) -> Option<(i32, i32)> {
+    let radius = effect_radius_wu.max(WORLD_UNITS_PER_CELL);
+    let ally_radius = radius + params.ff_margin_wu.max(256);
+    let mut enemy_value = 0i32;
+    let mut enemy_count = 0i32;
+    let mut friendly_value = 0i32;
+
+    for idx in 0..world.unit_count() {
+        if idx == caster_idx {
+            continue;
+        }
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        let d = distance2d(u.position.0 - origin.0, u.position.1 - origin.1);
+        if d <= radius && u.is_enemy_perceivable(world, bot_team) {
+            let p = roles.unit_profile(world, idx);
+            enemy_value = enemy_value.saturating_add(u.combat_value(&p));
+            enemy_count += 1;
+        } else if friendly_fire_hazard
+            && d <= ally_radius
+            && u.is_friendly_or_allied_present(world, bot_team)
+        {
+            let p = roles.unit_profile(world, idx);
+            friendly_value = friendly_value.saturating_add(u.combat_value(&p));
+        }
+    }
+
+    if friendly_fire_hazard {
+        let ally_penalty =
+            ((i64::from(friendly_value) * i64::from(params.ff_ally_weight_pct.max(100))) / 100)
+                .clamp(0, i64::from(i32::MAX)) as i32;
+        if enemy_value <= ally_penalty {
+            return None;
+        }
+    }
+
+    (enemy_count > 0).then_some((enemy_value, enemy_count))
 }
 
 #[allow(clippy::too_many_arguments)]

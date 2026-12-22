@@ -16,7 +16,7 @@ use crate::bot::roles::{
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitView,
 };
 
 const TFL_MAX_COMMAND_UNITS: usize = 90;
@@ -44,7 +44,10 @@ const TFL_TERRAIN_WALKING_IMPASSABLE: usize = 9;
 const TFL_TERRAIN_FLYING_IMPASSABLE: usize = 10;
 const TFL_DEEP_MEDIA_THRESHOLD_WU: i32 = 96;
 
+const TFL_ATTACK_FLAG_USES_AMMO: u16 = 0x0010;
+const TFL_ATTACK_FLAG_USES_CARRIED: u16 = 0x0020;
 const TFL_ATTACK_FLAG_SELF_UNTARGETED: u16 = 0x0040;
+const TFL_ATTACK_FLAG_SPECIAL: u16 = 0x0080;
 const TFL_PROJECTILE_FLAG_DETONATES_AT_CREATION: u32 = 0x0000_2000;
 const TFL_PROJECTILE_FLAG_MEDIA_EXTINGUISHED: u32 = 0x0001_0000;
 const TFL_PROJECTILE_FLAG_LIGHTNING: u32 = 0x0100_0000;
@@ -465,6 +468,92 @@ impl BotWorldView for TflWorldView<'_> {
                 return Some(HealerAction::Ready {
                     untargeted: atk.flags & TFL_ATTACK_FLAG_SELF_UNTARGETED != 0,
                 });
+            }
+        }
+        None
+    }
+
+    fn scavenged_item_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        let m = self.sim.monsters.get(unit_slot)?;
+        if let Some(arti_id) = m.artifact
+            && let Some(arti) = read_tfl_def(self.sim, b"arti", arti_id)
+            && arti.u32(0) & 1 != 0
+        {
+            let has_charges = arti.i16(0x0a) == 0
+                || usize::try_from(m.carried)
+                    .ok()
+                    .and_then(|o| self.sim.objects.get(o))
+                    .is_some_and(|o| o.charges > 0);
+            if has_charges {
+                let atk = Attack::read_at(&arti, 0x4c);
+                if let Some(action) = tfl_attack_to_action(self.sim, &atk, false) {
+                    return Some(action);
+                }
+            }
+        }
+        if m.carried != -1
+            && let Some(mons) = read_tfl_def(self.sim, b"mons", m.definition)
+        {
+            let count = mons.i16(0x94).max(0) as usize;
+            for k in 0..count {
+                let atk = Attack::read(&mons, k);
+                if atk.flags & TFL_ATTACK_FLAG_USES_CARRIED != 0
+                    && (atk.flags & TFL_ATTACK_FLAG_USES_AMMO == 0 || m.ammunition >= 1)
+                    && let Some(action) = tfl_attack_to_action(self.sim, &atk, false)
+                {
+                    return Some(action);
+                }
+            }
+        }
+        None
+    }
+
+    fn satchel_trap_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        let m = self.sim.monsters.get(unit_slot)?;
+        let mons = read_tfl_def(self.sim, b"mons", m.definition)?;
+        let count = mons.i16(0x94).max(0) as usize;
+        for k in 0..count {
+            let atk = Attack::read(&mons, k);
+            let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+            let traits = atk
+                .projectile
+                .map(|p| inspect_tfl_projectile_tree(self.sim, p, 0, &mut visited))
+                .unwrap_or_default();
+            if tfl_is_satchel_trap_attack(self.sim, &atk, traits)
+                && m.ammunition >= 1
+                && (atk.flags & TFL_ATTACK_FLAG_USES_CARRIED == 0 || m.carried != -1)
+            {
+                return tfl_attack_to_action(self.sim, &atk, true);
+            }
+        }
+        None
+    }
+
+    fn combat_special_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        let m = self.sim.monsters.get(unit_slot)?;
+        let mons = read_tfl_def(self.sim, b"mons", m.definition)?;
+        let count = mons.i16(0x94).max(0) as usize;
+        for k in 0..count {
+            let atk = Attack::read(&mons, k);
+            if atk.flags & TFL_ATTACK_FLAG_SPECIAL == 0 {
+                continue;
+            }
+            if atk.flags & TFL_ATTACK_FLAG_USES_AMMO != 0 && m.ammunition < 1 {
+                continue;
+            }
+            if atk.flags & TFL_ATTACK_FLAG_USES_CARRIED != 0 && m.carried == -1 {
+                continue;
+            }
+            let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+            let traits = atk
+                .projectile
+                .map(|p| inspect_tfl_projectile_tree(self.sim, p, 0, &mut visited))
+                .unwrap_or_default();
+            if tfl_is_satchel_trap_attack(self.sim, &atk, traits) {
+                continue;
+            }
+            if let Some(action) = tfl_attack_to_action(self.sim, &atk, false) {
+                return Some(action);
             }
         }
         None
@@ -1050,6 +1139,62 @@ fn tfl_attack_is_healing(sim: &TflSim, atk: &Attack) -> bool {
     };
     let dmg = DamageDef::read(&proj, 0x6c);
     dmg.kind != -1 && dmg.amount < 0
+}
+
+fn tfl_is_satchel_trap_attack(sim: &TflSim, atk: &Attack, traits: TflProjectileTraits) -> bool {
+    atk.flags & TFL_ATTACK_FLAG_SPECIAL != 0
+        && atk.flags & TFL_ATTACK_FLAG_SELF_UNTARGETED == 0
+        && atk.flags & TFL_ATTACK_FLAG_USES_AMMO != 0
+        && i32::from(atk.max_range) <= 3 * WORLD_UNITS_PER_CELL
+        && !tfl_attack_is_healing(sim, atk)
+        && traits.is_explosive()
+}
+
+fn tfl_attack_to_action(
+    sim: &TflSim,
+    atk: &Attack,
+    attack_location_only: bool,
+) -> Option<UnitSpecialAction> {
+    if tfl_attack_is_healing(sim, atk) {
+        return None;
+    }
+    let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+    let traits = atk
+        .projectile
+        .map(|p| inspect_tfl_projectile_tree(sim, p, 0, &mut visited))
+        .unwrap_or_default();
+    if !traits.deals_positive_damage && !traits.is_explosive() {
+        return None;
+    }
+    let media_extinguished = atk
+        .projectile
+        .is_some_and(|p| is_tfl_projectile_media_extinguished(sim, p));
+    let blast_radius_wu = if traits.is_explosive() {
+        traits.blast_radius.max(DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU)
+    } else {
+        traits.blast_radius.max(0)
+    };
+    if atk.flags & TFL_ATTACK_FLAG_SELF_UNTARGETED != 0 {
+        return Some(UnitSpecialAction::ReadyUntargeted {
+            effect_radius_wu: blast_radius_wu
+                .max(i32::from(atk.max_range))
+                .max(2 * WORLD_UNITS_PER_CELL),
+            friendly_fire_hazard: traits.is_explosive() || blast_radius_wu > 0,
+        });
+    }
+    let projectile_speed = i32::from(atk.velocity)
+        .max(traits.speed)
+        .max(DEFAULT_PROJECTILE_SPEED_WU);
+    Some(UnitSpecialAction::ReadyTargeted {
+        min_range_wu: i32::from(atk.min_range).max(0),
+        range_wu: i32::from(atk.max_range).max(WORLD_UNITS_PER_CELL),
+        blast_radius_wu,
+        projectile_speed,
+        media_extinguished,
+        high_arc: traits.is_explosive() && !traits.has_chain_lightning && !attack_location_only,
+        attack_location_only,
+        use_special_flag: atk.flags & TFL_ATTACK_FLAG_SPECIAL != 0,
+    })
 }
 
 fn is_tfl_projectile_media_extinguished(sim: &TflSim, proj_tag: FourCC) -> bool {

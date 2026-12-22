@@ -29,7 +29,7 @@ use crate::bot::strategy::{GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING};
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitView,
 };
 
 pub const MONSTER_FLAG_UNCONTROLLABLE: u32 = 0x1000_0000;
@@ -46,6 +46,8 @@ pub const MONSTER_MODE_DYING: u8 = 13;
 pub const MONSTER_MODE_DEAD: u8 = 14;
 
 const OBJECT_FLAG_FORCED_PICKUP: u32 = 0x0010_0000;
+const ATTACK_FLAG_USES_AMMO: u16 = 0x0010;
+const ATTACK_FLAG_USES_CARRIED: u16 = 0x0020;
 const ATTACK_FLAG_SELF_UNTARGETED: u16 = 0x0040;
 const ATTACK_FLAG_SPECIAL: u16 = 0x0080;
 const ATTACK_FLAG3C_FRIENDLY_SPECIAL: u16 = 0x0001;
@@ -225,6 +227,18 @@ impl BotWorldView for Myth2WorldView<'_> {
 
     fn healer_action(&self, unit_slot: usize) -> Option<HealerAction> {
         resolve_healer_action(&self.sim.engine, unit_slot)
+    }
+
+    fn scavenged_item_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        resolve_scavenged_item_action(&self.sim.engine, unit_slot)
+    }
+
+    fn satchel_trap_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        resolve_satchel_trap_action(&self.sim.engine, unit_slot)
+    }
+
+    fn combat_special_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        resolve_combat_special_action(&self.sim.engine, unit_slot)
     }
 
     fn flight_count(&self) -> usize {
@@ -492,6 +506,18 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
 
     fn healer_action(&self, unit_slot: usize) -> Option<HealerAction> {
         resolve_healer_action(self.world, unit_slot)
+    }
+
+    fn scavenged_item_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        resolve_scavenged_item_action(self.world, unit_slot)
+    }
+
+    fn satchel_trap_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        resolve_satchel_trap_action(self.world, unit_slot)
+    }
+
+    fn combat_special_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+        resolve_combat_special_action(self.world, unit_slot)
     }
 
     fn flight_count(&self) -> usize {
@@ -995,6 +1021,259 @@ fn resolve_healer_action(world: &EngineWorld, healer_idx: usize) -> Option<Heale
             return Some(HealerAction::Ready {
                 untargeted: atk.flags & ATTACK_FLAG_SELF_UNTARGETED != 0,
             });
+        }
+    }
+
+    None
+}
+
+fn myth2_attack_usable(world: &EngineWorld, unit_slot: usize, atk: &AttackDefinition) -> bool {
+    let c = world.combat(unit_slot);
+    if atk.flags & ATTACK_FLAG_USES_CARRIED != 0 && c.carried == -1 {
+        return false;
+    }
+    if atk.flags & ATTACK_FLAG_USES_AMMO != 0 {
+        if atk.repetitions >= 0 {
+            if c.ammunition == 0 {
+                return false;
+            }
+        } else if c.ammunition > 0 && atk.flags & ATTACK_FLAG_SPECIAL == 0 {
+            return false;
+        }
+    }
+    if atk.mana > 0 && c.mana < atk.mana {
+        return false;
+    }
+    if atk.mana < 0 {
+        let Some(def) = world
+            .monsters
+            .get(unit_slot)
+            .and_then(|m| world.monster_definitions.get(m.definition))
+        else {
+            return false;
+        };
+        return i32::from(c.mana) <= i32::from(atk.mana) + i32::from(def.ai.word(0x214));
+    }
+    true
+}
+
+fn myth2_is_satchel_trap_attack(
+    catalog: &ProjectileCatalog,
+    atk: &AttackDefinition,
+    traits: ProjectileTraits,
+) -> bool {
+    atk.flags & ATTACK_FLAG_SPECIAL != 0
+        && atk.flags & ATTACK_FLAG_SELF_UNTARGETED == 0
+        && atk.flags & ATTACK_FLAG_USES_AMMO != 0
+        && i32::from(atk.maximum_range) <= 3 * WORLD_UNITS_PER_CELL
+        && !attack_is_healing(catalog, atk)
+        && traits.is_explosive()
+}
+
+fn myth2_attack_to_action(
+    catalog: &ProjectileCatalog,
+    atk: &AttackDefinition,
+    attack_location_only: bool,
+) -> Option<UnitSpecialAction> {
+    if attack_is_healing(catalog, atk) {
+        return None;
+    }
+    let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+    let traits = atk
+        .projectile
+        .map(|p| inspect_projectile_tree(catalog, p, 0, &mut visited))
+        .unwrap_or_default();
+    if !traits.deals_positive_damage && !traits.is_explosive() {
+        return None;
+    }
+    let media_extinguished = atk
+        .projectile
+        .is_some_and(|p| is_projectile_extinguished_by_media(catalog, p));
+    let blast_radius_wu = if traits.is_explosive() {
+        traits.blast_radius.max(DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU)
+    } else {
+        traits.blast_radius.max(0)
+    };
+    if atk.flags & ATTACK_FLAG_SELF_UNTARGETED != 0 {
+        return Some(UnitSpecialAction::ReadyUntargeted {
+            effect_radius_wu: blast_radius_wu
+                .max(i32::from(atk.maximum_range))
+                .max(2 * WORLD_UNITS_PER_CELL),
+            friendly_fire_hazard: traits.is_explosive() || blast_radius_wu > 0,
+        });
+    }
+    let projectile_speed = i32::from(atk.velocity)
+        .max(traits.speed)
+        .max(DEFAULT_PROJECTILE_SPEED_WU);
+    Some(UnitSpecialAction::ReadyTargeted {
+        min_range_wu: i32::from(atk.minimum_range).max(0),
+        range_wu: i32::from(atk.maximum_range).max(WORLD_UNITS_PER_CELL),
+        blast_radius_wu,
+        projectile_speed,
+        media_extinguished,
+        high_arc: traits.is_explosive() && !traits.has_chain_lightning && !attack_location_only,
+        attack_location_only,
+        use_special_flag: atk.flags & ATTACK_FLAG_SPECIAL != 0,
+    })
+}
+
+fn myth2_action_to_equip(
+    action: UnitSpecialAction,
+    projectile_def_index: i16,
+    slot: i16,
+) -> Option<UnitSpecialAction> {
+    match action {
+        UnitSpecialAction::ReadyTargeted {
+            range_wu,
+            blast_radius_wu,
+            media_extinguished,
+            high_arc,
+            ..
+        } => Some(UnitSpecialAction::EquipInventorySlot {
+            projectile_def_index,
+            slot,
+            range_wu,
+            blast_radius_wu,
+            media_extinguished,
+            high_arc,
+            untargeted: false,
+        }),
+        UnitSpecialAction::ReadyUntargeted {
+            effect_radius_wu, ..
+        } => Some(UnitSpecialAction::EquipInventorySlot {
+            projectile_def_index,
+            slot,
+            range_wu: effect_radius_wu,
+            blast_radius_wu: effect_radius_wu,
+            media_extinguished: false,
+            high_arc: false,
+            untargeted: true,
+        }),
+        UnitSpecialAction::EquipInventorySlot { .. } => None,
+    }
+}
+
+fn resolve_scavenged_item_action(
+    world: &EngineWorld,
+    unit_slot: usize,
+) -> Option<UnitSpecialAction> {
+    let m = world.monsters.get(unit_slot)?;
+    let def = world.monster_definitions.get(m.definition)?;
+    let c = world.combat(unit_slot);
+
+    if c.carried != -1
+        && let Some(held) = world
+            .projectiles
+            .iter()
+            .find(|p| p.object.index == i32::from(c.carried))
+        && (held.object.charges > 0 || held.object.charges == -1)
+    {
+        if let Some(atk) = artifact_attack_for_projectile(&world.catalog, held.definition)
+            && !attack_is_healing(&world.catalog, &atk)
+            && (atk.mana <= 0 || c.mana >= atk.mana)
+            && let Some(action) = myth2_attack_to_action(&world.catalog, &atk, false)
+        {
+            return Some(action);
+        }
+        for atk in &def.ai.attacks {
+            if atk.flags & ATTACK_FLAG_USES_CARRIED != 0
+                && !attack_is_healing(&world.catalog, atk)
+                && myth2_attack_usable(world, unit_slot, atk)
+                && let Some(action) = myth2_attack_to_action(&world.catalog, atk, false)
+            {
+                return Some(action);
+            }
+        }
+    }
+
+    for (slot_idx, &obj_idx) in c.inventory.objects().iter().enumerate() {
+        if obj_idx == -1 || obj_idx == c.carried {
+            continue;
+        }
+        let Some(held) = world
+            .projectiles
+            .iter()
+            .find(|p| p.object.index == i32::from(obj_idx))
+        else {
+            continue;
+        };
+        if held.object.charges <= 0 && held.object.charges != -1 {
+            continue;
+        }
+        let def_index = world.projectile_definition_index(held.definition);
+        if def_index < 0 {
+            continue;
+        }
+        if let Some(atk) = artifact_attack_for_projectile(&world.catalog, held.definition)
+            && !attack_is_healing(&world.catalog, &atk)
+            && (atk.mana <= 0 || c.mana >= atk.mana)
+            && let Some(action) = myth2_attack_to_action(&world.catalog, &atk, false)
+        {
+            return myth2_action_to_equip(action, def_index, slot_idx as i16);
+        }
+    }
+
+    None
+}
+
+fn resolve_satchel_trap_action(world: &EngineWorld, unit_slot: usize) -> Option<UnitSpecialAction> {
+    let m = world.monsters.get(unit_slot)?;
+    let def = world.monster_definitions.get(m.definition)?;
+    for atk in &def.ai.attacks {
+        let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+        let traits = atk
+            .projectile
+            .map(|p| inspect_projectile_tree(&world.catalog, p, 0, &mut visited))
+            .unwrap_or_default();
+        if myth2_is_satchel_trap_attack(&world.catalog, atk, traits)
+            && myth2_attack_usable(world, unit_slot, atk)
+        {
+            return myth2_attack_to_action(&world.catalog, atk, true);
+        }
+    }
+    None
+}
+
+fn resolve_combat_special_action(
+    world: &EngineWorld,
+    unit_slot: usize,
+) -> Option<UnitSpecialAction> {
+    let m = world.monsters.get(unit_slot)?;
+    let def = world.monster_definitions.get(m.definition)?;
+    let c = world.combat(unit_slot);
+
+    if c.special >= 0
+        && c.carried == -1
+        && let Some((_, arti_raw)) = world.catalog.artifacts.get(c.special as usize)
+        && arti_raw.len() >= 0x94
+        && i32::from_be_bytes([arti_raw[0], arti_raw[1], arti_raw[2], arti_raw[3]]) & 1 != 0
+        && i16::from_be_bytes([arti_raw[0x0a], arti_raw[0x0b]]) == 0
+    {
+        let atk = AttackDefinition::at(arti_raw, 0x54);
+        if (atk.mana <= 0 || c.mana >= atk.mana)
+            && let Some(action) = myth2_attack_to_action(&world.catalog, &atk, false)
+        {
+            return Some(action);
+        }
+    }
+
+    for atk in &def.ai.attacks {
+        if atk.flags & ATTACK_FLAG_SPECIAL == 0 {
+            continue;
+        }
+        let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+        let traits = atk
+            .projectile
+            .map(|p| inspect_projectile_tree(&world.catalog, p, 0, &mut visited))
+            .unwrap_or_default();
+        if myth2_is_satchel_trap_attack(&world.catalog, atk, traits) {
+            continue;
+        }
+        if !myth2_attack_usable(world, unit_slot, atk) {
+            continue;
+        }
+        if let Some(action) = myth2_attack_to_action(&world.catalog, atk, false) {
+            return Some(action);
         }
     }
 

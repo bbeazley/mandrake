@@ -1219,3 +1219,133 @@ fn m3_bot_captain_encodes_and_executes_detach_for_teammate() {
         "unit ownership must transfer to teammate in M3Sim"
     );
 }
+
+#[test]
+fn m3_world_view_resolves_satchel_scavenged_and_combat_specials() {
+    use mandrake_m3_sim::data::{
+        ATTACK_FLAG_ALWAYS_IN_RANGE, ATTACK_FLAG_USES_AMMO, ArtifactDef, MonsterAttackDef,
+    };
+    use mandrake_server::bot::UnitSpecialAction;
+
+    let dir = SynthM3GameDir::new("m3-bot-specials");
+    let checksum = mandrake_session::m3::m3_dir_foundation_checksum(&dir.root);
+    let mut desc = mandrake_session::net::m3_host_description(
+        &mandrake_session::Text(b"M3 Specials".to_vec()),
+        &mandrake_session::Text::default(),
+        checksum,
+        Some((FourCC(*b"4arm"), b"Four Armies")),
+        PluginList::default(),
+    );
+    desc.parameters.game_type = 0;
+    desc.parameters.time_limit = 9_000;
+    desc.parameters.planning_time = 0;
+    let mut server = PlayerData::new(b"Server", b"Server", [0; 8]);
+    server.net_id = 0;
+    server.flags = mandrake_net::lobby::FLAG_NO_TEAM_CHANGE;
+    server.field_22 = mandrake_net::ours::SERVER_MARK;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 1;
+    let mut b1 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    b1.net_id = 2;
+    b1.field_22 = BOT_MARK;
+    let header = mandrake_net::m3::new_game(&desc, &[server, p1, b1], 0).unwrap();
+    let archive = mandrake_tag::m3::open_m3_tags(&dir.root).unwrap();
+    let mut sim = M3Sim::new_network(&archive, header).unwrap();
+
+    let bot_slot = sim
+        .monsters
+        .iter()
+        .position(|m| m.alive && m.identifier != 0 && m.monster_tag == MONS_MELEE)
+        .expect("alive melee unit in M3Sim");
+
+    let satchel_atk = MonsterAttackDef {
+        flags: 0x0080 | ATTACK_FLAG_USES_AMMO,
+        projectile: Some(PROJ_BOTTLE),
+        min_range: 0,
+        max_range: (2 * WORLD_UNITS_PER_CELL) as i16,
+        velocity: 128,
+        mana_cost: 0,
+        ..Default::default()
+    };
+    let targeted_special = MonsterAttackDef {
+        flags: 0x0080,
+        projectile: Some(PROJ_BOTTLE),
+        min_range: 0,
+        max_range: (10 * WORLD_UNITS_PER_CELL) as i16,
+        velocity: 256,
+        mana_cost: 20,
+        ..Default::default()
+    };
+    let instant_special = MonsterAttackDef {
+        flags: 0x0080 | ATTACK_FLAG_ALWAYS_IN_RANGE,
+        projectile: Some(PROJ_BOTTLE),
+        min_range: 0,
+        max_range: (4 * WORLD_UNITS_PER_CELL) as i16,
+        velocity: 0,
+        mana_cost: 0,
+        ..Default::default()
+    };
+
+    let arti_tag = FourCC(*b"abtl");
+    sim.data.artifact_defs.insert(
+        arti_tag,
+        ArtifactDef {
+            initial_charges: 0,
+            attack: targeted_special,
+            ..Default::default()
+        },
+    );
+
+    if let Some(def) = sim.data.monster_defs.get_mut(&MONS_MELEE) {
+        def.attacks[1] = satchel_atk;
+        def.attacks[2] = targeted_special;
+    }
+    sim.monsters[bot_slot].ammo_remaining = 2;
+    sim.monsters[bot_slot].mana = 40;
+    sim.monsters[bot_slot].carried_artifact = Some(arti_tag);
+
+    let view = M3WorldView::new(&sim);
+    assert!(matches!(
+        view.satchel_trap_action(bot_slot),
+        Some(UnitSpecialAction::ReadyTargeted {
+            attack_location_only: true,
+            use_special_flag: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        view.scavenged_item_action(bot_slot),
+        Some(UnitSpecialAction::ReadyTargeted {
+            use_special_flag: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        view.combat_special_action(bot_slot),
+        Some(UnitSpecialAction::ReadyTargeted {
+            use_special_flag: true,
+            ..
+        })
+    ));
+
+    sim.monsters[bot_slot].ammo_remaining = 0;
+    sim.monsters[bot_slot].carried_artifact = None;
+    if let Some(def) = sim.data.monster_defs.get_mut(&MONS_MELEE) {
+        def.attacks = [
+            instant_special,
+            MonsterAttackDef::default(),
+            MonsterAttackDef::default(),
+            MonsterAttackDef::default(),
+        ];
+    }
+    let view2 = M3WorldView::new(&sim);
+    assert!(view2.satchel_trap_action(bot_slot).is_none());
+    assert!(view2.scavenged_item_action(bot_slot).is_none());
+    assert!(matches!(
+        view2.combat_special_action(bot_slot),
+        Some(UnitSpecialAction::ReadyUntargeted {
+            friendly_fire_hazard: true,
+            ..
+        })
+    ));
+}

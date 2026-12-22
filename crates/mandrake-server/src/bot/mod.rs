@@ -64,7 +64,7 @@ pub use terrain::{
 pub use tfl::TflWorldView;
 pub use world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
-    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitView,
+    ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitView,
 };
 
 pub const STRATEGIC_CADENCE_TICKS: u32 = 60;

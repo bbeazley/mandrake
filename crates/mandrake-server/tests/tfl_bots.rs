@@ -1026,3 +1026,50 @@ fn tfl_bot_captain_encodes_and_executes_detach_for_teammate() {
         "unit ownership must transfer to teammate in TflSim"
     );
 }
+
+#[test]
+fn tfl_world_view_resolves_scavenged_satchel_and_combat_specials() {
+    use mandrake_server::bot::UnitSpecialAction;
+
+    let dir = SynthTflGameDir::new("tfl-specials");
+    let words = mandrake_tag::tag_files::tfl_data_checksums(&dir.root, None).unwrap();
+    let mut desc = mandrake_session::net::tfl_host_description(
+        &mandrake_session::Text(b"TFL Specials".to_vec()),
+        &mandrake_session::Text::default(),
+        words,
+    );
+    desc.parameters.mesh = *b"2arm";
+    desc.parameters.game_type = 0;
+    desc.parameters.time_limit = 9_000;
+    desc.parameters.planning_time = 0;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 1;
+    let mut b1 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    b1.net_id = 2;
+    b1.field_22 = BOT_MARK;
+    let game = mandrake_net::tfl::new_game(&desc, &[p1, b1], 0).unwrap();
+    let film_bytes = mandrake_server::tfl_game::film(&game, words, b"", 0, &[], &[]);
+    let sim = TflSim::network_game(&dir.root, &film_bytes).unwrap();
+    let view = TflWorldView::new(&sim);
+
+    for (slot, m) in sim.monsters.iter().enumerate() {
+        if m.identifier == 0 {
+            continue;
+        }
+        if m.definition == MONS_HEALER {
+            assert!(
+                view.combat_special_action(slot).is_none(),
+                "healer specials must stay on healer_action, not combat_special_action"
+            );
+            assert!(view.satchel_trap_action(slot).is_none());
+        } else if m.definition == MONS_MELEE {
+            assert!(view.satchel_trap_action(slot).is_none());
+            assert!(view.scavenged_item_action(slot).is_none());
+        } else if m.definition == MONS_WIGHT {
+            assert!(matches!(
+                view.combat_special_action(slot),
+                None | Some(UnitSpecialAction::ReadyUntargeted { .. })
+            ));
+        }
+    }
+}
