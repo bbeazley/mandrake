@@ -214,8 +214,9 @@ everyone, in the lobby, the game or the postgame; whispers and team chat aren't 
 In an anonymous game the server keeps the players' records itself and sends everyone, the player
 included, the same alias: name, team name, colours, coat of arms and a distinct caste (clients order
 players by caste, which would otherwise tell who is who). Lobby chat is shown under the alias, and
-`real_name` keeps who each player is for the program. Bots keep their names. A player who leaves keeps
-their alias until the next `anonymous`, so units of someone who dropped keep it too.
+`real_name` keeps who each player is for the program. Metaserver user IDs stay on player records for
+metaserver scoring, so `.userid` and saved films still carry them. Bots keep their names. A player
+who leaves keeps their alias until the next `anonymous`, so units of someone who dropped keep it too.
 
 The game goes on when the program disconnects, and a new connection starts with the state. A
 postgame with no program connected goes back to the lobby after 30 seconds.

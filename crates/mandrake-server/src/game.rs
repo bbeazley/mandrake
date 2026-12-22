@@ -1473,7 +1473,14 @@ impl Server {
                 let result = make_result(&sim, film, owner_left, stop.why);
                 let forced = sim.net.as_ref().map_or(0, |n| n.forced_end);
                 let more = self.max_games.is_none_or(|n| self.games < n);
-                let (restart, start_now) = if !owner_left
+                let close_requested = should_skip_postgame_for_close(
+                    close,
+                    self.control.as_ref().is_some_and(|c| c.closed),
+                    self.room_should_stop(),
+                );
+                let (restart, start_now) = if close_requested {
+                    (false, false)
+                } else if !owner_left
                     && !alone(&net.core.endpoint)
                     && more
                     && forced == FORCED_RESTART
@@ -1555,7 +1562,11 @@ impl Server {
             }
             Command::Game(change) => {
                 let mut d = change.apply(host.lobby().description(), &self.game_dir)?;
-                d.map_name = crate::owner::check_description_with_name(&self.game_dir, &d)?;
+                d.map_name = crate::owner::check_description_with_name_and_m3(
+                    &self.game_dir,
+                    &d,
+                    self.m3_in_m2_catalog.as_deref(),
+                )?;
                 info!(
                     "lobby: the controller's game: map {:?}, type {}, time limit {}",
                     String::from_utf8_lossy(&d.parameters.mesh),
@@ -1565,6 +1576,14 @@ impl Server {
                 self.description = d;
                 self.set_password_flag();
                 host.set_options(self.description.clone());
+                let policy = self.policy();
+                crate::owner::reconcile_bots_for_description(
+                    host,
+                    &self.game_dir,
+                    &self.description,
+                    &policy,
+                    true,
+                );
             }
             Command::Boot { player } => {
                 boot(host, *player)?;
@@ -2589,6 +2608,10 @@ fn boot(host: &mut mandrake_net::endpoint::Host, id: u8) -> Result<serde_json::V
     Ok(serde_json::Value::Null)
 }
 
+fn should_skip_postgame_for_close(close: bool, control_closed: bool, room_stop: bool) -> bool {
+    close || control_closed || room_stop
+}
+
 /// Everyone waits in the postgame for the controller's Lobby; without a controller they go back
 /// to the lobby as an ownerless game's players do.
 fn postgame_with_controller(
@@ -2598,10 +2621,13 @@ fn postgame_with_controller(
     games: u32,
     password: bool,
 ) -> bool {
+    if net.should_stop() || control.closed {
+        return false;
+    }
     info!("game: endi: waiting for the controller");
     let began = Instant::now();
     loop {
-        if net.should_stop() {
+        if net.should_stop() || control.closed {
             return false;
         }
         for e in net.poll() {
@@ -3308,6 +3334,256 @@ mod tests {
         assert_eq!(r["ok"], true);
         let (hosted, closed) = handle.join().unwrap();
         assert!(hosted.is_ok() && closed);
+    }
+
+    #[test]
+    fn controller_game_command_reconciles_existing_bots() {
+        use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
+        use mandrake_tag::tag_files::TYPE_PATCH;
+        use mandrake_tag::tagset::TYPE_FOUNDATION;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn synth_mesh(teams: usize) -> Vec<u8> {
+            let header = 1024usize;
+            let mut data = vec![0u8; header + teams * 32];
+            data[0x4c..0x50].copy_from_slice(&0x0010_0001u32.to_be_bytes());
+            data[36..40].copy_from_slice(&(teams as u32).to_be_bytes());
+            for t in 0..teams {
+                let p = header + t * 32;
+                data[p..p + 2].copy_from_slice(&3i16.to_be_bytes());
+                data[p + 4..p + 8].copy_from_slice(b"unit");
+                data[p + 8..p + 10].copy_from_slice(&(t as i16).to_be_bytes());
+                data[p + 10..p + 12].copy_from_slice(&1u16.to_be_bytes());
+            }
+            data
+        }
+
+        fn write_archive(
+            path: &Path,
+            file_type: i16,
+            version: u16,
+            name: &str,
+            checksum: u32,
+            meshes: &[([u8; 4], &str, Vec<u8>)],
+        ) {
+            let count = meshes.len() as u16;
+            let header = SBMonoHeader {
+                r#type: file_type,
+                version,
+                name: encode_c_string(name),
+                description: encode_c_string(""),
+                entry_tag_count: count,
+                tag_list_count: count,
+                checksum: checksum.to_be_bytes(),
+                flags: 1,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_MTH2,
+            };
+            let mut out = Vec::new();
+            header.write(&mut out).unwrap();
+            for (id, title, _) in meshes {
+                let mut display_name = [0u8; 32];
+                display_name[..title.len()].copy_from_slice(title.as_bytes());
+                SBEntryTag {
+                    tag_id: FourCC(*id),
+                    reserved1: [0; 12],
+                    internal_name: encode_c_string(title),
+                    display_name,
+                    description: [0; 32],
+                }
+                .write(&mut out)
+                .unwrap();
+            }
+            let mut offset = SBMonoHeader::SIZE
+                + meshes.len() * SBEntryTag::SIZE
+                + meshes.len() * SBTagHeader::SIZE;
+            for (id, title, data) in meshes {
+                SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: file_type as i8,
+                    name: encode_c_string(title),
+                    tag_type: FourCC(*b"mesh"),
+                    tag_id: FourCC(*id),
+                    tag_data_offset: offset as i32,
+                    tag_data_size: data.len() as i32,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: SBTagHeader::SIGNATURE,
+                }
+                .write(&mut out)
+                .unwrap();
+                offset += data.len();
+            }
+            for (_, _, data) in meshes {
+                out.extend_from_slice(data);
+            }
+            std::fs::write(path, out).unwrap();
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-control-game-bots-{}-{stamp}",
+            std::process::id()
+        ));
+        let tags_dir = dir.join("tags");
+        let plugins_dir = dir.join("plugins");
+        let films_dir = dir.join("films");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let meshes = vec![
+            (*b"4arm", "Four Armies", synth_mesh(4)),
+            (*b"2arm", "Two Armies", synth_mesh(2)),
+        ];
+        write_archive(
+            &tags_dir.join("small install"),
+            TYPE_FOUNDATION,
+            0,
+            "small install",
+            0x1122_3344,
+            &meshes,
+        );
+        for (version, patch_name, csum) in [
+            (2u16, "Patch 1.2", 0x2200_0002u32),
+            (3u16, "Patch 1.3", 0x2200_0003u32),
+            (4u16, "Patch 1.4", 0x2200_0004u32),
+            (5u16, "Patch 1.5", 0x2200_0005u32),
+        ] {
+            write_archive(
+                &plugins_dir.join(patch_name),
+                TYPE_PATCH,
+                version,
+                patch_name,
+                csum,
+                &[],
+            );
+        }
+
+        let cfg = Config::parse(
+            &format!(
+                "data_dir = {:?}\nfilms_dir = {:?}\nname = \"Dedicated\"\n[game]\n\
+                 map = \"4arm\"\ngame_type = 0\nmax_players = 16\ntime_limit_minutes = 5\n",
+                dir.display(),
+                films_dir.display()
+            ),
+            Path::new("/"),
+        )
+        .unwrap();
+        let signal = Arc::new(RoomSignal::default());
+        let mut server = Server::new(cfg).unwrap();
+        server.room_signal = Some(Arc::clone(&signal));
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let control_at = listener.local_addr().unwrap();
+        server.control = Some(Control::listen(listener, dir.clone()).unwrap());
+        let handle = std::thread::spawn(move || {
+            let hosted = server.host_one(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None);
+            (hosted, server.control.unwrap().closed)
+        });
+        while !signal.ready.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let addr = SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            signal.bound_port.load(Ordering::Acquire),
+        ));
+        let stream = std::net::TcpStream::connect(control_at).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut c = Controller {
+            lines: std::io::BufReader::new(stream),
+            seen: Vec::new(),
+        };
+        let clock = Instant::now();
+        c.wait(&mut [], clock, |v| v["event"] == "state");
+
+        let mut alice = Endpoint::join(addr, test_join_request(b"Alice"), 0).unwrap();
+        let state = c.wait(&mut [&mut alice], clock, |v| {
+            v["players"].as_array().is_some_and(|p| p.len() == 1)
+        });
+        let alice_id = state["players"][0]["id"].as_u64().unwrap();
+
+        let bot_count = |v: &serde_json::Value| -> Option<usize> {
+            v["players"].as_array().map(|players| {
+                players
+                    .iter()
+                    .filter(|p| p["bot"].as_bool() == Some(true))
+                    .count()
+            })
+        };
+
+        let r = c.ask(
+            &mut [&mut alice],
+            clock,
+            &format!(r#"{{"cmd":"bots","player":{alice_id},"arg":"3"}}"#),
+        );
+        assert_eq!(r["ok"], true);
+        c.wait(&mut [&mut alice], clock, |v| bot_count(v) == Some(3));
+
+        let r = c.ask(&mut [&mut alice], clock, r#"{"cmd":"game","map":"2arm"}"#);
+        assert_eq!(r["ok"], true);
+        c.wait(&mut [&mut alice], clock, |v| {
+            v["game"]["map"] == "2arm" && bot_count(v) == Some(1)
+        });
+
+        let r = c.ask(
+            &mut [&mut alice],
+            clock,
+            r#"{"cmd":"game","cooperative":true}"#,
+        );
+        assert_eq!(r["ok"], true);
+        c.wait(&mut [&mut alice], clock, |v| {
+            v["game"]["cooperative"] == true && bot_count(v) == Some(0)
+        });
+
+        let r = c.ask(&mut [&mut alice], clock, r#"{"cmd":"close"}"#);
+        assert_eq!(r["ok"], true);
+        alice.leave();
+        let (hosted, closed) = handle.join().unwrap();
+        assert!(hosted.is_ok() && closed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_skips_postgame_and_exits_controller_postgame_immediately() {
+        assert!(!should_skip_postgame_for_close(false, false, false));
+        assert!(should_skip_postgame_for_close(true, false, false));
+        assert!(should_skip_postgame_for_close(false, true, false));
+        assert!(should_skip_postgame_for_close(false, false, true));
+
+        struct UnusedPostgame;
+        impl Postgame for UnusedPostgame {
+            fn poll(&mut self) -> Vec<HostEvent> {
+                unreachable!("closed controller must not poll postgame")
+            }
+            fn endpoint(&self) -> &Endpoint {
+                unreachable!("closed controller must not touch endpoint")
+            }
+            fn endpoint_mut(&mut self) -> &mut Endpoint {
+                unreachable!("closed controller must not touch endpoint")
+            }
+        }
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut control = Control::listen(listener, PathBuf::from(".")).unwrap();
+        control.closed = true;
+        let mut owner = Owner::default();
+        let mut post = UnusedPostgame;
+        assert!(!postgame_with_controller(
+            &mut post,
+            &mut control,
+            &mut owner,
+            1,
+            false,
+        ));
     }
 
     #[test]
