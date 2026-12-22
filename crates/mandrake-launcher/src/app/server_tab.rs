@@ -130,6 +130,7 @@ impl LauncherApp {
         let mut stop_clicked = false;
         let mut join_clicked = false;
         let mut goto_folders = false;
+        let mut open_update = false;
 
         Self::section_frame(
             ui,
@@ -245,12 +246,17 @@ impl LauncherApp {
                         .corner_radius(CornerRadius::same(6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(
-                                    "mandrake-server binary was not found alongside mandrake-launcher or on PATH.",
-                                )
-                                .color(palette.warn_banner_text),
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "mandrake-server binary was not found alongside mandrake-launcher or on PATH.",
+                                    )
+                                    .color(palette.warn_banner_text),
+                                );
+                                if ui.button("Check / Repair Install").clicked() {
+                                    open_update = true;
+                                }
+                            });
                         });
                 } else if !self.folders.validation(self.server_config.game).is_valid() {
                     ui.add_space(6.0);
@@ -303,6 +309,8 @@ impl LauncherApp {
             self.join_running_server(&ctx);
         } else if goto_folders {
             self.active_tab = LauncherTab::GamesAndFolders;
+        } else if open_update {
+            self.open_update_modal(Some(&ctx));
         }
 
         ui.add_space(10.0);

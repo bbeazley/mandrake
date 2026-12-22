@@ -1173,6 +1173,17 @@ impl LauncherApp {
         });
     }
 
+    pub(super) fn missing_bundled_binaries(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.server_bin.is_none() {
+            missing.push("mandrake-server");
+        }
+        if self.ballistic_bin.is_none() {
+            missing.push("mandrake-ballistic");
+        }
+        missing
+    }
+
     pub(super) fn start_update_install(&mut self, ctx: Option<&egui::Context>) {
         if self.running_rx.is_some() {
             return;
@@ -1183,6 +1194,10 @@ impl LauncherApp {
         let target = modal.target;
         let (release, location) = match &modal.phase {
             UpdatePhase::Available {
+                release,
+                install_check: Ok(loc),
+            }
+            | UpdatePhase::UpToDate {
                 release,
                 install_check: Ok(loc),
             } if release.asset.is_some() && release.checksums_asset.is_some() => {
@@ -1287,13 +1302,14 @@ impl LauncherApp {
             return;
         };
 
+        let mut installed_ok = false;
         match event {
             UpdateWorkerEvent::CheckCompleted(Ok(mut outcome)) => {
+                let install_check = outcome
+                    .install_check
+                    .clone()
+                    .unwrap_or_else(check_can_self_update_current);
                 if outcome.is_newer {
-                    let install_check = outcome
-                        .install_check
-                        .clone()
-                        .unwrap_or_else(check_can_self_update_current);
                     outcome.install_check = Some(install_check.clone());
                     self.available_update = Some((*outcome).clone());
                     modal.phase = UpdatePhase::Available {
@@ -1304,6 +1320,7 @@ impl LauncherApp {
                     self.available_update = None;
                     modal.phase = UpdatePhase::UpToDate {
                         release: outcome.release,
+                        install_check,
                     };
                 }
                 self.update_rx = None;
@@ -1344,12 +1361,17 @@ impl LauncherApp {
                     modal.phase = UpdatePhase::Installed { release, outcome };
                 }
                 self.update_rx = None;
+                installed_ok = true;
             }
             UpdateWorkerEvent::InstallCompleted(Err(message)) => {
                 let release = modal.phase.release().cloned();
                 modal.phase = UpdatePhase::Error { message, release };
                 self.update_rx = None;
             }
+        }
+        if installed_ok {
+            self.server_bin = resolve_server_binary();
+            self.refresh_ballistic_binary();
         }
     }
 

@@ -440,6 +440,11 @@ fn update_modal_renders_all_phases_in_dark_and_light_themes() {
         UpdatePhase::Checking,
         UpdatePhase::UpToDate {
             release: release.clone(),
+            install_check: Ok(loc.clone()),
+        },
+        UpdatePhase::UpToDate {
+            release: release.clone(),
+            install_check: Err("Self-update disabled for Cargo dev build".to_owned()),
         },
         UpdatePhase::Available {
             release: release.clone(),
@@ -3278,5 +3283,192 @@ fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_e
         let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
     }
     app.server_process.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_to_date_reinstall_repair_flow_and_missing_server_ui_and_running_guard() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-uptodate-repair-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    let release = sample_release_info();
+    let loc = InstallLocation {
+        install_root: dir.join("install"),
+        launcher_exe: dir.join("install/mandrake-launcher"),
+        is_macos_bundle: false,
+    };
+
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::Checking,
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.apply_update_event(UpdateWorkerEvent::CheckCompleted(Ok(Box::new(
+        UpdateCheckOutcome {
+            release: release.clone(),
+            is_newer: false,
+            install_check: Some(Ok(loc.clone())),
+        },
+    ))));
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::UpToDate {
+            install_check: Ok(_),
+            ..
+        })
+    ));
+
+    let (_tx_game, rx_game) = mpsc::channel();
+    app.running_rx = Some(rx_game);
+    app.start_update_install(None);
+    assert!(
+        matches!(
+            app.update_modal.as_ref().map(|m| &m.phase),
+            Some(UpdatePhase::UpToDate { .. })
+        ),
+        "reinstall must not start while a game session is running"
+    );
+    app.running_rx = None;
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    fn render_texts(ctx: &egui::Context, mut f: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(980.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, &mut f);
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    app.server_bin = None;
+    app.ballistic_bin = Some(PathBuf::from("/opt/mandrake/mandrake-ballistic"));
+    let texts = render_texts(&ctx, |ui| {
+        app.render_update_modal(ui.ctx());
+    });
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("mandrake-server is missing")),
+        "expected missing mandrake-server warning in {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Reinstall / Repair v0.2.0")),
+        "expected prominent repair button in {texts:?}"
+    );
+
+    let server_texts = render_texts(&ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.render_server_tab(ui);
+        });
+    });
+    assert!(
+        server_texts
+            .iter()
+            .any(|t| t.contains("Check / Repair Install")),
+        "expected Check / Repair Install button on server tab in {server_texts:?}"
+    );
+
+    app.server_bin = Some(PathBuf::from("/opt/mandrake/mandrake-server"));
+    let clean_texts = render_texts(&ctx, |ui| {
+        app.render_update_modal(ui.ctx());
+    });
+    assert!(
+        !clean_texts.iter().any(|t| t.contains("is missing")),
+        "no missing-binary warning when companions are present: {clean_texts:?}"
+    );
+    assert!(
+        clean_texts.iter().any(|t| t == "Reinstall"),
+        "expected subtle Reinstall button when up to date: {clean_texts:?}"
+    );
+
+    let mut no_sums = release.clone();
+    no_sums.checksums_asset = None;
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::UpToDate {
+            release: no_sums,
+            install_check: Ok(loc.clone()),
+        },
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.start_update_install(None);
+    assert!(
+        matches!(
+            app.update_modal.as_ref().map(|m| &m.phase),
+            Some(UpdatePhase::UpToDate { .. })
+        ),
+        "reinstall must refuse release without SHA256SUMS.txt"
+    );
+
+    let mut local_release = release.clone();
+    if let Some(asset) = local_release.asset.as_mut() {
+        asset.download_url = "http://127.0.0.1:1/mandrake-v0.2.0-linux-x86_64.tar.gz".to_owned();
+    }
+    if let Some(sums) = local_release.checksums_asset.as_mut() {
+        sums.download_url = "http://127.0.0.1:1/SHA256SUMS.txt".to_owned();
+    }
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::UpToDate {
+            release: local_release,
+            install_check: Ok(loc.clone()),
+        },
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.start_update_install(None);
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::Downloading { .. })
+    ));
+    app.update_rx = None;
+
+    app.apply_update_event(UpdateWorkerEvent::Verifying);
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::Verifying { .. })
+    ));
+    app.apply_update_event(UpdateWorkerEvent::Installing);
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::Installing { .. })
+    ));
+    app.apply_update_event(UpdateWorkerEvent::InstallCompleted(Ok(InstallOutcome {
+        launcher_exe: loc.launcher_exe,
+        is_macos_bundle: false,
+        updated_files: vec!["mandrake-launcher".to_owned(), "mandrake-server".to_owned()],
+    })));
+    assert!(matches!(
+        app.update_modal.as_ref().map(|m| &m.phase),
+        Some(UpdatePhase::Installed { .. })
+    ));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

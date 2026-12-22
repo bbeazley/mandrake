@@ -185,6 +185,7 @@ pub(super) enum UpdatePhase {
     Checking,
     UpToDate {
         release: ReleaseInfo,
+        install_check: Result<InstallLocation, String>,
     },
     Available {
         release: ReleaseInfo,
@@ -215,7 +216,7 @@ impl UpdatePhase {
     pub(super) fn release(&self) -> Option<&ReleaseInfo> {
         match self {
             Self::Checking => None,
-            Self::UpToDate { release }
+            Self::UpToDate { release, .. }
             | Self::Available { release, .. }
             | Self::Downloading { release, .. }
             | Self::Verifying { release }
