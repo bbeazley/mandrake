@@ -515,6 +515,9 @@ impl HostTopology {
         let Some(aliases) = &self.aliases else {
             return;
         };
+        if self.bots.contains(&id) {
+            return; // a bot is nobody's secret, and players should see it is a bot
+        }
         let Some(p) = self.players.get_mut(&id).and_then(|p| p.joined.as_mut()) else {
             return;
         };
@@ -859,6 +862,25 @@ mod tests {
             crate::player_data::until_nul(&t.player(id).unwrap().data.appearance.name).to_vec(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn bots_keep_their_names_in_an_anonymous_game() {
+        let mut t = HostTopology::new(8, Vec::new());
+        let bot = t.accept_bot().unwrap();
+        let mut player = PlayerData::new(b"Bot 1", b"Bot 1", [9; 8]);
+        player.field_22 = crate::ours::BOT_MARK;
+        let request = JoinRequest {
+            name: b"Bot 1".to_vec(),
+            password: Vec::new(),
+            player,
+        };
+        t.join_request(bot, &request.to_body()).unwrap();
+        t.set_aliases(Some(vec![alias("Grim Wight", 11), alias("Pale Ghol", 5)]));
+        let (real, _) = join(&mut t, "Alexandra the Real");
+        assert_eq!(shown(&t, bot), "Bot 1");
+        assert_eq!(t.real_name(bot), Some(&b"Bot 1"[..]));
+        assert_eq!(shown(&t, real), "Grim Wight", "the bot took no alias");
     }
 
     #[test]
