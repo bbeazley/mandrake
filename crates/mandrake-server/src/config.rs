@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use mandrake_common::game_options::{COOPERATIVE, HOST_OBSERVER};
+use mandrake_common::game_options::{CARRY_VETERANS, COOPERATIVE, HOST_OBSERVER, VETERANS};
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, PluginList};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::m3::M3_HOST_OBSERVER;
@@ -433,6 +433,7 @@ pub struct GameConfig {
     pub difficulty: Option<i16>,
     pub max_players: Option<i16>,
     pub cooperative: Option<bool>,
+    pub veterans: Option<bool>,
     pub password: String,
 }
 
@@ -515,6 +516,7 @@ impl Config {
                 difficulty: None,
                 max_players: Some(DEFAULT_MYTH2_MAX_PLAYERS),
                 cooperative: None,
+                veterans: None,
                 password: String::new(),
             },
             metaserver: None,
@@ -1031,6 +1033,11 @@ impl Config {
             Some(false) => d.parameters.options &= !COOPERATIVE,
             None => {}
         }
+        match g.veterans {
+            Some(true) => d.parameters.options |= VETERANS,
+            Some(false) => d.parameters.options &= !(VETERANS | CARRY_VETERANS),
+            None => {}
+        }
         match self.kind {
             GameKind::Myth2 => d.parameters.options |= HOST_OBSERVER,
             GameKind::Myth3 => d.parameters.options |= M3_HOST_OBSERVER,
@@ -1119,6 +1126,13 @@ impl GameConfig {
                     .ok_or_else(|| anyhow!("[game] cooperative: not true or false"))?,
             ),
         };
+        let veterans = match keys.get("veterans") {
+            None => None,
+            Some(i) => Some(
+                i.as_bool()
+                    .ok_or_else(|| anyhow!("[game] veterans: not true or false"))?,
+            ),
+        };
         let description_file =
             string(keys.get("description_file"), "description_file")?.map(|s| base.join(s));
         let game_type = short(&mut keys, "game_type")?;
@@ -1137,6 +1151,7 @@ impl GameConfig {
             difficulty,
             max_players,
             cooperative,
+            veterans,
             password,
         })
     }
@@ -1994,5 +2009,97 @@ mod tests {
         .unwrap();
         assert_eq!(blank.bot_params, None);
         assert_eq!(blank.bot_policy, None);
+    }
+
+    #[test]
+    fn game_veterans_option_controls_veterans_bits() {
+        let base = Path::new(".");
+
+        for (kind_line, map_line) in [
+            ("game_kind = \"myth2\"", "map = \"85gi\""),
+            ("game_kind = \"tfl\"", ""),
+            ("game_kind = \"myth3\"", ""),
+        ] {
+            let omitted = Config::parse(
+                &format!("{kind_line}\ndata_dir = \"d\"\n[game]\n{map_line}\n"),
+                base,
+            )
+            .unwrap();
+            assert_eq!(omitted.game.veterans, None);
+            let omitted_desc = omitted.description().unwrap();
+            let expected_default = match omitted.kind {
+                GameKind::Myth2 => {
+                    mandrake_session::net::host_description(
+                        &mandrake_session::Text(omitted.name.as_bytes().to_vec()),
+                        &mandrake_session::Text::default(),
+                        0,
+                    )
+                    .parameters
+                    .options
+                }
+                GameKind::Tfl => {
+                    mandrake_session::net::tfl_host_description(
+                        &mandrake_session::Text(omitted.name.as_bytes().to_vec()),
+                        &mandrake_session::Text::default(),
+                        omitted.tfl_data_words,
+                    )
+                    .parameters
+                    .options
+                }
+                GameKind::Myth3 => {
+                    mandrake_session::net::m3_host_description(
+                        &mandrake_session::Text(omitted.name.as_bytes().to_vec()),
+                        &mandrake_session::Text::default(),
+                        0,
+                        None,
+                        PluginList::default(),
+                    )
+                    .parameters
+                    .options
+                }
+            };
+            assert_eq!(
+                omitted_desc.parameters.options & (VETERANS | CARRY_VETERANS),
+                expected_default & (VETERANS | CARRY_VETERANS),
+                "omitted veterans must preserve default for {:?}",
+                omitted.kind
+            );
+
+            let disabled = Config::parse(
+                &format!("{kind_line}\ndata_dir = \"d\"\n[game]\n{map_line}\nveterans = false\n"),
+                base,
+            )
+            .unwrap();
+            assert_eq!(disabled.game.veterans, Some(false));
+            let disabled_desc = disabled.description().unwrap();
+            assert_eq!(
+                disabled_desc.parameters.options & (VETERANS | CARRY_VETERANS),
+                0,
+                "veterans = false must clear VETERANS and CARRY_VETERANS for {:?}",
+                disabled.kind
+            );
+
+            let enabled = Config::parse(
+                &format!("{kind_line}\ndata_dir = \"d\"\n[game]\n{map_line}\nveterans = true\n"),
+                base,
+            )
+            .unwrap();
+            assert_eq!(enabled.game.veterans, Some(true));
+            let enabled_desc = enabled.description().unwrap();
+            assert_ne!(
+                enabled_desc.parameters.options & VETERANS,
+                0,
+                "veterans = true must set VETERANS for {:?}",
+                enabled.kind
+            );
+        }
+
+        assert!(
+            Config::parse(
+                "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nveterans = \"yes\"\n",
+                base,
+            )
+            .is_err()
+        );
     }
 }

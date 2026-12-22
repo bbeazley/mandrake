@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use mandrake_common::game_options::{COOPERATIVE, TEAMS};
+use mandrake_common::game_options::{CARRY_VETERANS, COOPERATIVE, TEAMS, VETERANS};
 use mandrake_common::{FourCC, NativeVfs};
 use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
@@ -97,7 +97,7 @@ pub struct Server {
     table: Vec<mandrake_rec::header::MonsterInitializer>,
     pub(crate) tfl_sync_counter: i32,
     pub(crate) tfl_survivors: Vec<mandrake_tfl_sim::MonsterInitializer>,
-    pub(crate) tfl_last_players: Vec<i16>,
+    pub(crate) last_players: Vec<i16>,
     pub(crate) m3_foundation_checksum: u32,
     pub(crate) m3_sync_counter: i32,
     pub(crate) m3_veterans: Vec<mandrake_rec::m3::M3MonsterInitializer>,
@@ -377,7 +377,7 @@ impl Server {
             table: Vec::new(),
             tfl_sync_counter: 0,
             tfl_survivors: Vec::new(),
-            tfl_last_players: Vec::new(),
+            last_players: Vec::new(),
             m3_foundation_checksum,
             m3_sync_counter: 0,
             m3_veterans: Vec::new(),
@@ -1190,6 +1190,14 @@ impl Server {
         preloaded: Option<Box<Simulation>>,
         owner: &mut Owner,
     ) -> anyhow::Result<(GameResult, Next)> {
+        self.record_last_players(&endpoint);
+        let options = endpoint
+            .as_host()
+            .map_or(0, |h| h.lobby().description().parameters.options);
+        let carry_vets = (options & CARRY_VETERANS) != 0 && (options & VETERANS) != 0;
+        if !carry_vets {
+            self.table.clear();
+        }
         let mut sim = match preloaded {
             Some(sim) => *sim,
             None => {
@@ -1655,20 +1663,36 @@ impl Server {
         Ok(serde_json::Value::Null)
     }
 
-    fn start_loaded(
+    pub(crate) fn record_last_players(&mut self, endpoint: &Endpoint) {
+        self.last_players = endpoint
+            .as_host()
+            .map(|h| {
+                h.topology()
+                    .joined()
+                    .filter(|p| p.id != 0)
+                    .map(|p| p.id as i16)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    fn prepare_start_veterans(
         &self,
         host: &mut mandrake_net::endpoint::Host,
         vets: &Option<Vec<u8>>,
-    ) -> Result<Option<(NewGameData, Box<Simulation>)>, String> {
+    ) {
+        let cooperative = host.lobby().description().parameters.options & COOPERATIVE != 0;
+        let roster_sensitive = self.config.kind == GameKind::Tfl || !cooperative;
         let mut after_game = vets.is_some();
-        if self.config.kind == GameKind::Tfl && after_game {
+        let mut carried_vets = vets.clone();
+        if after_game && roster_sensitive {
             let mut now: Vec<i16> = host
                 .topology()
                 .joined()
                 .filter(|p| p.id != 0)
                 .map(|p| p.id as i16)
                 .collect();
-            let mut last = self.tfl_last_players.clone();
+            let mut last = self.last_players.clone();
             now.sort_unstable();
             last.sort_unstable();
             if now != last {
@@ -1676,10 +1700,19 @@ impl Server {
                     "lobby: the players aren't the last game's ({last:?}, now {now:?}): no veterans"
                 );
                 after_game = false;
+                carried_vets = None;
             }
         }
         host.set_after_game(after_game);
-        host.set_vets(vets.clone());
+        host.set_vets(carried_vets);
+    }
+
+    fn start_loaded(
+        &self,
+        host: &mut mandrake_net::endpoint::Host,
+        vets: &Option<Vec<u8>>,
+    ) -> Result<Option<(NewGameData, Box<Simulation>)>, String> {
+        self.prepare_start_veterans(host, vets);
         let ticks = machine_ticks(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1717,10 +1750,14 @@ impl Server {
         };
         let header = mandrake_net::client::film(game.clone(), &[], 0, b"Network Game");
         let loading = Instant::now();
+        let options = host.lobby().description().parameters.options;
+        let carry_vets = (options & CARRY_VETERANS) != 0 && (options & VETERANS) != 0;
+        let carried: &[mandrake_rec::header::MonsterInitializer] =
+            if carry_vets { &self.table } else { &[] };
         let sim = start_sim_with_m3(
             &header,
             &self.game_dir,
-            &self.table,
+            carried,
             self.m3_in_m2_catalog.as_deref(),
         )
         .map_err(|e| format!("{e:#}"))?;
@@ -3143,7 +3180,7 @@ mod tests {
             table: Vec::new(),
             tfl_sync_counter: 0,
             tfl_survivors: Vec::new(),
-            tfl_last_players: Vec::new(),
+            last_players: Vec::new(),
             m3_foundation_checksum: 0,
             m3_sync_counter: 0,
             m3_veterans: Vec::new(),
@@ -4073,5 +4110,293 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn setup_veteran_test_lobby(
+        kind: GameKind,
+        cooperative: bool,
+        player_names: &[&[u8]],
+    ) -> (Server, Endpoint, Vec<Endpoint>) {
+        let kind_line = match kind {
+            GameKind::Myth2 => "game_kind = \"myth2\"",
+            GameKind::Tfl => "game_kind = \"tfl\"",
+            GameKind::Myth3 => "game_kind = \"myth3\"",
+        };
+        let map_line = if kind == GameKind::Myth2 {
+            "map = \"85gi\""
+        } else {
+            ""
+        };
+        let config = Config::parse(
+            &format!(
+                "{kind_line}\ndata_dir = \".\"\n[game]\n{map_line}\ncooperative = {cooperative}\nveterans = true\n"
+            ),
+            Path::new("/"),
+        )
+        .unwrap();
+        let description = config.description().unwrap();
+        let server = Server {
+            config,
+            game_dir: PathBuf::from("."),
+            description,
+            games: 0,
+            stop_at_tick: None,
+            max_games: None,
+            autohost_restart: AUTOHOST_RESTART,
+            ownerless: false,
+            table: Vec::new(),
+            tfl_sync_counter: 0,
+            tfl_survivors: Vec::new(),
+            last_players: Vec::new(),
+            m3_foundation_checksum: 0,
+            m3_sync_counter: 0,
+            m3_veterans: Vec::new(),
+            m3_in_m2_catalog: None,
+            metaserver: None,
+            film_prefix: None,
+            room_signal: None,
+            room_invite: None,
+            bot_difficulty: crate::bot::BotDifficulty::Normal,
+            control: None,
+            peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
+        };
+        let mode = HostMode::LAN.with_kind(kind);
+        let mut host_ep = Endpoint::host_at_with_mode(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            server.options(),
+            mode,
+            0,
+        )
+        .unwrap();
+        let addr = host_ep.listen_addr().unwrap();
+        let mut peers = Vec::new();
+        for &name in player_names {
+            let mut req = test_join_request(name);
+            if kind == GameKind::Myth3 {
+                req.player.version = mandrake_net::player_data::M3_PLAYER_VERSION;
+                req.player.build = mandrake_net::player_data::M3_BUILD_NUMBER;
+            }
+            let peer = Endpoint::join_as(kind, addr, req, 0).unwrap();
+            peers.push(peer);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let expected_players = player_names.len() + 1;
+        while host_ep.as_host().unwrap().topology().joined().count() < expected_players
+            || peers.iter().any(|p| p.joiner().local_id().is_none())
+        {
+            assert!(Instant::now() < deadline, "timed out joining test lobby");
+            let _ = host_ep.poll(0);
+            for p in &mut peers {
+                let _ = p.poll(0);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (server, host_ep, peers)
+    }
+
+    fn pump_start_and_collect_vets(
+        host_ep: &mut Endpoint,
+        peers: &mut [Endpoint],
+    ) -> (Vec<u32>, Vec<Option<Vec<u8>>>) {
+        let mut started = vec![false; peers.len()];
+        let mut received_vets: Vec<Option<Vec<u8>>> = vec![None; peers.len()];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while started.iter().any(|s| !*s) {
+            assert!(Instant::now() < deadline, "timed out waiting for start");
+            let _ = host_ep.poll(100);
+            for (i, p) in peers.iter_mut().enumerate() {
+                for ev in p.poll(100) {
+                    match ev {
+                        Event::Vets(v) => received_vets[i] = Some(v),
+                        Event::Configuration {
+                            code: code::START, ..
+                        } => started[i] = true,
+                        _ => {}
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let options = peers
+            .iter()
+            .map(|p| p.joiner().description().unwrap().parameters.options)
+            .collect();
+        (options, received_vets)
+    }
+
+    #[test]
+    fn non_coop_myth2_rematch_same_roster_keeps_carried_veterans() {
+        let (mut server, mut host_ep, mut peers) =
+            setup_veteran_test_lobby(GameKind::Myth2, false, &[b"PlayerOne", b"PlayerTwo"]);
+        server.record_last_players(&host_ep);
+        let vets = vec![0x11, 0x22, 0x33, 0x44];
+        {
+            let host = host_ep.as_host_mut().unwrap();
+            server.prepare_start_veterans(host, &Some(vets.clone()));
+            host.start(100);
+        }
+        let (peer_options, peer_vets) = pump_start_and_collect_vets(&mut host_ep, &mut peers);
+        for opts in peer_options {
+            assert_ne!(
+                opts & CARRY_VETERANS,
+                0,
+                "same-roster non-coop rematch should keep CARRY_VETERANS"
+            );
+        }
+        assert_eq!(
+            host_ep.as_host().unwrap().lobby().kept_vets(),
+            Some(vets.as_slice())
+        );
+        assert!(
+            peer_vets.iter().all(Option::is_none),
+            "non-coop rematch does not broadcast Body::Vets"
+        );
+    }
+
+    #[test]
+    fn non_coop_myth2_rematch_after_join_clears_carried_veterans() {
+        let (mut server, mut host_ep, mut peers) =
+            setup_veteran_test_lobby(GameKind::Myth2, false, &[b"PlayerOne", b"PlayerTwo"]);
+        server.record_last_players(&host_ep);
+
+        let addr = host_ep.listen_addr().unwrap();
+        peers.push(
+            Endpoint::join_as(GameKind::Myth2, addr, test_join_request(b"PlayerThree"), 0).unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while host_ep.as_host().unwrap().topology().joined().count() < 4 {
+            assert!(Instant::now() < deadline, "timed out joining PlayerThree");
+            let _ = host_ep.poll(0);
+            for p in &mut peers {
+                let _ = p.poll(0);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let vets = vec![0x11, 0x22, 0x33, 0x44];
+        {
+            let host = host_ep.as_host_mut().unwrap();
+            server.prepare_start_veterans(host, &Some(vets));
+            host.start(100);
+        }
+        let (peer_options, peer_vets) = pump_start_and_collect_vets(&mut host_ep, &mut peers);
+        for opts in peer_options {
+            assert_eq!(
+                opts & CARRY_VETERANS,
+                0,
+                "non-coop rematch after player join must clear CARRY_VETERANS"
+            );
+        }
+        assert_eq!(host_ep.as_host().unwrap().lobby().kept_vets(), None);
+        assert!(peer_vets.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn non_coop_myth2_rematch_after_leave_clears_carried_veterans() {
+        let (mut server, mut host_ep, mut peers) =
+            setup_veteran_test_lobby(GameKind::Myth2, false, &[b"PlayerOne", b"PlayerTwo"]);
+        server.record_last_players(&host_ep);
+
+        let leaving = peers.pop().unwrap();
+        let leaving_id = leaving.joiner().local_id().unwrap();
+        host_ep.as_host_mut().unwrap().kick(leaving_id);
+        let _ = host_ep.poll(0);
+
+        let vets = vec![0x11, 0x22, 0x33, 0x44];
+        {
+            let host = host_ep.as_host_mut().unwrap();
+            server.prepare_start_veterans(host, &Some(vets));
+            host.start(100);
+        }
+        let (peer_options, peer_vets) = pump_start_and_collect_vets(&mut host_ep, &mut peers);
+        for opts in peer_options {
+            assert_eq!(
+                opts & CARRY_VETERANS,
+                0,
+                "non-coop rematch after player leave must clear CARRY_VETERANS"
+            );
+        }
+        assert_eq!(host_ep.as_host().unwrap().lobby().kept_vets(), None);
+        assert!(peer_vets.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn coop_myth2_rematch_after_join_still_broadcasts_vets() {
+        let (mut server, mut host_ep, mut peers) =
+            setup_veteran_test_lobby(GameKind::Myth2, true, &[b"PlayerOne"]);
+        server.record_last_players(&host_ep);
+
+        let addr = host_ep.listen_addr().unwrap();
+        peers.push(
+            Endpoint::join_as(GameKind::Myth2, addr, test_join_request(b"PlayerTwo"), 0).unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while host_ep.as_host().unwrap().topology().joined().count() < 3 {
+            assert!(Instant::now() < deadline, "timed out joining PlayerTwo");
+            let _ = host_ep.poll(0);
+            for p in &mut peers {
+                let _ = p.poll(0);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let vets = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        {
+            let host = host_ep.as_host_mut().unwrap();
+            server.prepare_start_veterans(host, &Some(vets.clone()));
+            host.start(100);
+        }
+        let (peer_options, peer_vets) = pump_start_and_collect_vets(&mut host_ep, &mut peers);
+        for opts in peer_options {
+            assert_ne!(
+                opts & CARRY_VETERANS,
+                0,
+                "co-op rematch must keep CARRY_VETERANS across roster changes"
+            );
+        }
+        assert_eq!(
+            host_ep.as_host().unwrap().lobby().kept_vets(),
+            Some(vets.as_slice())
+        );
+        assert_eq!(peer_vets, vec![Some(vets.clone()), Some(vets)]);
+    }
+
+    #[test]
+    fn non_coop_myth3_rematch_after_join_clears_carried_veterans() {
+        let (mut server, mut host_ep, mut peers) =
+            setup_veteran_test_lobby(GameKind::Myth3, false, &[b"PlayerOne", b"PlayerTwo"]);
+        server.record_last_players(&host_ep);
+
+        let addr = host_ep.listen_addr().unwrap();
+        let mut req = test_join_request(b"PlayerThree");
+        req.player.version = mandrake_net::player_data::M3_PLAYER_VERSION;
+        req.player.build = mandrake_net::player_data::M3_BUILD_NUMBER;
+        peers.push(Endpoint::join_as(GameKind::Myth3, addr, req, 0).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while host_ep.as_host().unwrap().topology().joined().count() < 4 {
+            assert!(Instant::now() < deadline, "timed out joining PlayerThree");
+            let _ = host_ep.poll(0);
+            for p in &mut peers {
+                let _ = p.poll(0);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let vets = vec![0x11, 0x22, 0x33, 0x44];
+        {
+            let host = host_ep.as_host_mut().unwrap();
+            server.prepare_start_veterans(host, &Some(vets));
+            host.start(100);
+        }
+        let (peer_options, peer_vets) = pump_start_and_collect_vets(&mut host_ep, &mut peers);
+        for opts in peer_options {
+            assert_eq!(
+                opts & CARRY_VETERANS,
+                0,
+                "Myth III non-coop rematch after player join must clear CARRY_VETERANS"
+            );
+        }
+        assert_eq!(host_ep.as_host().unwrap().lobby().kept_vets(), None);
+        assert!(peer_vets.iter().all(Option::is_none));
     }
 }

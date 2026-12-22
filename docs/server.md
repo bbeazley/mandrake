@@ -120,6 +120,7 @@ config file's folder.
 | `[game] difficulty` | | |
 | `[game] max_players` | | at most this many players; also the cap on the owner's choice |
 | `[game] cooperative` | | true/false: game option 0x80 |
+| `[game] veterans` | | true/false: game option 0x20 (when false, also clears 0x40) |
 | `[game] password` | `""` | the game's password |
 | `[metaserver]` | none | Myth II and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
 | `[control]` | none | Myth II, one server (not with `[rooms]`): `bind`, a loopback address and port where a controlling program connects (see *A controlling program*) |

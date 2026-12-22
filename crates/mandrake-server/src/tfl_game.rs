@@ -366,18 +366,7 @@ impl Server {
         );
         let carried =
             mandrake_tfl_sim::statistics::encode_monster_initializers(&self.tfl_survivors);
-        self.tfl_last_players = net
-            .core
-            .endpoint
-            .as_host()
-            .map(|h| {
-                h.topology()
-                    .joined()
-                    .filter(|p| p.id != 0)
-                    .map(|p| p.id as i16)
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.record_last_players(&net.core.endpoint);
         let plugin_path = match resolve_plugin_for_checksum(
             &self.game_dir,
             self.config.tfl_data_words[1],

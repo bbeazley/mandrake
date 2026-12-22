@@ -381,6 +381,7 @@ impl Server {
         owner: &mut Owner,
     ) -> anyhow::Result<(GameResult, Next)> {
         let mut net = MatchNet::new(endpoint, clock);
+        self.record_last_players(&net.core.endpoint);
         net.core.begin_map();
         let names: Vec<String> = game.players.iter().map(|p| p.name.clone()).collect();
         info!(
