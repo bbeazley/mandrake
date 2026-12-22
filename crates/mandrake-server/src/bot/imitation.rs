@@ -137,7 +137,7 @@ pub struct ImitationTrainOutcome {
     pub val_metrics: PolicyEvalMetrics,
 }
 
-struct TagCorpus {
+pub(crate) struct TagCorpus {
     base_tag_paths: Vec<PathBuf>,
     base_ordered_paths: Vec<PathBuf>,
     installed: Vec<TagFileHead>,
@@ -261,7 +261,7 @@ pub fn extract_imitation_dataset(
     Ok(ImitationDataset { films, stats })
 }
 
-fn build_tag_corpus(
+pub(crate) fn build_tag_corpus(
     game_dir: &Path,
     extra_plugins_dir: Option<&Path>,
 ) -> anyhow::Result<TagCorpus> {
@@ -405,7 +405,10 @@ fn collect_m2rec_paths(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn resolve_film_tag_paths(rec: &Recording, corpus: &TagCorpus) -> Result<Vec<PathBuf>, ()> {
+pub(crate) fn resolve_film_tag_paths(
+    rec: &Recording,
+    corpus: &TagCorpus,
+) -> Result<Vec<PathBuf>, ()> {
     let requested: Vec<&str> = rec
         .header
         .active_plugins

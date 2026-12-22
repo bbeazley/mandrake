@@ -14,6 +14,7 @@ use mandrake_server::bot::imitation::{
 };
 use mandrake_server::bot::params::{BotDifficulty, BotParams};
 use mandrake_server::bot::policy::{FormationChoice, MacroAction, TacticalPolicyNet};
+use mandrake_server::bot::trace::{TraceFilmConfig, format_trace_report, trace_film};
 use mandrake_server::config::{Config, ResolvedConfig};
 
 fn main() -> anyhow::Result<()> {
@@ -29,8 +30,9 @@ fn main() -> anyhow::Result<()> {
         "train" => cmd_train(&args),
         "imitate" => cmd_imitate(&args),
         "refine-policy" => cmd_refine_policy(&args),
+        "trace-film" => cmd_trace_film(&args),
         other => bail!(
-            "unknown subcommand {other:?} (expected 'bench', 'train', 'imitate', or 'refine-policy')"
+            "unknown subcommand {other:?} (expected 'bench', 'train', 'imitate', 'refine-policy', or 'trace-film')"
         ),
     }
 }
@@ -93,7 +95,15 @@ fn print_usage() {
          \x20   --anchor-l2 <F64>          L2 anchor weight to imitation policy (default: 0.05)\n\
          \x20   --seed <U64>               Trainer RNG seed (default: 20261221)\n\
          \x20   --threads <N>              Worker threads (0 = available_parallelism)\n\
-         \x20   --out <PATH.toml>          Output TOML path for refined Q8 TacticalPolicyNet"
+         \x20   --out <PATH.toml>          Output TOML path for refined Q8 TacticalPolicyNet\n\n\
+         \x20 mandrake-bot-arena trace-film <FILM.m2rec> [options]\n\
+         \x20   --data-dir <PATH>          Myth II folder (defaults to MYTH2_DATA_DIR / auto-detect)\n\
+         \x20   --extra-plugins-dir <PATH> Optional directory recursively scanned for map plugins\n\
+         \x20   --difficulty <TIER>        easy | normal | hard (default: normal)\n\
+         \x20   --bots <CSV>               Override bot net IDs (comma-separated)\n\
+         \x20   --bot <NET_ID>             Filter chronological trace to a single bot net ID\n\
+         \x20   --every <TICKS>            Periodic trace interval in ticks (default: 300)\n\
+         \x20   --max-ticks <TICKS>        Optional tick limit"
     );
 }
 
@@ -566,6 +576,86 @@ fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
             .to_rust_const(policy_const_name_for_game(game))
     );
     Ok(())
+}
+
+fn cmd_trace_film(args: &[String]) -> anyhow::Result<()> {
+    let mut film_path: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut extra_plugins_dir: Option<PathBuf> = None;
+    let mut difficulty = BotDifficulty::Normal;
+    let mut bots_override: Option<Vec<u8>> = None;
+    let mut filter_bot: Option<u8> = None;
+    let mut every_ticks = 300u32;
+    let mut max_ticks: Option<u32> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_usage();
+            return Ok(());
+        }
+        if !arg.starts_with('-') {
+            if film_path.is_some() {
+                bail!("unexpected extra positional argument {arg:?}");
+            }
+            film_path = Some(PathBuf::from(arg));
+            i += 1;
+            continue;
+        }
+        let val = args
+            .get(i + 1)
+            .with_context(|| format!("missing value for {arg}"))?;
+        match arg {
+            "--data-dir" => data_dir = Some(PathBuf::from(val)),
+            "--extra-plugins-dir" => extra_plugins_dir = Some(PathBuf::from(val)),
+            "--difficulty" => {
+                difficulty = BotDifficulty::parse(val).ok_or_else(|| {
+                    anyhow!("invalid --difficulty {val:?} (expected easy, normal, or hard)")
+                })?;
+            }
+            "--bots" => bots_override = Some(parse_u8_csv(val)?),
+            "--bot" => filter_bot = Some(val.parse().context("invalid --bot")?),
+            "--every" => every_ticks = val.parse().context("invalid --every")?,
+            "--max-ticks" => max_ticks = Some(val.parse().context("invalid --max-ticks")?),
+            other => bail!("unknown trace-film option {other:?}"),
+        }
+        i += 2;
+    }
+
+    let film_path = film_path.context("missing <FILM.m2rec> path for trace-film")?;
+    let resolved_dir = resolve_myth2_dir(data_dir)?;
+
+    let report = trace_film(&TraceFilmConfig {
+        film_path,
+        data_dir: resolved_dir,
+        extra_plugins_dir,
+        difficulty,
+        bots_override,
+        filter_bot,
+        every_ticks,
+        max_ticks,
+    })?;
+    print!("{}", format_trace_report(&report));
+    Ok(())
+}
+
+fn parse_u8_csv(raw: &str) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id: u8 = trimmed
+            .parse()
+            .with_context(|| format!("invalid bot net_id {trimmed:?}"))?;
+        out.push(id);
+    }
+    if out.is_empty() {
+        bail!("--bots requires at least one net_id");
+    }
+    Ok(out)
 }
 
 fn print_bench_summary(

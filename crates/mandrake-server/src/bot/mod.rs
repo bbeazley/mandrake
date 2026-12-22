@@ -11,6 +11,7 @@ pub mod roles;
 pub mod strategy;
 pub mod terrain;
 pub mod tfl;
+pub mod trace;
 pub mod world;
 
 use std::collections::VecDeque;
