@@ -199,13 +199,23 @@ One program at a time connects over TCP. Both sides send JSON objects, one to a 
 | `end` | game | ends the game with its scores, as the host's Rehost |
 | `lobby` | postgame | takes everyone back to the lobby |
 | `close` | always | ends the server |
+| `anonymous` | lobby | `aliases` (1 to 64: `{"name", "team", "primary", "secondary", "caste", "coat_of_arms"}`, colours as 0xRRGGBB) shows the players as these, dealt in join order; without `aliases` they are themselves again. See below |
+| `bots` | lobby | `player`, `arg`: runs that player's `.bot <arg>` as if they owned the game. Players' own `.bot` commands only reach the program, which decides who may |
 
 The server sends `{"event": "state"}` on connecting and at each change: `phase` (`lobby`,
 `starting`, `game`, `postgame`), `game` (the settings above, with `map_name`), `players` (`id`,
-`name`, `team_name`, `team`, `ready`, and `user_id`, their metaserver account or 0), `locked`,
-`password` and `games`, the number played. `{"event": "chat", "player", "text"}` is a line said to
-everyone, in the lobby, the game or the postgame; whispers and team chat aren't passed on.
+`name`, `team_name`, `team`, `ready`, `user_id`, their metaserver account or 0, `bot`, whether it
+is one of the server's bots, and `real_name`), `locked`, `password`, `anonymous` and `games`, the
+number played. `{"event": "chat", "player", "text"}` is a line said to
+everyone, in the lobby, the game or the postgame; whispers and team chat aren't passed on, except
+`.bot` commands, which clients whisper to the server.
 `{"event": "game_end"}` has the `film`, `ticks`, `out_of_sync` and `stopped`.
+
+In an anonymous game the server keeps the players' records itself and sends everyone, the player
+included, the same alias: name, team name, colours, coat of arms and a distinct caste (clients order
+players by caste, which would otherwise tell who is who). Lobby chat is shown under the alias, and
+`real_name` keeps who each player is for the program. Bots keep their names. A player who leaves keeps
+their alias until the next `anonymous`, so units of someone who dropped keep it too.
 
 The game goes on when the program disconnects, and a new connection starts with the state. A
 postgame with no program connected goes back to the lobby after 30 seconds.
