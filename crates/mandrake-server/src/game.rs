@@ -1179,9 +1179,8 @@ impl Server {
             }
         };
         sim.recorded_commands = Some(Vec::new());
-        let recording_name = format!("Server Game {}", self.games);
         if let Some(meta) = &mut self.metaserver {
-            meta.on_sim_loaded(&sim, &game, &self.table, recording_name.as_bytes());
+            meta.on_sim_loaded(&sim, &game, &self.table);
         }
         let mut net = Net::new(endpoint, clock);
         net.core.map_loaded();
