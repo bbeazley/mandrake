@@ -1931,3 +1931,106 @@ fn lobby_chat_ux_auto_add_bot_help_mode_map_and_lobby_message() {
     player.leave();
     assert!(handle2.join().unwrap().is_ok());
 }
+
+#[test]
+fn lobby_next_command_cycles_rotation_wraps_and_whispers_when_unconfigured() {
+    let dir = SynthGameDir::new("rotation-next");
+
+    let no_rot_server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
+    let (addr0, signal0, handle0) = spawn_lobby_server(no_rot_server, Duration::from_secs(10));
+    let clock0 = Instant::now();
+    let mut owner0 = Endpoint::join(addr0, join_request(b"Owner", b""), 0).unwrap();
+    wait_joined_and_described(&mut owner0, clock0, true);
+    let _ = drain_events_for(&mut [&mut owner0], clock0, Duration::from_millis(40));
+
+    assert!(owner0.joiner_mut().chat(ChatTo::Player(0), b".next"));
+    owner0.flush();
+    let unconfigured = wait_for_chat_matching(&mut owner0, clock0, |t| {
+        t == "No map rotation is configured."
+    });
+    assert_eq!(unconfigured, "No map rotation is configured.");
+
+    signal0.stop.store(true, Ordering::Release);
+    owner0.leave();
+    assert!(handle0.join().unwrap().is_ok());
+
+    let rot_cfg = Config::parse(
+        &format!(
+            "data_dir = {:?}\nfilms_dir = {:?}\nname = \"Dedicated\"\n\
+             [game]\ngame_type = 0\nmax_players = 16\ntime_limit_minutes = 5\n\
+             [[game.rotation]]\nmap = \"4arm\"\ngame_type = 0\ntime_limit_minutes = 5\n\
+             [[game.rotation]]\nmap = \"2arm\"\ngame_type = 2\ntime_limit_minutes = 15\n",
+            dir.root.display(),
+            dir.films.display()
+        ),
+        Path::new("/"),
+    )
+    .unwrap();
+    let rot_server = Server::new(rot_cfg).unwrap();
+    let (addr, signal, handle) = spawn_lobby_server(rot_server, Duration::from_secs(15));
+    let clock = Instant::now();
+
+    let mut owner = Endpoint::join(addr, join_request(b"Owner", b""), 0).unwrap();
+    wait_joined_and_described(&mut owner, clock, true);
+    let mut guest = Endpoint::join(addr, join_request(b"Guest", b""), 0).unwrap();
+    wait_joined_and_described(&mut guest, clock, false);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(50),
+    );
+
+    let initial = owner.joiner().description().unwrap();
+    assert_eq!(&initial.parameters.mesh, b"4arm");
+    assert_eq!(initial.parameters.game_type, 0);
+    assert_eq!(initial.parameters.time_limit, 5 * 1800);
+
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".next"));
+    guest.flush();
+    let denied = wait_for_chat_matching(&mut guest, clock, |t| {
+        t == "Only the game owner can advance the map rotation."
+    });
+    assert_eq!(denied, "Only the game owner can advance the map rotation.");
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".next"));
+    owner.flush();
+    let next1 = wait_for_chat_matching(&mut owner, clock, |t| {
+        t == "Next map: Two Armies (2arm), Last Man on the Hill."
+    });
+    assert_eq!(next1, "Next map: Two Armies (2arm), Last Man on the Hill.");
+    assert!(!next1.contains('|') && !next1.contains('[') && !next1.contains(']'));
+    let guest_saw1 = wait_for_chat_matching(&mut guest, clock, |t| {
+        t == "Next map: Two Armies (2arm), Last Man on the Hill."
+    });
+    assert_eq!(guest_saw1, next1);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(50),
+    );
+    let desc1 = owner.joiner().description().unwrap();
+    assert_eq!(&desc1.parameters.mesh, b"2arm");
+    assert_eq!(desc1.parameters.game_type, 2);
+    assert_eq!(desc1.parameters.time_limit, 15 * 1800);
+
+    assert!(owner.joiner_mut().chat(ChatTo::All, b"!next"));
+    owner.flush();
+    let next2 = wait_for_chat_matching(&mut owner, clock, |t| {
+        t == "Next map: Four Armies (4arm), Body Count."
+    });
+    assert_eq!(next2, "Next map: Four Armies (4arm), Body Count.");
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(50),
+    );
+    let desc2 = owner.joiner().description().unwrap();
+    assert_eq!(&desc2.parameters.mesh, b"4arm");
+    assert_eq!(desc2.parameters.game_type, 0);
+    assert_eq!(desc2.parameters.time_limit, 5 * 1800);
+
+    signal.stop.store(true, Ordering::Release);
+    owner.leave();
+    guest.leave();
+    assert!(handle.join().unwrap().is_ok());
+}

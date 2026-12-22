@@ -110,6 +110,7 @@ pub struct Server {
     /// The program that owns the game in place of a player.
     pub control: Option<Control>,
     peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
+    rotation_index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +127,7 @@ impl RoomInviteInfo {
 
 pub const BOT_WELCOME_CHAT: &str = "AI Bots: type \".bot <num> (easy/normal/hard) (team/ffa)\" (or \"!bot ...\") in chat (.bot 0 to clear).";
 pub const BOT_USAGE_CHAT: &str = "Usage: .bot <num> (easy/normal/hard) (team/ffa)";
-pub const LOBBY_HELP_CHAT: &str = "Commands: .bot <num/max> (easy/normal/hard) (team/ffa), .mode <bc/koth/lmoth/stb/ter/ctf/...>, .map <4cc> (or !bot, !mode, !map).";
+pub const LOBBY_HELP_CHAT: &str = "Commands: .bot <num/max> (easy/normal/hard) (team/ffa), .mode <bc/koth/lmoth/stb/ter/ctf/...>, .map <4cc>, .next (or !bot, !mode, !map, !next).";
 
 fn format_bot_status_chat(
     count: usize,
@@ -235,8 +236,10 @@ impl Server {
                 description.map_name = name;
             }
             GameKind::Myth2 => {
+                let has_configured_map =
+                    config.game.map.is_some() || !config.game.rotation.is_empty();
                 if config.game.description_file.is_none()
-                    && config.game.map.is_some()
+                    && has_configured_map
                     && !description
                         .plugins
                         .0
@@ -299,7 +302,7 @@ impl Server {
                         catalog.mapsets.len()
                     );
                     if config.game.description_file.is_none()
-                        && config.game.map.is_some()
+                        && has_configured_map
                         && !description
                             .plugins
                             .0
@@ -342,9 +345,7 @@ impl Server {
                     m3_in_m2_catalog.as_deref(),
                 )
                 .map_err(|e| anyhow!("[game]: {e} ({})", game_dir.display()))?;
-                if !name.is_empty()
-                    && (config.game.map.is_some() || description.map_name.is_empty())
-                {
+                if !name.is_empty() && (has_configured_map || description.map_name.is_empty()) {
                     description.map_name = name;
                 }
             }
@@ -390,6 +391,7 @@ impl Server {
             bot_difficulty: crate::bot::BotDifficulty::Normal,
             control: None,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
+            rotation_index: 0,
         })
     }
 
@@ -598,8 +600,19 @@ impl Server {
                     let (result, next) = self.play_tfl(endpoint, clock, game, &mut owner)?;
                     hosted.games.push(result);
                     match next {
-                        Next::Lobby { endpoint: e, .. } => {
+                        Next::Lobby {
+                            endpoint: e,
+                            start_now: now,
+                            ..
+                        } => {
                             endpoint = e;
+                            if !now
+                                && owner.id().is_none()
+                                && self.control.is_none()
+                                && !self.config.game.rotation.is_empty()
+                            {
+                                self.auto_advance_rotation(&mut endpoint);
+                            }
                             carry = LobbyCarry {
                                 vets: Some(Vec::new()),
                                 start_now: false,
@@ -634,16 +647,23 @@ impl Server {
                             vets: v,
                             start_now: now,
                         } => {
+                            endpoint = e;
+                            if !now
+                                && owner.id().is_none()
+                                && self.control.is_none()
+                                && !self.config.game.rotation.is_empty()
+                            {
+                                self.auto_advance_rotation(&mut endpoint);
+                            }
                             let lobby_policy = self.policy();
                             if let Some(meta) = &mut self.metaserver {
                                 let (desc, locked) = metaserver_game_snapshot(
-                                    e.as_host().expect("a host"),
+                                    endpoint.as_host().expect("a host"),
                                     &owner,
                                     &lobby_policy,
                                 );
                                 meta.on_return_to_lobby(desc, locked);
                             }
-                            endpoint = e;
                             carry = LobbyCarry {
                                 vets: Some(v),
                                 start_now: now,
@@ -708,16 +728,23 @@ impl Server {
                     vets: v,
                     start_now: now,
                 } => {
+                    endpoint = e;
+                    if !now
+                        && owner.id().is_none()
+                        && self.control.is_none()
+                        && !self.config.game.rotation.is_empty()
+                    {
+                        self.auto_advance_rotation(&mut endpoint);
+                    }
                     let lobby_policy = self.policy();
                     if let Some(meta) = &mut self.metaserver {
                         let (desc, locked) = metaserver_game_snapshot(
-                            e.as_host().expect("a host"),
+                            endpoint.as_host().expect("a host"),
                             &owner,
                             &lobby_policy,
                         );
                         meta.on_return_to_lobby(desc, locked);
                     }
-                    endpoint = e;
                     carry = LobbyCarry {
                         vets: Some(v),
                         start_now: now,
@@ -1036,6 +1063,15 @@ impl Server {
                             && let Some(arg) = parse_map_chat_command(chat)
                         {
                             if self.handle_lobby_map_chat(host, owner, &mut rule, from, &arg) {
+                                meta_dirty = true;
+                                plugins_dirty = true;
+                            }
+                        } else if !started
+                            && autohost_start.is_none()
+                            && self.control.is_none()
+                            && parse_next_chat_command(chat)
+                        {
+                            if self.handle_lobby_next_chat(host, owner, &mut rule, from) {
                                 meta_dirty = true;
                                 plugins_dirty = true;
                             }
@@ -2095,6 +2131,128 @@ impl Server {
         }
     }
 
+    fn advance_rotation(
+        &mut self,
+        host: &mut mandrake_net::endpoint::Host,
+    ) -> Result<String, String> {
+        let len = self.config.game.rotation.len();
+        if len == 0 {
+            return Err("No map rotation is configured.".to_owned());
+        }
+        self.rotation_index = (self.rotation_index + 1) % len;
+        let entry = self.config.game.rotation[self.rotation_index].clone();
+        let game_type = entry
+            .game_type
+            .or(self.config.game.game_type)
+            .unwrap_or(crate::config::DEFAULT_MYTH2_GAME_TYPE);
+        let time_limit_minutes = entry
+            .time_limit_minutes
+            .or(self.config.game.time_limit_minutes)
+            .unwrap_or(crate::config::DEFAULT_MYTH2_TIME_LIMIT_MINUTES);
+        let mut d = host.lobby().description().clone();
+        d.parameters.mesh = entry.map;
+        d.parameters.game_type = game_type;
+        d.parameters.time_limit = time_limit_minutes.saturating_mul(1800);
+        d.map_name = Vec::new();
+        let map_name = self.check_lobby_description(&d)?;
+        d.map_name = map_name;
+        let display_name = crate::stats::decode_myth2_text(&d.map_name);
+        let tag_str = String::from_utf8_lossy(&entry.map).into_owned();
+        let mode_name = crate::bot::trace::game_type_name(game_type);
+        self.description = d;
+        self.set_password_flag();
+        host.set_options(self.description.clone());
+        let policy = self.policy();
+        crate::owner::reconcile_bots_for_description(
+            host,
+            &self.game_dir,
+            &self.description,
+            &policy,
+            true,
+        );
+        let summary = if display_name.is_empty() {
+            format!("Next map: {tag_str}, {mode_name}.")
+        } else {
+            format!("Next map: {display_name} ({tag_str}), {mode_name}.")
+        };
+        Ok(summary)
+    }
+
+    fn auto_advance_rotation(&mut self, endpoint: &mut Endpoint) {
+        let len = self.config.game.rotation.len();
+        if len == 0 {
+            return;
+        }
+        let host = endpoint.as_host_mut().expect("a host");
+        for _ in 0..len {
+            match self.advance_rotation(host) {
+                Ok(summary) => {
+                    info!("lobby: rotation: {summary}");
+                    let encoded = mandrake_rec::mac_roman::encode(&summary);
+                    host.chat_as(crate::owner::SERVER_NAME, &encoded);
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        "lobby: rotation entry {} failed validation: {err}",
+                        self.rotation_index
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_lobby_next_chat(
+        &mut self,
+        host: &mut mandrake_net::endpoint::Host,
+        owner: &Owner,
+        autohost: &mut Autohost,
+        from: u8,
+    ) -> bool {
+        let is_human = host
+            .topology()
+            .player(from)
+            .is_some_and(|p| p.id != 0 && !is_bot_record(&p.data));
+        if !is_human {
+            return false;
+        }
+        let whisper = ChatTo::Player(u16::from(from));
+        if owner.id().is_some() && !owner.is(from) {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                b"Only the game owner can advance the map rotation.",
+            );
+            return false;
+        }
+        if self.config.game.rotation.is_empty() {
+            host.chat_as_to(
+                crate::owner::SERVER_NAME,
+                whisper,
+                b"No map rotation is configured.",
+            );
+            return false;
+        }
+        match self.advance_rotation(host) {
+            Ok(summary) => {
+                if let Some(Action::Say(text)) = autohost.abort() {
+                    info!("lobby: Autohost: {text}");
+                    host.chat_as(autohost::NAME, text.as_bytes());
+                }
+                info!("lobby: player {from} advanced rotation: {summary}");
+                let encoded = mandrake_rec::mac_roman::encode(&summary);
+                host.chat_as(crate::owner::SERVER_NAME, &encoded);
+                true
+            }
+            Err(err) => {
+                let line = format!("Cannot advance rotation: {err}");
+                let encoded = mandrake_rec::mac_roman::encode(&line);
+                host.chat_as_to(crate::owner::SERVER_NAME, whisper, &encoded);
+                false
+            }
+        }
+    }
+
     fn handle_lobby_bot_chat(
         &mut self,
         host: &mut mandrake_net::endpoint::Host,
@@ -2503,6 +2661,12 @@ fn parse_mode_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
 fn parse_map_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
     let text = extract_server_chat_text(chat)?;
     parse_dot_bang_command(&text, "map")
+}
+
+fn parse_next_chat_command(chat: &mandrake_net::wire::Chat) -> bool {
+    extract_server_chat_text(chat)
+        .and_then(|t| parse_dot_bang_command(&t, "next"))
+        .is_some()
 }
 
 fn parse_game_mode(raw: &str) -> Option<i16> {
@@ -3521,6 +3685,27 @@ mod tests {
             None
         );
 
+        assert!(parse_next_chat_command(&make_chat(
+            lobby_chat::PLAYER,
+            0,
+            b".next"
+        )));
+        assert!(parse_next_chat_command(&make_chat(
+            lobby_chat::ALL,
+            0,
+            b"|i!NEXT\xca"
+        )));
+        assert!(!parse_next_chat_command(&make_chat(
+            lobby_chat::ALL,
+            0,
+            b".nextmap"
+        )));
+        assert!(!parse_next_chat_command(&make_chat(
+            lobby_chat::PLAYER,
+            2,
+            b".next"
+        )));
+
         for (alias, expected) in [
             ("bc", 0),
             ("bodycount", 0),
@@ -3626,6 +3811,7 @@ mod tests {
             bot_difficulty: crate::bot::BotDifficulty::Normal,
             control: None,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
+            rotation_index: 0,
         }
     }
 
@@ -4593,6 +4779,7 @@ mod tests {
             bot_difficulty: crate::bot::BotDifficulty::Normal,
             control: None,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
+            rotation_index: 0,
         };
         let mode = HostMode::LAN.with_kind(kind);
         let mut host_ep = Endpoint::host_at_with_mode(

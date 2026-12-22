@@ -429,6 +429,13 @@ impl fmt::Debug for MetaserverHostConfig {
 
 pub const DEFAULT_DOWNLOAD_URL: &str = "http://{host}:8080/plugins/";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationEntry {
+    pub map: [u8; 4],
+    pub game_type: Option<i16>,
+    pub time_limit_minutes: Option<i32>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GameConfig {
     pub description_file: Option<PathBuf>,
@@ -442,6 +449,7 @@ pub struct GameConfig {
     pub unit_trading: Option<bool>,
     pub veterans: Option<bool>,
     pub password: String,
+    pub rotation: Vec<RotationEntry>,
 }
 
 impl Config {
@@ -528,6 +536,7 @@ impl Config {
                 unit_trading: None,
                 veterans: None,
                 password: String::new(),
+                rotation: Vec::new(),
             },
             metaserver: None,
             control: None,
@@ -998,7 +1007,23 @@ impl Config {
             self.kind
         );
         d.game_name = self.name.as_bytes().to_vec();
-        if let Some(mesh) = g.map {
+        let first_rotation = g.rotation.first();
+        let use_first_rotation =
+            first_rotation.is_some_and(|first| g.map.is_none() || g.map == Some(first.map));
+        let effective_map = g.map.or_else(|| first_rotation.map(|r| r.map));
+        let effective_game_type = if use_first_rotation {
+            first_rotation.and_then(|r| r.game_type).or(g.game_type)
+        } else {
+            g.game_type
+        };
+        let effective_time_limit = if use_first_rotation {
+            first_rotation
+                .and_then(|r| r.time_limit_minutes)
+                .or(g.time_limit_minutes)
+        } else {
+            g.time_limit_minutes
+        };
+        if let Some(mesh) = effective_map {
             d.parameters.mesh = mesh;
             if g.description_file.is_none()
                 && self.kind == GameKind::Myth2
@@ -1028,10 +1053,10 @@ impl Config {
                 }
             }
         }
-        if let Some(t) = g.game_type {
+        if let Some(t) = effective_game_type {
             d.parameters.game_type = t;
         }
-        if let Some(m) = g.time_limit_minutes {
+        if let Some(m) = effective_time_limit {
             d.parameters.time_limit = m
                 .checked_mul(TICKS_A_MINUTE)
                 .ok_or_else(|| anyhow!("[game] time_limit_minutes {m} overflows ticks"))?;
@@ -1182,6 +1207,29 @@ impl GameConfig {
         let difficulty = short(&mut keys, "difficulty")?;
         let max_players = short(&mut keys, "max_players")?;
         let password = string(keys.get("password"), "password")?.unwrap_or_default();
+        let rotation = match keys.get("rotation") {
+            None => Vec::new(),
+            Some(item) => {
+                if let Some(tables) = item.as_array_of_tables() {
+                    let mut entries = Vec::with_capacity(tables.len());
+                    for table in tables.iter() {
+                        entries.push(RotationEntry::parse(table)?);
+                    }
+                    entries
+                } else if let Some(arr) = item.as_array() {
+                    let mut entries = Vec::with_capacity(arr.len());
+                    for v in arr.iter() {
+                        let t = v
+                            .as_inline_table()
+                            .ok_or_else(|| anyhow!("[[game.rotation]]: entry is not a table"))?;
+                        entries.push(RotationEntry::parse(t)?);
+                    }
+                    entries
+                } else {
+                    bail!("[[game.rotation]]: must be an array of tables");
+                }
+            }
+        };
         keys.finish("[game]")?;
         Ok(GameConfig {
             description_file,
@@ -1195,6 +1243,54 @@ impl GameConfig {
             unit_trading,
             veterans,
             password,
+            rotation,
+        })
+    }
+}
+
+impl RotationEntry {
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<RotationEntry> {
+        let mut keys = TableKeys::new(t);
+        let map_str = string(keys.get("map"), "[game.rotation] map")?
+            .ok_or_else(|| anyhow!("[game.rotation] map is required"))?;
+        let b = map_str.as_bytes();
+        ensure!(
+            b.len() == 4
+                && map_str.is_ascii()
+                && !b
+                    .iter()
+                    .any(|c| c.is_ascii_control() || c.is_ascii_whitespace()),
+            "[game.rotation] map {map_str:?}: a mesh tag is four ASCII characters"
+        );
+        let map = [b[0], b[1], b[2], b[3]];
+        let game_type = match integer(keys.get("game_type"), "[game.rotation] game_type")? {
+            None => None,
+            Some(v) => {
+                ensure!(
+                    (0..=15).contains(&v),
+                    "[game.rotation] game_type {v}: must be 0..=15"
+                );
+                Some(v as i16)
+            }
+        };
+        let time_limit_minutes = match integer(
+            keys.get("time_limit_minutes"),
+            "[game.rotation] time_limit_minutes",
+        )? {
+            None => None,
+            Some(v) => {
+                ensure!(
+                    (1..=240).contains(&v),
+                    "[game.rotation] time_limit_minutes {v}: must be 1..=240"
+                );
+                Some(v as i32)
+            }
+        };
+        keys.finish("[game.rotation]")?;
+        Ok(RotationEntry {
+            map,
+            game_type,
+            time_limit_minutes,
         })
     }
 }
@@ -2216,5 +2312,93 @@ mod tests {
             .is_err()
         );
         assert!(Config::parse("data_dir = \"d\"\nlobby_message = 42\n", base).is_err());
+    }
+
+    #[test]
+    fn game_rotation_parses_valid_entries_and_rejects_invalid_ones() {
+        let base = Path::new(".");
+
+        let cfg = Config::parse(
+            "data_dir = \"d\"\n\
+             [game]\n\
+             game_type = 0\n\
+             time_limit_minutes = 10\n\
+             [[game.rotation]]\n\
+             map = \"85gi\"\n\
+             game_type = 2\n\
+             time_limit_minutes = 15\n\
+             [[game.rotation]]\n\
+             map = \"10ph\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.game.rotation,
+            vec![
+                RotationEntry {
+                    map: *b"85gi",
+                    game_type: Some(2),
+                    time_limit_minutes: Some(15),
+                },
+                RotationEntry {
+                    map: *b"10ph",
+                    game_type: None,
+                    time_limit_minutes: None,
+                },
+            ]
+        );
+        let desc = cfg.description().unwrap();
+        assert_eq!(&desc.parameters.mesh, b"85gi");
+        assert_eq!(desc.parameters.game_type, 2);
+        assert_eq!(desc.parameters.time_limit, 15 * 1800);
+
+        let fallback = Config::parse(
+            "data_dir = \"d\"\n\
+             [game]\n\
+             game_type = 9\n\
+             time_limit_minutes = 12\n\
+             [[game.rotation]]\n\
+             map = \"50gu\"\n",
+            base,
+        )
+        .unwrap();
+        let fallback_desc = fallback.description().unwrap();
+        assert_eq!(&fallback_desc.parameters.mesh, b"50gu");
+        assert_eq!(fallback_desc.parameters.game_type, 9);
+        assert_eq!(fallback_desc.parameters.time_limit, 12 * 1800);
+
+        let explicit_map = Config::parse(
+            "data_dir = \"d\"\n\
+             [game]\n\
+             map = \"87lb\"\n\
+             game_type = 0\n\
+             time_limit_minutes = 8\n\
+             [[game.rotation]]\n\
+             map = \"85gi\"\n\
+             game_type = 2\n\
+             time_limit_minutes = 15\n",
+            base,
+        )
+        .unwrap();
+        let explicit_desc = explicit_map.description().unwrap();
+        assert_eq!(&explicit_desc.parameters.mesh, b"87lb");
+        assert_eq!(explicit_desc.parameters.game_type, 0);
+        assert_eq!(explicit_desc.parameters.time_limit, 8 * 1800);
+
+        for bad in [
+            "data_dir = \"d\"\n[game]\nrotation = 123\n",
+            "data_dir = \"d\"\n[[game.rotation]]\ngame_type = 0\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"abc\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"abcde\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85 g\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85g\u{00e9}\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\ngame_type = -1\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\ngame_type = 16\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\ntime_limit_minutes = 0\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\ntime_limit_minutes = 241\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\nunknown = 1\n",
+        ] {
+            assert!(Config::parse(bad, base).is_err(), "{bad}");
+        }
     }
 }

@@ -597,9 +597,27 @@ resolution) and `Replay Film...` quick-launching without altering `extra_args`.
 `mandrake-server` supports optional top-level `lobby_message` (trimmed, non-empty string whispered
 to each human player upon joining the lobby alongside the bot welcome line), `bot_params`, and
 `bot_policy` TOML paths in `server.toml` (with `bot_params` and `bot_policy` overridden by
-`--bot-params <PATH>` and `--bot-policy <PATH>` on the command line). Under `[game]`, optional
-`unit_trading` (`true`/`false`) sets or clears the `UNIT_TRADING` option flag and optional
-`planning_time_seconds` (`0..=600`) sets the pre-game planning timer (converted to 30 Hz ticks).
+`--bot-params <PATH>` and `--bot-policy <PATH>` on the command line). Under `[game]`, optional `unit_trading` (`true`/`false`) sets or clears the `UNIT_TRADING` option
+flag and optional `planning_time_seconds` (`0..=600`) sets the pre-game planning timer (converted
+to 30 Hz ticks). Optional `[[game.rotation]]` tables define an ordered map/mode rotation: each
+entry takes a required 4-character ASCII `map` tag and optional `game_type` (`0..=15`) and
+`time_limit_minutes` (`1..=240`) overrides (falling back to `[game]`'s defaults). When configured,
+ownerless autohost lobbies automatically advance to the next entry after each completed game, and
+players (owner-only when a game owner is present) can advance immediately in lobby chat with
+`.next` or `!next`:
+
+```toml
+[[game.rotation]]
+map = "85gi"
+game_type = 0
+time_limit_minutes = 10
+
+[[game.rotation]]
+map = "87lb"
+game_type = 2
+time_limit_minutes = 15
+```
+
 When `bot_params` or `bot_policy` is unset or unreadable, the server also checks plugin sidecars
 next to active plugins in reverse load order (`<plugin_path>.bot.toml`,
 `<plugin_dir>/<plugin_stem>.bot.toml`, and `.policy.toml`) followed by per-map sidecars under
