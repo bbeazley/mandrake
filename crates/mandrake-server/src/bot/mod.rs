@@ -59,7 +59,7 @@ pub use strategy::{
     estimate_engagement_trade,
 };
 pub use terrain::{
-    CoarseTile, InfluenceGrid, MediaDepth, TILE_CELLS, TILE_WORLD_UNITS, TerrainGrid,
+    CoarseTile, InfluenceGrid, MediaDepth, PathOptions, TILE_CELLS, TILE_WORLD_UNITS, TerrainGrid,
     has_clear_ballistic_los, is_point_wet_for_explosives, sample_ground_z,
 };
 pub use tfl::TflWorldView;

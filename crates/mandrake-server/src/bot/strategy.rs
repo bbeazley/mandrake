@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
+use mandrake_rec::{CommandPacket, MAX_WAYPOINTS, WORLD_UNITS_PER_CELL};
 use mandrake_sim::Simulation;
 use mandrake_sim::engine_move::{arctangent, distance2d};
 use mandrake_sim::formations::FormationDefinition;
@@ -17,7 +17,7 @@ use crate::bot::policy::{
 };
 use crate::bot::rng::BotRng;
 use crate::bot::roles::{RoleCache, UnitRole};
-use crate::bot::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
+use crate::bot::terrain::{InfluenceGrid, MediaDepth, PathOptions, TerrainGrid};
 use crate::bot::world::{BotCommandEncoder, BotWorldView};
 
 pub const GAME_TYPE_BODY_COUNT: i16 = 0;
@@ -42,6 +42,9 @@ pub const MOVE_HYSTERESIS_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
 
 const CLUSTER_MERGE_RADIUS_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
 const MAX_ADVANCE_STEP_WU: i32 = 16 * WORLD_UNITS_PER_CELL;
+const FLANK_THREAT_WEIGHT: i32 = 16;
+const CARRIER_THREAT_WEIGHT: i32 = 20;
+const DETONATOR_THREAT_WEIGHT: i32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameModeKind {
@@ -928,21 +931,39 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 vip_ids.len(),
                 tick,
                 hysteresis_wu,
-            ) && let Some(pkt) = encoder.encode_movement(
-                bot_net_id,
-                &vip_ids,
-                &[vip_safe_pos],
-                None,
-                Some(vip_facing),
             ) {
-                record_squad_move(
-                    &mut memory.vip,
-                    vip_safe_pos,
-                    vip_facing,
-                    vip_ids.len(),
-                    tick,
+                let start = squad_center_for_ids(
+                    world,
+                    &snapshot.friendly_vips,
+                    &vip_ids,
+                    snapshot.army_center,
                 );
-                out.push(pkt);
+                let waypoints = terrain.plan_waypoints(
+                    start,
+                    vip_safe_pos,
+                    Some(influence),
+                    PathOptions {
+                        avoid_wet: false,
+                        enemy_threat_weight: CARRIER_THREAT_WEIGHT,
+                        max_waypoints: MAX_WAYPOINTS,
+                    },
+                );
+                if let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &vip_ids,
+                    &waypoints,
+                    None,
+                    Some(vip_facing),
+                ) {
+                    record_squad_move(
+                        &mut memory.vip,
+                        vip_safe_pos,
+                        vip_facing,
+                        vip_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
             }
         }
     }
@@ -1006,22 +1027,27 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     tick,
                     hysteresis_wu,
                 )
-                && let Some(pkt) = encoder.encode_movement(
+            {
+                let start =
+                    squad_center_for_ids(world, &free_indices, &center_ids, snapshot.army_center);
+                let waypoints =
+                    terrain.plan_waypoints(start, center_goal, None, PathOptions::default());
+                if let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
                     &center_ids,
-                    &[center_goal],
+                    &waypoints,
                     Some(center_form),
                     Some(center_facing),
-                )
-            {
-                record_squad_move(
-                    &mut memory.vanguard,
-                    center_goal,
-                    center_facing,
-                    center_ids.len(),
-                    tick,
-                );
-                out.push(pkt);
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard,
+                        center_goal,
+                        center_facing,
+                        center_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
             }
 
             let flank_facing = arctangent(
@@ -1049,22 +1075,35 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     tick,
                     hysteresis_wu,
                 )
-                && let Some(pkt) = encoder.encode_movement(
+            {
+                let start =
+                    squad_center_for_ids(world, &free_indices, &flank_ids, snapshot.army_center);
+                let waypoints = terrain.plan_waypoints(
+                    start,
+                    flank_goal,
+                    Some(influence),
+                    PathOptions {
+                        avoid_wet: false,
+                        enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                        max_waypoints: MAX_WAYPOINTS,
+                    },
+                );
+                if let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
                     &flank_ids,
-                    &[flank_goal],
+                    &waypoints,
                     Some(flank_form),
                     Some(flank_facing),
-                )
-            {
-                record_squad_move(
-                    &mut memory.vanguard_flank,
-                    flank_goal,
-                    flank_facing,
-                    flank_ids.len(),
-                    tick,
-                );
-                out.push(pkt);
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard_flank,
+                        flank_goal,
+                        flank_facing,
+                        flank_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
             }
 
             if let (Some(sid), Some(s_goal)) = (scout_id, scout_goal)
@@ -1081,11 +1120,29 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     1,
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) =
-                    encoder.encode_movement(bot_net_id, &[sid], &[s_goal], None, Some(s_facing))
-                {
-                    record_squad_move(&mut memory.vanguard_scout, s_goal, s_facing, 1, tick);
-                    out.push(pkt);
+                ) {
+                    let start =
+                        squad_center_for_ids(world, &free_indices, &[sid], snapshot.army_center);
+                    let waypoints = terrain.plan_waypoints(
+                        start,
+                        s_goal,
+                        Some(influence),
+                        PathOptions {
+                            avoid_wet: false,
+                            enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                            max_waypoints: MAX_WAYPOINTS,
+                        },
+                    );
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &[sid],
+                        &waypoints,
+                        None,
+                        Some(s_facing),
+                    ) {
+                        record_squad_move(&mut memory.vanguard_scout, s_goal, s_facing, 1, tick);
+                        out.push(pkt);
+                    }
                 }
             }
         } else if let StrategicPosture::ControlTerritories {
@@ -1111,22 +1168,27 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     tick,
                     hysteresis_wu,
                 )
-                && let Some(pkt) = encoder.encode_movement(
+            {
+                let start =
+                    squad_center_for_ids(world, &free_indices, &main_ids, snapshot.army_center);
+                let waypoints =
+                    terrain.plan_waypoints(start, vanguard_goal, None, PathOptions::default());
+                if let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
                     &main_ids,
-                    &[vanguard_goal],
+                    &waypoints,
                     Some(FORMATION_SHORT_LINE),
                     Some(main_facing),
-                )
-            {
-                record_squad_move(
-                    &mut memory.vanguard,
-                    vanguard_goal,
-                    main_facing,
-                    main_ids.len(),
-                    tick,
-                );
-                out.push(pkt);
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard,
+                        vanguard_goal,
+                        main_facing,
+                        main_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
             }
             let sec_facing = arctangent(
                 threat_pos.0.wrapping_sub(sec_flag.0),
@@ -1142,22 +1204,35 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     tick,
                     hysteresis_wu,
                 )
-                && let Some(pkt) = encoder.encode_movement(
+            {
+                let start =
+                    squad_center_for_ids(world, &free_indices, &sec_ids, snapshot.army_center);
+                let waypoints = terrain.plan_waypoints(
+                    start,
+                    sec_flag,
+                    Some(influence),
+                    PathOptions {
+                        avoid_wet: false,
+                        enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                        max_waypoints: MAX_WAYPOINTS,
+                    },
+                );
+                if let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
                     &sec_ids,
-                    &[sec_flag],
+                    &waypoints,
                     Some(FORMATION_SHORT_LINE),
                     Some(sec_facing),
-                )
-            {
-                record_squad_move(
-                    &mut memory.vanguard_flank,
-                    sec_flag,
-                    sec_facing,
-                    sec_ids.len(),
-                    tick,
-                );
-                out.push(pkt);
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard_flank,
+                        sec_flag,
+                        sec_facing,
+                        sec_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
             }
         } else if let StrategicPosture::RallyFlags {
             primary_flag,
@@ -1190,15 +1265,33 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     1,
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encoder.encode_movement(
-                    bot_net_id,
-                    &[u.id],
-                    &[primary_flag],
-                    None,
-                    Some(r1_facing),
                 ) {
-                    record_squad_move(&mut memory.vanguard_scout, primary_flag, r1_facing, 1, tick);
-                    out.push(pkt);
+                    let waypoints = terrain.plan_waypoints(
+                        u.position,
+                        primary_flag,
+                        Some(influence),
+                        PathOptions {
+                            avoid_wet: false,
+                            enemy_threat_weight: CARRIER_THREAT_WEIGHT,
+                            max_waypoints: MAX_WAYPOINTS,
+                        },
+                    );
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &[u.id],
+                        &waypoints,
+                        None,
+                        Some(r1_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard_scout,
+                            primary_flag,
+                            r1_facing,
+                            1,
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
                 }
             }
             if let Some(sec_flag) = secondary_flag
@@ -1225,21 +1318,39 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                         1,
                         tick,
                         hysteresis_wu,
-                    ) && let Some(pkt) = encoder.encode_movement(
-                        bot_net_id,
-                        &[u.id],
-                        &[sec_flag],
-                        None,
-                        Some(r2_facing),
                     ) {
-                        record_squad_move(&mut memory.vanguard_flank, sec_flag, r2_facing, 1, tick);
-                        out.push(pkt);
+                        let waypoints = terrain.plan_waypoints(
+                            u.position,
+                            sec_flag,
+                            Some(influence),
+                            PathOptions {
+                                avoid_wet: false,
+                                enemy_threat_weight: CARRIER_THREAT_WEIGHT,
+                                max_waypoints: MAX_WAYPOINTS,
+                            },
+                        );
+                        if let Some(pkt) = encoder.encode_movement(
+                            bot_net_id,
+                            &[u.id],
+                            &waypoints,
+                            None,
+                            Some(r2_facing),
+                        ) {
+                            record_squad_move(
+                                &mut memory.vanguard_flank,
+                                sec_flag,
+                                r2_facing,
+                                1,
+                                tick,
+                            );
+                            out.push(pkt);
+                        }
                     }
                 }
             }
             let screen_ids: Vec<u16> = by_speed
-                .into_iter()
-                .filter_map(|idx| world.unit(idx).map(|u| u.id))
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
                 .collect();
             if !screen_ids.is_empty() && out.len() < budget_left {
                 let screen_facing = arctangent(
@@ -1258,21 +1369,27 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     screen_ids.len(),
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encoder.encode_movement(
-                    bot_net_id,
-                    &screen_ids,
-                    &[screen_pos],
-                    Some(form),
-                    Some(screen_facing),
                 ) {
-                    record_squad_move(
-                        &mut memory.vanguard,
-                        screen_pos,
-                        screen_facing,
-                        screen_ids.len(),
-                        tick,
-                    );
-                    out.push(pkt);
+                    let start =
+                        squad_center_for_ids(world, &by_speed, &screen_ids, snapshot.army_center);
+                    let waypoints =
+                        terrain.plan_waypoints(start, screen_pos, None, PathOptions::default());
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &screen_ids,
+                        &waypoints,
+                        Some(form),
+                        Some(screen_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard,
+                            screen_pos,
+                            screen_facing,
+                            screen_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
                 }
             }
         } else if let StrategicPosture::EscortStampede {
@@ -1312,22 +1429,35 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     tick,
                     hysteresis_wu,
                 )
-                && let Some(pkt) = encoder.encode_movement(
+            {
+                let start =
+                    squad_center_for_ids(world, &free_indices, &runner_ids, snapshot.army_center);
+                let waypoints = terrain.plan_waypoints(
+                    start,
+                    goal_flag,
+                    Some(influence),
+                    PathOptions {
+                        avoid_wet: false,
+                        enemy_threat_weight: CARRIER_THREAT_WEIGHT,
+                        max_waypoints: MAX_WAYPOINTS,
+                    },
+                );
+                if let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
                     &runner_ids,
-                    &[goal_flag],
+                    &waypoints,
                     Some(FORMATION_SHORT_LINE),
                     Some(run_facing),
-                )
-            {
-                record_squad_move(
-                    &mut memory.vanguard_flank,
-                    goal_flag,
-                    run_facing,
-                    runner_ids.len(),
-                    tick,
-                );
-                out.push(pkt);
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard_flank,
+                        goal_flag,
+                        run_facing,
+                        runner_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
             }
             if !escort_ids.is_empty() && out.len() < budget_left {
                 let escort_facing = arctangent(
@@ -1341,21 +1471,31 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     escort_ids.len(),
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encoder.encode_movement(
-                    bot_net_id,
-                    &escort_ids,
-                    &[escort_pos],
-                    Some(FORMATION_SHORT_LINE),
-                    Some(escort_facing),
                 ) {
-                    record_squad_move(
-                        &mut memory.vanguard,
-                        escort_pos,
-                        escort_facing,
-                        escort_ids.len(),
-                        tick,
+                    let start = squad_center_for_ids(
+                        world,
+                        &free_indices,
+                        &escort_ids,
+                        snapshot.army_center,
                     );
-                    out.push(pkt);
+                    let waypoints =
+                        terrain.plan_waypoints(start, escort_pos, None, PathOptions::default());
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &escort_ids,
+                        &waypoints,
+                        Some(FORMATION_SHORT_LINE),
+                        Some(escort_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard,
+                            escort_pos,
+                            escort_facing,
+                            escort_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
                 }
             }
         } else if let StrategicPosture::StealTheBacon {
@@ -1408,10 +1548,20 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                                     encoder.encode_pick_up(bot_net_id, obj_idx, obj_id, &[u.id])
                                 })
                                 .or_else(|| {
+                                    let waypoints = terrain.plan_waypoints(
+                                        u.position,
+                                        ball_pos,
+                                        Some(influence),
+                                        PathOptions {
+                                            avoid_wet: false,
+                                            enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                                            max_waypoints: MAX_WAYPOINTS,
+                                        },
+                                    );
                                     encoder.encode_movement(
                                         bot_net_id,
                                         &[u.id],
-                                        &[ball_pos],
+                                        &waypoints,
                                         None,
                                         Some(facing),
                                     )
@@ -1456,29 +1606,41 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                             1,
                             tick,
                             hysteresis_wu,
-                        ) && let Some(pkt) = encoder.encode_movement(
-                            bot_net_id,
-                            &[u.id],
-                            &[keep_away_pos],
-                            None,
-                            Some(facing),
                         ) {
-                            record_squad_move(
-                                &mut memory.vanguard_scout,
+                            let waypoints = terrain.plan_waypoints(
+                                u.position,
                                 keep_away_pos,
-                                facing,
-                                1,
-                                tick,
+                                Some(influence),
+                                PathOptions {
+                                    avoid_wet: false,
+                                    enemy_threat_weight: CARRIER_THREAT_WEIGHT,
+                                    max_waypoints: MAX_WAYPOINTS,
+                                },
                             );
-                            out.push(pkt);
+                            if let Some(pkt) = encoder.encode_movement(
+                                bot_net_id,
+                                &[u.id],
+                                &waypoints,
+                                None,
+                                Some(facing),
+                            ) {
+                                record_squad_move(
+                                    &mut memory.vanguard_scout,
+                                    keep_away_pos,
+                                    facing,
+                                    1,
+                                    tick,
+                                );
+                                out.push(pkt);
+                            }
                         }
                     }
                 }
             }
 
             let escort_ids: Vec<u16> = remaining
-                .into_iter()
-                .filter_map(|idx| world.unit(idx).map(|u| u.id))
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
                 .collect();
             if !escort_ids.is_empty() && out.len() < budget_left {
                 let escort_facing = arctangent(
@@ -1497,21 +1659,27 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     escort_ids.len(),
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encoder.encode_movement(
-                    bot_net_id,
-                    &escort_ids,
-                    &[escort_pos],
-                    Some(form),
-                    Some(escort_facing),
                 ) {
-                    record_squad_move(
-                        &mut memory.vanguard,
-                        escort_pos,
-                        escort_facing,
-                        escort_ids.len(),
-                        tick,
-                    );
-                    out.push(pkt);
+                    let start =
+                        squad_center_for_ids(world, &remaining, &escort_ids, snapshot.army_center);
+                    let waypoints =
+                        terrain.plan_waypoints(start, escort_pos, None, PathOptions::default());
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &escort_ids,
+                        &waypoints,
+                        Some(form),
+                        Some(escort_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard,
+                            escort_pos,
+                            escort_facing,
+                            escort_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
                 }
             }
         } else if let StrategicPosture::CaptureBalls {
@@ -1552,21 +1720,33 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                             1,
                             tick,
                             hysteresis_wu,
-                        ) && let Some(pkt) = encoder.encode_movement(
-                            bot_net_id,
-                            &[u.id],
-                            &[goal_center],
-                            None,
-                            Some(facing),
                         ) {
-                            record_squad_move(
-                                &mut memory.vanguard_flank,
+                            let waypoints = terrain.plan_waypoints(
+                                u.position,
                                 goal_center,
-                                facing,
-                                1,
-                                tick,
+                                Some(influence),
+                                PathOptions {
+                                    avoid_wet: false,
+                                    enemy_threat_weight: CARRIER_THREAT_WEIGHT,
+                                    max_waypoints: MAX_WAYPOINTS,
+                                },
                             );
-                            out.push(pkt);
+                            if let Some(pkt) = encoder.encode_movement(
+                                bot_net_id,
+                                &[u.id],
+                                &waypoints,
+                                None,
+                                Some(facing),
+                            ) {
+                                record_squad_move(
+                                    &mut memory.vanguard_flank,
+                                    goal_center,
+                                    facing,
+                                    1,
+                                    tick,
+                                );
+                                out.push(pkt);
+                            }
                         }
                     }
                 }
@@ -1607,10 +1787,20 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                                     encoder.encode_pick_up(bot_net_id, obj_idx, obj_id, &[u.id])
                                 })
                                 .or_else(|| {
+                                    let waypoints = terrain.plan_waypoints(
+                                        u.position,
+                                        ppos,
+                                        Some(influence),
+                                        PathOptions {
+                                            avoid_wet: false,
+                                            enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                                            max_waypoints: MAX_WAYPOINTS,
+                                        },
+                                    );
                                     encoder.encode_movement(
                                         bot_net_id,
                                         &[u.id],
-                                        &[ppos],
+                                        &waypoints,
                                         None,
                                         Some(facing),
                                     )
@@ -1631,8 +1821,8 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             }
 
             let defend_ids: Vec<u16> = remaining
-                .into_iter()
-                .filter_map(|idx| world.unit(idx).map(|u| u.id))
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
                 .collect();
             if !defend_ids.is_empty() && out.len() < budget_left {
                 let defend_facing = arctangent(
@@ -1651,21 +1841,27 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     defend_ids.len(),
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encoder.encode_movement(
-                    bot_net_id,
-                    &defend_ids,
-                    &[defend_pos],
-                    Some(form),
-                    Some(defend_facing),
                 ) {
-                    record_squad_move(
-                        &mut memory.vanguard,
-                        defend_pos,
-                        defend_facing,
-                        defend_ids.len(),
-                        tick,
-                    );
-                    out.push(pkt);
+                    let start =
+                        squad_center_for_ids(world, &remaining, &defend_ids, snapshot.army_center);
+                    let waypoints =
+                        terrain.plan_waypoints(start, defend_pos, None, PathOptions::default());
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &defend_ids,
+                        &waypoints,
+                        Some(form),
+                        Some(defend_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard,
+                            defend_pos,
+                            defend_facing,
+                            defend_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
                 }
             }
         } else if let StrategicPosture::CaptureTheFlag {
@@ -1718,21 +1914,31 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     defense_ids.len(),
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encoder.encode_movement(
-                    bot_net_id,
-                    &defense_ids,
-                    &[defense_pos],
-                    Some(form),
-                    Some(def_facing),
                 ) {
-                    record_squad_move(
-                        &mut memory.vanguard,
-                        defense_pos,
-                        def_facing,
-                        defense_ids.len(),
-                        tick,
+                    let start = squad_center_for_ids(
+                        world,
+                        &by_home_dist[..defense_count],
+                        &defense_ids,
+                        snapshot.army_center,
                     );
-                    out.push(pkt);
+                    let waypoints =
+                        terrain.plan_waypoints(start, defense_pos, None, PathOptions::default());
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &defense_ids,
+                        &waypoints,
+                        Some(form),
+                        Some(def_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard,
+                            defense_pos,
+                            def_facing,
+                            defense_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
                 }
             }
 
@@ -1756,21 +1962,33 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     attack_ids.len(),
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encoder.encode_movement(
-                    bot_net_id,
-                    &attack_ids,
-                    &[attack_goal],
-                    Some(form),
-                    Some(atk_facing),
                 ) {
-                    record_squad_move(
-                        &mut memory.vanguard_flank,
+                    let waypoints = terrain.plan_waypoints(
+                        atk_center,
                         attack_goal,
-                        atk_facing,
-                        attack_ids.len(),
-                        tick,
+                        Some(influence),
+                        PathOptions {
+                            avoid_wet: false,
+                            enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                            max_waypoints: MAX_WAYPOINTS,
+                        },
                     );
-                    out.push(pkt);
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &attack_ids,
+                        &waypoints,
+                        Some(form),
+                        Some(atk_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard_flank,
+                            attack_goal,
+                            atk_facing,
+                            attack_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
                 }
             }
         } else if let StrategicPosture::BallsOnParade {
@@ -1819,22 +2037,34 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                             1,
                             tick,
                             hysteresis_wu,
-                        ) && let Some(pkt) = encoder.encode_movement(
-                            bot_net_id,
-                            &[u.id],
-                            &[home_center],
-                            None,
-                            Some(facing),
                         ) {
-                            record_squad_move(
-                                &mut memory.vanguard_flank,
+                            let waypoints = terrain.plan_waypoints(
+                                u.position,
                                 home_center,
-                                facing,
-                                1,
-                                tick,
+                                Some(influence),
+                                PathOptions {
+                                    avoid_wet: false,
+                                    enemy_threat_weight: CARRIER_THREAT_WEIGHT,
+                                    max_waypoints: MAX_WAYPOINTS,
+                                },
                             );
-                            used_flank_mem = true;
-                            out.push(pkt);
+                            if let Some(pkt) = encoder.encode_movement(
+                                bot_net_id,
+                                &[u.id],
+                                &waypoints,
+                                None,
+                                Some(facing),
+                            ) {
+                                record_squad_move(
+                                    &mut memory.vanguard_flank,
+                                    home_center,
+                                    facing,
+                                    1,
+                                    tick,
+                                );
+                                used_flank_mem = true;
+                                out.push(pkt);
+                            }
                         }
                     }
                 }
@@ -1875,15 +2105,27 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                             1,
                             tick,
                             hysteresis_wu,
-                        ) && let Some(pkt) = encoder.encode_movement(
-                            bot_net_id,
-                            &[u.id],
-                            &[carry_away_pos],
-                            None,
-                            Some(facing),
                         ) {
-                            record_squad_move(mem, carry_away_pos, facing, 1, tick);
-                            out.push(pkt);
+                            let waypoints = terrain.plan_waypoints(
+                                u.position,
+                                carry_away_pos,
+                                Some(influence),
+                                PathOptions {
+                                    avoid_wet: false,
+                                    enemy_threat_weight: CARRIER_THREAT_WEIGHT,
+                                    max_waypoints: MAX_WAYPOINTS,
+                                },
+                            );
+                            if let Some(pkt) = encoder.encode_movement(
+                                bot_net_id,
+                                &[u.id],
+                                &waypoints,
+                                None,
+                                Some(facing),
+                            ) {
+                                record_squad_move(mem, carry_away_pos, facing, 1, tick);
+                                out.push(pkt);
+                            }
                         }
                     }
                 }
@@ -1922,10 +2164,20 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                                     encoder.encode_pick_up(bot_net_id, obj_idx, obj_id, &[u.id])
                                 })
                                 .or_else(|| {
+                                    let waypoints = terrain.plan_waypoints(
+                                        u.position,
+                                        rpos,
+                                        Some(influence),
+                                        PathOptions {
+                                            avoid_wet: false,
+                                            enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                                            max_waypoints: MAX_WAYPOINTS,
+                                        },
+                                    );
                                     encoder.encode_movement(
                                         bot_net_id,
                                         &[u.id],
-                                        &[rpos],
+                                        &waypoints,
                                         None,
                                         Some(facing),
                                     )
@@ -1973,10 +2225,20 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                                     encoder.encode_pick_up(bot_net_id, obj_idx, obj_id, &[u.id])
                                 })
                                 .or_else(|| {
+                                    let waypoints = terrain.plan_waypoints(
+                                        u.position,
+                                        bpos,
+                                        Some(influence),
+                                        PathOptions {
+                                            avoid_wet: false,
+                                            enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                                            max_waypoints: MAX_WAYPOINTS,
+                                        },
+                                    );
                                     encoder.encode_movement(
                                         bot_net_id,
                                         &[u.id],
-                                        &[bpos],
+                                        &waypoints,
                                         None,
                                         Some(facing),
                                     )
@@ -1991,8 +2253,8 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             }
 
             let defend_ids: Vec<u16> = remaining
-                .into_iter()
-                .filter_map(|idx| world.unit(idx).map(|u| u.id))
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
                 .collect();
             if !defend_ids.is_empty() && out.len() < budget_left {
                 let defend_facing = arctangent(
@@ -2011,27 +2273,33 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     defend_ids.len(),
                     tick,
                     hysteresis_wu,
-                ) && let Some(pkt) = encoder.encode_movement(
-                    bot_net_id,
-                    &defend_ids,
-                    &[defense_pos],
-                    Some(form),
-                    Some(defend_facing),
                 ) {
-                    record_squad_move(
-                        &mut memory.vanguard,
-                        defense_pos,
-                        defend_facing,
-                        defend_ids.len(),
-                        tick,
-                    );
-                    out.push(pkt);
+                    let start =
+                        squad_center_for_ids(world, &remaining, &defend_ids, snapshot.army_center);
+                    let waypoints =
+                        terrain.plan_waypoints(start, defense_pos, None, PathOptions::default());
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &defend_ids,
+                        &waypoints,
+                        Some(form),
+                        Some(defend_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard,
+                            defense_pos,
+                            defend_facing,
+                            defend_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
                 }
             }
         } else if !free_indices.is_empty() {
             let free_vanguard: Vec<u16> = free_indices
-                .into_iter()
-                .filter_map(|idx| world.unit(idx).map(|u| u.id))
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
                 .collect();
             let vanguard_facing = arctangent(
                 threat_pos.0.wrapping_sub(vanguard_goal.0),
@@ -2060,10 +2328,18 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 } else {
                     FORMATION_LONG_LINE
                 };
+                let start = squad_center_for_ids(
+                    world,
+                    &free_indices,
+                    &free_vanguard,
+                    snapshot.army_center,
+                );
+                let waypoints =
+                    terrain.plan_waypoints(start, vanguard_goal, None, PathOptions::default());
                 if let Some(pkt) = encoder.encode_movement(
                     bot_net_id,
                     &free_vanguard,
-                    &[vanguard_goal],
+                    &waypoints,
                     Some(formation),
                     Some(vanguard_facing),
                 ) {
@@ -2188,11 +2464,20 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 tick,
                 hysteresis_wu,
             )
-            && let Some(pkt) =
-                encoder.encode_movement(bot_net_id, &ids, &[perch], Some(ranged_form), Some(facing))
         {
-            record_squad_move(&mut memory.ranged, perch, facing, ids.len(), tick);
-            out.push(pkt);
+            let start =
+                squad_center_for_ids(world, &snapshot.friendly_ranged, &ids, snapshot.army_center);
+            let waypoints = terrain.plan_waypoints(start, perch, None, PathOptions::default());
+            if let Some(pkt) = encoder.encode_movement(
+                bot_net_id,
+                &ids,
+                &waypoints,
+                Some(ranged_form),
+                Some(facing),
+            ) {
+                record_squad_move(&mut memory.ranged, perch, facing, ids.len(), tick);
+                out.push(pkt);
+            }
         }
     }
 
@@ -2276,16 +2561,33 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     tick,
                     hysteresis_wu,
                 ))
-            && let Some(pkt) = encoder.encode_movement(
+        {
+            let start = squad_center_for_ids(
+                world,
+                &snapshot.friendly_artillery,
+                &ids,
+                snapshot.army_center,
+            );
+            let waypoints = terrain.plan_waypoints(
+                start,
+                perch,
+                None,
+                PathOptions {
+                    avoid_wet: true,
+                    enemy_threat_weight: 0,
+                    max_waypoints: MAX_WAYPOINTS,
+                },
+            );
+            if let Some(pkt) = encoder.encode_movement(
                 bot_net_id,
                 &ids,
-                &[perch],
+                &waypoints,
                 Some(FORMATION_LOOSE_LINE),
                 Some(facing),
-            )
-        {
-            record_squad_move(&mut memory.artillery, perch, facing, ids.len(), tick);
-            out.push(pkt);
+            ) {
+                record_squad_move(&mut memory.artillery, perch, facing, ids.len(), tick);
+                out.push(pkt);
+            }
         }
     }
 
@@ -2348,16 +2650,33 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 tick,
                 hysteresis_wu,
             )
-            && let Some(pkt) = encoder.encode_movement(
+        {
+            let start = squad_center_for_ids(
+                world,
+                &snapshot.friendly_healers,
+                &ids,
+                snapshot.army_center,
+            );
+            let waypoints = terrain.plan_waypoints(
+                start,
+                healer_goal,
+                Some(influence),
+                PathOptions {
+                    avoid_wet: false,
+                    enemy_threat_weight: FLANK_THREAT_WEIGHT / 2,
+                    max_waypoints: MAX_WAYPOINTS,
+                },
+            );
+            if let Some(pkt) = encoder.encode_movement(
                 bot_net_id,
                 &ids,
-                &[healer_goal],
+                &waypoints,
                 Some(FORMATION_LOOSE_LINE),
                 Some(facing),
-            )
-        {
-            record_squad_move(&mut memory.healer, healer_goal, facing, ids.len(), tick);
-            out.push(pkt);
+            ) {
+                record_squad_move(&mut memory.healer, healer_goal, facing, ids.len(), tick);
+                out.push(pkt);
+            }
         }
     }
 
@@ -2397,19 +2716,62 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             ids.len(),
             tick,
             hysteresis_wu,
-        ) && let Some(pkt) = encoder.encode_movement(
-            bot_net_id,
-            &ids,
-            &[det_goal],
-            Some(FORMATION_LOOSE_LINE),
-            Some(det_facing),
         ) {
-            record_squad_move(&mut memory.detonator, det_goal, det_facing, ids.len(), tick);
-            out.push(pkt);
+            let start = squad_center_for_ids(
+                world,
+                &snapshot.friendly_detonators,
+                &ids,
+                snapshot.army_center,
+            );
+            let waypoints = terrain.plan_waypoints(
+                start,
+                det_goal,
+                Some(influence),
+                PathOptions {
+                    avoid_wet: false,
+                    enemy_threat_weight: DETONATOR_THREAT_WEIGHT,
+                    max_waypoints: MAX_WAYPOINTS,
+                },
+            );
+            if let Some(pkt) = encoder.encode_movement(
+                bot_net_id,
+                &ids,
+                &waypoints,
+                Some(FORMATION_LOOSE_LINE),
+                Some(det_facing),
+            ) {
+                record_squad_move(&mut memory.detonator, det_goal, det_facing, ids.len(), tick);
+                out.push(pkt);
+            }
         }
     }
 
     out
+}
+
+fn squad_center_for_ids<W: BotWorldView + ?Sized>(
+    world: &W,
+    slots: &[usize],
+    unit_ids: &[u16],
+    fallback: (i32, i32),
+) -> (i32, i32) {
+    let mut sx = 0i64;
+    let mut sy = 0i64;
+    let mut count = 0i64;
+    for &idx in slots {
+        if let Some(u) = world.unit(idx)
+            && unit_ids.contains(&u.id)
+        {
+            sx += i64::from(u.position.0);
+            sy += i64::from(u.position.1);
+            count += 1;
+        }
+    }
+    if count > 0 {
+        ((sx / count) as i32, (sy / count) as i32)
+    } else {
+        fallback
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

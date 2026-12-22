@@ -1,4 +1,7 @@
-use mandrake_rec::WORLD_UNITS_PER_CELL;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use mandrake_rec::{MAX_WAYPOINTS, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::distance2d;
 use mandrake_sim::engine_rng::EngineWorld;
 
@@ -9,6 +12,50 @@ pub const TILE_CELLS: i32 = 4;
 pub const TILE_WORLD_UNITS: i32 = TILE_CELLS * WORLD_UNITS_PER_CELL;
 
 const MIN_WALKABLE_PER_MILLE: u16 = 450;
+const BASE_ORTHO_COST: i32 = 10;
+const BASE_DIAG_COST: i32 = 14;
+const WET_TILE_PENALTY: i32 = 100;
+const MAX_ASTAR_EXPANSIONS: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathOptions {
+    pub avoid_wet: bool,
+    pub enemy_threat_weight: i32,
+    pub max_waypoints: usize,
+}
+
+impl Default for PathOptions {
+    fn default() -> Self {
+        Self {
+            avoid_wet: false,
+            enemy_threat_weight: 0,
+            max_waypoints: MAX_WAYPOINTS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AStarNode {
+    f: i32,
+    g: i32,
+    idx: usize,
+}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .cmp(&self.f)
+            .then_with(|| self.g.cmp(&other.g))
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MediaDepth {
@@ -167,6 +214,23 @@ impl TerrainGrid {
 
     pub fn from_world(world: &EngineWorld) -> Self {
         Self::from_world_view(&Myth2EngineWorldView::new(world))
+    }
+
+    pub fn from_tiles(
+        cell_width: i32,
+        cell_height: i32,
+        grid_width: usize,
+        grid_height: usize,
+        tiles: Vec<CoarseTile>,
+    ) -> Self {
+        debug_assert_eq!(tiles.len(), grid_width.saturating_mul(grid_height));
+        Self {
+            cell_width: cell_width.max(1),
+            cell_height: cell_height.max(1),
+            grid_width,
+            grid_height,
+            tiles,
+        }
     }
 
     pub fn matches_world_view<W: BotWorldView + ?Sized>(&self, world: &W) -> bool {
@@ -541,6 +605,361 @@ impl TerrainGrid {
         }
         false
     }
+
+    pub fn plan_waypoints(
+        &self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        influence: Option<&InfluenceGrid>,
+        options: PathOptions,
+    ) -> Vec<(i32, i32)> {
+        let max_waypoints = options.max_waypoints.clamp(1, MAX_WAYPOINTS);
+        if self.tiles.is_empty()
+            || self.grid_width == 0
+            || self.grid_height == 0
+            || max_waypoints <= 1
+        {
+            return vec![goal];
+        }
+        if distance2d(goal.0 - start.0, goal.1 - start.1) <= 8 * WORLD_UNITS_PER_CELL {
+            return vec![goal];
+        }
+
+        let start_idx = self.tile_index_at_world(start.0, start.1);
+        let goal_idx = self.tile_index_at_world(goal.0, goal.1);
+        if start_idx == goal_idx {
+            return vec![goal];
+        }
+
+        if self.is_direct_segment_clear(start, goal, start_idx, goal_idx, influence, options) {
+            return vec![goal];
+        }
+
+        let Some(tile_path) = self.astar_tile_path(start_idx, goal_idx, influence, options) else {
+            return vec![goal];
+        };
+
+        self.simplify_tile_path(start, goal, &tile_path, influence, options, max_waypoints)
+    }
+
+    fn is_tile_passable(&self, idx: usize) -> bool {
+        self.tiles
+            .get(idx)
+            .is_some_and(|t| t.is_walkable() && t.media != MediaDepth::Deep)
+    }
+
+    fn tile_threat_penalty(
+        &self,
+        tile_idx: usize,
+        influence: Option<&InfluenceGrid>,
+        weight: i32,
+    ) -> i32 {
+        if weight <= 0 {
+            return 0;
+        }
+        let Some(grid) = influence else {
+            return 0;
+        };
+        let threat = grid.enemy_threat.get(tile_idx).copied().unwrap_or(0).max(0);
+        if threat == 0 {
+            return 0;
+        }
+        let scaled = (i64::from(threat) * i64::from(weight)) / 32;
+        scaled.clamp(1, 600) as i32
+    }
+
+    fn octile_heuristic(&self, a: usize, b: usize) -> i32 {
+        let ax = (a % self.grid_width) as i32;
+        let ay = (a / self.grid_width) as i32;
+        let bx = (b % self.grid_width) as i32;
+        let by = (b / self.grid_width) as i32;
+        let dx = (ax - bx).abs();
+        let dy = (ay - by).abs();
+        let min = dx.min(dy);
+        let max = dx.max(dy);
+        BASE_DIAG_COST * min + BASE_ORTHO_COST * (max - min)
+    }
+
+    fn is_direct_segment_clear(
+        &self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        start_idx: usize,
+        goal_idx: usize,
+        influence: Option<&InfluenceGrid>,
+        options: PathOptions,
+    ) -> bool {
+        self.is_shortcut_segment_safe(
+            start,
+            goal,
+            start_idx,
+            goal_idx,
+            influence,
+            !options.avoid_wet,
+            options.enemy_threat_weight,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn is_shortcut_segment_safe(
+        &self,
+        from: (i32, i32),
+        to: (i32, i32),
+        from_tile: usize,
+        to_tile: usize,
+        influence: Option<&InfluenceGrid>,
+        allow_wet: bool,
+        enemy_threat_weight: i32,
+        max_allowed_threat_penalty: i32,
+    ) -> bool {
+        let dist = distance2d(to.0 - from.0, to.1 - from.1);
+        let steps = (dist / (TILE_WORLD_UNITS / 2)).max(1);
+        for i in 1..steps {
+            let sx = from.0 + ((i64::from(to.0 - from.0) * i64::from(i)) / i64::from(steps)) as i32;
+            let sy = from.1 + ((i64::from(to.1 - from.1) * i64::from(i)) / i64::from(steps)) as i32;
+            let idx = self.tile_index_at_world(sx, sy);
+            if idx == from_tile || idx == to_tile {
+                continue;
+            }
+            if !self.is_tile_passable(idx) {
+                return false;
+            }
+            if !allow_wet && self.tiles[idx].media != MediaDepth::Dry {
+                return false;
+            }
+            if enemy_threat_weight > 0
+                && self.tile_threat_penalty(idx, influence, enemy_threat_weight)
+                    > max_allowed_threat_penalty
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn astar_tile_path(
+        &self,
+        start_idx: usize,
+        goal_idx: usize,
+        influence: Option<&InfluenceGrid>,
+        options: PathOptions,
+    ) -> Option<Vec<usize>> {
+        let n = self.tiles.len();
+        let max_expansions = n.min(MAX_ASTAR_EXPANSIONS);
+        let mut g_score = vec![i32::MAX; n];
+        let mut came_from = vec![usize::MAX; n];
+        let mut closed = vec![false; n];
+        let mut open = BinaryHeap::new();
+
+        g_score[start_idx] = 0;
+        open.push(AStarNode {
+            f: self.octile_heuristic(start_idx, goal_idx),
+            g: 0,
+            idx: start_idx,
+        });
+
+        let gw = self.grid_width as i32;
+        let gh = self.grid_height as i32;
+        let mut expansions = 0usize;
+
+        while let Some(current) = open.pop() {
+            if closed[current.idx] {
+                continue;
+            }
+            if current.idx == goal_idx {
+                let mut path = Vec::new();
+                let mut cur = goal_idx;
+                while cur != usize::MAX {
+                    path.push(cur);
+                    if cur == start_idx {
+                        break;
+                    }
+                    cur = came_from[cur];
+                }
+                path.reverse();
+                return Some(path);
+            }
+
+            closed[current.idx] = true;
+            expansions += 1;
+            if expansions > max_expansions {
+                break;
+            }
+
+            let cx = (current.idx % self.grid_width) as i32;
+            let cy = (current.idx / self.grid_width) as i32;
+
+            for &(dx, dy) in &[
+                (-1, 0),
+                (1, 0),
+                (0, -1),
+                (0, 1),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+            ] {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if nx < 0 || nx >= gw || ny < 0 || ny >= gh {
+                    continue;
+                }
+                let next_idx = (ny as usize) * self.grid_width + (nx as usize);
+                if closed[next_idx] {
+                    continue;
+                }
+                if next_idx != goal_idx && !self.is_tile_passable(next_idx) {
+                    continue;
+                }
+                if dx != 0 && dy != 0 {
+                    let ortho_a = (cy as usize) * self.grid_width + (nx as usize);
+                    let ortho_b = (ny as usize) * self.grid_width + (cx as usize);
+                    if !self.is_tile_passable(ortho_a) || !self.is_tile_passable(ortho_b) {
+                        continue;
+                    }
+                }
+
+                let mut step_cost = if dx != 0 && dy != 0 {
+                    BASE_DIAG_COST
+                } else {
+                    BASE_ORTHO_COST
+                };
+                if next_idx != goal_idx {
+                    if options.avoid_wet && self.tiles[next_idx].media != MediaDepth::Dry {
+                        step_cost = step_cost.saturating_add(WET_TILE_PENALTY);
+                    }
+                    if options.enemy_threat_weight > 0 {
+                        step_cost = step_cost.saturating_add(self.tile_threat_penalty(
+                            next_idx,
+                            influence,
+                            options.enemy_threat_weight,
+                        ));
+                    }
+                }
+
+                let tentative_g = current.g.saturating_add(step_cost);
+                if tentative_g < g_score[next_idx] {
+                    came_from[next_idx] = current.idx;
+                    g_score[next_idx] = tentative_g;
+                    let f = tentative_g.saturating_add(self.octile_heuristic(next_idx, goal_idx));
+                    open.push(AStarNode {
+                        f,
+                        g: tentative_g,
+                        idx: next_idx,
+                    });
+                }
+            }
+        }
+
+        None
+    }
+
+    fn simplify_tile_path(
+        &self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        tile_path: &[usize],
+        influence: Option<&InfluenceGrid>,
+        options: PathOptions,
+        max_waypoints: usize,
+    ) -> Vec<(i32, i32)> {
+        if tile_path.len() <= 2 {
+            return vec![goal];
+        }
+        let start_idx = tile_path[0];
+        let goal_idx = *tile_path.last().unwrap_or(&start_idx);
+
+        let mut key_points: Vec<(i32, i32)> = Vec::new();
+        let mut cur_i = 0usize;
+        let mut cur_pos = start;
+
+        while cur_i + 1 < tile_path.len() {
+            let mut best_next = cur_i + 1;
+            let mut path_has_wet = false;
+            let mut path_max_threat = 0i32;
+
+            for cand_i in (cur_i + 1)..tile_path.len() {
+                let cand_tile = tile_path[cand_i];
+                if cand_tile != start_idx && cand_tile != goal_idx {
+                    if self.tiles[cand_tile].media != MediaDepth::Dry {
+                        path_has_wet = true;
+                    }
+                    if options.enemy_threat_weight > 0 {
+                        let p = self.tile_threat_penalty(
+                            cand_tile,
+                            influence,
+                            options.enemy_threat_weight,
+                        );
+                        path_max_threat = path_max_threat.max(p);
+                    }
+                }
+                let cand_pos = if cand_i + 1 == tile_path.len() {
+                    goal
+                } else {
+                    self.tiles[cand_tile].center
+                };
+                let allow_wet = !options.avoid_wet || path_has_wet;
+                if self.is_shortcut_segment_safe(
+                    cur_pos,
+                    cand_pos,
+                    tile_path[cur_i],
+                    cand_tile,
+                    influence,
+                    allow_wet,
+                    options.enemy_threat_weight,
+                    path_max_threat,
+                ) {
+                    best_next = cand_i;
+                }
+            }
+
+            if best_next + 1 >= tile_path.len() {
+                break;
+            }
+            let next_tile = tile_path[best_next];
+            if self.is_tile_passable(next_tile) {
+                let pt = self.tiles[next_tile].center;
+                if pt != start && pt != goal && key_points.last().copied() != Some(pt) {
+                    key_points.push(pt);
+                }
+                cur_pos = pt;
+            }
+            cur_i = best_next;
+        }
+
+        let max_intermediate = max_waypoints.saturating_sub(1);
+        while key_points.len() > max_intermediate {
+            let mut worst_idx = 0usize;
+            let mut worst_dev = i64::MAX;
+            for i in 0..key_points.len() {
+                let prev = if i == 0 { start } else { key_points[i - 1] };
+                let curr = key_points[i];
+                let next = if i + 1 == key_points.len() {
+                    goal
+                } else {
+                    key_points[i + 1]
+                };
+                let dev = point_line_deviation_wu(prev, curr, next);
+                if dev < worst_dev {
+                    worst_dev = dev;
+                    worst_idx = i;
+                }
+            }
+            key_points.remove(worst_idx);
+        }
+
+        key_points.push(goal);
+        key_points
+    }
+}
+
+fn point_line_deviation_wu(a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> i64 {
+    let dx = i64::from(c.0) - i64::from(a.0);
+    let dy = i64::from(c.1) - i64::from(a.1);
+    let cross = (i64::from(b.0) - i64::from(a.0)) * dy - (i64::from(b.1) - i64::from(a.1)) * dx;
+    let len = i64::from(distance2d(c.0 - a.0, c.1 - a.1)).max(1);
+    cross.abs() / len
 }
 
 pub fn sample_ground_z(world: &EngineWorld, pos: (i32, i32)) -> i32 {
@@ -578,4 +997,238 @@ pub fn has_clear_ballistic_los(
         target_z,
         high_arc,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_grid(gw: usize, gh: usize) -> TerrainGrid {
+        let mut tiles = Vec::with_capacity(gw * gh);
+        for ty in 0..gh as i32 {
+            for tx in 0..gw as i32 {
+                tiles.push(CoarseTile {
+                    tile_x: tx,
+                    tile_y: ty,
+                    center: (
+                        tx * TILE_WORLD_UNITS + TILE_WORLD_UNITS / 2,
+                        ty * TILE_WORLD_UNITS + TILE_WORLD_UNITS / 2,
+                    ),
+                    passable_per_mille: 1000,
+                    mean_z: 0,
+                    media: MediaDepth::Dry,
+                });
+            }
+        }
+        TerrainGrid::from_tiles(
+            gw as i32 * TILE_CELLS,
+            gh as i32 * TILE_CELLS,
+            gw,
+            gh,
+            tiles,
+        )
+    }
+
+    fn set_tile(grid: &mut TerrainGrid, tx: usize, ty: usize, passable: u16, media: MediaDepth) {
+        let idx = ty * grid.grid_width + tx;
+        grid.tiles[idx].passable_per_mille = passable;
+        grid.tiles[idx].media = media;
+    }
+
+    fn segment_hits_blocked(grid: &TerrainGrid, a: (i32, i32), b: (i32, i32)) -> bool {
+        let dist = distance2d(b.0 - a.0, b.1 - a.1);
+        let steps = (dist / (TILE_WORLD_UNITS / 2)).max(1);
+        for i in 1..steps {
+            let sx = a.0 + ((i64::from(b.0 - a.0) * i64::from(i)) / i64::from(steps)) as i32;
+            let sy = a.1 + ((i64::from(b.1 - a.1) * i64::from(i)) / i64::from(steps)) as i32;
+            let idx = grid.tile_index_at_world(sx, sy);
+            if !grid.is_tile_passable(idx) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn plan_waypoints_fast_path_on_short_move_and_open_ground() {
+        let grid = synthetic_grid(16, 16);
+        let start = grid.tile(2, 8).unwrap().center;
+        let near_goal = (start.0 + 6 * WORLD_UNITS_PER_CELL, start.1);
+        assert_eq!(
+            grid.plan_waypoints(start, near_goal, None, PathOptions::default()),
+            vec![near_goal]
+        );
+
+        let far_goal = grid.tile(14, 8).unwrap().center;
+        assert_eq!(
+            grid.plan_waypoints(start, far_goal, None, PathOptions::default()),
+            vec![far_goal]
+        );
+    }
+
+    #[test]
+    fn plan_waypoints_routes_around_impassable_wall_and_deep_lake() {
+        let mut grid = synthetic_grid(16, 16);
+        for ty in 4..13 {
+            set_tile(&mut grid, 8, ty, 0, MediaDepth::Dry);
+            set_tile(&mut grid, 9, ty, 1000, MediaDepth::Deep);
+        }
+
+        let start = grid.tile(2, 8).unwrap().center;
+        let goal = (
+            grid.tile(14, 8).unwrap().center.0 + 123,
+            grid.tile(14, 8).unwrap().center.1 - 77,
+        );
+        let waypoints = grid.plan_waypoints(start, goal, None, PathOptions::default());
+
+        assert!(
+            (2..=MAX_WAYPOINTS).contains(&waypoints.len()),
+            "expected 2..=4 waypoints around obstacle, got {waypoints:?}"
+        );
+        assert_eq!(waypoints.last().copied(), Some(goal));
+
+        let mut prev = start;
+        for &wp in &waypoints {
+            assert!(
+                !segment_hits_blocked(&grid, prev, wp),
+                "segment {prev:?} -> {wp:?} crossed blocked tile"
+            );
+            prev = wp;
+        }
+        for &wp in &waypoints[..waypoints.len() - 1] {
+            let tile = grid.tile_at_world(wp.0, wp.1);
+            assert!(tile.is_walkable() && tile.media != MediaDepth::Deep);
+        }
+    }
+
+    #[test]
+    fn plan_waypoints_routes_explosives_over_dry_bridge_and_others_directly() {
+        let mut grid = synthetic_grid(16, 16);
+        for ty in 0..16 {
+            if ty != 3 {
+                set_tile(&mut grid, 8, ty, 1000, MediaDepth::Shallow);
+            }
+        }
+
+        let start = grid.tile(2, 8).unwrap().center;
+        let goal = grid.tile(14, 8).unwrap().center;
+
+        let direct = grid.plan_waypoints(
+            start,
+            goal,
+            None,
+            PathOptions {
+                avoid_wet: false,
+                enemy_threat_weight: 0,
+                max_waypoints: MAX_WAYPOINTS,
+            },
+        );
+        assert_eq!(direct, vec![goal]);
+
+        let dry = grid.plan_waypoints(
+            start,
+            goal,
+            None,
+            PathOptions {
+                avoid_wet: true,
+                enemy_threat_weight: 0,
+                max_waypoints: MAX_WAYPOINTS,
+            },
+        );
+        assert!(
+            (2..=MAX_WAYPOINTS).contains(&dry.len()),
+            "expected dry-bridge detour waypoints, got {dry:?}"
+        );
+        assert_eq!(dry.last().copied(), Some(goal));
+
+        let mut prev = start;
+        for &wp in &dry {
+            assert!(
+                !grid.corridor_has_wet_crossing(prev, wp),
+                "dry route segment {prev:?} -> {wp:?} crossed wet tile"
+            );
+            prev = wp;
+        }
+    }
+
+    #[test]
+    fn plan_waypoints_arcs_around_enemy_threat_zone_when_flanking() {
+        let grid = synthetic_grid(18, 18);
+        let center_enemy = grid.tile(9, 9).unwrap().center;
+        let enemies = [
+            (center_enemy, 250),
+            ((center_enemy.0 + 512, center_enemy.1), 250),
+            ((center_enemy.0 - 512, center_enemy.1), 250),
+        ];
+        let influence = grid.build_influence(&[], &enemies);
+
+        let start = grid.tile(2, 9).unwrap().center;
+        let goal = grid.tile(16, 9).unwrap().center;
+
+        let direct = grid.plan_waypoints(start, goal, Some(&influence), PathOptions::default());
+        assert_eq!(direct, vec![goal]);
+
+        let flank = grid.plan_waypoints(
+            start,
+            goal,
+            Some(&influence),
+            PathOptions {
+                avoid_wet: false,
+                enemy_threat_weight: 16,
+                max_waypoints: MAX_WAYPOINTS,
+            },
+        );
+        assert!(
+            (2..=MAX_WAYPOINTS).contains(&flank.len()),
+            "expected flanking arc waypoints, got {flank:?}"
+        );
+        assert_eq!(flank.last().copied(), Some(goal));
+
+        let max_lateral_dev = flank[..flank.len() - 1]
+            .iter()
+            .map(|&wp| (wp.1 - start.1).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_lateral_dev >= 2 * TILE_WORLD_UNITS,
+            "expected meaningful lateral flanking arc, max_lateral_dev={max_lateral_dev}, flank={flank:?}"
+        );
+    }
+
+    #[test]
+    fn plan_waypoints_caps_winding_path_to_max_waypoints_without_duplicates() {
+        let mut grid = synthetic_grid(20, 16);
+        for ty in 0..12 {
+            set_tile(&mut grid, 4, ty, 0, MediaDepth::Dry);
+        }
+        for ty in 4..16 {
+            set_tile(&mut grid, 8, ty, 0, MediaDepth::Dry);
+        }
+        for ty in 0..12 {
+            set_tile(&mut grid, 12, ty, 0, MediaDepth::Dry);
+        }
+        for ty in 4..16 {
+            set_tile(&mut grid, 16, ty, 0, MediaDepth::Dry);
+        }
+
+        let start = grid.tile(1, 2).unwrap().center;
+        let goal = grid.tile(18, 13).unwrap().center;
+
+        let waypoints = grid.plan_waypoints(
+            start,
+            goal,
+            None,
+            PathOptions {
+                avoid_wet: false,
+                enemy_threat_weight: 0,
+                max_waypoints: 10,
+            },
+        );
+        assert!(waypoints.len() <= MAX_WAYPOINTS);
+        assert!(waypoints.len() >= 2);
+        assert_eq!(waypoints.last().copied(), Some(goal));
+        for pair in waypoints.windows(2) {
+            assert_ne!(pair[0], pair[1], "duplicate consecutive waypoints");
+        }
+    }
 }

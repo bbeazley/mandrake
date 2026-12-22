@@ -1190,3 +1190,70 @@ fn tfl_bot_submits_and_applies_pre_game_unit_trading() {
         "bot must not re-submit unit adjustment on subsequent pre-game ticks"
     );
 }
+
+#[test]
+fn tfl_multi_waypoint_movement_encodes_and_applies() {
+    use mandrake_rec::CommandPayload;
+    use mandrake_server::bot::FORMATION_SHORT_LINE;
+    use mandrake_server::bot::world::{BotCommandEncoder, BotWorldView};
+
+    let dir = SynthTflGameDir::new("multi-wp");
+    let words = mandrake_tag::tag_files::tfl_data_checksums(&dir.root, None).unwrap();
+    let mut desc = mandrake_session::net::tfl_host_description(
+        &mandrake_session::Text(b"TFL Multi WP".to_vec()),
+        &mandrake_session::Text::default(),
+        words,
+    );
+    desc.parameters.mesh = *b"4arm";
+    desc.parameters.game_type = 0;
+    desc.parameters.time_limit = 9_000;
+    let mut b1 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    b1.net_id = 1;
+    b1.field_22 = BOT_MARK;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 2;
+    let game = mandrake_net::tfl::new_game(&desc, &[b1, p1], 0).unwrap();
+    let film_bytes = mandrake_server::tfl_game::film(&game, words, b"", 0, &[], &[]);
+    let mut sim = TflSim::network_game(&dir.root, &film_bytes).unwrap();
+    let bot_player_idx = sim.player_team_for_net_id(1).unwrap().0;
+
+    let view = TflWorldView::new(&sim);
+    let unit_ids: Vec<u16> = (0..view.unit_count())
+        .filter_map(|i| view.unit(i))
+        .filter(|u| u.alive && u.player_index == bot_player_idx)
+        .take(2)
+        .map(|u| u.id)
+        .collect();
+    assert!(!unit_ids.is_empty());
+
+    let waypoints = [
+        (6 * 512, 6 * 512),
+        (12 * 512, 8 * 512),
+        (18 * 512, 14 * 512),
+    ];
+    let mut pkt = view
+        .encode_movement(
+            1,
+            &unit_ids,
+            &waypoints,
+            Some(FORMATION_SHORT_LINE),
+            Some(64),
+        )
+        .expect("TFL multi-waypoint movement should encode");
+
+    match &pkt.payload {
+        CommandPayload::Movement(mv) => {
+            assert_eq!(mv.waypoints.len(), 3);
+            assert_eq!(mv.unit_ids.len(), unit_ids.len());
+        }
+        other => panic!("expected CommandPayload::Movement, got {other:?}"),
+    }
+
+    let mut net = NetGame::new(0, 100);
+    pkt.tick = sim.tick;
+    pkt.player_index = bot_player_idx as u8;
+    net.queue_incoming_command(pkt);
+    net.body(&mut sim)
+        .expect("TFL sim should apply multi-waypoint movement cleanly");
+    assert!(!net.out_of_sync_flag);
+}

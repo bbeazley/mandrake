@@ -3084,7 +3084,7 @@ fn scavenger_hunt_and_flag_rally_route_runners_to_untouched_flags() {
             .iter()
             .find_map(|pkt| match &pkt.payload {
                 CommandPayload::Movement(m) if m.unit_ids.contains(&fast_id) => {
-                    m.waypoints.first().copied()
+                    m.waypoints.last().copied()
                 }
                 _ => None,
             })
@@ -3869,4 +3869,244 @@ fn myth2_bot_captain_encodes_valid_detach_wire_command() {
     assert_eq!(u16::from_be_bytes([raw[4], raw[5]]), 1);
     assert_eq!(u16::from_be_bytes([raw[6], raw[7]]), archer_id);
     assert_ne!(archer_id, melee_id);
+}
+
+#[test]
+fn myth2_multi_waypoint_movement_encodes_and_validates() {
+    use mandrake_server::bot::{FORMATION_SHORT_LINE, encode_movement};
+    use mandrake_sim::formations::FormationDefinition;
+
+    let (mut sim, defs) = build_base_sim(32, 32, &[(0, 0), (1, 1)]);
+    let (_, w1) = spawn_unit(&mut sim, defs.warrior, 0, 0, (4, 16), 200, 200);
+    let (_, w2) = spawn_unit(&mut sim, defs.warrior, 0, 0, (5, 16), 200, 200);
+
+    let waypoints = [
+        (10 * WORLD_UNITS_PER_CELL, 8 * WORLD_UNITS_PER_CELL),
+        (20 * WORLD_UNITS_PER_CELL, 8 * WORLD_UNITS_PER_CELL),
+        (26 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL),
+    ];
+    let pkt = encode_movement(
+        &sim.engine,
+        0,
+        &FormationDefinition::STATIC_DEFAULT,
+        &[w1, w2],
+        &waypoints,
+        Some(FORMATION_SHORT_LINE),
+        Some(128),
+    )
+    .expect("multi-waypoint Myth II movement should encode");
+
+    assert!(is_valid_dedicated_myth2_command(
+        pkt.command_type.to_u8(),
+        &pkt.raw_payload,
+        sim.engine.players.players.len(),
+    ));
+    match pkt.payload {
+        CommandPayload::Movement(mv) => {
+            let decoded_wps: Vec<(i32, i32)> = mv.waypoints.iter().map(|w| (w.x, w.y)).collect();
+            assert_eq!(decoded_wps, waypoints);
+            assert_eq!(mv.unit_ids.len(), 2);
+        }
+        other => panic!("expected CommandPayload::Movement, got {other:?}"),
+    }
+}
+
+#[test]
+fn squad_orders_plan_dry_bridge_for_artillery_and_flank_arc_around_threat() {
+    use mandrake_net::game_kind::GameKind;
+    use mandrake_server::bot::RoleCache;
+    use mandrake_server::bot::micro::MicroMemoryState;
+    use mandrake_server::bot::strategy::{
+        SquadMemoryState, StrategicPlan, build_world_snapshot, issue_squad_tactical_orders,
+    };
+    use mandrake_server::bot::terrain::{CoarseTile, TILE_CELLS, TILE_WORLD_UNITS};
+    use mandrake_sim::formations::FormationDefinition;
+
+    let (mut sim, defs) = build_base_sim(64, 64, &[(0, 0), (1, 1)]);
+    let (_, dwarf_id) = spawn_unit(
+        &mut sim,
+        defs.bomber,
+        0,
+        0,
+        (2 * TILE_CELLS + 2, 8 * TILE_CELLS + 2),
+        120,
+        120,
+    );
+    let (_, _enemy_id) = spawn_unit(
+        &mut sim,
+        defs.warrior,
+        1,
+        1,
+        (14 * TILE_CELLS + 2, 8 * TILE_CELLS + 2),
+        200,
+        200,
+    );
+
+    let mut tiles = Vec::with_capacity(16 * 16);
+    for ty in 0..16i32 {
+        for tx in 0..16i32 {
+            let media = if tx == 8 && ty != 3 {
+                MediaDepth::Shallow
+            } else {
+                MediaDepth::Dry
+            };
+            tiles.push(CoarseTile {
+                tile_x: tx,
+                tile_y: ty,
+                center: (
+                    tx * TILE_WORLD_UNITS + TILE_WORLD_UNITS / 2,
+                    ty * TILE_WORLD_UNITS + TILE_WORLD_UNITS / 2,
+                ),
+                passable_per_mille: 1000,
+                mean_z: 0,
+                media,
+            });
+        }
+    }
+    let terrain = TerrainGrid::from_tiles(16 * TILE_CELLS, 16 * TILE_CELLS, 16, 16, tiles);
+    let mut roles = RoleCache::default();
+    let snapshot = build_world_snapshot(&sim, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+
+    let perch = terrain.tile(12, 8).unwrap().center;
+    let plan = StrategicPlan {
+        mode: GameModeKind::BodyCount,
+        posture: StrategicPosture::PokeAndScreen {
+            perch_pos: perch,
+            screen_pos: terrain.tile(13, 8).unwrap().center,
+            threat_pos: terrain.tile(14, 8).unwrap().center,
+        },
+        our_value: snapshot.our_value,
+        total_enemy_value: snapshot.enemy_by_team.values().sum(),
+        active_enemy_teams: 1,
+        learned_macro: None,
+        recommended_formation: None,
+        updated_tick: 10,
+    };
+    let mut squad_mem = SquadMemoryState::default();
+    let micro_mem = MicroMemoryState::default();
+    let params = BotParams::for_game(GameKind::Myth2, BotDifficulty::Hard);
+
+    let cmds = issue_squad_tactical_orders(
+        &sim,
+        10,
+        0,
+        &FormationDefinition::STATIC_DEFAULT,
+        &params,
+        &mut roles,
+        &plan,
+        &snapshot,
+        &terrain,
+        &influence,
+        &micro_mem,
+        &mut squad_mem,
+        4,
+    );
+    let art_move = cmds
+        .iter()
+        .find_map(|p| match &p.payload {
+            CommandPayload::Movement(mv) if mv.unit_ids.contains(&dwarf_id) => Some(mv),
+            _ => None,
+        })
+        .expect("artillery squad should emit movement command");
+    assert!(
+        (2..=4).contains(&art_move.waypoints.len()),
+        "artillery should route around river via dry bridge with 2..=4 waypoints, got {:?}",
+        art_move.waypoints
+    );
+    assert_eq!(art_move.waypoints.last().map(|w| (w.x, w.y)), Some(perch));
+
+    let (mut flank_sim, fdefs) = build_base_sim(72, 72, &[(0, 0), (1, 1)]);
+    for i in 0..4 {
+        spawn_unit(
+            &mut flank_sim,
+            fdefs.warrior,
+            0,
+            0,
+            (2 * TILE_CELLS + 2 + i, 9 * TILE_CELLS + 2),
+            200,
+            200,
+        );
+    }
+    let threat_pos = (9 * TILE_WORLD_UNITS + 1024, 9 * TILE_WORLD_UNITS + 1024);
+    for i in 0..4 {
+        spawn_unit(
+            &mut flank_sim,
+            fdefs.warrior,
+            1,
+            1,
+            (9 * TILE_CELLS + 2 + i, 9 * TILE_CELLS + 2),
+            200,
+            200,
+        );
+    }
+    let open_tiles: Vec<CoarseTile> = (0..18i32)
+        .flat_map(|ty| {
+            (0..18i32).map(move |tx| CoarseTile {
+                tile_x: tx,
+                tile_y: ty,
+                center: (
+                    tx * TILE_WORLD_UNITS + TILE_WORLD_UNITS / 2,
+                    ty * TILE_WORLD_UNITS + TILE_WORLD_UNITS / 2,
+                ),
+                passable_per_mille: 1000,
+                mean_z: 0,
+                media: MediaDepth::Dry,
+            })
+        })
+        .collect();
+    let open_terrain =
+        TerrainGrid::from_tiles(18 * TILE_CELLS, 18 * TILE_CELLS, 18, 18, open_tiles);
+    let mut flank_roles = RoleCache::default();
+    let flank_snap = build_world_snapshot(&flank_sim, &mut flank_roles, 0, 0);
+    let flank_inf =
+        open_terrain.build_influence(&flank_snap.friendly_points, &flank_snap.enemy_points);
+    let flank_goal = open_terrain.tile(15, 9).unwrap().center;
+    let flank_plan = StrategicPlan {
+        mode: GameModeKind::BodyCount,
+        posture: StrategicPosture::FlankAttack {
+            center_goal: open_terrain.tile(6, 9).unwrap().center,
+            flank_goal,
+            scout_goal: None,
+            threat_pos,
+        },
+        our_value: flank_snap.our_value,
+        total_enemy_value: flank_snap.enemy_by_team.values().sum(),
+        active_enemy_teams: 1,
+        learned_macro: None,
+        recommended_formation: None,
+        updated_tick: 10,
+    };
+    let mut flank_mem = SquadMemoryState::default();
+    let flank_cmds = issue_squad_tactical_orders(
+        &flank_sim,
+        10,
+        0,
+        &FormationDefinition::STATIC_DEFAULT,
+        &params,
+        &mut flank_roles,
+        &flank_plan,
+        &flank_snap,
+        &open_terrain,
+        &flank_inf,
+        &micro_mem,
+        &mut flank_mem,
+        4,
+    );
+    let flank_move = flank_cmds
+        .iter()
+        .find_map(|p| match &p.payload {
+            CommandPayload::Movement(mv)
+                if mv.waypoints.last().map(|w| (w.x, w.y)) == Some(flank_goal) =>
+            {
+                Some(mv)
+            }
+            _ => None,
+        })
+        .expect("flank wing should emit movement command");
+    assert!(
+        (2..=4).contains(&flank_move.waypoints.len()),
+        "flank wing should arc around enemy threat with 2..=4 waypoints, got {:?}",
+        flank_move.waypoints
+    );
 }
