@@ -11,21 +11,18 @@ use mandrake_server::game::Server;
 use mandrake_server::rooms::{RoomManager, ServerRoomBackend, run_control_server};
 use tracing::{info, warn};
 
-const USAGE: &str = "usage: mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS] [--bot-params PATH] [--bot-policy PATH]";
+const USAGE: &str = "usage:\n  mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS] [--bot-params PATH] [--bot-policy PATH]\n  mandrake-server --film-stats FILM.m2rec --data-dir DIR [--plugins-dir DIR] [--out JSON]";
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stdout)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
     let mut config: Option<PathBuf> = None;
     let mut games: Option<u32> = None;
     let mut lobby_timeout: Option<Duration> = None;
     let mut bot_params: Option<PathBuf> = None;
     let mut bot_policy: Option<PathBuf> = None;
+    let mut film_stats: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut plugins_dir: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -54,6 +51,28 @@ fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow!("--bot-policy PATH\n{USAGE}"))?;
                 bot_policy = Some(PathBuf::from(raw));
             }
+            "--film-stats" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--film-stats FILM.m2rec\n{USAGE}"))?;
+                film_stats = Some(PathBuf::from(raw));
+            }
+            "--data-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--data-dir DIR\n{USAGE}"))?;
+                data_dir = Some(PathBuf::from(raw));
+            }
+            "--plugins-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--plugins-dir DIR\n{USAGE}"))?;
+                plugins_dir = Some(PathBuf::from(raw));
+            }
+            "--out" => {
+                let raw = args.next().ok_or_else(|| anyhow!("--out JSON\n{USAGE}"))?;
+                out_path = Some(PathBuf::from(raw));
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -62,6 +81,39 @@ fn main() -> anyhow::Result<()> {
             _ => bail!("{a}?\n{USAGE}"),
         }
     }
+
+    if let Some(film_path) = film_stats {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .init();
+        let data_dir =
+            data_dir.ok_or_else(|| anyhow!("--film-stats requires --data-dir DIR\n{USAGE}"))?;
+        let summary = mandrake_server::stats::replay_film_stats(
+            &film_path,
+            &data_dir,
+            plugins_dir.as_deref(),
+        )?;
+        let mut json = serde_json::to_string_pretty(&summary)?;
+        json.push('\n');
+        if let Some(out) = out_path {
+            std::fs::write(&out, json).with_context(|| format!("writing {}", out.display()))?;
+        } else {
+            print!("{json}");
+        }
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stdout)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
     let mut config = match config {
         Some(path) => Config::load(&path)?,
         None => match Config::resolve_default()? {

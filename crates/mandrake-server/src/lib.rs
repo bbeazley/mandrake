@@ -12,5 +12,6 @@ pub mod owner;
 pub mod proxy;
 pub mod rooms;
 pub mod site;
+pub mod stats;
 pub mod tfl_game;
 pub mod ws;

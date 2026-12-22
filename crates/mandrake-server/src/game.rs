@@ -1787,7 +1787,34 @@ impl Server {
             mandrake_rec::writer::subgroup_for_name(name.as_bytes(), &[]),
             &data,
         );
-        self.save_film("m2rec", &file, end_tick, commands.len())
+        let path = self.save_film("m2rec", &file, end_tick, commands.len())?;
+        let ended_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let film_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let map_name = crate::stats::decode_myth2_text(&self.description.map_name);
+        let summary = crate::stats::build_match_summary(
+            sim,
+            Some(game),
+            crate::stats::MatchSummaryMeta {
+                film: film_name,
+                ended_unix,
+                game_name: &self.config.name,
+                map_tag: None,
+                map_name: (!map_name.is_empty()).then_some(map_name.as_str()),
+                bot_difficulty: Some(self.bot_difficulty.as_str()),
+            },
+        );
+        if let Err(e) = crate::stats::write_match_summary(&path, &summary) {
+            warn!(
+                "game: could not write match stats sidecar for {}: {e}",
+                path.display()
+            );
+        }
+        Some(path)
     }
 
     pub(crate) fn save_film(
