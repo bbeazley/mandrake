@@ -2906,6 +2906,17 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         };
     }
 
+    let we_hold_hill = (0..world.objective_flag_count())
+        .filter_map(|i| world.objective_flag(i))
+        .any(|f| f.position == hill_pos && f.holder_team == bot_team);
+    if we_hold_hill {
+        return StrategicPosture::ControlHill {
+            hill_pos,
+            capture_radius: LMOTH_CAPTURE_RADIUS,
+            threat_pos,
+        };
+    }
+
     let hill_watch_radius = LMOTH_CAPTURE_RADIUS + 5 * WORLD_UNITS_PER_CELL;
     let mut rival_teams_on_hill = Vec::new();
     let mut enemy_value_on_hill = 0i32;
@@ -2919,30 +2930,26 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         }
     }
 
-    let lone_weak_holder = active_enemy_teams == 1
-        && rival_teams_on_hill.len() == 1
+    if active_enemy_teams >= 2 && rival_teams_on_hill.len() >= 2 {
+        let stage_pos = terrain.choose_high_ground_staging(
+            snapshot.army_center,
+            hill_pos,
+            LMOTH_CAPTURE_RADIUS + 2 * WORLD_UNITS_PER_CELL,
+            LMOTH_CAPTURE_RADIUS + 7 * WORLD_UNITS_PER_CELL,
+            influence,
+        );
+        return StrategicPosture::StageOutsideHill {
+            hill_pos,
+            stage_pos,
+            capture_radius: LMOTH_CAPTURE_RADIUS,
+        };
+    }
+
+    let weak_holder = rival_teams_on_hill.len() == 1
         && i64::from(enemy_value_on_hill) * 100
             <= i64::from(snapshot.our_value) * i64::from(params.lmoth_early_push_ratio_pct);
 
-    if let Some(eval) = policy_eval
-        && !(active_enemy_teams >= 2 && rival_teams_on_hill.len() >= 2)
-    {
-        let w = params.policy_weight_pct.clamp(0, 100);
-        let contest_prior = if lone_weak_holder { 550 } else { 0 };
-        let stage_prior = if active_enemy_teams >= 2 { 450 } else { 180 };
-        let contest_s =
-            ((eval.macro_logits[MacroAction::ContestObjective.index()] * w) / 100) + contest_prior;
-        let stage_logit = eval.macro_logits[MacroAction::StageNearObjective.index()]
-            .max(eval.macro_logits[MacroAction::HoldOrCrestPerch.index()]);
-        let stage_s = ((stage_logit * w) / 100) + stage_prior;
-        if contest_s >= stage_s && (lone_weak_holder || active_enemy_teams <= 1) {
-            return StrategicPosture::ControlHill {
-                hill_pos,
-                capture_radius: LMOTH_CAPTURE_RADIUS,
-                threat_pos,
-            };
-        }
-    } else if lone_weak_holder {
+    if weak_holder || (active_enemy_teams <= 1 && rival_teams_on_hill.is_empty()) {
         return StrategicPosture::ControlHill {
             hill_pos,
             capture_radius: LMOTH_CAPTURE_RADIUS,
@@ -2950,18 +2957,41 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         };
     }
 
-    let stage_pos = terrain.choose_high_ground_staging(
-        snapshot.army_center,
-        hill_pos,
-        LMOTH_CAPTURE_RADIUS + 2 * WORLD_UNITS_PER_CELL,
-        LMOTH_CAPTURE_RADIUS + 7 * WORLD_UNITS_PER_CELL,
-        influence,
-    );
-    StrategicPosture::StageOutsideHill {
-        hill_pos,
-        stage_pos,
-        capture_radius: LMOTH_CAPTURE_RADIUS,
+    if let Some(eval) = policy_eval {
+        let w = params.policy_weight_pct.clamp(0, 100);
+        let contest_s = (eval.macro_logits[MacroAction::ContestObjective.index()] * w) / 100;
+        let engage_logit = eval.macro_logits[MacroAction::DirectAdvance.index()]
+            .max(eval.macro_logits[MacroAction::FlankMove.index()]);
+        let engage_s = (engage_logit * w) / 100;
+        if contest_s > engage_s {
+            return StrategicPosture::ControlHill {
+                hill_pos,
+                capture_radius: LMOTH_CAPTURE_RADIUS,
+                threat_pos,
+            };
+        }
     }
+
+    let posture = evaluate_body_count_posture(
+        world,
+        params,
+        snapshot,
+        terrain,
+        influence,
+        primary_threat,
+        active_enemy_teams,
+        policy_eval,
+        rng,
+    );
+    if rival_teams_on_hill.is_empty() && matches!(posture, StrategicPosture::HoldHighGround { .. })
+    {
+        return StrategicPosture::ControlHill {
+            hill_pos,
+            capture_radius: LMOTH_CAPTURE_RADIUS,
+            threat_pos,
+        };
+    }
+    posture
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4470,5 +4500,324 @@ fn roam_waypoint<W: BotWorldView + ?Sized>(
         (center.0 + jitter_x, center.1 + jitter_y)
     } else {
         center
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::roles::{UnitProfile, default_melee_profile};
+    use crate::bot::world::{
+        BotPlayerInfo, CellTerrainSample, ObjectiveFlagView, ProjectileFlightView, UnitView,
+    };
+
+    struct LmothTestWorld {
+        game_timer: i32,
+        units: Vec<UnitView>,
+        flags: Vec<ObjectiveFlagView>,
+    }
+
+    impl LmothTestWorld {
+        fn new(game_timer: i32, hill_pos: (i32, i32), holder_team: i16) -> Self {
+            Self {
+                game_timer,
+                units: Vec::new(),
+                flags: vec![ObjectiveFlagView {
+                    position: hill_pos,
+                    holder_team,
+                    original_team: -1,
+                    is_movable_ball: false,
+                    object_index: -1,
+                    object_identifier: 0,
+                    touched_mask: 0,
+                }],
+            }
+        }
+
+        fn add_unit(&mut self, team: i16, cell_pos: (i32, i32), health: i32) {
+            let slot = self.units.len();
+            let pos = (
+                cell_pos.0 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+                cell_pos.1 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+            );
+            self.units.push(UnitView {
+                slot,
+                id: (slot + 1) as u16,
+                definition: 0,
+                player_index: team,
+                team,
+                position: pos,
+                z: 0,
+                velocity: (0, 0),
+                facing: 0,
+                health,
+                max_health: 400,
+                alive: true,
+                controllable: team == 0,
+                invisible: false,
+                perceivable_by_enemy: true,
+                submerged: false,
+                in_melee_swing: false,
+                has_target_order: false,
+                target_slot: None,
+                has_attack_location_order: false,
+                attack_location: (0, 0),
+                skip_ranged_squad_move: false,
+                auto_engage_range: 0,
+                is_vip: false,
+                is_prey: false,
+            });
+        }
+    }
+
+    impl BotWorldView for LmothTestWorld {
+        fn current_tick(&self) -> u32 {
+            100
+        }
+
+        fn is_game_over(&self) -> bool {
+            false
+        }
+
+        fn is_pre_game(&self) -> bool {
+            false
+        }
+
+        fn game_type(&self) -> i16 {
+            GAME_TYPE_LAST_MAN_ON_THE_HILL
+        }
+
+        fn game_state(&self) -> i16 {
+            2
+        }
+
+        fn game_timer(&self) -> i32 {
+            self.game_timer
+        }
+
+        fn game_time(&self) -> i32 {
+            self.game_timer
+        }
+
+        fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo> {
+            let team = i16::from(net_id.checked_sub(1)?);
+            Some(BotPlayerInfo {
+                player_index: team,
+                team,
+            })
+        }
+
+        fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
+            team_a == team_b
+        }
+
+        fn map_cells(&self) -> (i32, i32) {
+            (48, 48)
+        }
+
+        fn has_terrain_cells(&self) -> bool {
+            false
+        }
+
+        fn has_terrain_heights(&self) -> bool {
+            false
+        }
+
+        fn sample_cell_terrain(&self, _cx: i32, _cy: i32) -> CellTerrainSample {
+            CellTerrainSample::default()
+        }
+
+        fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
+            0
+        }
+
+        fn is_point_wet_for_explosives(&self, _pos: (i32, i32)) -> bool {
+            false
+        }
+
+        fn definition_count(&self) -> usize {
+            1
+        }
+
+        fn classify_definition(&self, _def_idx: usize) -> UnitProfile {
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                ..default_melee_profile()
+            }
+        }
+
+        fn unit_count(&self) -> usize {
+            self.units.len()
+        }
+
+        fn unit(&self, slot: usize) -> Option<UnitView> {
+            self.units.get(slot).copied()
+        }
+
+        fn flight_count(&self) -> usize {
+            0
+        }
+
+        fn flight(&self, _index: usize) -> Option<ProjectileFlightView> {
+            None
+        }
+
+        fn objective_flag_count(&self) -> usize {
+            self.flags.len()
+        }
+
+        fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView> {
+            self.flags.get(index).copied()
+        }
+    }
+
+    fn eval_lmoth(world: &LmothTestWorld, params: &BotParams) -> StrategicPosture {
+        let mut roles = RoleCache::default();
+        let terrain = TerrainGrid::from_world_view(world);
+        let snapshot = build_world_snapshot_view(world, &mut roles, 0, 0);
+        let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+        let mut rng = BotRng::new(42, 1);
+        let plan = evaluate_strategic_plan_view(
+            world,
+            100,
+            0,
+            params,
+            &snapshot,
+            &terrain,
+            &influence,
+            &mut roles,
+            &TacticalPolicyNet::TRAINED_V3,
+            &mut rng,
+        );
+        plan.posture
+    }
+
+    fn hill_center() -> (i32, i32) {
+        (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL)
+    }
+
+    #[test]
+    fn lmoth_multi_team_two_rivals_on_hill_stages_outside() {
+        let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS + 4_000, hill_center(), -1);
+        world.add_unit(0, (8, 24), 400);
+        world.add_unit(0, (9, 24), 400);
+        world.add_unit(1, (24, 24), 400);
+        world.add_unit(1, (24, 25), 400);
+        world.add_unit(2, (25, 24), 400);
+        world.add_unit(2, (25, 25), 400);
+
+        let posture = eval_lmoth(&world, &BotParams::NORMAL);
+        assert!(
+            matches!(
+                posture,
+                StrategicPosture::StageOutsideHill {
+                    capture_radius: LMOTH_CAPTURE_RADIUS,
+                    ..
+                }
+            ),
+            "expected StageOutsideHill when 2+ rivals brawl on hill, got {posture:?}"
+        );
+    }
+
+    #[test]
+    fn lmoth_multi_team_holding_hill_defends_with_control_hill() {
+        let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS + 4_000, hill_center(), 0);
+        world.add_unit(0, (24, 24), 400);
+        world.add_unit(1, (23, 24), 400);
+        world.add_unit(2, (25, 24), 400);
+
+        let posture = eval_lmoth(&world, &BotParams::NORMAL);
+        assert!(
+            matches!(
+                posture,
+                StrategicPosture::ControlHill {
+                    capture_radius: LMOTH_CAPTURE_RADIUS,
+                    ..
+                }
+            ),
+            "expected ControlHill when we already hold the hill, got {posture:?}"
+        );
+    }
+
+    #[test]
+    fn lmoth_multi_team_zero_rivals_on_hill_never_stalls_outside() {
+        let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS + 4_000, hill_center(), -1);
+        world.add_unit(0, (8, 24), 400);
+        world.add_unit(0, (9, 24), 400);
+        world.add_unit(1, (40, 8), 400);
+        world.add_unit(1, (41, 8), 400);
+        world.add_unit(2, (40, 40), 400);
+        world.add_unit(2, (41, 40), 400);
+
+        for use_policy in [true, false] {
+            let mut params = BotParams::NORMAL;
+            params.use_learned_policy = use_policy;
+            let posture = eval_lmoth(&world, &params);
+            assert!(
+                matches!(
+                    posture,
+                    StrategicPosture::ControlHill { .. }
+                        | StrategicPosture::Advance { .. }
+                        | StrategicPosture::FlankAttack { .. }
+                        | StrategicPosture::PokeAndScreen { .. }
+                ),
+                "expected active posture with 0 rivals on hill (use_policy={use_policy}), got {posture:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lmoth_one_v_one_before_endgame_never_stages_outside() {
+        let mut off_hill = LmothTestWorld::new(LMOTH_ENDGAME_TICKS + 4_000, hill_center(), -1);
+        off_hill.add_unit(0, (8, 24), 400);
+        off_hill.add_unit(1, (40, 24), 400);
+        off_hill.add_unit(1, (41, 24), 400);
+        let posture_off = eval_lmoth(&off_hill, &BotParams::NORMAL);
+        assert!(
+            matches!(
+                posture_off,
+                StrategicPosture::ControlHill {
+                    capture_radius: LMOTH_CAPTURE_RADIUS,
+                    ..
+                }
+            ),
+            "expected ControlHill in 1v1 when enemy is off-hill, got {posture_off:?}"
+        );
+
+        let mut stronger_on_hill =
+            LmothTestWorld::new(LMOTH_ENDGAME_TICKS + 4_000, hill_center(), 1);
+        stronger_on_hill.add_unit(0, (8, 24), 400);
+        stronger_on_hill.add_unit(1, (24, 24), 400);
+        stronger_on_hill.add_unit(1, (25, 24), 400);
+        stronger_on_hill.add_unit(1, (24, 25), 400);
+        for use_policy in [true, false] {
+            let mut params = BotParams::NORMAL;
+            params.use_learned_policy = use_policy;
+            let posture_strong = eval_lmoth(&stronger_on_hill, &params);
+            assert!(
+                !matches!(posture_strong, StrategicPosture::StageOutsideHill { .. }),
+                "1v1 LMOTH must not stall in StageOutsideHill (use_policy={use_policy}), got {posture_strong:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lmoth_endgame_commits_hill() {
+        let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS - 100, hill_center(), -1);
+        world.add_unit(0, (8, 24), 400);
+        world.add_unit(1, (24, 24), 400);
+        world.add_unit(2, (25, 24), 400);
+
+        let posture = eval_lmoth(&world, &BotParams::NORMAL);
+        assert!(
+            matches!(
+                posture,
+                StrategicPosture::CommitHill {
+                    capture_radius: LMOTH_CAPTURE_RADIUS,
+                    ..
+                }
+            ),
+            "expected CommitHill in LMOTH endgame, got {posture:?}"
+        );
     }
 }
