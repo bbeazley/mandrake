@@ -971,7 +971,8 @@ impl Server {
                         {
                             if let Some(control) = &self.control {
                                 // The controller decides who may: it answers with Command::Bots.
-                                lobby_chat(control, from, chat);
+                                // Clients whisper .bot to the server, so it goes on whoever it was to.
+                                control.chat(from, &chat.text);
                             } else if self.handle_lobby_bot_chat(host, owner, from, &arg, now) {
                                 meta_dirty = true;
                             }
