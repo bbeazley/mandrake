@@ -550,7 +550,11 @@ impl HostLobby {
     pub fn reopen(&mut self) -> Message {
         self.started = false;
         let d = &mut self.description;
-        d.parameters.options |= game_options::CARRY_VETERANS;
+        if d.parameters.options & game_options::VETERANS != 0 {
+            d.parameters.options |= game_options::CARRY_VETERANS;
+        } else {
+            d.parameters.options &= !game_options::CARRY_VETERANS;
+        }
         if let Some(plugins) = self.lobby_plugins.take() {
             d.plugins = plugins;
             d.parameters.plugin_count = d.plugins.0.len() as u16;
@@ -840,4 +844,72 @@ pub fn team_kick_enabled(players: &[Player], local: u16, chosen: Option<i32>) ->
     chosen.is_some_and(|id| {
         id != i32::from(local) && find(players, id).is_some_and(|p| p.data.team == i32::from(local))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game_description::{GameParameters, PARAMETERS_SIZE, PluginList};
+
+    fn test_description(options: u32) -> GameDescription {
+        let mut parameters = GameParameters::read(&[0; PARAMETERS_SIZE]);
+        parameters.options = options;
+        GameDescription {
+            parameters,
+            plugins: PluginList::default(),
+            foundation_checksum: 0,
+            field_230: 0,
+            flags: 0,
+            player_count: 1,
+            game_name: b"test".to_vec(),
+            map_name: b"map".to_vec(),
+        }
+    }
+
+    fn decode_description(msg: &Message) -> GameDescription {
+        match &msg.body {
+            Body::GameDescription(raw) => GameDescription::read(raw).expect("valid description"),
+            other => panic!("expected GameDescription, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reopen_sets_carry_veterans_when_veterans_enabled() {
+        let mut lobby = HostLobby::new(test_description(game_options::VETERANS));
+        lobby.start(1);
+
+        let msg = lobby.reopen();
+        let advertised = decode_description(&msg);
+
+        assert!(!lobby.started());
+        assert_ne!(
+            lobby.description().parameters.options & game_options::CARRY_VETERANS,
+            0
+        );
+        assert_ne!(
+            advertised.parameters.options & game_options::CARRY_VETERANS,
+            0
+        );
+    }
+
+    #[test]
+    fn reopen_clears_carry_veterans_when_veterans_disabled() {
+        for initial_options in [0, game_options::CARRY_VETERANS] {
+            let mut lobby = HostLobby::new(test_description(initial_options));
+            lobby.start(1);
+
+            let msg = lobby.reopen();
+            let advertised = decode_description(&msg);
+
+            assert!(!lobby.started());
+            assert_eq!(
+                lobby.description().parameters.options & game_options::CARRY_VETERANS,
+                0
+            );
+            assert_eq!(
+                advertised.parameters.options & game_options::CARRY_VETERANS,
+                0
+            );
+        }
+    }
 }
