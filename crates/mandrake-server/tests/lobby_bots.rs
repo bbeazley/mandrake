@@ -1603,6 +1603,10 @@ fn a_controller_decides_who_may_add_bots() {
     writeln!(ctl, r#"{{"id":1,"cmd":"bots","player":{id},"arg":"2"}}"#).unwrap();
     wait_for_bot_count(&mut guest, clock, 2);
 
+    // The program's own, for a host setting: fill the map's empty starts (4 starts, 1 player).
+    writeln!(ctl, r#"{{"id":2,"cmd":"bots","arg":"max"}}"#).unwrap();
+    wait_for_bot_count(&mut guest, clock, 3);
+
     signal.stop.store(true, Ordering::Release);
     guest.leave();
     drop(ctl);
