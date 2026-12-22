@@ -73,9 +73,18 @@ pub struct ServerHostConfig {
     pub allow_downloads: bool,
     pub allow_peer_uploads: bool,
     pub metaserver: MetaserverHostForm,
+    remembered_maps: [Option<String>; 3],
 }
 
 impl ServerHostConfig {
+    fn game_index(game: Game) -> usize {
+        match game {
+            Game::Myth2 => 0,
+            Game::Tfl => 1,
+            Game::Myth3 => 2,
+        }
+    }
+
     pub fn default_name_for(game: Game) -> &'static str {
         match game {
             Game::Myth2 => DEFAULT_MYTH2_NAME,
@@ -117,6 +126,7 @@ impl ServerHostConfig {
             allow_downloads: false,
             allow_peer_uploads: false,
             metaserver: MetaserverHostForm::default(),
+            remembered_maps: Default::default(),
         }
     }
 
@@ -133,15 +143,16 @@ impl ServerHostConfig {
         {
             self.name = Self::default_name_for(new_game).to_owned();
         }
-        let trimmed_map = self.map.trim();
-        if trimmed_map.is_empty()
-            || matches!(
-                trimmed_map,
-                DEFAULT_MYTH2_MAP | DEFAULT_TFL_MAP | DEFAULT_MYTH3_MAP
-            )
-        {
-            self.map = Self::default_map_for(new_game).to_owned();
+        let prev_idx = Self::game_index(self.game);
+        if self.map.trim().is_empty() {
+            self.remembered_maps[prev_idx] = None;
+        } else {
+            self.remembered_maps[prev_idx] = Some(self.map.clone());
         }
+        let next_idx = Self::game_index(new_game);
+        self.map = self.remembered_maps[next_idx]
+            .clone()
+            .unwrap_or_else(|| Self::default_map_for(new_game).to_owned());
         if new_game == Game::Tfl {
             self.metaserver.enabled = false;
         }
@@ -719,6 +730,7 @@ mod tests {
                 password: "meta-password".to_owned(),
                 room_id: 2,
             },
+            remembered_maps: Default::default(),
         };
 
         let saved_path = cfg
@@ -761,6 +773,7 @@ mod tests {
                 host: "ignored.example.com:6321".to_owned(),
                 ..Default::default()
             },
+            remembered_maps: Default::default(),
         };
         let tfl_toml = tfl_cfg.to_toml(&dir.join("TFL"));
         assert!(tfl_toml.contains("game_kind = \"tfl\""));
@@ -790,6 +803,7 @@ mod tests {
                 password: "pw".to_owned(),
                 room_id: 1,
             },
+            remembered_maps: Default::default(),
         };
         let m3_toml = m3_cfg.to_toml(&dir.join("Myth III"));
         assert!(m3_toml.contains("game_kind = \"myth3\""));
@@ -846,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn on_game_changed_updates_untouched_defaults_and_preserves_custom_values() {
+    fn on_game_changed_updates_untouched_defaults_and_remembers_per_game_maps() {
         let dir = Path::new("/tmp/mandrake-test-cfg");
         let mut cfg = ServerHostConfig::default_for(dir);
         assert_eq!(cfg.name, DEFAULT_MYTH2_NAME);
@@ -864,7 +878,32 @@ mod tests {
         cfg.map = "10ph".to_owned();
         cfg.on_game_changed(Game::Myth2);
         assert_eq!(cfg.name, "My Custom Lobby");
+        assert_eq!(cfg.map, DEFAULT_MYTH2_MAP);
+
+        cfg.on_game_changed(Game::Myth3);
+        assert_eq!(cfg.name, "My Custom Lobby");
         assert_eq!(cfg.map, "10ph");
+    }
+
+    #[test]
+    fn on_game_changed_does_not_carry_tfl_map_into_myth3_and_restores_on_return() {
+        let dir = Path::new("/tmp/mandrake-test-cfg");
+        let mut cfg = ServerHostConfig::default_for(dir);
+        cfg.on_game_changed(Game::Tfl);
+        cfg.map = "thhi".to_owned();
+
+        cfg.on_game_changed(Game::Myth3);
+        assert_eq!(cfg.map, DEFAULT_MYTH3_MAP);
+
+        cfg.on_game_changed(Game::Tfl);
+        assert_eq!(cfg.map, "thhi");
+
+        cfg.map = "   ".to_owned();
+        cfg.on_game_changed(Game::Myth3);
+        assert_eq!(cfg.map, DEFAULT_MYTH3_MAP);
+
+        cfg.on_game_changed(Game::Tfl);
+        assert_eq!(cfg.map, DEFAULT_TFL_MAP);
     }
 
     #[cfg(unix)]
