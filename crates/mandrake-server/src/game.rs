@@ -1224,11 +1224,48 @@ impl Server {
         let mut net = Net::new(endpoint, clock);
         net.core.map_loaded();
         let bot_ids = net.endpoint().bot_ids();
-        let mut bot_roster = crate::bot::BotMatchRoster::from_sim_with_difficulty(
-            &sim,
+        let bot_overrides = if bot_ids.is_empty() {
+            crate::bot::BotOverrides::default()
+        } else {
+            let header = mandrake_net::client::film(game.clone(), &[], 0, b"Network Game");
+            let (mesh_id, plugin_paths) = match Recording::from_bytes(&header) {
+                Ok(rec) => {
+                    let plugins: Vec<&str> = rec
+                        .header
+                        .active_plugins
+                        .iter()
+                        .filter(|p| !mandrake_m3_in_m2::is_m3_virtual_url(&p.url))
+                        .map(|p| p.name.as_str())
+                        .collect();
+                    let paths = if plugins.is_empty() {
+                        Vec::new()
+                    } else {
+                        let base_len = engine_tag_files(&self.game_dir, &[]).paths.len();
+                        engine_tag_files(&self.game_dir, &plugins)
+                            .paths
+                            .into_iter()
+                            .skip(base_len)
+                            .collect()
+                    };
+                    (rec.header.mesh_tag_id, paths)
+                }
+                Err(_) => (FourCC::new([0; 4]), Vec::new()),
+            };
+            crate::bot::resolve_bot_overrides(
+                &self.game_dir,
+                mesh_id,
+                &plugin_paths,
+                self.config.bot_params.as_deref(),
+                self.config.bot_policy.as_deref(),
+            )
+        };
+        let mut bot_roster = crate::bot::BotMatchRoster::from_world_view_with_overrides(
+            &crate::bot::Myth2WorldView::new(&sim),
             game.seed(),
             &bot_ids,
+            GameKind::Myth2,
             self.bot_difficulty,
+            &bot_overrides,
         );
         let mut next_bot_tick = 0u32;
         let mut speed = GameSpeed::new(GameMode::Network, false, NORMAL_INDEX);

@@ -75,6 +75,36 @@ pub fn parse_arena_game_kind(raw: &str) -> anyhow::Result<GameKind> {
     }
 }
 
+pub fn parse_arena_plugins(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn parse_arena_game_types(raw: &str) -> anyhow::Result<Vec<i16>> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let m: i16 = trimmed
+            .parse()
+            .with_context(|| format!("invalid game type {trimmed:?}"))?;
+        anyhow::ensure!(
+            (0..=12).contains(&m),
+            "invalid game type {m} (expected 0..=12)"
+        );
+        out.push(m);
+    }
+    if out.is_empty() {
+        bail!("at least one game type must be provided");
+    }
+    Ok(out)
+}
+
 pub const fn game_slug(game: GameKind) -> &'static str {
     match game {
         GameKind::Myth2 => "myth2",
@@ -148,6 +178,7 @@ struct PreloadedTflMap {
 
 struct TflArenaEnv {
     data_words: DataChecksums,
+    plugin_path: Option<PathBuf>,
     maps: BTreeMap<FourCC, PreloadedTflMap>,
 }
 
@@ -164,6 +195,7 @@ struct PreloadedM3Map {
 struct M3ArenaEnv {
     foundation_checksum: u32,
     archive: TagArchive,
+    plugins: PluginList,
     maps: BTreeMap<FourCC, PreloadedM3Map>,
 }
 
@@ -193,10 +225,22 @@ impl ArenaEnvironment {
         myth3_dir: Option<&Path>,
         map_ids: &[FourCC],
     ) -> anyhow::Result<Self> {
+        Self::load_for_game_with_plugins(game, game_dir, myth3_dir, map_ids, &[])
+    }
+
+    pub fn load_for_game_with_plugins(
+        game: GameKind,
+        game_dir: &Path,
+        myth3_dir: Option<&Path>,
+        map_ids: &[FourCC],
+        plugins: &[String],
+    ) -> anyhow::Result<Self> {
         let backend = match game {
-            GameKind::Myth2 => ArenaBackend::Myth2(load_myth2_env(game_dir, myth3_dir, map_ids)?),
-            GameKind::Tfl => ArenaBackend::Tfl(load_tfl_env(game_dir, map_ids)?),
-            GameKind::Myth3 => ArenaBackend::Myth3(load_m3_env(game_dir, map_ids)?),
+            GameKind::Myth2 => {
+                ArenaBackend::Myth2(load_myth2_env(game_dir, myth3_dir, map_ids, plugins)?)
+            }
+            GameKind::Tfl => ArenaBackend::Tfl(load_tfl_env(game_dir, map_ids, plugins)?),
+            GameKind::Myth3 => ArenaBackend::Myth3(load_m3_env(game_dir, map_ids, plugins)?),
         };
         Ok(Self {
             game_dir: game_dir.to_path_buf(),
@@ -229,8 +273,18 @@ fn load_myth2_env(
     game_dir: &Path,
     myth3_dir: Option<&Path>,
     map_ids: &[FourCC],
+    plugins: &[String],
 ) -> anyhow::Result<Myth2ArenaEnv> {
-    let base_files = engine_tag_files(game_dir, &[]);
+    let base_only = engine_tag_files(game_dir, &[]);
+    let plugin_refs: Vec<&str> = plugins.iter().map(String::as_str).collect();
+    let base_files = engine_tag_files(game_dir, &plugin_refs);
+    if !base_files.missing_plugins.is_empty() {
+        bail!(
+            "requested Myth II plugin(s) not found in {}: {:?}",
+            game_dir.display(),
+            base_files.missing_plugins
+        );
+    }
     if base_files.paths.is_empty() {
         bail!("no Myth II tag archives found in {}", game_dir.display());
     }
@@ -242,11 +296,33 @@ fn load_myth2_env(
         base_archives.push(arch);
     }
 
+    let mut requested_plugins = Vec::new();
+    for (path, arch) in base_files
+        .paths
+        .iter()
+        .zip(&base_archives)
+        .skip(base_only.paths.len())
+    {
+        let header = arch.header();
+        let plugin_name = mandrake_tag::tag_files::plugin_name(path)
+            .map(|n| mandrake_rec::mac_roman::encode(&n))
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| mandrake_rec::mac_roman::encode(&n.to_string_lossy()))
+                    .unwrap_or_default()
+            });
+        requested_plugins.push(Plugin {
+            checksum: u32::from_be_bytes(header.checksum),
+            name: plugin_name,
+            url: mandrake_net::player_data::until_nul(&header.description).to_vec(),
+        });
+    }
+
     let mut default_maps_archive: Option<TagArchive> = None;
     let mut default_maps_plugin: Option<Plugin> = None;
     let dm_files = engine_tag_files(game_dir, &[mandrake_session::catalog::DEFAULT_MAPS]);
     if dm_files.missing_plugins.is_empty()
-        && dm_files.paths.len() > base_files.paths.len()
+        && dm_files.paths.len() > base_only.paths.len()
         && let Some(dm_path) = dm_files.paths.last()
         && let Ok(dm_arch) = TagArchive::open(&vfs, &dm_path.to_string_lossy())
     {
@@ -276,7 +352,7 @@ fn load_myth2_env(
             .unwrap_or(0);
 
     let gameplay = Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16);
-    let stock_plugins = PluginList::for_entry_point(gameplay, &[]);
+    let stock_plugins = PluginList::for_entry_point(gameplay, &requested_plugins);
 
     let mut maps = BTreeMap::new();
     for &mesh_id in map_ids {
@@ -312,7 +388,11 @@ fn load_myth2_env(
         {
             let mesh = MeshTag::from_bytes(&data).map_err(|e| anyhow!("mesh {mesh_id}: {e}"))?;
             let actions = MeshMapActions::from_mesh_bytes(&data).ok();
-            let plugins = PluginList::for_entry_point(gameplay, std::slice::from_ref(dm_plug));
+            let mut combined = requested_plugins.clone();
+            if !combined.iter().any(|p| p.checksum == dm_plug.checksum) {
+                combined.push(dm_plug.clone());
+            }
+            let plugins = PluginList::for_entry_point(gameplay, &combined);
             maps.insert(
                 mesh_id,
                 PreloadedMap {
@@ -386,10 +466,34 @@ fn load_myth2_env(
     })
 }
 
-fn load_tfl_env(game_dir: &Path, map_ids: &[FourCC]) -> anyhow::Result<TflArenaEnv> {
-    let tags = mandrake_tag::tag_files::open_tfl_tags(game_dir)
+fn load_tfl_env(
+    game_dir: &Path,
+    map_ids: &[FourCC],
+    plugins: &[String],
+) -> anyhow::Result<TflArenaEnv> {
+    anyhow::ensure!(
+        plugins.len() <= 1,
+        "TFL supports at most 1 external plugin at a time, got {}: {:?}",
+        plugins.len(),
+        plugins
+    );
+    let resolved_plugin = match plugins.first() {
+        Some(spec) => {
+            let found = crate::config::find_tfl_plugin(game_dir, spec).ok_or_else(|| {
+                anyhow!(
+                    "requested TFL plugin {spec:?} not found in {}/tags/plugins",
+                    game_dir.display()
+                )
+            })?;
+            Some(found)
+        }
+        None => None,
+    };
+    let plugin_path = resolved_plugin.as_ref().map(|p| p.path.clone());
+    let plugin_checksum = resolved_plugin.as_ref().map(|p| p.checksum);
+    let tags = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path.as_deref())
         .map_err(|e| anyhow!("opening TFL tags in {}: {e}", game_dir.display()))?;
-    let data_words = mandrake_tag::tag_files::tfl_data_checksums(game_dir, None)
+    let data_words = mandrake_tag::tag_files::tfl_data_checksums(game_dir, plugin_checksum)
         .unwrap_or(crate::config::DEFAULT_TFL_DATA_WORDS);
 
     let mut maps = BTreeMap::new();
@@ -443,12 +547,46 @@ fn load_tfl_env(game_dir: &Path, map_ids: &[FourCC]) -> anyhow::Result<TflArenaE
         );
     }
 
-    Ok(TflArenaEnv { data_words, maps })
+    Ok(TflArenaEnv {
+        data_words,
+        plugin_path,
+        maps,
+    })
 }
 
-fn load_m3_env(game_dir: &Path, map_ids: &[FourCC]) -> anyhow::Result<M3ArenaEnv> {
-    let archive = mandrake_tag::m3::open_m3_tags(game_dir)
+fn load_m3_env(
+    game_dir: &Path,
+    map_ids: &[FourCC],
+    plugins: &[String],
+) -> anyhow::Result<M3ArenaEnv> {
+    let plugin_refs: Vec<&str> = plugins.iter().map(String::as_str).collect();
+    let m3_files = mandrake_tag::m3::m3_tag_files_with_plugins(game_dir, &plugin_refs);
+    if !m3_files.missing_plugins.is_empty() {
+        bail!(
+            "requested Myth III plugin(s) not found in {}: {:?}",
+            game_dir.display(),
+            m3_files.missing_plugins
+        );
+    }
+    let base_len = mandrake_tag::m3::m3_tag_files(game_dir).len();
+    let archive = mandrake_tag::m3::open_m3_tag_files(game_dir, &m3_files, false)
         .map_err(|e| anyhow!("opening Myth III tags in {}: {e}", game_dir.display()))?;
+    let vfs = NativeVfs::new(".");
+    let mut active_plugins = Vec::new();
+    for path in m3_files.paths.iter().skip(base_len) {
+        let checksum = TagArchive::open(&vfs, &path.to_string_lossy())
+            .map(|a| u32::from_be_bytes(a.header().checksum))
+            .unwrap_or(0);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned().into_bytes())
+            .unwrap_or_default();
+        active_plugins.push(Plugin {
+            checksum,
+            name,
+            url: Vec::new(),
+        });
+    }
     let foundation_checksum = mandrake_session::m3::m3_dir_foundation_checksum(game_dir);
 
     let mut maps = BTreeMap::new();
@@ -516,6 +654,7 @@ fn load_m3_env(game_dir: &Path, map_ids: &[FourCC]) -> anyhow::Result<M3ArenaEnv
     Ok(M3ArenaEnv {
         foundation_checksum,
         archive,
+        plugins: PluginList(active_plugins),
         maps,
     })
 }
@@ -979,8 +1118,9 @@ fn run_tfl_bot_match(
         .map_err(|e| anyhow!("building TFL new game on {}: {e:?}", spec.map))?;
     game.parameters.seed = spec.seed;
     let init_film = crate::tfl_game::film(&game, env.data_words, b"", 0, &[], &[]);
-    let mut sim = TflSim::network_game(game_dir, &init_film)
-        .map_err(|e| anyhow!("starting TFL sim on {}: {e}", spec.map))?;
+    let mut sim =
+        TflSim::network_game_with_plugin(game_dir, env.plugin_path.as_deref(), &init_film)
+            .map_err(|e| anyhow!("starting TFL sim on {}: {e}", spec.map))?;
 
     let bot_configs: Vec<(u8, BotParams, TacticalPolicyNet)> = spec
         .sides
@@ -1125,7 +1265,7 @@ fn run_m3_bot_match(
         &mandrake_session::Text::default(),
         env.foundation_checksum,
         Some((pre.mesh_id, &pre.map_name)),
-        PluginList::default(),
+        env.plugins.clone(),
     );
     desc.parameters.game_type = spec.game_type;
     desc.parameters.time_limit = spec.max_ticks.clamp(120, 108_000) as i32;

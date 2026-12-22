@@ -591,3 +591,14 @@ resolution) and `Replay Film...` quick-launching without altering `extra_args`.
 `ballistic.toml` stores `mandrake-ballistic` workspace preferences under `[ballistic]` (`theme`,
 `editor_game` = `"myth3"` | `"myth2"`, `m2_target_mode`, `myth2_dir`; overridden per invocation by
 `--game`, `--m2-data`, `--m2-target`, `--theme`).
+
+### Dedicated server bot profiles (`server.toml` & `.bot.toml` / `.policy.toml` sidecars)
+
+`mandrake-server` supports optional top-level `bot_params` and `bot_policy` TOML paths in
+`server.toml` (overridden by `--bot-params <PATH>` and `--bot-policy <PATH>` on the command line).
+When unset or unreadable, the server also checks plugin sidecars next to active plugins in reverse
+load order (`<plugin_path>.bot.toml`, `<plugin_dir>/<plugin_stem>.bot.toml`, and `.policy.toml`)
+followed by per-map sidecars under `<game_dir>/bots/<mesh>.bot.toml` and `<mesh>.policy.toml`,
+falling back to built-in game defaults on missing or invalid files. See
+[server.md](server.md#dedicated-server-bots-mandrake_serverbot) for the full `mandrake-bot-arena`
+mod-training workflow.

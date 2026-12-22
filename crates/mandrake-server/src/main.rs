@@ -11,7 +11,7 @@ use mandrake_server::game::Server;
 use mandrake_server::rooms::{RoomManager, ServerRoomBackend, run_control_server};
 use tracing::{info, warn};
 
-const USAGE: &str = "usage: mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS]";
+const USAGE: &str = "usage: mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS] [--bot-params PATH] [--bot-policy PATH]";
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -24,6 +24,8 @@ fn main() -> anyhow::Result<()> {
     let mut config: Option<PathBuf> = None;
     let mut games: Option<u32> = None;
     let mut lobby_timeout: Option<Duration> = None;
+    let mut bot_params: Option<PathBuf> = None;
+    let mut bot_policy: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -40,6 +42,18 @@ fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow!("--lobby-timeout SECONDS\n{USAGE}"))?;
                 lobby_timeout = Some(parse_lobby_timeout(&raw)?);
             }
+            "--bot-params" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--bot-params PATH\n{USAGE}"))?;
+                bot_params = Some(PathBuf::from(raw));
+            }
+            "--bot-policy" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--bot-policy PATH\n{USAGE}"))?;
+                bot_policy = Some(PathBuf::from(raw));
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -48,7 +62,7 @@ fn main() -> anyhow::Result<()> {
             _ => bail!("{a}?\n{USAGE}"),
         }
     }
-    let config = match config {
+    let mut config = match config {
         Some(path) => Config::load(&path)?,
         None => match Config::resolve_default()? {
             ResolvedConfig::LoadedFile { config, path } => {
@@ -64,6 +78,12 @@ fn main() -> anyhow::Result<()> {
             }
         },
     };
+    if let Some(path) = bot_params {
+        config.bot_params = Some(path);
+    }
+    if let Some(path) = bot_policy {
+        config.bot_policy = Some(path);
+    }
     let stop_at_tick = std::env::var("M2_TEST_STOP_AT_TICK")
         .ok()
         .and_then(|v| v.parse().ok());

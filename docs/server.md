@@ -61,7 +61,7 @@ Myth II, `mandrake-rec` for films, and `mandrake-tag` for game data.
 ## `mandrake-server` command line
 
 ```
-mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS]
+mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS] [--bot-params PATH] [--bot-policy PATH]
 ```
 
 It hosts lobbies one after another (`Server::host_one` in a loop) until `--games N` games have
@@ -110,6 +110,8 @@ config file's folder.
 | `myth3_data` | none | Myth II only: optional Myth III install folder for experimental Myth III mapsets |
 | `m3_maps_dir` | `m3_maps` | Myth II only: folder of Myth III MP `.tag` mapsets and balance overlays (relative to config dir) |
 | `m3_assets_dir` | `m3_assets` | Myth II only: folder of imported Myth III base assets (relative to config dir) |
+| `bot_params` | none | optional path to a `BotParams` TOML file overriding all bots' parameters (relative to config dir; `--bot-params` wins) |
+| `bot_policy` | none | optional path to a quantized `Q8` `TacticalPolicyNet` TOML file overriding all bots' policy network (relative to config dir; `--bot-policy` wins) |
 | `[plugins]` | `allow_downloads = false`, `allow_peer_uploads = false`, `max_download_mb = 512`, optional `offered_plugins` | server-wide HTTP and peer `M2PT` plugin transfer policy: HTTP `/plugins/<checksum>` & `/api/plugins/<checksum>` remain off unless enabled; single-room and multi-room proxies strictly serve active third-party lobby plugins and never stock or patch archives |
 | `[game] description_file` | none | a type-6 message as it travels, as the base description |
 | `[game] map` | | the map's mesh tag, four characters (required unless the base has one) |
@@ -318,11 +320,27 @@ film formats:
   anti-AoE loose formations, squad spacing, wet-dud and friendly-fire splash gating, shoot-step
   ranged kiting (`Hard`), `PickUp` scavenging (pus packets, explosives, and artifacts),
   undead-safe non-duplicate healing, satchel/bottle avoidance, and detonator flanking/specials.
+- **Runtime bot overrides and sidecar discovery (`resolve_bot_overrides`)**: mapmakers and server
+  operators can supply custom trained `BotParams` (`.bot.toml`) and `TacticalPolicyNet`
+  (`.policy.toml`) files for any Myth II, TFL, or Myth III match. Params and policy are resolved
+  independently at match start in priority order:
+  1. explicit `--bot-params` / `--bot-policy` CLI flag or `bot_params` / `bot_policy` key in
+     `server.toml`,
+  2. plugin sidecars beside active plugin files in reverse load order (top plugin wins):
+     `<plugin_path>.bot.toml`, then `<plugin_dir>/<plugin_stem>.bot.toml` (and `.policy.toml`),
+  3. per-map sidecars under `<game_dir>/bots/<mesh>.bot.toml` and `<mesh>.policy.toml`
+     (`<mesh>` sanitized to ASCII alphanumeric).
+  Missing or malformed TOML files log a warning and fall back to the next tier or the game's
+  built-in `BotDifficulty::params_for` / `TacticalPolicyNet::default_for` defaults without
+  blocking match start.
 - **Headless benchmark, behavioral cloning, and trainer (`mandrake-bot-arena`)**: runs
   multi-threaded socket-free lockstep `Simulation` (Myth II), `TflSim` (TFL), and `M3Sim`
   (Myth III) matches plus Myth II `.m2rec` film replays. `bench`, `train`, and `refine-policy`
   accept `--game <myth2|tfl|myth3>` (default `myth2`, resolving `MYTH2_DATA_DIR`, `TFL_DATA_DIR`,
-  or `MYTH3_DATA_DIR` / `--data-dir` and default maps `85gi,10ph,50gu`, `58cm`, or `20ca`):
+  or `MYTH3_DATA_DIR` / `--data-dir` and default maps `85gi,10ph,50gu`, `58cm`, or `20ca`),
+  `--plugins <name1,name2,...>` to layer mod/map plugin archives on top of base tags, and
+  `--game-types <0,1,4,...>` (aliases `--game-type`, `--modes`; validated `0..=12`, rotating across
+  all supported `(map, mode)` pairs):
   `mandrake-bot-arena bench` computes mirrored-seed W/L/D, Elo + 95% CI, damage trade,
   friendly-fire, wet-dud, and projectile dodge rates (with optional `--films-dir` to write
   `.m2rec`/`.tflrec`/`.m3rec` films); `mandrake-bot-arena imitate` performs pure-Rust `.m2rec`
@@ -330,7 +348,12 @@ film formats:
   quantized `Q8` `TacticalPolicyNet`; `mandrake-bot-arena refine-policy` runs L2-anchored mirrored
   self-play output-head refinement (defaulting `--init baked` to `TacticalPolicyNet::default_for`);
   `mandrake-bot-arena train` runs antithetic rank-weighted diagonal NES `BotParams` tuning within
-  humanization clamps using per-game presets (`BotDifficulty::params_for`).
+  humanization clamps using per-game presets (`BotDifficulty::params_for`). Modders can train
+  plugin-specific bot profiles with
+  `mandrake-bot-arena train --plugins MyMod --maps <4CC> --game-types 0,5 --out plugins/MyMod.bot.toml`
+  and `mandrake-bot-arena refine-policy --plugins MyMod --maps <4CC> --game-types 0,5 --out plugins/MyMod.policy.toml`,
+  then drop the resulting sidecars beside the plugin for automatic runtime loading in
+  `mandrake-server`.
 
 ## One lobby and its games (`mandrake_server::game`)
 

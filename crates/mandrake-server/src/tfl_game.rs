@@ -417,12 +417,25 @@ impl Server {
             sim.monster_initializers().len()
         );
         let bot_ids = net.host().bot_ids();
-        let bot_roster = BotMatchRoster::from_world_view_with_game_difficulty(
+        let bot_overrides = if bot_ids.is_empty() {
+            crate::bot::BotOverrides::default()
+        } else {
+            let plugin_paths: Vec<PathBuf> = plugin_path.iter().cloned().collect();
+            crate::bot::resolve_bot_overrides(
+                &self.game_dir,
+                game.parameters.mesh,
+                &plugin_paths,
+                self.config.bot_params.as_deref(),
+                self.config.bot_policy.as_deref(),
+            )
+        };
+        let bot_roster = BotMatchRoster::from_world_view_with_overrides(
             &TflWorldView::new(&sim),
             game.parameters.seed,
             &bot_ids,
             GameKind::Tfl,
             self.bot_difficulty,
+            &bot_overrides,
         );
         let driver = TflDriver {
             sim,

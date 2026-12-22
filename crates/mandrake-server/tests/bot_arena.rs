@@ -10,11 +10,14 @@ use mandrake_rec::tfl::TflRecording;
 use mandrake_server::bot::arena::{
     ArenaEnvironment, ArenaMatchSpec, BenchConfig, RefinePolicyConfig, TrainConfig,
     default_arena_maps, default_arena_modes, film_extension_for_game, game_slug,
-    params_const_name_for_game, parse_arena_game_kind, policy_const_name_for_game,
-    run_bot_match_with_env, run_mirrored_policy_benchmark_with_films, run_nes_training,
-    run_policy_refinement,
+    params_const_name_for_game, parse_arena_game_kind, parse_arena_game_types, parse_arena_plugins,
+    policy_const_name_for_game, run_bot_match_with_env, run_mirrored_policy_benchmark_with_films,
+    run_nes_training, run_policy_refinement,
 };
-use mandrake_server::bot::{BotBrain, BotDifficulty, BotMatchRoster, BotParams, TacticalPolicyNet};
+use mandrake_server::bot::{
+    BotBrain, BotDifficulty, BotMatchRoster, BotOverrides, BotParams, TacticalPolicyNet,
+    resolve_bot_overrides,
+};
 use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
 use mandrake_tag::m3::M3MeshHeader;
 use mandrake_tag::tfl::gor::{GorHeader, GorTagHeader};
@@ -904,4 +907,210 @@ fn m3_headless_arena_runs_match_bench_films_train_and_refine_policy() {
     assert_eq!(refined.history.len(), 1);
     assert_eq!(refined.final_vs_initial.stops, 0);
     assert!(refined.anchor_rms_drift.is_finite());
+}
+
+#[test]
+fn arena_plugins_and_game_types_parsing_validates_range() {
+    assert_eq!(
+        parse_arena_plugins(" MyMod , Patch2 , , Extra.tag "),
+        vec![
+            String::from("MyMod"),
+            String::from("Patch2"),
+            String::from("Extra.tag")
+        ]
+    );
+    assert!(parse_arena_plugins(" , ").is_empty());
+
+    assert_eq!(parse_arena_game_types("0").unwrap(), vec![0]);
+    assert_eq!(
+        parse_arena_game_types("0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12").unwrap(),
+        (0..=12).collect::<Vec<i16>>()
+    );
+    assert!(parse_arena_game_types("").is_err());
+    assert!(parse_arena_game_types(" , ").is_err());
+    assert!(parse_arena_game_types("-1").is_err());
+    assert!(parse_arena_game_types("13").is_err());
+    assert!(parse_arena_game_types("0,99").is_err());
+    assert!(parse_arena_game_types("bc").is_err());
+}
+
+struct TempOverrideDir {
+    root: PathBuf,
+    game: PathBuf,
+}
+
+impl TempOverrideDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("mandrake_{tag}_{}_{nanos}", std::process::id()));
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        Self { root, game }
+    }
+}
+
+impl Drop for TempOverrideDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn bot_override_sidecar_priority_and_graceful_fallback() {
+    let dir = TempOverrideDir::new("bot_overrides");
+    let plugins_dir = dir.game.join("plugins");
+    let bots_dir = dir.game.join("bots");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::create_dir_all(&bots_dir).unwrap();
+
+    let mut params_map = BotParams::NORMAL;
+    params_map.juke_chance_pct = 11;
+    let mut params_plug_low = BotParams::NORMAL;
+    params_plug_low.juke_chance_pct = 22;
+    let mut params_plug_high_stem = BotParams::NORMAL;
+    params_plug_high_stem.juke_chance_pct = 33;
+    let mut params_plug_high_exact = BotParams::NORMAL;
+    params_plug_high_exact.juke_chance_pct = 44;
+    let mut params_explicit = BotParams::NORMAL;
+    params_explicit.juke_chance_pct = 55;
+
+    let mut policy_map = TacticalPolicyNet::TRAINED_V3;
+    policy_map.b1[0] = 11;
+    let mut policy_plug_high = TacticalPolicyNet::TRAINED_V3;
+    policy_plug_high.b1[0] = 22;
+    let mut policy_explicit = TacticalPolicyNet::TRAINED_V3;
+    policy_explicit.b1[0] = 33;
+
+    let plug_low = plugins_dir.join("low_mod.tag");
+    let plug_high = plugins_dir.join("high_mod.tag");
+    std::fs::write(&plug_low, b"").unwrap();
+    std::fs::write(&plug_high, b"").unwrap();
+    let plugin_paths = vec![plug_low.clone(), plug_high.clone()];
+    let mesh = FourCC::new(*b"85gi");
+
+    let map_params_path = bots_dir.join("85gi.bot.toml");
+    let map_policy_path = bots_dir.join("85gi.policy.toml");
+    params_map.save_toml(&map_params_path).unwrap();
+    policy_map.save_toml(&map_policy_path).unwrap();
+
+    let resolved = resolve_bot_overrides(&dir.game, mesh, &plugin_paths, None, None);
+    assert_eq!(resolved.params, Some(params_map));
+    assert_eq!(resolved.policy, Some(policy_map));
+
+    let low_params_path = plugins_dir.join("low_mod.bot.toml");
+    params_plug_low.save_toml(&low_params_path).unwrap();
+    let resolved = resolve_bot_overrides(&dir.game, mesh, &plugin_paths, None, None);
+    assert_eq!(resolved.params, Some(params_plug_low));
+    assert_eq!(resolved.policy, Some(policy_map));
+
+    let high_stem_params_path = plugins_dir.join("high_mod.bot.toml");
+    params_plug_high_stem
+        .save_toml(&high_stem_params_path)
+        .unwrap();
+    let resolved = resolve_bot_overrides(&dir.game, mesh, &plugin_paths, None, None);
+    assert_eq!(resolved.params, Some(params_plug_high_stem));
+
+    let high_exact_params_path = plugins_dir.join("high_mod.tag.bot.toml");
+    let high_exact_policy_path = plugins_dir.join("high_mod.tag.policy.toml");
+    params_plug_high_exact
+        .save_toml(&high_exact_params_path)
+        .unwrap();
+    policy_plug_high.save_toml(&high_exact_policy_path).unwrap();
+    let resolved = resolve_bot_overrides(&dir.game, mesh, &plugin_paths, None, None);
+    assert_eq!(resolved.params, Some(params_plug_high_exact));
+    assert_eq!(resolved.policy, Some(policy_plug_high));
+
+    let explicit_params_path = dir.root.join("explicit.bot.toml");
+    let explicit_policy_path = dir.root.join("explicit.policy.toml");
+    params_explicit.save_toml(&explicit_params_path).unwrap();
+    policy_explicit.save_toml(&explicit_policy_path).unwrap();
+    let resolved = resolve_bot_overrides(
+        &dir.game,
+        mesh,
+        &plugin_paths,
+        Some(&explicit_params_path),
+        Some(&explicit_policy_path),
+    );
+    assert_eq!(resolved.params, Some(params_explicit));
+    assert_eq!(resolved.policy, Some(policy_explicit));
+
+    std::fs::write(&explicit_params_path, "not valid = [toml").unwrap();
+    std::fs::write(&high_exact_params_path, "unknown_key = 999\n").unwrap();
+    let missing_policy = dir.root.join("does_not_exist.policy.toml");
+    let resolved = resolve_bot_overrides(
+        &dir.game,
+        mesh,
+        &plugin_paths,
+        Some(&explicit_params_path),
+        Some(&missing_policy),
+    );
+    assert_eq!(resolved.params, Some(params_plug_high_stem));
+    assert_eq!(resolved.policy, Some(policy_plug_high));
+
+    let empty = resolve_bot_overrides(&dir.game, FourCC::new(*b"zzzz"), &[], None, None);
+    assert_eq!(empty, BotOverrides::default());
+}
+
+#[test]
+fn bot_match_roster_applies_overrides_and_preserves_fallbacks() {
+    let mut custom_params = BotParams::HARD;
+    custom_params.juke_chance_pct = 65;
+    let mut custom_policy = TacticalPolicyNet::TRAINED_V3;
+    custom_policy.b1[0] = 42;
+
+    let overrides = BotOverrides {
+        params: Some(custom_params),
+        policy: Some(custom_policy),
+    };
+    let roster = BotMatchRoster::with_overrides(
+        99,
+        &[3, 1],
+        GameKind::Myth2,
+        BotDifficulty::Easy,
+        &overrides,
+    );
+    assert_eq!(roster.len(), 2);
+    for bot in roster.bots() {
+        assert_eq!(bot.difficulty(), BotDifficulty::Easy);
+        assert_eq!(*bot.params(), custom_params.clamped());
+        assert_eq!(*bot.policy(), custom_policy);
+    }
+
+    let partial = BotOverrides {
+        params: None,
+        policy: Some(custom_policy),
+    };
+    let roster_partial =
+        BotMatchRoster::with_overrides(99, &[1], GameKind::Myth3, BotDifficulty::Hard, &partial);
+    assert_eq!(
+        *roster_partial.bots()[0].params(),
+        BotDifficulty::Hard.params_for(GameKind::Myth3)
+    );
+    assert_eq!(*roster_partial.bots()[0].policy(), custom_policy);
+}
+
+#[test]
+fn arena_missing_plugin_errors_cleanly() {
+    let dir = TempOverrideDir::new("missing_plugin");
+    let missing = vec![String::from("NonExistentModPlugin")];
+    for game in [GameKind::Myth2, GameKind::Tfl, GameKind::Myth3] {
+        let err = ArenaEnvironment::load_for_game_with_plugins(
+            game,
+            &dir.game,
+            None,
+            &[FourCC::new(*b"85gi")],
+            &missing,
+        )
+        .err()
+        .expect("missing plugin should return an error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("NonExistentModPlugin"),
+            "expected missing plugin name in error for {game:?}, got: {msg}"
+        );
+    }
 }

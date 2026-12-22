@@ -104,6 +104,8 @@ pub struct Config {
     pub myth3_data: Option<PathBuf>,
     pub m3_maps_dir: PathBuf,
     pub m3_assets_dir: PathBuf,
+    pub bot_params: Option<PathBuf>,
+    pub bot_policy: Option<PathBuf>,
     pub game: GameConfig,
     pub metaserver: Option<MetaserverHostConfig>,
     pub rooms: RoomsConfig,
@@ -503,6 +505,8 @@ impl Config {
             myth3_data: None,
             m3_maps_dir: base_dir.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR),
             m3_assets_dir: base_dir.join(mandrake_m3_in_m2::M3_ASSETS_SUBDIR),
+            bot_params: None,
+            bot_policy: None,
             game: GameConfig {
                 description_file: None,
                 map: Some(DEFAULT_MYTH2_MAP),
@@ -754,6 +758,12 @@ impl Config {
         );
         let m3_assets_dir = explicit_m3_assets_dir
             .unwrap_or_else(|| base.join(mandrake_m3_in_m2::M3_ASSETS_SUBDIR));
+        let bot_params = string(root.get("bot_params"), "bot_params")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        let bot_policy = string(root.get("bot_policy"), "bot_policy")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
         let name = string(root.get("name"), "name")?.unwrap_or_else(|| match kind {
             GameKind::Myth3 => "Myth III Server".into(),
             GameKind::Myth2 | GameKind::Tfl => "Myth II Server".into(),
@@ -837,6 +847,8 @@ impl Config {
             myth3_data,
             m3_maps_dir,
             m3_assets_dir,
+            bot_params,
+            bot_policy,
             plugins_dir,
             port,
             name,
@@ -1130,7 +1142,7 @@ impl GameConfig {
     }
 }
 
-fn find_tfl_plugin(
+pub(crate) fn find_tfl_plugin(
     data_dir: &Path,
     spec: &str,
 ) -> Option<mandrake_tag::tag_files::TflExternalPlugin> {
@@ -1956,5 +1968,31 @@ mod tests {
         assert!(err.contains("server.toml"), "{err}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bot_params_and_bot_policy_parse_relative_to_config_dir() {
+        let base = Path::new("/srv/myth2-cfg");
+        let cfg = Config::parse(
+            "data_dir = \"/data/myth2\"\nbot_params = \"bots/custom.bot.toml\"\nbot_policy = \"bots/custom.policy.toml\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.bot_params,
+            Some(PathBuf::from("/srv/myth2-cfg/bots/custom.bot.toml"))
+        );
+        assert_eq!(
+            cfg.bot_policy,
+            Some(PathBuf::from("/srv/myth2-cfg/bots/custom.policy.toml"))
+        );
+
+        let blank = Config::parse(
+            "data_dir = \"/data/myth2\"\nbot_params = \"  \"\nbot_policy = \"\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(blank.bot_params, None);
+        assert_eq!(blank.bot_policy, None);
     }
 }

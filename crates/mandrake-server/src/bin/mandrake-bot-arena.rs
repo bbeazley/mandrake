@@ -6,8 +6,8 @@ use mandrake_net::game_kind::GameKind;
 use mandrake_server::bot::arena::{
     ArenaEnvironment, BenchConfig, RefinePolicyConfig, TrainConfig, default_arena_maps,
     default_arena_modes, game_slug, params_const_name_for_game, parse_arena_game_kind,
-    policy_const_name_for_game, run_mirrored_policy_benchmark_with_films, run_nes_training,
-    run_policy_refinement,
+    parse_arena_game_types, parse_arena_plugins, policy_const_name_for_game,
+    run_mirrored_policy_benchmark_with_films, run_nes_training, run_policy_refinement,
 };
 use mandrake_server::bot::imitation::{
     ImitationTrainConfig, extract_imitation_dataset, train_imitation_policy,
@@ -45,7 +45,8 @@ fn print_usage() {
          \x20   --data-dir <PATH>          Game folder (defaults to MYTH2/TFL/MYTH3_DATA_DIR / auto-detect)\n\
          \x20   --myth3-dir <PATH>         Optional Myth III folder for M3-in-M2 maps (myth2 only)\n\
          \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu / 58cm / 20ca)\n\
-         \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
+         \x20   --plugins <LIST>           Optional comma-separated plugin names to layer on top of base tags\n\
+         \x20   --game-types <LIST>        Comma-separated game types 0..=12 (aliases: --game-type, --modes; default: 0,2,9)\n\
          \x20   --pairs <N>                Mirrored-seed pairs (default: 30 -> 60 matches)\n\
          \x20   --max-ticks <T>            Match time limit in ticks (default: 5400)\n\
          \x20   --seed <U32>               Base seed (default: 20261221)\n\
@@ -60,7 +61,8 @@ fn print_usage() {
          \x20   --data-dir <PATH>          Game folder (defaults to MYTH2/TFL/MYTH3_DATA_DIR / auto-detect)\n\
          \x20   --myth3-dir <PATH>         Optional Myth III folder (myth2 only)\n\
          \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu / 58cm / 20ca)\n\
-         \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
+         \x20   --plugins <LIST>           Optional comma-separated plugin names to layer on top of base tags\n\
+         \x20   --game-types <LIST>        Comma-separated game types 0..=12 (aliases: --game-type, --modes; default: 0,2,9)\n\
          \x20   --generations <N>          NES generations (default: 8)\n\
          \x20   --population <N>           Antithetic candidates per generation (default: 8)\n\
          \x20   --eval-pairs <N>           Mirrored pairs per candidate (default: 6)\n\
@@ -86,7 +88,8 @@ fn print_usage() {
          \x20   --data-dir <PATH>          Game folder (defaults to MYTH2/TFL/MYTH3_DATA_DIR / auto-detect)\n\
          \x20   --myth3-dir <PATH>         Optional Myth III folder (myth2 only)\n\
          \x20   --maps <LIST>              Comma-separated 4CC mesh IDs (default: 85gi,10ph,50gu / 58cm / 20ca)\n\
-         \x20   --modes <LIST>             Comma-separated game types (default: 0,2,9)\n\
+         \x20   --plugins <LIST>           Optional comma-separated plugin names to layer on top of base tags\n\
+         \x20   --game-types <LIST>        Comma-separated game types 0..=12 (aliases: --game-type, --modes; default: 0,2,9)\n\
          \x20   --generations <N>          Self-play NES generations (default: 12)\n\
          \x20   --population <N>           Antithetic candidates per generation (default: 8)\n\
          \x20   --eval-pairs <N>           Mirrored pairs per candidate (default: 6)\n\
@@ -113,6 +116,7 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
     let mut myth3_dir: Option<PathBuf> = None;
     let mut maps_raw: Option<String> = None;
     let mut modes_raw: Option<String> = None;
+    let mut plugins_raw: Option<String> = None;
     let mut pairs = 30usize;
     let mut max_ticks = 5_400u32;
     let mut seed_base = 20_261_221u32;
@@ -138,7 +142,8 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
             "--data-dir" => data_dir = Some(PathBuf::from(val)),
             "--myth3-dir" => myth3_dir = Some(PathBuf::from(val)),
             "--maps" => maps_raw = Some(val.clone()),
-            "--modes" => modes_raw = Some(val.clone()),
+            "--plugins" => plugins_raw = Some(val.clone()),
+            "--modes" | "--game-types" | "--game-type" => modes_raw = Some(val.clone()),
             "--pairs" => pairs = val.parse().context("invalid --pairs")?,
             "--max-ticks" => max_ticks = val.parse().context("invalid --max-ticks")?,
             "--seed" => seed_base = val.parse().context("invalid --seed")?,
@@ -157,15 +162,30 @@ fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
     let maps_str = maps_raw.unwrap_or_else(|| default_arena_maps(game).to_owned());
     let modes_str = modes_raw.unwrap_or_else(|| default_arena_modes(game).to_owned());
     let maps = parse_maps(&maps_str)?;
-    let modes = parse_modes(&modes_str)?;
+    let modes = parse_arena_game_types(&modes_str)?;
+    let plugins = plugins_raw
+        .as_deref()
+        .map(parse_arena_plugins)
+        .unwrap_or_default();
     let mut candidate = parse_params_spec(&candidate_spec, game)?;
     let mut baseline = parse_params_spec(&baseline_spec, game)?;
     let candidate_policy = apply_policy_spec(&mut candidate, &candidate_policy_spec, game)?;
     let baseline_policy = apply_policy_spec(&mut baseline, &baseline_policy_spec, game)?;
 
-    let env = ArenaEnvironment::load_for_game(game, &resolved_dir, myth3_dir.as_deref(), &maps)?;
+    let env = ArenaEnvironment::load_for_game_with_plugins(
+        game,
+        &resolved_dir,
+        myth3_dir.as_deref(),
+        &maps,
+        &plugins,
+    )?;
+    let plugins_label = if plugins.is_empty() {
+        String::from("none")
+    } else {
+        plugins.join(",")
+    };
     println!(
-        "Running {} mirrored benchmark: {} ({candidate_spec}, policy={candidate_policy_spec}) vs {} ({baseline_spec}, policy={baseline_policy_spec}) | {} pairs ({} games) | maps={} | modes={modes:?} | max_ticks={max_ticks}",
+        "Running {} mirrored benchmark: {} ({candidate_spec}, policy={candidate_policy_spec}) vs {} ({baseline_spec}, policy={baseline_policy_spec}) | {} pairs ({} games) | maps={} | game_types={modes:?} | plugins={plugins_label} | max_ticks={max_ticks}",
         game_slug(game),
         describe_tier(&candidate, game),
         describe_tier(&baseline, game),
@@ -208,6 +228,7 @@ fn cmd_train(args: &[String]) -> anyhow::Result<()> {
     let mut myth3_dir: Option<PathBuf> = None;
     let mut maps_raw: Option<String> = None;
     let mut modes_raw: Option<String> = None;
+    let mut plugins_raw: Option<String> = None;
     let mut generations = 8usize;
     let mut population = 8usize;
     let mut eval_pairs = 6usize;
@@ -233,7 +254,8 @@ fn cmd_train(args: &[String]) -> anyhow::Result<()> {
             "--data-dir" => data_dir = Some(PathBuf::from(val)),
             "--myth3-dir" => myth3_dir = Some(PathBuf::from(val)),
             "--maps" => maps_raw = Some(val.clone()),
-            "--modes" => modes_raw = Some(val.clone()),
+            "--plugins" => plugins_raw = Some(val.clone()),
+            "--modes" | "--game-types" | "--game-type" => modes_raw = Some(val.clone()),
             "--generations" => generations = val.parse().context("invalid --generations")?,
             "--population" => population = val.parse().context("invalid --population")?,
             "--eval-pairs" => eval_pairs = val.parse().context("invalid --eval-pairs")?,
@@ -252,12 +274,27 @@ fn cmd_train(args: &[String]) -> anyhow::Result<()> {
     let maps_str = maps_raw.unwrap_or_else(|| default_arena_maps(game).to_owned());
     let modes_str = modes_raw.unwrap_or_else(|| default_arena_modes(game).to_owned());
     let maps = parse_maps(&maps_str)?;
-    let modes = parse_modes(&modes_str)?;
+    let modes = parse_arena_game_types(&modes_str)?;
+    let plugins = plugins_raw
+        .as_deref()
+        .map(parse_arena_plugins)
+        .unwrap_or_default();
     let initial = parse_params_spec(&init_spec, game)?.clamped_for_hard_training();
-    let env = ArenaEnvironment::load_for_game(game, &resolved_dir, myth3_dir.as_deref(), &maps)?;
+    let env = ArenaEnvironment::load_for_game_with_plugins(
+        game,
+        &resolved_dir,
+        myth3_dir.as_deref(),
+        &maps,
+        &plugins,
+    )?;
+    let plugins_label = if plugins.is_empty() {
+        String::from("none")
+    } else {
+        plugins.join(",")
+    };
 
     println!(
-        "Starting {} NES training: generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} maps={maps_str} modes={modes:?} max_ticks={max_ticks}",
+        "Starting {} NES training: generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} maps={maps_str} game_types={modes:?} plugins={plugins_label} max_ticks={max_ticks}",
         game_slug(game)
     );
 
@@ -462,6 +499,7 @@ fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
     let mut myth3_dir: Option<PathBuf> = None;
     let mut maps_raw: Option<String> = None;
     let mut modes_raw: Option<String> = None;
+    let mut plugins_raw: Option<String> = None;
     let mut generations = 12usize;
     let mut population = 8usize;
     let mut eval_pairs = 6usize;
@@ -488,7 +526,8 @@ fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
             "--data-dir" => data_dir = Some(PathBuf::from(val)),
             "--myth3-dir" => myth3_dir = Some(PathBuf::from(val)),
             "--maps" => maps_raw = Some(val.clone()),
-            "--modes" => modes_raw = Some(val.clone()),
+            "--plugins" => plugins_raw = Some(val.clone()),
+            "--modes" | "--game-types" | "--game-type" => modes_raw = Some(val.clone()),
             "--generations" => generations = val.parse().context("invalid --generations")?,
             "--population" => population = val.parse().context("invalid --population")?,
             "--eval-pairs" => eval_pairs = val.parse().context("invalid --eval-pairs")?,
@@ -512,11 +551,26 @@ fn cmd_refine_policy(args: &[String]) -> anyhow::Result<()> {
     let maps_str = maps_raw.unwrap_or_else(|| default_arena_maps(game).to_owned());
     let modes_str = modes_raw.unwrap_or_else(|| default_arena_modes(game).to_owned());
     let maps = parse_maps(&maps_str)?;
-    let modes = parse_modes(&modes_str)?;
-    let env = ArenaEnvironment::load_for_game(game, &resolved_dir, myth3_dir.as_deref(), &maps)?;
+    let modes = parse_arena_game_types(&modes_str)?;
+    let plugins = plugins_raw
+        .as_deref()
+        .map(parse_arena_plugins)
+        .unwrap_or_default();
+    let env = ArenaEnvironment::load_for_game_with_plugins(
+        game,
+        &resolved_dir,
+        myth3_dir.as_deref(),
+        &maps,
+        &plugins,
+    )?;
+    let plugins_label = if plugins.is_empty() {
+        String::from("none")
+    } else {
+        plugins.join(",")
+    };
 
     println!(
-        "Starting {} human-anchored policy refinement: init={init_spec} generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} anchor_l2={anchor_l2} maps={maps_str} modes={modes:?} max_ticks={max_ticks}",
+        "Starting {} human-anchored policy refinement: init={init_spec} generations={generations} population={population} eval_pairs={eval_pairs} val_pairs={val_pairs} anchor_l2={anchor_l2} maps={maps_str} game_types={modes:?} plugins={plugins_label} max_ticks={max_ticks}",
         game_slug(game)
     );
 
@@ -784,24 +838,6 @@ fn parse_maps(raw: &str) -> anyhow::Result<Vec<FourCC>> {
     }
     if out.is_empty() {
         bail!("at least one map must be provided");
-    }
-    Ok(out)
-}
-
-fn parse_modes(raw: &str) -> anyhow::Result<Vec<i16>> {
-    let mut out = Vec::new();
-    for item in raw.split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let m: i16 = trimmed
-            .parse()
-            .with_context(|| format!("invalid game mode {trimmed:?}"))?;
-        out.push(m);
-    }
-    if out.is_empty() {
-        bail!("at least one game mode must be provided");
     }
     Ok(out)
 }

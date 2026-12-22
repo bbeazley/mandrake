@@ -429,12 +429,34 @@ impl Server {
             meta.on_m3_sim_loaded(&sim, &game, &lobby_players);
         }
         let bot_ids = net.host().bot_ids();
-        let bot_roster = BotMatchRoster::from_world_view_with_game_difficulty(
+        let bot_overrides = if bot_ids.is_empty() {
+            crate::bot::BotOverrides::default()
+        } else {
+            let plugin_paths: Vec<PathBuf> = if plugin_names.is_empty() {
+                Vec::new()
+            } else {
+                let base_len = mandrake_tag::m3::m3_tag_files(&self.game_dir).len();
+                mandrake_tag::m3::m3_tag_files_with_plugins(&self.game_dir, &plugin_names)
+                    .paths
+                    .into_iter()
+                    .skip(base_len)
+                    .collect()
+            };
+            crate::bot::resolve_bot_overrides(
+                &self.game_dir,
+                game.mesh_tag_id,
+                &plugin_paths,
+                self.config.bot_params.as_deref(),
+                self.config.bot_policy.as_deref(),
+            )
+        };
+        let bot_roster = BotMatchRoster::from_world_view_with_overrides(
             &M3WorldView::new(&sim),
             game.initial_seed,
             &bot_ids,
             GameKind::Myth3,
             self.bot_difficulty,
+            &bot_overrides,
         );
         let driver = M3Driver {
             sim,

@@ -16,7 +16,10 @@ pub mod trading;
 pub mod world;
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
+use mandrake_common::FourCC;
 use mandrake_net::game_kind::GameKind;
 use mandrake_rec::CommandPacket;
 use mandrake_sim::Simulation;
@@ -621,6 +624,131 @@ pub fn plan_team_delegation(
         .collect()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotOverrides {
+    pub params: Option<BotParams>,
+    pub policy: Option<TacticalPolicyNet>,
+}
+
+fn sanitized_mesh_id(mesh_id: FourCC) -> Option<String> {
+    let s: String = mesh_id
+        .0
+        .iter()
+        .copied()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(char::from)
+        .collect();
+    (!s.is_empty()).then_some(s)
+}
+
+fn append_extension(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn plugin_sidecar_paths(plugin_path: &Path, suffix: &str) -> Vec<PathBuf> {
+    let exact = append_extension(plugin_path, suffix);
+    let mut out = vec![exact.clone()];
+    if let (Some(parent), Some(stem)) = (plugin_path.parent(), plugin_path.file_stem()) {
+        let mut stem_os = OsString::from(stem);
+        stem_os.push(suffix);
+        let stem_path = parent.join(stem_os);
+        if stem_path != exact {
+            out.push(stem_path);
+        }
+    }
+    out
+}
+
+fn load_override_from_candidates<T>(
+    label: &str,
+    explicit: Option<&Path>,
+    sidecars: &[PathBuf],
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Option<T> {
+    if let Some(path) = explicit {
+        match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| parse(&text))
+        {
+            Ok(val) => {
+                tracing::info!(
+                    "bot: loaded explicit {label} override from {}",
+                    path.display()
+                );
+                return Some(val);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "bot: failed to load explicit {label} override from {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    for path in sidecars {
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| parse(&text))
+        {
+            Ok(val) => {
+                tracing::info!("bot: loaded {label} sidecar from {}", path.display());
+                return Some(val);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "bot: ignoring invalid {label} sidecar {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    None
+}
+
+pub fn resolve_bot_overrides(
+    game_dir: &Path,
+    mesh_id: FourCC,
+    plugin_paths: &[PathBuf],
+    explicit_params: Option<&Path>,
+    explicit_policy: Option<&Path>,
+) -> BotOverrides {
+    let mut param_sidecars = Vec::new();
+    let mut policy_sidecars = Vec::new();
+
+    for plugin_path in plugin_paths.iter().rev() {
+        param_sidecars.extend(plugin_sidecar_paths(plugin_path, ".bot.toml"));
+        policy_sidecars.extend(plugin_sidecar_paths(plugin_path, ".policy.toml"));
+    }
+
+    if let Some(mesh) = sanitized_mesh_id(mesh_id) {
+        let bots_dir = game_dir.join("bots");
+        param_sidecars.push(bots_dir.join(format!("{mesh}.bot.toml")));
+        policy_sidecars.push(bots_dir.join(format!("{mesh}.policy.toml")));
+    }
+
+    let params = load_override_from_candidates(
+        "params",
+        explicit_params,
+        &param_sidecars,
+        BotParams::from_toml_str,
+    );
+    let policy = load_override_from_candidates(
+        "policy",
+        explicit_policy,
+        &policy_sidecars,
+        TacticalPolicyNet::from_toml_str,
+    );
+
+    BotOverrides { params, policy }
+}
+
 pub struct BotMatchRoster {
     game_seed: u32,
     bots: Vec<BotBrain>,
@@ -642,6 +770,28 @@ impl BotMatchRoster {
         game: GameKind,
         difficulty: BotDifficulty,
     ) -> Self {
+        Self::with_overrides(
+            game_seed,
+            bot_net_ids,
+            game,
+            difficulty,
+            &BotOverrides::default(),
+        )
+    }
+
+    pub fn with_overrides(
+        game_seed: u32,
+        bot_net_ids: &[u8],
+        game: GameKind,
+        difficulty: BotDifficulty,
+        overrides: &BotOverrides,
+    ) -> Self {
+        let params = overrides
+            .params
+            .unwrap_or_else(|| difficulty.params_for(game));
+        let policy = overrides
+            .policy
+            .unwrap_or_else(|| TacticalPolicyNet::default_for(game));
         let mut sorted_ids: Vec<u8> = bot_net_ids.to_vec();
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
@@ -649,7 +799,7 @@ impl BotMatchRoster {
             .into_iter()
             .enumerate()
             .map(|(slot, net_id)| {
-                BotBrain::with_game_difficulty(game_seed, net_id, slot, game, difficulty)
+                BotBrain::new_internal(game_seed, net_id, slot, difficulty, params, policy)
             })
             .collect();
         Self {
@@ -718,7 +868,25 @@ impl BotMatchRoster {
         game: GameKind,
         difficulty: BotDifficulty,
     ) -> Self {
-        let mut roster = Self::with_game_difficulty(game_seed, bot_net_ids, game, difficulty);
+        Self::from_world_view_with_overrides(
+            world,
+            game_seed,
+            bot_net_ids,
+            game,
+            difficulty,
+            &BotOverrides::default(),
+        )
+    }
+
+    pub fn from_world_view_with_overrides<W: BotWorldView + ?Sized>(
+        world: &W,
+        game_seed: u32,
+        bot_net_ids: &[u8],
+        game: GameKind,
+        difficulty: BotDifficulty,
+        overrides: &BotOverrides,
+    ) -> Self {
+        let mut roster = Self::with_overrides(game_seed, bot_net_ids, game, difficulty, overrides);
         roster.terrain = Some(TerrainGrid::from_world_view(world));
         roster
     }
