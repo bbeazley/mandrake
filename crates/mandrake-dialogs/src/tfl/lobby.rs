@@ -39,26 +39,6 @@ const STRING_JOIN: usize = 0;
 const STRING_CLOSE: usize = 15;
 const STRING_OPEN: usize = 16;
 
-const CLIENTS: [(u16, u16, &[u8]); 7] = [
-    (1000, 1999, b"M1"),
-    (2000, 2999, b"M2"),
-    (3000, 3999, b"M3"),
-    (4000, 4999, b"M4"),
-    (5000, 5999, b"A1"),
-    (6000, 6999, b"MC"),
-    (10000, 10999, b"ML"),
-];
-
-pub fn client_label(version: u16) -> Vec<u8> {
-    if version == 0 {
-        return Vec::new();
-    }
-    CLIENTS
-        .iter()
-        .find(|(low, high, _)| (*low..=*high).contains(&version))
-        .map_or_else(Vec::new, |(_, _, name)| name.to_vec())
-}
-
 fn row_of(p: &PlayerData) -> PlayerRow {
     let c = p.appearance.colors;
     PlayerRow {
@@ -70,8 +50,8 @@ fn row_of(p: &PlayerData) -> PlayerRow {
         host: false,
         in_team: p.team != -1,
         heading: false,
-        right: client_label(p.version),
-        right_under_bar: true,
+        right: Vec::new(),
+        right_under_bar: false,
         rank_icon: (p.metaserver != 0 && p.appearance.rank >= 0)
             .then_some(p.appearance.rank as u16),
         is_buddy: false,
@@ -374,11 +354,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_right_column_names_the_records_client() {
-        assert_eq!(client_label(0), b"");
-        assert_eq!(client_label(1500), b"M1");
-        assert_eq!(client_label(0x889), b"M2");
-        assert_eq!(client_label(10500), b"ML");
-        assert_eq!(client_label(7000), b"");
+    fn row_omits_client_version_label() {
+        let mut p = PlayerData::new(b"Alice", b"", [0; 8]);
+        p.version = 1500;
+        let row = row_of(&p);
+        assert!(row.right.is_empty());
+        assert!(!row.right_under_bar);
     }
 }
