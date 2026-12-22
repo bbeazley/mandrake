@@ -417,10 +417,11 @@ impl Server {
             sim.monster_initializers().len()
         );
         let bot_ids = net.host().bot_ids();
-        let bot_roster = BotMatchRoster::from_world_view_with_difficulty(
+        let bot_roster = BotMatchRoster::from_world_view_with_game_difficulty(
             &TflWorldView::new(&sim),
             game.parameters.seed,
             &bot_ids,
+            GameKind::Tfl,
             self.bot_difficulty,
         );
         let driver = TflDriver {

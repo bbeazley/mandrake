@@ -52,7 +52,7 @@ const TFL_MOVEMENT_FLAG_FORMATION: u16 = 0x0008;
 const TFL_MOVEMENT_FLAG_FACING: u16 = 0x0010;
 
 const TFL_ACTION_ATTACKING: u8 = 8;
-const TFL_ACTION_DYING: u8 = 15;
+const TFL_ACTION_DYING: u8 = 13;
 
 enum DefRef<'a> {
     Borrowed(&'a Def),

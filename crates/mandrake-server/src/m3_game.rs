@@ -429,10 +429,11 @@ impl Server {
             meta.on_m3_sim_loaded(&sim, &game, &lobby_players);
         }
         let bot_ids = net.host().bot_ids();
-        let bot_roster = BotMatchRoster::from_world_view_with_difficulty(
+        let bot_roster = BotMatchRoster::from_world_view_with_game_difficulty(
             &M3WorldView::new(&sim),
             game.initial_seed,
             &bot_ids,
+            GameKind::Myth3,
             self.bot_difficulty,
         );
         let driver = M3Driver {

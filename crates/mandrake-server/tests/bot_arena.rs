@@ -90,6 +90,12 @@ fn arena_game_kind_helpers_presets_and_policies_cover_all_games() {
             BotDifficulty::Normal.params_for(game)
         );
     }
+
+    assert_eq!(
+        BotDifficulty::Hard.params_for(GameKind::Myth3),
+        BotParams::M3_HARD
+    );
+    assert_ne!(BotParams::M3_HARD, BotParams::HARD);
 }
 
 type SyntheticTag<'a> = ([u8; 4], [u8; 4], &'a str, &'a [u8]);

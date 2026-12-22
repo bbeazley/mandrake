@@ -528,7 +528,47 @@ impl BotParams {
 
     pub const M3_EASY: Self = Self::EASY;
     pub const M3_NORMAL: Self = Self::NORMAL;
-    pub const M3_HARD: Self = Self::HARD;
+    pub const M3_HARD: Self = Self {
+        max_commands_per_second: 3,
+        reaction_delay_ticks: 9,
+        attention_radius_wu: 7485,
+        juke_chance_pct: 85,
+        enable_focus_fire: true,
+        enable_melee_pounce: true,
+        enable_kiting: true,
+        enable_wet_dud_gate: true,
+        enable_ballistic_los: true,
+        enable_flanking: true,
+        enable_scout_decoy: true,
+        enable_poke_and_screen: true,
+        use_learned_policy: true,
+        policy_weight_pct: 82,
+        ffa_hold_value_ratio_pct: 104,
+        trade_ranged_advantage_weight: 185,
+        trade_uphill_penalty_per_100z: 289,
+        trade_wet_crossing_penalty: 207,
+        trade_choke_aoe_penalty: 546,
+        poke_standoff_margin_wu: 1222,
+        support_standoff_wu: 2462,
+        perch_elevation_weight: 8,
+        lmoth_early_push_ratio_pct: 64,
+        cluster_distance_weight: 2,
+        flank_min_vanguard: 5,
+        flank_wing_pct: 45,
+        flank_lateral_offset_wu: 2693,
+        scout_lead_offset_wu: 2313,
+        aoe_loose_formation_radius_wu: 5805,
+        move_hysteresis_wu: 1340,
+        ff_ally_weight_pct: 192,
+        ff_margin_wu: 902,
+        wet_dud_penalty: 2321,
+        kite_trigger_wu: 1578,
+        kite_step_wu: 1280,
+        kite_cooldown_ticks: 24,
+        juke_step_wu: 1951,
+        heal_hp_threshold_pct: 46,
+        detonator_worth_ratio_pct: 197,
+    };
 
     pub const fn for_game(game: GameKind, difficulty: BotDifficulty) -> Self {
         match (game, difficulty) {
@@ -825,11 +865,23 @@ mod tests {
 
     #[test]
     fn toml_round_trip_and_clamps_preserve_params() {
-        for tier in [BotParams::EASY, BotParams::NORMAL, BotParams::HARD] {
+        for tier in [
+            BotParams::EASY,
+            BotParams::NORMAL,
+            BotParams::HARD,
+            BotParams::TFL_HARD,
+            BotParams::M3_HARD,
+        ] {
             let encoded = tier.to_toml_string();
             let decoded = BotParams::from_toml_str(&encoded).expect("round-trip TOML");
             assert_eq!(decoded, tier);
         }
+
+        assert_eq!(
+            BotParams::M3_HARD.clamped_for_hard_training(),
+            BotParams::M3_HARD
+        );
+        assert_ne!(BotParams::M3_HARD, BotParams::HARD);
 
         let out_of_range = BotParams {
             max_commands_per_second: 99,

@@ -648,10 +648,11 @@ fn tfl_world_view_maps_terrain_units_roles_and_executes_encoded_commands() {
     }
     assert!(!net_game.out_of_sync_flag);
 
-    let mut roster = BotMatchRoster::from_world_view_with_difficulty(
+    let mut roster = BotMatchRoster::from_world_view_with_game_difficulty(
         &TflWorldView::new(&sim),
         game.parameters.seed,
         &[2],
+        GameKind::Tfl,
         BotDifficulty::Normal,
     );
     let view_now = TflWorldView::new(&sim);
@@ -662,6 +663,66 @@ fn tfl_world_view_maps_terrain_units_roles_and_executes_encoded_commands() {
             .all(|c| c.packet.command_type != CommandType::SyncFormation),
         "TFL bot roster must never emit SyncFormation"
     );
+}
+
+#[test]
+fn tfl_world_view_reports_dying_action_13_as_dead() {
+    let dir = SynthTflGameDir::new("dying-action");
+    let words = mandrake_tag::tag_files::tfl_data_checksums(&dir.root, None).unwrap();
+    let mut desc = mandrake_session::net::tfl_host_description(
+        &mandrake_session::Text(b"TFL Dying".to_vec()),
+        &mandrake_session::Text::default(),
+        words,
+    );
+    desc.parameters.mesh = *b"2arm";
+    desc.parameters.game_type = 0;
+    desc.parameters.time_limit = 9_000;
+    desc.parameters.planning_time = 0;
+    let mut p1 = PlayerData::new(b"Human", b"H", [0; 8]);
+    p1.net_id = 1;
+    let mut p2 = PlayerData::new(b"[Bot] Mauriac", b"B", [0; 8]);
+    p2.net_id = 2;
+    p2.field_22 = BOT_MARK;
+    let game = mandrake_net::tfl::new_game(&desc, &[p1, p2], 0).unwrap();
+    let film_bytes = mandrake_server::tfl_game::film(&game, words, b"", 0, &[], &[]);
+    let mut sim = TflSim::network_game(&dir.root, &film_bytes).unwrap();
+
+    let slot = sim
+        .monsters
+        .iter()
+        .position(|m| m.identifier != 0 && m.vitality > 0)
+        .expect("at least one active TFL monster");
+    let player_index = i16::from(sim.monsters[slot].player);
+    let team = sim.monsters[slot].team;
+
+    {
+        let view = TflWorldView::new(&sim);
+        let unit = view.unit(slot).expect("unit view");
+        assert!(unit.alive);
+        assert!(unit.controllable);
+        assert!(unit.perceivable_by_enemy);
+        assert!(unit.is_friendly_controllable(player_index, team));
+    }
+
+    sim.monsters[slot].action = 13;
+    {
+        let view = TflWorldView::new(&sim);
+        let unit = view.unit(slot).expect("dying unit view");
+        assert!(!unit.alive);
+        assert!(!unit.controllable);
+        assert!(!unit.perceivable_by_enemy);
+        assert!(!unit.is_friendly_controllable(player_index, team));
+        assert!(!unit.is_enemy_perceivable(&view, team + 1));
+    }
+
+    sim.monsters[slot].action = 15;
+    {
+        let view = TflWorldView::new(&sim);
+        let unit = view.unit(slot).expect("non-dying action 15 unit view");
+        assert!(unit.alive);
+        assert!(unit.controllable);
+        assert!(unit.perceivable_by_enemy);
+    }
 }
 
 #[test]
