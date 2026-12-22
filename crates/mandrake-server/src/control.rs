@@ -374,6 +374,7 @@ pub fn state(host: &Host, phase: &str, games: u32, password: bool) -> Value {
                 "team_name": mac_roman::decode(until_nul(&p.data.appearance.team_name)),
                 "team": p.data.team,
                 "ready": p.data.ready != 0,
+                "bot": host.topology().is_bot(p.id as u8),
                 "user_id": if p.data.metaserver != 0 { p.data.metaserver_id.max(0) } else { 0 },
             })
         })
