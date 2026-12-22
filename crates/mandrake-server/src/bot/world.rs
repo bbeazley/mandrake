@@ -2,6 +2,7 @@ use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::distance2d;
 
 use crate::bot::roles::UnitProfile;
+use crate::bot::strategy::GAME_TYPE_HUNTING;
 use crate::bot::terrain::MediaDepth;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub struct UnitView {
     pub attack_location: (i32, i32),
     pub skip_ranged_squad_move: bool,
     pub auto_engage_range: i32,
+    pub is_vip: bool,
+    pub is_prey: bool,
 }
 
 impl UnitView {
@@ -85,10 +88,14 @@ impl UnitView {
     }
 
     pub fn is_enemy_perceivable<W: BotWorldView + ?Sized>(&self, world: &W, bot_team: i16) -> bool {
-        self.perceivable_by_enemy
-            && self.team >= 0
-            && self.team != bot_team
-            && !world.teams_are_allied(bot_team, self.team)
+        if !self.perceivable_by_enemy {
+            return false;
+        }
+        if self.is_prey && world.game_type() == GAME_TYPE_HUNTING {
+            return self.team != bot_team
+                && (self.team < 0 || !world.teams_are_allied(bot_team, self.team));
+        }
+        self.team >= 0 && self.team != bot_team && !world.teams_are_allied(bot_team, self.team)
     }
 }
 
@@ -112,6 +119,20 @@ pub struct ProjectileFlightView {
 pub struct ObjectiveFlagView {
     pub position: (i32, i32),
     pub holder_team: i16,
+    pub original_team: i16,
+    pub is_movable_ball: bool,
+    pub object_index: i16,
+    pub object_identifier: i16,
+    pub touched_mask: u32,
+}
+
+impl ObjectiveFlagView {
+    pub fn touched_by_team(&self, team: i16) -> bool {
+        usize::try_from(team)
+            .ok()
+            .filter(|&t| t < 32)
+            .is_some_and(|t| (self.touched_mask & (1u32 << (t as u32))) != 0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +269,10 @@ pub trait BotWorldView {
     fn objective_flag_count(&self) -> usize;
 
     fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView>;
+
+    fn goal_zone_for_team(&self, _team: i16) -> Option<[i32; 4]> {
+        None
+    }
 
     fn pickable_items(&self) -> Vec<PickableItemView> {
         Vec::new()
@@ -543,6 +568,8 @@ mod tests {
                 attack_location: (0, 0),
                 skip_ranged_squad_move: false,
                 auto_engage_range: 2 * WORLD_UNITS_PER_CELL,
+                is_vip: false,
+                is_prey: false,
             };
 
         let world = SyntheticWorld {

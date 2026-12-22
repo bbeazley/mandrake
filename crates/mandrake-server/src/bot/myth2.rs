@@ -25,7 +25,7 @@ use crate::bot::roles::{
     MAX_PROJ_TREE_DEPTH, MELEE_RANGE_THRESHOLD_WU, MIN_SIGNIFICANT_AOE_RADIUS_WU, UnitProfile,
     UnitRole, default_melee_profile,
 };
-use crate::bot::strategy::GAME_TYPE_BODY_COUNT;
+use crate::bot::strategy::{GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING};
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
@@ -37,6 +37,8 @@ pub const MONSTER_FLAG_INVISIBLE: u32 = 0x4000_0000;
 pub const MONSTER_FLAG8_MAGICAL_INVISIBLE_MASK: u32 = 0x0000_001c;
 pub const MONSTER_FLAG8_LOCKED_MASK: u32 = 0x0000_4100;
 pub const MONSTER_FLAG8_NONCOMBATANT: u32 = 0x0008_0000;
+const MONSTER_FLAG8_NETGAME_TARGET: u32 = 0x0000_0800;
+const MONSTER_FLAG8_HUNTING_PREY: u32 = 0x0000_2000;
 pub const OBJECT_FLAG_MEDIA_SUBMERGED: u32 = 0x0000_0080;
 pub const OBJECT_FLAG_NO_SHAPE: u32 = 0x0000_0200;
 pub const PROJECTILE_FLAG_MEDIA_EXTINGUISHED: u32 = 0x0001_0000;
@@ -241,10 +243,18 @@ impl BotWorldView for Myth2WorldView<'_> {
 
     fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView> {
         let flag = self.sim.engine.flag_data.records.get(index)?.as_ref()?;
-        Some(ObjectiveFlagView {
-            position: flag.position,
-            holder_team: flag.team,
-        })
+        Some(myth2_objective_flag_view(
+            &self.sim.engine,
+            flag,
+            &self.sim.combat.flight.flights,
+            &self.sim.combat.flight.dormant,
+        ))
+    }
+
+    fn goal_zone_for_team(&self, team: i16) -> Option<[i32; 4]> {
+        usize::try_from(team)
+            .ok()
+            .and_then(|t| self.sim.engine.flag_data.goals.get(t).copied().flatten())
     }
 
     fn pickable_items(&self) -> Vec<PickableItemView> {
@@ -474,10 +484,13 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
 
     fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView> {
         let flag = self.world.flag_data.records.get(index)?.as_ref()?;
-        Some(ObjectiveFlagView {
-            position: flag.position,
-            holder_team: flag.team,
-        })
+        Some(myth2_objective_flag_view(self.world, flag, &[], &[]))
+    }
+
+    fn goal_zone_for_team(&self, team: i16) -> Option<[i32; 4]> {
+        usize::try_from(team)
+            .ok()
+            .and_then(|t| self.world.flag_data.goals.get(t).copied().flatten())
     }
 
     fn pickable_items(&self) -> Vec<PickableItemView> {
@@ -713,7 +726,79 @@ fn engine_unit_view(world: &EngineWorld, slot: usize) -> Option<UnitView> {
         attack_location: c.location,
         skip_ranged_squad_move: m.flags & 0x0080_0000 != 0,
         auto_engage_range,
+        is_vip: m.flags_8 & MONSTER_FLAG8_NETGAME_TARGET != 0,
+        is_prey: m.flags_8 & MONSTER_FLAG8_HUNTING_PREY != 0,
     })
+}
+
+fn myth2_objective_flag_view(
+    world: &EngineWorld,
+    flag: &mandrake_sim::flags::Flag,
+    extra_flights: &[Box<FlightProjectile>],
+    extra_dormant: &[DormantObject],
+) -> ObjectiveFlagView {
+    let object_index = i16::try_from(flag.object).unwrap_or(-1);
+    let object_identifier =
+        find_myth2_object_identifier(world, flag.object, extra_flights, extra_dormant);
+    let touched_mask = if flag.number >= 0 {
+        let bit = 1u32 << (flag.number as u32 & 0x1f);
+        let mut mask = 0u32;
+        for (t, s) in world.statistics.team_scores.iter().enumerate().take(32) {
+            if s.numbers_taken & bit != 0 {
+                mask |= 1u32 << (t as u32);
+            }
+        }
+        mask
+    } else {
+        0
+    };
+    ObjectiveFlagView {
+        position: flag.position,
+        holder_team: flag.team,
+        original_team: flag.original_team,
+        is_movable_ball: flag.kind != 0,
+        object_index,
+        object_identifier,
+        touched_mask,
+    }
+}
+
+fn find_myth2_object_identifier(
+    world: &EngineWorld,
+    object_index: i32,
+    extra_flights: &[Box<FlightProjectile>],
+    extra_dormant: &[DormantObject],
+) -> i16 {
+    if let Some(sc) = world
+        .scenery
+        .iter()
+        .find(|s| !s.deleted && s.object.index == object_index)
+    {
+        return sc.object.identifier;
+    }
+    if let Some(d) = extra_dormant
+        .iter()
+        .chain(world.dormant_objects.iter())
+        .find(|d| d.object.index == object_index)
+    {
+        return d.object.identifier;
+    }
+    if let Some(f) = extra_flights
+        .iter()
+        .chain(world.projectile_records.iter())
+        .find(|f| f.shape.as_ref().is_some_and(|o| o.index == object_index))
+        && let Some(shape) = f.shape.as_ref()
+    {
+        return shape.identifier;
+    }
+    if let Some(p) = world
+        .projectiles
+        .iter()
+        .find(|p| p.object.index == object_index)
+    {
+        return p.object.identifier;
+    }
+    0
 }
 
 fn is_monster_submerged_hidden(world: &EngineWorld, m: &EngineMonster) -> bool {
@@ -875,7 +960,9 @@ pub fn is_monster_alive_and_present(m: &EngineMonster, def: &MonsterDefinition) 
     if m.flags_8 & MONSTER_FLAG8_NONCOMBATANT != 0 {
         return false;
     }
-    if def.ai.untargetable() || matches!(def.field_1b6, 5 | 6) {
+    if def.ai.untargetable()
+        || (matches!(def.field_1b6, 5 | 6) && m.flags_8 & MONSTER_FLAG8_HUNTING_PREY == 0)
+    {
         return false;
     }
     true
@@ -938,7 +1025,11 @@ pub fn is_enemy_perceivable(world: &EngineWorld, monster_idx: usize, bot_team: i
     if !is_monster_alive_and_present(m, def) {
         return false;
     }
-    if m.team < 0 || m.team == bot_team || world.teams_are_allied(bot_team, m.team) {
+    if m.flags_8 & MONSTER_FLAG8_HUNTING_PREY != 0 && world.game_type == GAME_TYPE_HUNTING {
+        if m.team == bot_team || (m.team >= 0 && world.teams_are_allied(bot_team, m.team)) {
+            return false;
+        }
+    } else if m.team < 0 || m.team == bot_team || world.teams_are_allied(bot_team, m.team) {
         return false;
     }
     if m.flags & MONSTER_FLAG_INVISIBLE != 0 {

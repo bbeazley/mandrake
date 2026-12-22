@@ -948,7 +948,7 @@ fn owner_boot_and_description_changes_drop_excess_or_unsupported_bots_and_keep_r
     assert_eq!(surviving.data.team, -1);
     assert_eq!(surviving.data.team_locked, 1);
 
-    for supported_type in [9i16, 2i16] {
+    for supported_type in [9i16, 2i16, 3i16, 4i16, 7i16, 10i16, 12i16] {
         let mut d = owner.joiner().description().unwrap().clone();
         d.parameters.game_type = supported_type;
         assert!(
@@ -964,7 +964,7 @@ fn owner_boot_and_description_changes_drop_excess_or_unsupported_bots_and_keep_r
     }
 
     let mut ctf_desc = owner.joiner().description().unwrap().clone();
-    ctf_desc.parameters.game_type = 1;
+    ctf_desc.parameters.game_type = 5;
     assert!(
         owner
             .joiner_mut()
@@ -972,18 +972,18 @@ fn owner_boot_and_description_changes_drop_excess_or_unsupported_bots_and_keep_r
     );
     owner.flush();
     let removed_msg = wait_for_chat_matching(&mut owner, clock, |t| t.starts_with("Bots removed:"));
-    assert!(removed_msg.contains("Body Count, Last Man on the Hill, and King of the Hill"));
+    assert_eq!(
+        removed_msg,
+        "Bots removed: bots are not supported in this game mode."
+    );
     wait_for_bot_count(&mut owner, clock, 0);
 
     assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 1"));
     owner.flush();
     let refused_mode = wait_for_chat_matching(&mut owner, clock, |t| {
-        t == "Bots are only supported in Body Count, Last Man on the Hill, and King of the Hill."
+        t == "Bots are not supported in this game mode."
     });
-    assert_eq!(
-        refused_mode,
-        "Bots are only supported in Body Count, Last Man on the Hill, and King of the Hill."
-    );
+    assert_eq!(refused_mode, "Bots are not supported in this game mode.");
     assert_eq!(listed_bots(&owner).len(), 0);
 
     let mut bc_desc = owner.joiner().description().unwrap().clone();

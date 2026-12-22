@@ -7,14 +7,15 @@ use mandrake_server::bot::roles::{
 };
 use mandrake_server::bot::{
     BotBrain, BotCommandEncoder, BotDifficulty, BotMatchRoster, BotParams, BotWorldView,
-    FORMATION_LOOSE_LINE, FORMATION_STAGGERED_LINE, GAME_TYPE_BODY_COUNT,
-    GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL, GENERAL_SCATTER, GENERAL_SPECIAL,
-    GENERAL_STOP, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
-    MAX_COMMANDS_PER_SECOND, MONSTER_FLAG_INVISIBLE, MONSTER_FLAG_UNCONTROLLABLE, MediaDepth,
-    Myth2WorldView, PROJECTILE_FLAG_MEDIA_EXTINGUISHED, RATE_WINDOW_TICKS, StrategicPosture,
-    TARGET_FLAG_SPECIAL, TerrainGrid, UnitRole, classify_definition, classify_monster,
-    has_clear_ballistic_los, is_enemy_perceivable, is_friendly_controllable,
-    is_point_wet_for_explosives, is_valid_dedicated_myth2_command,
+    FORMATION_LOOSE_LINE, FORMATION_STAGGERED_LINE, GAME_TYPE_BODY_COUNT, GAME_TYPE_FLAG_RALLY,
+    GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL,
+    GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STAMPEDE, GAME_TYPE_TERRITORIES, GENERAL_SCATTER,
+    GENERAL_SPECIAL, GENERAL_STOP, GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS,
+    LMOTH_ENDGAME_TICKS, MAX_COMMANDS_PER_SECOND, MONSTER_FLAG_INVISIBLE,
+    MONSTER_FLAG_UNCONTROLLABLE, MediaDepth, Myth2WorldView, PROJECTILE_FLAG_MEDIA_EXTINGUISHED,
+    RATE_WINDOW_TICKS, STAMPEDE_CAPTURE_RADIUS, StrategicPosture, TARGET_FLAG_SPECIAL, TerrainGrid,
+    UnitRole, classify_definition, classify_monster, has_clear_ballistic_los, is_enemy_perceivable,
+    is_friendly_controllable, is_point_wet_for_explosives, is_valid_dedicated_myth2_command,
 };
 use mandrake_sim::engine_move::{EngineMover, MoveMode, MovementDefinition, distance2d};
 use mandrake_sim::engine_rng::{
@@ -2893,5 +2894,307 @@ fn myth2_pick_up_encoding_validation_and_ghol_scavenging_micro() {
             .iter()
             .all(|p| p.command_type != CommandType::PickUp),
         "ghol must skip a pus packet surrounded by an overwhelming enemy cluster: {unsafe_cmds:?}"
+    );
+}
+
+#[test]
+fn objective_flag_view_and_goal_zone_expose_extended_metadata() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_SCAVENGER_HUNT;
+    sim.engine
+        .flag_data
+        .new_goal(0, &[(1000, 2000), (3000, 4000)]);
+    let flag_pos = (20 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL);
+    let mut ball_obj = EngineObject::new(77, COLL_TAG);
+    ball_obj.identifier = 404;
+    ball_obj.kind = 6;
+    sim.engine
+        .scenery
+        .push(mandrake_sim::engine_rng::EngineScenery {
+            marker: 0,
+            identifier: 404,
+            first_draw: 0,
+            object: ball_obj,
+            position: flag_pos,
+            facing: 0,
+            projectile: Some(FourCC::new(*b"ball")),
+            scenery_flags: 0,
+            deleted: false,
+            cell_link: 0,
+        });
+    sim.engine
+        .flag_data
+        .new_flag(77, Some(FourCC::new(*b"ball")), 1, 2, 0, 0, flag_pos);
+    sim.engine.statistics.team_scores = vec![Default::default(); 2];
+    sim.engine.statistics.team_scores[0].numbers_taken = 1u32 << 2;
+
+    let (vip_slot, _) = spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 10), 400, 400);
+    sim.engine.monsters[vip_slot].flags_8 |= 0x800;
+    let (prey_slot, _) = spawn_unit(&mut sim, defs.warrior, -1, -1, (30, 30), 200, 200);
+    sim.engine.monsters[prey_slot].flags_8 |= 0x2000;
+
+    let view = Myth2WorldView::new(&sim);
+    assert_eq!(view.goal_zone_for_team(0), Some([1000, 2000, 3000, 4000]));
+    assert_eq!(view.goal_zone_for_team(1), None);
+
+    let flag = view.objective_flag(0).expect("flag view");
+    assert_eq!(flag.position, flag_pos);
+    assert_eq!(flag.holder_team, 1);
+    assert_eq!(flag.original_team, 1);
+    assert!(flag.is_movable_ball);
+    assert_eq!(flag.object_index, 77);
+    assert_eq!(flag.object_identifier, 404);
+    assert!(flag.touched_by_team(0));
+    assert!(!flag.touched_by_team(1));
+
+    let vip_u = view.unit(vip_slot).expect("vip unit");
+    assert!(vip_u.is_vip);
+    assert!(!vip_u.is_prey);
+    let prey_u = view.unit(prey_slot).expect("prey unit");
+    assert!(!prey_u.is_vip);
+    assert!(prey_u.is_prey);
+}
+
+#[test]
+fn territories_captures_until_majority_then_defends_held_flags() {
+    let flag_a = (16 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let flag_b = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let flag_c = (32 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_TERRITORIES;
+    sim.engine
+        .flag_data
+        .new_flag(101, None, 0, -1, 0, 0, flag_a);
+    sim.engine
+        .flag_data
+        .new_flag(102, None, -1, -1, 1, 0, flag_b);
+    sim.engine
+        .flag_data
+        .new_flag(103, None, 1, -1, 2, 0, flag_c);
+
+    let mut bot_units = Vec::new();
+    for dx in 0..4 {
+        let (_, id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (10 + dx, 24), 400, 400);
+        bot_units.push(id);
+    }
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (32, 24), 400, 400);
+
+    let mut bot = BotBrain::new(301, 1, 0);
+    let orders = bot.tick_at(&sim, 0);
+    let plan = bot.strategic_plan().expect("territories plan");
+    assert_eq!(plan.mode, GameModeKind::Territories);
+    match plan.posture {
+        StrategicPosture::ControlTerritories {
+            primary_flag,
+            secondary_flag,
+            defending_majority,
+            ..
+        } => {
+            assert!(!defending_majority, "1 of 3 flags is not a strict majority");
+            assert_eq!(primary_flag, flag_b, "must push nearest unheld flag first");
+            assert_eq!(secondary_flag, Some(flag_c));
+        }
+        other => panic!("expected ControlTerritories, got {other:?}"),
+    }
+    assert!(
+        orders
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::Movement(m) if !m.unit_ids.is_empty())),
+        "territories bot must issue movement orders to capture flags"
+    );
+
+    sim.engine.flag_data.records[1].as_mut().unwrap().team = 0;
+    let _ = bot.tick_at(&sim, 60);
+    let plan_after = bot
+        .strategic_plan()
+        .expect("territories plan after majority");
+    match plan_after.posture {
+        StrategicPosture::ControlTerritories {
+            primary_flag,
+            defending_majority,
+            ..
+        } => {
+            assert!(defending_majority, "2 of 3 flags is a strict majority");
+            assert_eq!(
+                primary_flag, flag_b,
+                "must defend the held flag closest to the enemy"
+            );
+        }
+        other => panic!("expected defending ControlTerritories, got {other:?}"),
+    }
+}
+
+#[test]
+fn scavenger_hunt_and_flag_rally_route_runners_to_untouched_flags() {
+    for &game_type in &[GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_FLAG_RALLY] {
+        let flag_touched = (14 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+        let flag_open_1 = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+        let flag_open_2 = (32 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+
+        let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+        sim.engine.game_type = game_type;
+        sim.engine.statistics.team_scores = vec![Default::default(); 2];
+        sim.engine.statistics.team_scores[0].numbers_taken = 1u32 << 0;
+
+        sim.engine
+            .flag_data
+            .new_flag(201, None, 0, 0, 0, 0, flag_touched);
+        sim.engine
+            .flag_data
+            .new_flag(202, None, -1, 1, 1, 0, flag_open_1);
+        sim.engine
+            .flag_data
+            .new_flag(203, None, -1, 2, 2, 0, flag_open_2);
+
+        let (fast_slot, fast_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 24), 400, 400);
+        sim.engine.monsters[fast_slot].speed = 90;
+        let (_, slow_id_1) = spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 26), 400, 400);
+        let (_, slow_id_2) = spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 22), 400, 400);
+        spawn_unit(&mut sim, defs.warrior, 2, 1, (28, 24), 400, 400);
+
+        let mut bot = BotBrain::new(302 + game_type as u32, 1, 0);
+        let mut orders = bot.tick_at(&sim, 0);
+        orders.extend(bot.tick_at(&sim, 20));
+        orders.extend(bot.tick_at(&sim, 40));
+        let plan = bot.strategic_plan().expect("rally plan");
+        let expected_mode = if game_type == GAME_TYPE_SCAVENGER_HUNT {
+            GameModeKind::ScavengerHunt
+        } else {
+            GameModeKind::FlagRally
+        };
+        assert_eq!(plan.mode, expected_mode);
+        match plan.posture {
+            StrategicPosture::RallyFlags {
+                primary_flag,
+                secondary_flag,
+                ..
+            } => {
+                assert_eq!(
+                    primary_flag, flag_open_1,
+                    "must skip already-touched flag 0"
+                );
+                assert_eq!(secondary_flag, Some(flag_open_2));
+            }
+            other => panic!("expected RallyFlags for mode {game_type}, got {other:?}"),
+        }
+
+        let runner_wp = orders
+            .iter()
+            .find_map(|pkt| match &pkt.payload {
+                CommandPayload::Movement(m) if m.unit_ids.contains(&fast_id) => {
+                    m.waypoints.first().copied()
+                }
+                _ => None,
+            })
+            .expect("fastest vanguard unit must be routed to primary untouched flag");
+        assert_eq!((runner_wp.x, runner_wp.y), flag_open_1);
+        assert!(
+            orders.iter().any(|pkt| match &pkt.payload {
+                CommandPayload::Movement(m) => {
+                    m.unit_ids.contains(&slow_id_1) || m.unit_ids.contains(&slow_id_2)
+                }
+                _ => false,
+            }),
+            "remaining vanguard units must also receive rally/screen orders"
+        );
+    }
+}
+
+#[test]
+fn stampede_rushes_runners_into_scoring_flag_radius_and_screens_enemies() {
+    let goal_flag = (28 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_STAMPEDE;
+    sim.engine
+        .flag_data
+        .new_flag(301, None, -1, -1, 0, 0, goal_flag);
+
+    let (runner_slot, runner_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 24), 400, 400);
+    sim.engine.monsters[runner_slot].flags_8 |= 0x800;
+    let (_, escort_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (11, 24), 400, 400);
+    let (enemy_runner_slot, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (36, 24), 400, 400);
+    sim.engine.monsters[enemy_runner_slot].flags_8 |= 0x800;
+
+    let mut bot = BotBrain::new(305, 1, 0);
+    let mut orders = bot.tick_at(&sim, 0);
+    orders.extend(bot.tick_at(&sim, 40));
+    let plan = bot.strategic_plan().expect("stampede plan");
+    assert_eq!(plan.mode, GameModeKind::Stampede);
+    assert!(matches!(
+        plan.posture,
+        StrategicPosture::EscortStampede {
+            goal_flag: g,
+            capture_radius: STAMPEDE_CAPTURE_RADIUS,
+            ..
+        } if g == goal_flag
+    ));
+
+    let runner_wp = orders
+        .iter()
+        .find_map(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m) if m.unit_ids.contains(&runner_id) => {
+                m.waypoints.first().copied()
+            }
+            _ => None,
+        })
+        .expect("stampede runner must move to scoring flag");
+    assert!(
+        distance2d(runner_wp.x - goal_flag.0, runner_wp.y - goal_flag.1) < STAMPEDE_CAPTURE_RADIUS,
+        "stampede runner destination must lie inside 0x800 scoring radius"
+    );
+    assert!(
+        orders.iter().any(|pkt| match &pkt.payload {
+            CommandPayload::Movement(m) => m.unit_ids.contains(&escort_id),
+            _ => false,
+        }),
+        "stampede escort must move to screen enemy runners"
+    );
+}
+
+#[test]
+fn hunting_prioritizes_neutral_prey_clusters_in_strategy_and_focus_fire() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_HUNTING;
+
+    let (_, archer_id) = spawn_unit(&mut sim, defs.archer, 1, 0, (12, 24), 250, 250);
+    let (_, war_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (13, 24), 400, 400);
+    // Closer enemy hunter, slightly farther neutral prey — Hunting should prioritize prey.
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (17, 24), 400, 400);
+    let (prey_slot_1, prey_id_1) = spawn_unit(&mut sim, defs.warrior, -1, -1, (19, 24), 200, 200);
+    let (prey_slot_2, _) = spawn_unit(&mut sim, defs.warrior, -1, -1, (20, 24), 200, 200);
+    sim.engine.monsters[prey_slot_1].flags_8 |= 0x2000;
+    sim.engine.monsters[prey_slot_2].flags_8 |= 0x2000;
+
+    let mut bot = BotBrain::new(306, 1, 0);
+    let orders = bot.tick_at(&sim, 0);
+    let plan = bot.strategic_plan().expect("hunting plan");
+    assert_eq!(plan.mode, GameModeKind::Hunting);
+    match plan.posture {
+        StrategicPosture::HuntPrey { prey_pos, .. } => {
+            let expected_x = (19 * WORLD_UNITS_PER_CELL + 20 * WORLD_UNITS_PER_CELL) / 2;
+            assert!(
+                distance2d(
+                    prey_pos.0 - expected_x,
+                    prey_pos.1 - 24 * WORLD_UNITS_PER_CELL
+                ) <= WORLD_UNITS_PER_CELL,
+                "HuntPrey must target the neutral prey cluster, got {prey_pos:?}"
+            );
+        }
+        other => panic!("expected HuntPrey posture, got {other:?}"),
+    }
+
+    let focused_prey = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            (t.unit_ids.contains(&archer_id) || t.unit_ids.contains(&war_id))
+                && (t.target_ids.contains(&prey_id_1)
+                    || t.target_ids
+                        .contains(&(sim.engine.monsters[prey_slot_2].identifier as u16)))
+        }
+        _ => false,
+    });
+    assert!(
+        focused_prey,
+        "hunting focus fire must prioritize neutral prey over enemy hunters: {orders:?}"
     );
 }

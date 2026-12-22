@@ -1008,9 +1008,9 @@ fn m3_lobby_bot_commands_reserved_slots_mode_filter_and_eviction() {
     assert!(owner_ctf.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
     owner_ctf.flush();
     let rejected = wait_for_chat_matching(&mut owner_ctf, clock_ctf, |t| {
-        t.contains("Body Count, Last Man on the Hill, and King of the Hill")
+        t == "Bots are not supported in this game mode."
     });
-    assert!(rejected.contains("only supported"));
+    assert_eq!(rejected, "Bots are not supported in this game mode.");
     assert_eq!(listed_bots(&owner_ctf).len(), 0);
     signal_ctf.stop.store(true, Ordering::Release);
     owner_ctf.leave();

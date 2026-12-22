@@ -775,7 +775,7 @@ fn tfl_lobby_bot_commands_clamping_mode_filter_and_eviction() {
     human2.leave();
     assert!(handle.join().unwrap().is_ok());
 
-    let ctf_server = Server::new(dir.config("4arm", 4, 16, "")).unwrap();
+    let ctf_server = Server::new(dir.config("4arm", 5, 16, "")).unwrap();
     let (addr_ctf, signal_ctf, handle_ctf) =
         spawn_lobby_server(ctf_server, Duration::from_secs(10));
     let clock_ctf = Instant::now();
@@ -785,9 +785,9 @@ fn tfl_lobby_bot_commands_clamping_mode_filter_and_eviction() {
     assert!(owner_ctf.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
     owner_ctf.flush();
     let rejected = wait_for_chat_matching(&mut owner_ctf, clock_ctf, |t| {
-        t.contains("Body Count, Last Man on the Hill, and King of the Hill")
+        t == "Bots are not supported in this game mode."
     });
-    assert!(rejected.contains("only supported"));
+    assert_eq!(rejected, "Bots are not supported in this game mode.");
     assert_eq!(listed_bots(&owner_ctf).len(), 0);
     signal_ctf.stop.store(true, Ordering::Release);
     owner_ctf.leave();

@@ -364,9 +364,11 @@ impl BotWorldView for M3WorldView<'_> {
             && m.action != ACTION_ACTION_16;
         let submerged = (obj.flags & OBJ_FLAG_SUBMERGED) != 0;
         let submerged_hidden = submerged && is_m3_submerged_hidden(self.sim, obj);
+        let is_vip = (m.flags2 & 0x0000_0800) != 0;
+        let is_prey = (m.flags2 & 0x0000_2000) != 0;
         let perceivable_by_enemy = alive
             && !invisible
-            && !is_ambient
+            && (!is_ambient || is_prey)
             && (m.flags2 & M3_MONS_FLAG2_MAGICAL_INVISIBLE_MASK) == 0
             && !submerged_hidden;
 
@@ -401,6 +403,8 @@ impl BotWorldView for M3WorldView<'_> {
             skip_ranged_squad_move: (m.flags & M3_MONS_FLAG_SPECIAL_ORDER) != 0
                 || m.special_requested,
             auto_engage_range,
+            is_vip,
+            is_prey,
         })
     }
 
@@ -512,15 +516,30 @@ impl BotWorldView for M3WorldView<'_> {
 
     fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView> {
         let flag = self.sim.mp_state.flags.records.get(index)?;
-        let position = self
-            .sim
-            .objects
-            .get(flag.object_index)
+        let obj = self.sim.objects.get(flag.object_index);
+        let position = obj
             .filter(|o| o.flags & OBJ_FLAG_INACTIVE == 0)
             .map_or((flag.x, flag.y), |o| (o.x, o.y));
+        let touched_mask = if flag.number >= 0 {
+            let bit = 1u32 << ((flag.number as u32) & 0x1f);
+            let mut mask = 0u32;
+            for rec in &self.sim.mp_state.teams {
+                if rec.team >= 0 && rec.team < 32 && (rec.numbers_taken & bit) != 0 {
+                    mask |= 1u32 << (rec.team as u32);
+                }
+            }
+            mask
+        } else {
+            0
+        };
         Some(ObjectiveFlagView {
             position,
             holder_team: flag.team,
+            original_team: flag.original_team,
+            is_movable_ball: flag.kind != 0,
+            object_index: i16::try_from(flag.object_index).unwrap_or(-1),
+            object_identifier: obj.map_or(0, |o| o.identifier),
+            touched_mask,
         })
     }
 

@@ -17,10 +17,9 @@ pub const SERVER_NAME: &[u8] = b"Server";
 pub const BOTS_MYTH2_ONLY_LINE: &[u8] =
     b"Bots are only supported in Myth II, The Fallen Lords, and Myth III.";
 pub const BOTS_OWNER_ONLY_LINE: &[u8] = b"Only the game owner can change bots.";
-pub const BOTS_UNSUPPORTED_MODE_LINE: &[u8] =
-    b"Bots are only supported in Body Count, Last Man on the Hill, and King of the Hill.";
-pub const BOTS_REMOVED_MODE_LINE: &[u8] = b"Bots removed: bots are only supported in Body Count, \
-    Last Man on the Hill, and King of the Hill.";
+pub const BOTS_UNSUPPORTED_MODE_LINE: &[u8] = b"Bots are not supported in this game mode.";
+pub const BOTS_REMOVED_MODE_LINE: &[u8] =
+    b"Bots removed: bots are not supported in this game mode.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PolicyKind {
@@ -254,7 +253,8 @@ pub fn bots_supported_for_kind(kind: GameKind) -> bool {
 }
 
 pub fn bots_mode_supported(d: &GameDescription) -> bool {
-    d.parameters.options & COOPERATIVE == 0 && matches!(d.parameters.game_type, 0 | 2 | 9)
+    d.parameters.options & COOPERATIVE == 0
+        && matches!(d.parameters.game_type, 0 | 2 | 3 | 4 | 7 | 9 | 10 | 12)
 }
 
 pub(crate) fn human_count_on_host(host: &Host) -> usize {

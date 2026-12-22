@@ -14,7 +14,8 @@ use crate::bot::commands::{
 use crate::bot::myth2::{Myth2EngineWorldView, Myth2WorldView};
 use crate::bot::roles::{RoleCache, UnitRole};
 use crate::bot::strategy::{
-    GAME_TYPE_BODY_COUNT, GAME_TYPE_LAST_MAN_ON_THE_HILL, LMOTH_ENDGAME_TICKS, WorldSnapshot,
+    GAME_TYPE_BODY_COUNT, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING, GAME_TYPE_LAST_MAN_ON_THE_HILL,
+    GAME_TYPE_SCAVENGER_HUNT, LMOTH_ENDGAME_TICKS, WorldSnapshot,
 };
 use crate::bot::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
 use crate::bot::world::BotWorldView;
@@ -531,14 +532,19 @@ pub fn select_primary_objective_flag_view<W: BotWorldView + ?Sized>(
     bot_team: i16,
     army_center: (i32, i32),
 ) -> Option<((i32, i32), i16)> {
-    if world.game_type() == GAME_TYPE_BODY_COUNT {
+    let game_type = world.game_type();
+    if matches!(game_type, GAME_TYPE_BODY_COUNT | GAME_TYPE_HUNTING) {
         return None;
     }
+    let is_rally = matches!(game_type, GAME_TYPE_SCAVENGER_HUNT | GAME_TYPE_FLAG_RALLY);
     let mut best: Option<(i64, (i32, i32), i16)> = None;
     for idx in 0..world.objective_flag_count() {
         let Some(flag) = world.objective_flag(idx) else {
             continue;
         };
+        if is_rally && flag.touched_by_team(bot_team) {
+            continue;
+        }
         let d = distance2d(
             flag.position.0 - army_center.0,
             flag.position.1 - army_center.1,

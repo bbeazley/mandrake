@@ -22,10 +22,16 @@ use crate::bot::world::{BotCommandEncoder, BotWorldView};
 
 pub const GAME_TYPE_BODY_COUNT: i16 = 0;
 pub const GAME_TYPE_LAST_MAN_ON_THE_HILL: i16 = 2;
+pub const GAME_TYPE_SCAVENGER_HUNT: i16 = 3;
+pub const GAME_TYPE_FLAG_RALLY: i16 = 4;
+pub const GAME_TYPE_TERRITORIES: i16 = 7;
 pub const GAME_TYPE_KING_OF_THE_HILL: i16 = 9;
+pub const GAME_TYPE_STAMPEDE: i16 = 10;
+pub const GAME_TYPE_HUNTING: i16 = 12;
 
 pub const KOTH_CAPTURE_RADIUS: i32 = 0x0800;
 pub const LMOTH_CAPTURE_RADIUS: i32 = 0x0a00;
+pub const STAMPEDE_CAPTURE_RADIUS: i32 = 0x0800;
 pub const LMOTH_ENDGAME_TICKS: i32 = 2_250;
 pub const MOVE_HYSTERESIS_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
 
@@ -37,6 +43,11 @@ pub enum GameModeKind {
     BodyCount,
     KingOfTheHill,
     LastManOnTheHill,
+    Territories,
+    ScavengerHunt,
+    FlagRally,
+    Stampede,
+    Hunting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +83,29 @@ pub enum StrategicPosture {
     CommitHill {
         hill_pos: (i32, i32),
         capture_radius: i32,
+        threat_pos: (i32, i32),
+    },
+    ControlTerritories {
+        primary_flag: (i32, i32),
+        secondary_flag: Option<(i32, i32)>,
+        capture_radius: i32,
+        defending_majority: bool,
+        threat_pos: (i32, i32),
+    },
+    RallyFlags {
+        primary_flag: (i32, i32),
+        secondary_flag: Option<(i32, i32)>,
+        screen_pos: (i32, i32),
+        threat_pos: (i32, i32),
+    },
+    EscortStampede {
+        goal_flag: (i32, i32),
+        escort_pos: (i32, i32),
+        capture_radius: i32,
+        threat_pos: (i32, i32),
+    },
+    HuntPrey {
+        prey_pos: (i32, i32),
         threat_pos: (i32, i32),
     },
 }
@@ -140,8 +174,10 @@ pub struct WorldSnapshot {
     pub friendly_detonators: Vec<usize>,
     pub friendly_points: Vec<((i32, i32), i32)>,
     pub enemy_points: Vec<((i32, i32), i32)>,
+    pub prey_points: Vec<((i32, i32), i32)>,
     pub enemy_by_team: BTreeMap<i16, i32>,
     pub enemy_clusters: Vec<EnemyCluster>,
+    pub prey_clusters: Vec<EnemyCluster>,
 }
 
 pub fn build_world_snapshot(
@@ -166,9 +202,12 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
     let mut friendly_detonators = Vec::new();
     let mut friendly_points = Vec::new();
     let mut enemy_points = Vec::new();
+    let mut prey_points = Vec::new();
     let mut enemy_aoe_positions = Vec::new();
     let mut enemy_by_team: BTreeMap<i16, i32> = BTreeMap::new();
     let mut raw_enemies: Vec<(usize, i16, (i32, i32), i32)> = Vec::new();
+    let mut raw_prey: Vec<(usize, i16, (i32, i32), i32)> = Vec::new();
+    let is_hunting = world.game_type() == GAME_TYPE_HUNTING;
 
     let mut sum_x = 0i64;
     let mut sum_y = 0i64;
@@ -232,7 +271,12 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
             ) {
                 enemy_aoe_positions.push(u.position);
             }
-            *enemy_by_team.entry(u.team).or_insert(0) += val;
+            if is_hunting && u.is_prey {
+                prey_points.push((u.position, val));
+                raw_prey.push((idx, u.team, u.position, val));
+            } else if u.team >= 0 {
+                *enemy_by_team.entry(u.team).or_insert(0) += val;
+            }
             raw_enemies.push((idx, u.team, u.position, val));
         }
     }
@@ -249,6 +293,7 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
     };
 
     let enemy_clusters = cluster_enemies(&raw_enemies);
+    let prey_clusters = cluster_enemies(&raw_prey);
 
     WorldSnapshot {
         army_center,
@@ -265,8 +310,10 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
         friendly_detonators,
         friendly_points,
         enemy_points,
+        prey_points,
         enemy_by_team,
         enemy_clusters,
+        prey_clusters,
     }
 }
 
@@ -394,13 +441,18 @@ pub fn evaluate_strategic_plan_view<W: BotWorldView + ?Sized>(
     let mode = match raw_game_type {
         GAME_TYPE_KING_OF_THE_HILL => GameModeKind::KingOfTheHill,
         GAME_TYPE_LAST_MAN_ON_THE_HILL => GameModeKind::LastManOnTheHill,
+        GAME_TYPE_TERRITORIES => GameModeKind::Territories,
+        GAME_TYPE_SCAVENGER_HUNT => GameModeKind::ScavengerHunt,
+        GAME_TYPE_FLAG_RALLY => GameModeKind::FlagRally,
+        GAME_TYPE_STAMPEDE => GameModeKind::Stampede,
+        GAME_TYPE_HUNTING => GameModeKind::Hunting,
         _ => GameModeKind::BodyCount,
     };
 
     let policy_eval = if params.use_learned_policy && params.policy_weight_pct > 0 {
         let feats =
             extract_policy_features_view(world, bot_team, snapshot, terrain, influence, roles);
-        let has_obj = mode != GameModeKind::BodyCount
+        let has_obj = !matches!(mode, GameModeKind::BodyCount | GameModeKind::Hunting)
             && has_active_objective_flag_view(world, bot_team, snapshot.army_center);
         Some(policy.evaluate(&feats, has_obj))
     } else {
@@ -439,6 +491,53 @@ pub fn evaluate_strategic_plan_view<W: BotWorldView + ?Sized>(
         GameModeKind::LastManOnTheHill => evaluate_lmoth_posture(
             world,
             bot_team,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval.as_ref(),
+            rng,
+        ),
+        GameModeKind::Territories => evaluate_territories_posture(
+            world,
+            bot_team,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval.as_ref(),
+            rng,
+        ),
+        GameModeKind::ScavengerHunt | GameModeKind::FlagRally => evaluate_rally_posture(
+            world,
+            bot_team,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval.as_ref(),
+            rng,
+        ),
+        GameModeKind::Stampede => evaluate_stampede_posture(
+            world,
+            bot_team,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval.as_ref(),
+            rng,
+        ),
+        GameModeKind::Hunting => evaluate_hunting_posture(
+            world,
             params,
             snapshot,
             terrain,
@@ -568,6 +667,52 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             stage_pos,
             ..
         } => (stage_pos, hill_pos, false, None),
+        StrategicPosture::ControlTerritories {
+            primary_flag,
+            capture_radius,
+            threat_pos,
+            ..
+        } => {
+            let dx = threat_pos.0 - primary_flag.0;
+            let dy = threat_pos.1 - primary_flag.1;
+            let d = distance2d(dx, dy).max(1);
+            let ring_offset = (capture_radius / 3).min(WORLD_UNITS_PER_CELL + 256);
+            let rim = (
+                primary_flag.0 + ((i64::from(dx) * i64::from(ring_offset)) / i64::from(d)) as i32,
+                primary_flag.1 + ((i64::from(dy) * i64::from(ring_offset)) / i64::from(d)) as i32,
+            );
+            (rim, threat_pos, true, None)
+        }
+        StrategicPosture::RallyFlags {
+            primary_flag,
+            screen_pos,
+            threat_pos,
+            ..
+        } => {
+            let anchor = if snapshot.friendly_vanguard.is_empty() {
+                primary_flag
+            } else {
+                screen_pos
+            };
+            (anchor, threat_pos, true, None)
+        }
+        StrategicPosture::EscortStampede {
+            goal_flag,
+            threat_pos,
+            ..
+        } => (goal_flag, threat_pos, true, None),
+        StrategicPosture::HuntPrey {
+            prey_pos,
+            threat_pos,
+        } => {
+            let anchor = terrain.choose_vanguard_anchor(
+                snapshot.army_center,
+                prey_pos,
+                MAX_ADVANCE_STEP_WU,
+                influence,
+            );
+            (anchor, threat_pos, false, None)
+        }
     };
 
     let aoe_nearby = is_enemy_aoe_nearby(
@@ -708,6 +853,276 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                     encoder.encode_movement(bot_net_id, &[sid], &[s_goal], None, Some(s_facing))
                 {
                     record_squad_move(&mut memory.vanguard_scout, s_goal, s_facing, 1, tick);
+                    out.push(pkt);
+                }
+            }
+        } else if let StrategicPosture::ControlTerritories {
+            secondary_flag: Some(sec_flag),
+            threat_pos,
+            ..
+        } = plan.posture
+            && free_indices.len() >= 2
+        {
+            let (main_ids, sec_ids, _) =
+                partition_vanguard_wings(world, roles, &free_indices, params, false);
+            let main_facing = arctangent(
+                threat_pos.0.wrapping_sub(vanguard_goal.0),
+                threat_pos.1.wrapping_sub(vanguard_goal.1),
+            );
+            if !main_ids.is_empty()
+                && out.len() < budget_left
+                && should_send_squad_move(
+                    &memory.vanguard,
+                    vanguard_goal,
+                    main_facing,
+                    main_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                )
+                && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &main_ids,
+                    &[vanguard_goal],
+                    Some(FORMATION_SHORT_LINE),
+                    Some(main_facing),
+                )
+            {
+                record_squad_move(
+                    &mut memory.vanguard,
+                    vanguard_goal,
+                    main_facing,
+                    main_ids.len(),
+                    tick,
+                );
+                out.push(pkt);
+            }
+            let sec_facing = arctangent(
+                threat_pos.0.wrapping_sub(sec_flag.0),
+                threat_pos.1.wrapping_sub(sec_flag.1),
+            );
+            if !sec_ids.is_empty()
+                && out.len() < budget_left
+                && should_send_squad_move(
+                    &memory.vanguard_flank,
+                    sec_flag,
+                    sec_facing,
+                    sec_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                )
+                && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &sec_ids,
+                    &[sec_flag],
+                    Some(FORMATION_SHORT_LINE),
+                    Some(sec_facing),
+                )
+            {
+                record_squad_move(
+                    &mut memory.vanguard_flank,
+                    sec_flag,
+                    sec_facing,
+                    sec_ids.len(),
+                    tick,
+                );
+                out.push(pkt);
+            }
+        } else if let StrategicPosture::RallyFlags {
+            primary_flag,
+            secondary_flag,
+            screen_pos,
+            threat_pos,
+        } = plan.posture
+            && !free_indices.is_empty()
+        {
+            let mut by_speed = free_indices.clone();
+            by_speed.sort_by_key(|&idx| {
+                let p = roles.unit_profile(world, idx);
+                let dist = world.unit(idx).map_or(i32::MAX, |u| {
+                    distance2d(u.position.0 - primary_flag.0, u.position.1 - primary_flag.1)
+                });
+                (-p.base_speed, dist)
+            });
+            let runner1 = by_speed.remove(0);
+            if let Some(u) = world.unit(runner1)
+                && out.len() < budget_left
+            {
+                let r1_facing = arctangent(
+                    primary_flag.0.wrapping_sub(u.position.0),
+                    primary_flag.1.wrapping_sub(u.position.1),
+                );
+                if should_send_squad_move(
+                    &memory.vanguard_scout,
+                    primary_flag,
+                    r1_facing,
+                    1,
+                    tick,
+                    hysteresis_wu,
+                ) && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &[u.id],
+                    &[primary_flag],
+                    None,
+                    Some(r1_facing),
+                ) {
+                    record_squad_move(&mut memory.vanguard_scout, primary_flag, r1_facing, 1, tick);
+                    out.push(pkt);
+                }
+            }
+            if let Some(sec_flag) = secondary_flag
+                && !by_speed.is_empty()
+                && out.len() < budget_left
+            {
+                by_speed.sort_by_key(|&idx| {
+                    let p = roles.unit_profile(world, idx);
+                    let dist = world.unit(idx).map_or(i32::MAX, |u| {
+                        distance2d(u.position.0 - sec_flag.0, u.position.1 - sec_flag.1)
+                    });
+                    (-p.base_speed, dist)
+                });
+                let runner2 = by_speed.remove(0);
+                if let Some(u) = world.unit(runner2) {
+                    let r2_facing = arctangent(
+                        sec_flag.0.wrapping_sub(u.position.0),
+                        sec_flag.1.wrapping_sub(u.position.1),
+                    );
+                    if should_send_squad_move(
+                        &memory.vanguard_flank,
+                        sec_flag,
+                        r2_facing,
+                        1,
+                        tick,
+                        hysteresis_wu,
+                    ) && let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &[u.id],
+                        &[sec_flag],
+                        None,
+                        Some(r2_facing),
+                    ) {
+                        record_squad_move(&mut memory.vanguard_flank, sec_flag, r2_facing, 1, tick);
+                        out.push(pkt);
+                    }
+                }
+            }
+            let screen_ids: Vec<u16> = by_speed
+                .into_iter()
+                .filter_map(|idx| world.unit(idx).map(|u| u.id))
+                .collect();
+            if !screen_ids.is_empty() && out.len() < budget_left {
+                let screen_facing = arctangent(
+                    threat_pos.0.wrapping_sub(screen_pos.0),
+                    threat_pos.1.wrapping_sub(screen_pos.1),
+                );
+                let form = if screen_ids.len() <= 5 {
+                    FORMATION_SHORT_LINE
+                } else {
+                    FORMATION_LONG_LINE
+                };
+                if should_send_squad_move(
+                    &memory.vanguard,
+                    screen_pos,
+                    screen_facing,
+                    screen_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                ) && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &screen_ids,
+                    &[screen_pos],
+                    Some(form),
+                    Some(screen_facing),
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard,
+                        screen_pos,
+                        screen_facing,
+                        screen_ids.len(),
+                        tick,
+                    );
+                    out.push(pkt);
+                }
+            }
+        } else if let StrategicPosture::EscortStampede {
+            goal_flag,
+            escort_pos,
+            threat_pos,
+            ..
+        } = plan.posture
+            && !free_indices.is_empty()
+        {
+            let mut runner_ids = Vec::new();
+            let mut escort_ids = Vec::new();
+            for &idx in &free_indices {
+                if let Some(u) = world.unit(idx) {
+                    if u.is_vip {
+                        runner_ids.push(u.id);
+                    } else {
+                        escort_ids.push(u.id);
+                    }
+                }
+            }
+            if runner_ids.is_empty() {
+                runner_ids = escort_ids;
+                escort_ids = Vec::new();
+            }
+            let run_facing = arctangent(
+                goal_flag.0.wrapping_sub(snapshot.army_center.0),
+                goal_flag.1.wrapping_sub(snapshot.army_center.1),
+            );
+            if !runner_ids.is_empty()
+                && out.len() < budget_left
+                && should_send_squad_move(
+                    &memory.vanguard_flank,
+                    goal_flag,
+                    run_facing,
+                    runner_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                )
+                && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &runner_ids,
+                    &[goal_flag],
+                    Some(FORMATION_SHORT_LINE),
+                    Some(run_facing),
+                )
+            {
+                record_squad_move(
+                    &mut memory.vanguard_flank,
+                    goal_flag,
+                    run_facing,
+                    runner_ids.len(),
+                    tick,
+                );
+                out.push(pkt);
+            }
+            if !escort_ids.is_empty() && out.len() < budget_left {
+                let escort_facing = arctangent(
+                    threat_pos.0.wrapping_sub(escort_pos.0),
+                    threat_pos.1.wrapping_sub(escort_pos.1),
+                );
+                if should_send_squad_move(
+                    &memory.vanguard,
+                    escort_pos,
+                    escort_facing,
+                    escort_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                ) && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &escort_ids,
+                    &[escort_pos],
+                    Some(FORMATION_SHORT_LINE),
+                    Some(escort_facing),
+                ) {
+                    record_squad_move(
+                        &mut memory.vanguard,
+                        escort_pos,
+                        escort_facing,
+                        escort_ids.len(),
+                        tick,
+                    );
                     out.push(pkt);
                 }
             }
@@ -1640,6 +2055,318 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         hill_pos,
         stage_pos,
         capture_radius: LMOTH_CAPTURE_RADIUS,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_territories_posture<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    primary_threat: (i32, i32),
+    active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
+    rng: &mut BotRng,
+) -> StrategicPosture {
+    let mut held_flags = Vec::new();
+    let mut unheld_flags = Vec::new();
+    for idx in 0..world.objective_flag_count() {
+        let Some(flag) = world.objective_flag(idx) else {
+            continue;
+        };
+        if flag.holder_team == bot_team {
+            held_flags.push(flag.position);
+        } else {
+            unheld_flags.push(flag.position);
+        }
+    }
+    let total_flags = held_flags.len() + unheld_flags.len();
+    if total_flags == 0 {
+        return evaluate_body_count_posture(
+            world,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval,
+            rng,
+        );
+    }
+
+    let majority = total_flags / 2 + 1;
+    let defending_majority = held_flags.len() >= majority || unheld_flags.is_empty();
+    let (primary_flag, secondary_flag) = if defending_majority {
+        held_flags.sort_by_key(|&pos| {
+            nearest_enemy_position(snapshot, pos).map_or_else(
+                || {
+                    distance2d(
+                        pos.0 - snapshot.army_center.0,
+                        pos.1 - snapshot.army_center.1,
+                    )
+                },
+                |ep| distance2d(pos.0 - ep.0, pos.1 - ep.1),
+            )
+        });
+        let primary = held_flags[0];
+        let secondary =
+            (held_flags.len() >= 2 && snapshot.friendly_vanguard.len() >= 4).then(|| held_flags[1]);
+        (primary, secondary)
+    } else {
+        unheld_flags.sort_by_key(|&pos| {
+            distance2d(
+                pos.0 - snapshot.army_center.0,
+                pos.1 - snapshot.army_center.1,
+            )
+        });
+        let primary = unheld_flags[0];
+        let secondary = (unheld_flags.len() >= 2 && snapshot.friendly_vanguard.len() >= 4)
+            .then(|| unheld_flags[1]);
+        (primary, secondary)
+    };
+    let threat_pos = nearest_enemy_position(snapshot, primary_flag).unwrap_or(primary_threat);
+
+    StrategicPosture::ControlTerritories {
+        primary_flag,
+        secondary_flag,
+        capture_radius: LMOTH_CAPTURE_RADIUS,
+        defending_majority,
+        threat_pos,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rally_posture<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    primary_threat: (i32, i32),
+    active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
+    rng: &mut BotRng,
+) -> StrategicPosture {
+    let mut untouched = Vec::new();
+    for idx in 0..world.objective_flag_count() {
+        let Some(flag) = world.objective_flag(idx) else {
+            continue;
+        };
+        if !flag.touched_by_team(bot_team) {
+            untouched.push(flag.position);
+        }
+    }
+    if untouched.is_empty() {
+        return evaluate_body_count_posture(
+            world,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval,
+            rng,
+        );
+    }
+
+    untouched.sort_by_key(|&pos| {
+        distance2d(
+            pos.0 - snapshot.army_center.0,
+            pos.1 - snapshot.army_center.1,
+        )
+    });
+    let primary_flag = untouched[0];
+    let secondary_flag = untouched.get(1).copied();
+    let threat_pos = nearest_enemy_position(snapshot, primary_flag).unwrap_or(primary_threat);
+    let screen_pos = if snapshot.enemy_points.is_empty() {
+        primary_flag
+    } else {
+        let mid = (
+            (primary_flag.0 + threat_pos.0) / 2,
+            (primary_flag.1 + threat_pos.1) / 2,
+        );
+        terrain.choose_vanguard_anchor(snapshot.army_center, mid, MAX_ADVANCE_STEP_WU, influence)
+    };
+
+    StrategicPosture::RallyFlags {
+        primary_flag,
+        secondary_flag,
+        screen_pos,
+        threat_pos,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_stampede_posture<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    primary_threat: (i32, i32),
+    active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
+    rng: &mut BotRng,
+) -> StrategicPosture {
+    let mut scoring_flags = Vec::new();
+    let mut all_flags = Vec::new();
+    for idx in 0..world.objective_flag_count() {
+        let Some(flag) = world.objective_flag(idx) else {
+            continue;
+        };
+        all_flags.push(flag.position);
+        if flag.holder_team == -1 || flag.holder_team == bot_team {
+            scoring_flags.push(flag.position);
+        }
+    }
+    let candidates = if scoring_flags.is_empty() {
+        all_flags
+    } else {
+        scoring_flags
+    };
+    if candidates.is_empty() {
+        return evaluate_body_count_posture(
+            world,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval,
+            rng,
+        );
+    }
+
+    let mut runner_sum_x = 0i64;
+    let mut runner_sum_y = 0i64;
+    let mut runner_count = 0i64;
+    for &idx in &snapshot.friendly_vanguard {
+        if let Some(u) = world.unit(idx)
+            && u.is_vip
+        {
+            runner_sum_x += i64::from(u.position.0);
+            runner_sum_y += i64::from(u.position.1);
+            runner_count += 1;
+        }
+    }
+    let origin = if runner_count > 0 {
+        (
+            (runner_sum_x / runner_count) as i32,
+            (runner_sum_y / runner_count) as i32,
+        )
+    } else {
+        snapshot.army_center
+    };
+
+    let goal_flag = candidates
+        .into_iter()
+        .min_by_key(|&pos| distance2d(pos.0 - origin.0, pos.1 - origin.1))
+        .unwrap_or(origin);
+
+    let mut nearest_enemy_runner: Option<(i32, (i32, i32))> = None;
+    for idx in 0..world.unit_count() {
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        if u.is_vip && u.is_enemy_perceivable(world, bot_team) {
+            let d = distance2d(u.position.0 - goal_flag.0, u.position.1 - goal_flag.1);
+            if nearest_enemy_runner.is_none_or(|(bd, _)| d < bd) {
+                nearest_enemy_runner = Some((d, u.position));
+            }
+        }
+    }
+    let threat_pos = nearest_enemy_runner
+        .map(|(_, pos)| pos)
+        .or_else(|| nearest_enemy_position(snapshot, goal_flag))
+        .unwrap_or(primary_threat);
+
+    let escort_pos = if snapshot.enemy_points.is_empty() {
+        goal_flag
+    } else {
+        let dx = threat_pos.0 - goal_flag.0;
+        let dy = threat_pos.1 - goal_flag.1;
+        let d = distance2d(dx, dy).max(1);
+        let lead = (2 * WORLD_UNITS_PER_CELL).min(d / 2);
+        let raw = (
+            goal_flag.0 + ((i64::from(dx) * i64::from(lead)) / i64::from(d)) as i32,
+            goal_flag.1 + ((i64::from(dy) * i64::from(lead)) / i64::from(d)) as i32,
+        );
+        terrain.choose_vanguard_anchor(snapshot.army_center, raw, MAX_ADVANCE_STEP_WU, influence)
+    };
+
+    StrategicPosture::EscortStampede {
+        goal_flag,
+        escort_pos,
+        capture_radius: STAMPEDE_CAPTURE_RADIUS,
+        threat_pos,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_hunting_posture<W: BotWorldView + ?Sized>(
+    world: &W,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    primary_threat: (i32, i32),
+    active_enemy_teams: usize,
+    policy_eval: Option<&PolicyEvaluation>,
+    rng: &mut BotRng,
+) -> StrategicPosture {
+    if snapshot.prey_clusters.is_empty() {
+        return evaluate_body_count_posture(
+            world,
+            params,
+            snapshot,
+            terrain,
+            influence,
+            primary_threat,
+            active_enemy_teams,
+            policy_eval,
+            rng,
+        );
+    }
+
+    let best_prey = snapshot
+        .prey_clusters
+        .iter()
+        .max_by_key(|c| {
+            let dist = distance2d(
+                c.center.0 - snapshot.army_center.0,
+                c.center.1 - snapshot.army_center.1,
+            );
+            i64::from(c.members.len() as i32) * 1_200 + i64::from(c.combat_value)
+                - i64::from(dist) / 2
+        })
+        .expect("non-empty prey_clusters");
+    let prey_pos = best_prey.center;
+
+    let close_hunter = snapshot
+        .enemy_clusters
+        .iter()
+        .filter(|c| c.team >= 0)
+        .filter_map(|c| {
+            let d = distance2d(
+                c.center.0 - snapshot.army_center.0,
+                c.center.1 - snapshot.army_center.1,
+            );
+            (d <= 6 * WORLD_UNITS_PER_CELL).then_some((d, c.center))
+        })
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, pos)| pos);
+
+    StrategicPosture::HuntPrey {
+        prey_pos,
+        threat_pos: close_hunter.unwrap_or(prey_pos),
     }
 }
 

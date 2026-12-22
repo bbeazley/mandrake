@@ -380,6 +380,8 @@ impl BotWorldView for TflWorldView<'_> {
             attack_location: (m.attack_point.0, m.attack_point.1),
             skip_ranged_squad_move: m.flags & TFL_MONSTER_FLAG_SPECIAL_ORDER != 0,
             auto_engage_range,
+            is_vip: false,
+            is_prey: false,
         })
     }
 
@@ -476,10 +478,33 @@ impl BotWorldView for TflWorldView<'_> {
     fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView> {
         let flag = self.sim.flags.flag(index)?;
         let obj = self.sim.objects.get(flag.object)?;
+        let touched_mask = if flag.number >= 0 {
+            let bit = 1u32.wrapping_shl(flag.number as u32);
+            let mut mask = 0u32;
+            for (t, d) in self.sim.statistics.team_data.iter().enumerate().take(32) {
+                if d.numbers_taken & bit != 0 {
+                    mask |= 1u32 << (t as u32);
+                }
+            }
+            mask
+        } else {
+            0
+        };
         Some(ObjectiveFlagView {
             position: (obj.x, obj.y),
             holder_team: flag.team,
+            original_team: flag.original_team,
+            is_movable_ball: flag.kind != 0,
+            object_index: i16::try_from(flag.object).unwrap_or(-1),
+            object_identifier: obj.identifier,
+            touched_mask,
         })
+    }
+
+    fn goal_zone_for_team(&self, team: i16) -> Option<[i32; 4]> {
+        usize::try_from(team)
+            .ok()
+            .and_then(|t| self.sim.flags.goals.get(t).copied().flatten())
     }
 
     fn pickable_items(&self) -> Vec<PickableItemView> {

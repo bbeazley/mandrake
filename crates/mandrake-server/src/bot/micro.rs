@@ -15,7 +15,7 @@ use crate::bot::params::BotParams;
 use crate::bot::policy::{TacticalPolicyNet, extract_target_features_view};
 use crate::bot::rng::BotRng;
 use crate::bot::roles::{RoleCache, UnitProfile, UnitRole};
-use crate::bot::strategy::WorldSnapshot;
+use crate::bot::strategy::{GAME_TYPE_HUNTING, WorldSnapshot};
 use crate::bot::terrain::{MediaDepth, TerrainGrid};
 use crate::bot::world::{
     BotCommandEncoder, BotWorldView, HealerAction, PickableItemView, ProjectileFlightView,
@@ -946,7 +946,12 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
         } else {
             0
         };
-        let total_score = ff + role_bonus + policy_bonus - (dist / 32) - wet_pen;
+        let prey_bonus = if world.game_type() == GAME_TYPE_HUNTING && enemy.is_prey {
+            1_500
+        } else {
+            0
+        };
+        let total_score = ff + role_bonus + prey_bonus + policy_bonus - (dist / 32) - wet_pen;
         if best.is_none_or(|(b, _)| total_score > b) {
             best = Some((total_score, idx));
         }
@@ -1015,6 +1020,9 @@ fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>
                 continue;
             };
             if !enemy.is_enemy_perceivable(world, bot_team) {
+                continue;
+            }
+            if world.game_type() == GAME_TYPE_HUNTING && enemy.is_prey {
                 continue;
             }
             let e_role = roles.unit_profile(world, idx).role;
@@ -1211,7 +1219,13 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         };
         let low_hp_bonus = (100 - enemy.hp_percent()).clamp(0, 100) * 6;
         let in_range_bonus = if dist <= max_range { 400 } else { 0 };
-        let heuristic_score = role_priority + low_hp_bonus + in_range_bonus - (dist / 8);
+        let prey_bonus = if world.game_type() == GAME_TYPE_HUNTING && enemy.is_prey {
+            2_500
+        } else {
+            0
+        };
+        let heuristic_score =
+            role_priority + prey_bonus + low_hp_bonus + in_range_bonus - (dist / 8);
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
             let t_feats = extract_target_features_view(
@@ -1358,13 +1372,18 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         if dist > pounce_window {
             continue;
         }
+        let prey_bonus = if world.game_type() == GAME_TYPE_HUNTING && enemy.is_prey {
+            2_000
+        } else {
+            0
+        };
         let role_bonus = match ep.role {
             UnitRole::ExplosiveArtillery => 1_400,
             UnitRole::HealerSupport => 1_100,
             UnitRole::RangedDirect => 850,
             UnitRole::MeleeVanguard => 250,
             UnitRole::Detonator => -5_000,
-        };
+        } + prey_bonus;
         let wounded_bonus = (100 - enemy.hp_percent()).clamp(0, 100) * 5;
         if role_bonus <= 250 && wounded_bonus < 150 && dist > 3 * WORLD_UNITS_PER_CELL {
             continue;
