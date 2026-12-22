@@ -524,7 +524,47 @@ impl BotParams {
 
     pub const TFL_EASY: Self = Self::EASY;
     pub const TFL_NORMAL: Self = Self::NORMAL;
-    pub const TFL_HARD: Self = Self::HARD;
+    pub const TFL_HARD: Self = Self {
+        max_commands_per_second: 3,
+        reaction_delay_ticks: 9,
+        attention_radius_wu: 8624,
+        juke_chance_pct: 80,
+        enable_focus_fire: true,
+        enable_melee_pounce: true,
+        enable_kiting: true,
+        enable_wet_dud_gate: true,
+        enable_ballistic_los: true,
+        enable_flanking: true,
+        enable_scout_decoy: true,
+        enable_poke_and_screen: true,
+        use_learned_policy: true,
+        policy_weight_pct: 92,
+        ffa_hold_value_ratio_pct: 80,
+        trade_ranged_advantage_weight: 247,
+        trade_uphill_penalty_per_100z: 50,
+        trade_wet_crossing_penalty: 492,
+        trade_choke_aoe_penalty: 635,
+        poke_standoff_margin_wu: 1494,
+        support_standoff_wu: 1536,
+        perch_elevation_weight: 6,
+        lmoth_early_push_ratio_pct: 50,
+        cluster_distance_weight: 3,
+        flank_min_vanguard: 5,
+        flank_wing_pct: 41,
+        flank_lateral_offset_wu: 1857,
+        scout_lead_offset_wu: 2823,
+        aoe_loose_formation_radius_wu: 7049,
+        move_hysteresis_wu: 1365,
+        ff_ally_weight_pct: 191,
+        ff_margin_wu: 954,
+        wet_dud_penalty: 2036,
+        kite_trigger_wu: 1750,
+        kite_step_wu: 1318,
+        kite_cooldown_ticks: 24,
+        juke_step_wu: 1331,
+        heal_hp_threshold_pct: 59,
+        detonator_worth_ratio_pct: 179,
+    };
 
     pub const M3_EASY: Self = Self::EASY;
     pub const M3_NORMAL: Self = Self::NORMAL;
@@ -876,6 +916,12 @@ mod tests {
             let decoded = BotParams::from_toml_str(&encoded).expect("round-trip TOML");
             assert_eq!(decoded, tier);
         }
+
+        assert_eq!(
+            BotParams::TFL_HARD.clamped_for_hard_training(),
+            BotParams::TFL_HARD
+        );
+        assert_ne!(BotParams::TFL_HARD, BotParams::HARD);
 
         assert_eq!(
             BotParams::M3_HARD.clamped_for_hard_training(),
