@@ -1,5 +1,6 @@
 pub mod autohost;
 pub mod bot;
+pub mod bot_client;
 pub mod config;
 pub mod control;
 pub mod game;

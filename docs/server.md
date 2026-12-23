@@ -27,10 +27,11 @@ host with **"Server is Observer"** on:
   so (time limit, victory), the SYNC checksums come from it, and it writes **a film per game**;
 - it logs everything to stdout (`tracing`, filtered by `RUST_LOG`, `info` by default).
 
-The binaries: `mandrake-server` (the dedicated game server), `mandrake-metaserver` (the standalone
-Myth II / TFL / Myth III metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge,
-and web site), `mandrake-ws-tunnel` (a test aid), and `mandrake-bot-arena` (the headless Myth II /
-TFL / Myth III bot Elo benchmark and evolutionary parameter trainer). Module map:
+The binaries: `mandrake-server` (the dedicated game server), `mandrake-bot` (the standalone
+headless network bot client), `mandrake-metaserver` (the standalone Myth II / TFL / Myth III
+metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge, and web site),
+`mandrake-ws-tunnel` (a test aid), and `mandrake-bot-arena` (the headless Myth II / TFL / Myth III
+bot Elo benchmark and evolutionary parameter trainer). Module map:
 
 | Module | What |
 |-|-|
@@ -45,6 +46,7 @@ TFL / Myth III bot Elo benchmark and evolutionary parameter trainer). Module map
 | `mandrake_server::control` | the control connection of a program that owns the game |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
 | `mandrake_server::bot` | Myth II, TFL, and Myth III dedicated-server tactical bots (`BotWorldView`, `BotCommandEncoder`, `Myth2WorldView`, `TflWorldView`, `M3WorldView`, `BotMatchRoster`, `BotBrain`, `BotDifficulty`, `BotParams`, `TacticalPolicyNet`, ballistic LOS, wet-dud & friendly-fire micro, multi-squad flanking, `.m2rec` behavioral cloning `imitation`, and headless `arena`) |
+| `mandrake_server::bot_client` | standalone headless network bot client (`BotClientConfig`, `BotExitCode`, `BotOutcome`, `MetaserverLookup`, `parse_cli_args`, `resolve_metaserver_target`, `run`) joining stock or Mandrake Myth II, TFL, and Myth III hosts over TCP/UDP or metaserver reverse-connect proxies |
 | `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
 | `mandrake_server::rooms` | bounded on-demand multi-room manager (`rooms::{backend, control}`: `RoomManager`, `RoomBackend`, `validate_room_code`), port pool, atomic per-IP rate limiting, reaper, and loopback HTTP control API |
 | `mandrake_server::proxy` | the WebSocket proxy (`proxy::{config, rooms_bridge, session}`), allowlist-only metaserver bridge, trusted reverse-proxy header resolution, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `TrustedProxy`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
@@ -439,6 +441,40 @@ Reverse-connect proxy requests from the metaserver (`HostProxyConnect`) are boun
 private/special IPs unless `allow_private_proxy_connect = true`. Accepted outbound streams attach
 to the host via `Endpoint::accept_outbound_stream`.
 
+## Standalone network bot client (`mandrake-bot`, `mandrake_server::bot_client`)
+
+`mandrake-bot` connects to any Myth II 1.8.5, The Fallen Lords 1.5, or Myth III 1.3.1 game host
+(original or Mandrake) as one or more ordinary external joining players, runs a single local
+deterministic lockstep simulation (`Simulation` with `NetRole::Joiner`, `TflSim`, or `M3Sim`), and
+drives all bot seats through the shared `mandrake_server::bot::BotMatchRoster`.
+
+```sh
+mandrake-bot [<HOST:PORT>] [OPTIONS]
+```
+
+- **Direct and metaserver joins**: pass `<HOST:PORT>` for direct LAN/IP joins, add
+  `--metaserver-join` for no-greeting metaserver / reverse-connect proxy endpoints, or pass
+  `--metaserver <HOST:PORT>` with `--meta-login` / `--meta-password` (or `MANDRAKE_META_PASSWORD`),
+  optional `--meta-room <I16>`, and `--meta-game-id <U32>` or `--meta-game-name <STR>` to look up a
+  listed game's host or proxy `ip:port` via `MetaserverClient` and join automatically with
+  no-greeting framing.
+- **Game & bot options**: `--game <myth2|tfl|myth3>` (default `myth2`), `--tfl-wire <mandrake|1.5>`
+  (default `1.5`), `--password <STRING>` (fallback `MANDRAKE_BOT_PASSWORD`), `--user-id <U32>`,
+  `--count <1..=15>` (clamped to lobby capacity; seat 0 runs the shared lockstep sim and secondary
+  seats promote to primary if seat 0 is booted), `--difficulty <easy|normal|hard>` (default
+  `normal`), `--team` / `--ffa` (default `--ffa`), `--name <NAME>`, `--team-name <NAME>` (default
+  `"Bots"`), `--bot-params <PATH>`, `--bot-policy <PATH>`, `--data-dir <PATH>` (auto-discovered if
+  omitted), `--plugins-dir <PATH>`, `--games <N>` (default `0` = stay across restarts),
+  `--lobby-timeout <SECS>` (default `180`), `--idle-leave-secs <SECS>` (default `10`), and
+  `--films-dir <PATH>`.
+- **External peer identity**: `mandrake-bot` joins without `BOT_MARK`, so `mandrake-server` hosts
+  keep their in-process virtual bot management completely separate and honor external bot `SEAT`
+  team requests.
+- **Exit codes**: `0` clean exit (reached `--games`, kicked, host closed, lobby timeout, or no
+  humans left), `1` CLI/config error, `2` network/join/metaserver error, `3` missing assets or
+  unsupported mode (co-op, mid-game join, network savegame, missing map/plugin), `4` runtime sim
+  stop or out-of-sync.
+
 ## Standalone metaserver (`mandrake-metaserver`, `mandrake_server::metaserver`)
 
 `mandrake-metaserver` runs a self-hosted Myth II / TFL / Myth III metaserver (login listener on
@@ -745,10 +781,10 @@ cargo test -p mandrake-server --lib     # config parsing and errors, autohost ru
 cargo test -p mandrake-server --test ws_join   # an mandrake_net Joiner through the proxy over a WebSocket to
                                          # a loopback host: join, Ready, start barrier, a command
                                          # stamped back, and the host's leaving closes it
-cargo test -p mandrake-server --test lobby_bots --test bot_brain --test bot_matches
+cargo test -p mandrake-server --test lobby_bots --test bot_brain --test bot_matches --test bot_client
                                          # .bot lobby permissions, map_army_slots clamping, post-auth
-                                         # eviction, tag-driven tactical brain, and 600+ tick lockstep
-                                         # matches + .m2rec film replay across modes 0, 2, and 9
+                                         # eviction, tag-driven tactical brain, 600+ tick lockstep
+                                         # matches + .m2rec film replay, and mandrake-bot client flows
 cargo clippy -p mandrake-server --all-targets -- -D warnings
 ```
 
