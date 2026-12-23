@@ -6,12 +6,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mandrake_common::game_options::{COOPERATIVE, HOST_OBSERVER, TEAMS};
-use mandrake_net::endpoint::{Endpoint, HostMode, HostOptions};
+use mandrake_net::endpoint::{Endpoint, HostEvent, HostMode, HostOptions};
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, PluginList};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::metaserver::client::{LoginConfig, MetaserverClient, MetaserverEvent};
 use mandrake_net::metaserver::wire::{MetaserverGameBlob, MetaserverPlayerData};
-use mandrake_net::ours::{SERVER_MARK, is_bot_record};
+use mandrake_net::ours::{Ours, SERVER_MARK, is_bot_record};
 use mandrake_net::player_data::{
     JoinRequest, M3_BUILD_NUMBER, M3_PLAYER_VERSION, NONE, PlayerData, TFL_PLAYER_VERSION,
 };
@@ -23,6 +23,7 @@ use mandrake_server::bot_client::{
 };
 use mandrake_server::config::DEFAULT_TFL_DATA_WORDS;
 use mandrake_server::metaserver::{AccountConfig, MetaserverConfig, MetaserverHandle, RoomConfig};
+use mandrake_server::owner::Owner;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -818,4 +819,100 @@ fn tfl_and_myth3_lobby_join_ready_and_team_flows() {
         );
         host.leave();
     }
+}
+
+#[test]
+fn bot_does_not_claim_owner_on_dedicated_server() {
+    let clock = Instant::now();
+    let (mut host, addr) = spawn_host(GameKind::Myth2, HostMode::LAN, "", 0, true);
+
+    let cfg = BotClientConfig {
+        target: Some(addr.to_string()),
+        count: 2,
+        validate_assets: false,
+        lobby_timeout: Duration::from_secs(5),
+        idle_leave: Duration::ZERO,
+        ..BotClientConfig::default()
+    };
+    let bot_thread = thread::spawn(move || run(cfg));
+
+    let mut owner = Owner::default();
+    let mut saw_hello = false;
+    let mut drain_host_events = |ep: &mut Endpoint| {
+        let h = ep.as_host_mut().unwrap();
+        let kind = h.kind();
+        for ev in h.take_events() {
+            match ev {
+                HostEvent::Ours {
+                    from,
+                    ours: Ours::Game { kind: peer_kind },
+                } => owner.game(from, peer_kind),
+                HostEvent::Ours {
+                    from,
+                    ours: Ours::Hello { version },
+                } => {
+                    saw_hello = true;
+                    owner.hello(h, from, version, true, kind);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut both_ready = false;
+    while Instant::now() < deadline {
+        let _ = host.poll(clock.elapsed().as_millis() as u64);
+        drain_host_events(&mut host);
+        let h = host.as_host().unwrap();
+        let bots: Vec<_> = h.topology().joined().filter(|p| p.id != 0).collect();
+        if bots.len() == 2 && bots.iter().all(|p| p.data.ready == 1) {
+            both_ready = true;
+            break;
+        }
+        host.wait(Duration::from_millis(5));
+    }
+    assert!(both_ready, "both bot seats should join and ready up");
+
+    let settle = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < settle {
+        let _ = host.poll(clock.elapsed().as_millis() as u64);
+        drain_host_events(&mut host);
+        host.wait(Duration::from_millis(5));
+    }
+
+    assert!(
+        !saw_hello,
+        "dedicated host must never receive Ours::Hello from mandrake-bot"
+    );
+    assert_eq!(
+        owner.id(),
+        None,
+        "mandrake-bot must never claim Owner on a SERVER_MARK host"
+    );
+
+    let bot_ids: Vec<u8> = host
+        .as_host()
+        .unwrap()
+        .topology()
+        .joined()
+        .filter(|p| p.id != 0)
+        .map(|p| p.id as u8)
+        .collect();
+    for id in bot_ids {
+        host.as_host_mut().unwrap().boot(id);
+    }
+    let _ = poll_until(&mut host, clock, Duration::from_secs(3), |ep| {
+        ep.as_host()
+            .unwrap()
+            .topology()
+            .joined()
+            .filter(|p| p.id != 0)
+            .count()
+            == 0
+    });
+
+    let outcome = bot_thread.join().expect("bot thread");
+    assert_eq!(outcome.exit_code, BotExitCode::Ok, "outcome: {outcome:?}");
+    host.leave();
 }

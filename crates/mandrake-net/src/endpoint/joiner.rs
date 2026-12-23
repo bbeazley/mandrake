@@ -421,6 +421,10 @@ impl Joiner {
         self.owner
     }
 
+    pub fn disable_owner_hello(&mut self) {
+        self.hello_sent = true;
+    }
+
     fn hello(&mut self, out: &mut Vec<Message>) {
         if self.server || self.hello_sent || !self.server_is_ours() {
             return;

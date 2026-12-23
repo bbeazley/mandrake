@@ -913,13 +913,14 @@ impl BotSeat {
         now_ms: u64,
     ) -> io::Result<Self> {
         let req = build_join_request(config, seat_index, effective_user_id);
-        let endpoint = Endpoint::join_with_greeting(
+        let mut endpoint = Endpoint::join_with_greeting(
             config.game_kind,
             addr,
             req,
             now_ms,
             !config.metaserver_join,
         )?;
+        endpoint.joiner_mut().disable_owner_hello();
         Ok(Self {
             seat_index,
             endpoint,
