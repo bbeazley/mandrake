@@ -4430,3 +4430,123 @@ fn isolated_fast_melee_vanguard_regroups_instead_of_charging_stronger_enemy_alon
         "overextended forward melee units must receive a regroup movement order back toward the main army: {orders:?}"
     );
 }
+
+#[test]
+fn lmoth_staged_outside_hill_engages_or_repositions_when_enemy_approaches() {
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = LMOTH_ENDGAME_TICKS * 2 + 2_000;
+    sim.engine
+        .flag_data
+        .new_flag(9022, None, -1, -1, 0, 0, hill_pos);
+
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (12, 24), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (13, 24), 400, 400);
+    spawn_unit(&mut sim, defs.archer, 1, 0, (11, 24), 300, 300);
+
+    let (enemy_a, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (38, 10), 400, 400);
+    let (enemy_b, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (39, 10), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 3, 2, (38, 38), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 3, 2, (39, 38), 400, 400);
+
+    let mut bot = BotBrain::new(98, 1, 0);
+    let _ = bot.tick_at(&sim, 0);
+    assert!(
+        matches!(
+            bot.strategic_plan().unwrap().posture,
+            StrategicPosture::StageOutsideHill { .. }
+        ),
+        "expected initial StageOutsideHill while enemies are far away, got {:?}",
+        bot.strategic_plan().unwrap().posture
+    );
+
+    sim.engine.monsters[enemy_a].position = (12 * WORLD_UNITS_PER_CELL, 18 * WORLD_UNITS_PER_CELL);
+    sim.engine.monsters[enemy_b].position = (13 * WORLD_UNITS_PER_CELL, 18 * WORLD_UNITS_PER_CELL);
+
+    let orders = bot.tick_at(&sim, 60);
+    let posture = bot.strategic_plan().unwrap().posture;
+    assert!(
+        matches!(
+            posture,
+            StrategicPosture::PokeAndScreen { .. } | StrategicPosture::Advance { .. }
+        ),
+        "staged remnant with enemy closing to 6 cells must switch to active combat, got {posture:?}"
+    );
+    assert!(
+        !orders.is_empty(),
+        "bot must issue commands instead of staying passively frozen when enemy walks onto its staging area"
+    );
+
+    let (mut sim2, defs2) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim2.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    sim2.engine.game.state = 2;
+    sim2.engine.game.timer = LMOTH_ENDGAME_TICKS * 2 + 2_000;
+    sim2.engine
+        .flag_data
+        .new_flag(9023, None, -1, -1, 0, 0, hill_pos);
+
+    for dy in 0..8 {
+        spawn_unit(&mut sim2, defs2.warrior, 1, 0, (13, 20 + dy), 400, 400);
+    }
+    let mut approach_slots = Vec::new();
+    for dx in 0..12 {
+        let (slot, _) = spawn_unit(
+            &mut sim2,
+            defs2.warrior,
+            2,
+            1,
+            (36 + (dx % 4), 8 + (dx / 4)),
+            400,
+            400,
+        );
+        approach_slots.push(slot);
+    }
+    spawn_unit(&mut sim2, defs2.warrior, 3, 2, (38, 38), 400, 400);
+    spawn_unit(&mut sim2, defs2.warrior, 3, 2, (39, 38), 400, 400);
+
+    let mut bot2 = BotBrain::new(99, 1, 0);
+    let _ = bot2.tick_at(&sim2, 0);
+    let initial_stage = match bot2.strategic_plan().unwrap().posture {
+        StrategicPosture::StageOutsideHill { stage_pos, .. } => stage_pos,
+        other => panic!("expected initial StageOutsideHill, got {other:?}"),
+    };
+
+    let threat_pos = (13 * WORLD_UNITS_PER_CELL, 15 * WORLD_UNITS_PER_CELL);
+    for (i, slot) in approach_slots.into_iter().enumerate() {
+        let ox = (i % 4) as i32;
+        let oy = (i / 4) as i32;
+        sim2.engine.monsters[slot].position = (
+            threat_pos.0 + ox * WORLD_UNITS_PER_CELL,
+            threat_pos.1 - oy * WORLD_UNITS_PER_CELL,
+        );
+    }
+
+    let reposition_orders = bot2.tick_at(&sim2, 60);
+    let after_posture = bot2.strategic_plan().unwrap().posture;
+    match after_posture {
+        StrategicPosture::StageOutsideHill { stage_pos, .. } => {
+            let old_dist = distance2d(
+                initial_stage.0 - threat_pos.0,
+                initial_stage.1 - threat_pos.1,
+            );
+            let new_dist = distance2d(stage_pos.0 - threat_pos.0, stage_pos.1 - threat_pos.1);
+            assert!(
+                new_dist > old_dist + 2 * WORLD_UNITS_PER_CELL,
+                "outnumbered staged army must shift to a safer staging spot away from approaching enemy (old_dist={old_dist}, new_dist={new_dist}, initial={initial_stage:?}, new={stage_pos:?})"
+            );
+            assert!(
+                !reposition_orders.is_empty(),
+                "repositioning away from approaching enemy must emit movement orders"
+            );
+        }
+        StrategicPosture::PokeAndScreen { .. } | StrategicPosture::Advance { .. } => {
+            assert!(
+                !reposition_orders.is_empty(),
+                "engaging approaching enemy must emit orders"
+            );
+        }
+        other => panic!("unexpected posture when outnumbered enemy approaches staging: {other:?}"),
+    }
+}

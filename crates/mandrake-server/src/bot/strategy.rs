@@ -809,7 +809,12 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             hill_pos,
             stage_pos,
             ..
-        } => (stage_pos, hill_pos, false, None),
+        } => {
+            let threat = nearest_enemy_position(snapshot, snapshot.army_center)
+                .or_else(|| nearest_enemy_position(snapshot, stage_pos))
+                .unwrap_or(hill_pos);
+            (stage_pos, threat, false, None)
+        }
         StrategicPosture::ControlTerritories {
             primary_flag,
             capture_radius,
@@ -3322,18 +3327,14 @@ fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
             let stage_s =
                 ((eval.macro_logits[MacroAction::StageNearObjective.index()] * w) / 100) + 200;
             if stage_s > contest_s {
-                let stage_pos = terrain.choose_high_ground_staging(
-                    snapshot.army_center,
+                return resolve_stage_outside_hill_posture(
                     hill_pos,
-                    KOTH_CAPTURE_RADIUS + 2 * WORLD_UNITS_PER_CELL,
-                    KOTH_CAPTURE_RADIUS + 7 * WORLD_UNITS_PER_CELL,
+                    KOTH_CAPTURE_RADIUS,
+                    params,
+                    snapshot,
+                    terrain,
                     influence,
                 );
-                return StrategicPosture::StageOutsideHill {
-                    hill_pos,
-                    stage_pos,
-                    capture_radius: KOTH_CAPTURE_RADIUS,
-                };
             }
         }
     }
@@ -3343,6 +3344,130 @@ fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
         capture_radius: KOTH_CAPTURE_RADIUS,
         threat_pos,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_stage_outside_hill_posture(
+    hill_pos: (i32, i32),
+    capture_radius: i32,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+) -> StrategicPosture {
+    let min_standoff = capture_radius + 2 * WORLD_UNITS_PER_CELL;
+    let max_standoff = capture_radius + 7 * WORLD_UNITS_PER_CELL;
+    let stage_pos = terrain.choose_high_ground_staging(
+        snapshot.army_center,
+        hill_pos,
+        min_standoff,
+        max_standoff,
+        influence,
+    );
+
+    let Some(nearest_enemy_pos) = nearest_enemy_position(snapshot, snapshot.army_center) else {
+        return StrategicPosture::StageOutsideHill {
+            hill_pos,
+            stage_pos,
+            capture_radius,
+        };
+    };
+
+    let d_enemy_army = distance2d(
+        nearest_enemy_pos.0 - snapshot.army_center.0,
+        nearest_enemy_pos.1 - snapshot.army_center.1,
+    );
+    let d_army_stage = distance2d(
+        stage_pos.0 - snapshot.army_center.0,
+        stage_pos.1 - snapshot.army_center.1,
+    );
+    let nearest_to_stage = nearest_enemy_position(snapshot, stage_pos).unwrap_or(nearest_enemy_pos);
+    let d_enemy_stage = distance2d(
+        nearest_to_stage.0 - stage_pos.0,
+        nearest_to_stage.1 - stage_pos.1,
+    );
+
+    let enemy_closing_on_army = d_enemy_army <= 10 * WORLD_UNITS_PER_CELL;
+    let enemy_closing_on_occupied_stage = d_army_stage <= 6 * WORLD_UNITS_PER_CELL
+        && d_enemy_stage <= 10 * WORLD_UNITS_PER_CELL
+        && d_enemy_army <= 12 * WORLD_UNITS_PER_CELL;
+
+    if !enemy_closing_on_army && !enemy_closing_on_occupied_stage {
+        return StrategicPosture::StageOutsideHill {
+            hill_pos,
+            stage_pos,
+            capture_radius,
+        };
+    }
+
+    let threat_pos = if enemy_closing_on_army {
+        nearest_enemy_pos
+    } else {
+        nearest_to_stage
+    };
+    let d_threat_army = distance2d(
+        threat_pos.0 - snapshot.army_center.0,
+        threat_pos.1 - snapshot.army_center.1,
+    );
+    let (local_enemy_val, _) = enemy_strength_near(snapshot, threat_pos, 10 * WORLD_UNITS_PER_CELL);
+    let friendly_units = snapshot.friendly_vanguard.len()
+        + snapshot.friendly_ranged.len()
+        + snapshot.friendly_artillery.len()
+        + snapshot.friendly_healers.len()
+        + snapshot.friendly_detonators.len();
+
+    let fight_back = || {
+        if params.enable_poke_and_screen
+            && snapshot.our_ranged_value > 0
+            && d_threat_army >= 5 * WORLD_UNITS_PER_CELL
+        {
+            let desired_standoff = (snapshot.our_max_range_wu - WORLD_UNITS_PER_CELL)
+                .clamp(6 * WORLD_UNITS_PER_CELL, 13 * WORLD_UNITS_PER_CELL);
+            let perch_pos = terrain.choose_high_ground_staging(
+                snapshot.army_center,
+                threat_pos,
+                (desired_standoff - 2 * WORLD_UNITS_PER_CELL).max(5 * WORLD_UNITS_PER_CELL),
+                desired_standoff + params.poke_standoff_margin_wu,
+                influence,
+            );
+            let screen_pos = compute_screen_position(perch_pos, threat_pos, terrain);
+            StrategicPosture::PokeAndScreen {
+                perch_pos,
+                screen_pos,
+                threat_pos,
+            }
+        } else {
+            StrategicPosture::Advance {
+                target_pos: threat_pos,
+            }
+        }
+    };
+
+    let has_local_advantage = snapshot.our_value >= local_enemy_val;
+    let cornered_or_remnant = d_threat_army <= 7 * WORLD_UNITS_PER_CELL || friendly_units <= 6;
+
+    if has_local_advantage || cornered_or_remnant {
+        return fight_back();
+    }
+
+    let min_safe_dist = (d_threat_army + 3 * WORLD_UNITS_PER_CELL).max(11 * WORLD_UNITS_PER_CELL);
+    if let Some(safe_stage_pos) = terrain.choose_safe_high_ground_staging(
+        snapshot.army_center,
+        hill_pos,
+        min_standoff,
+        max_standoff,
+        threat_pos,
+        min_safe_dist,
+        influence,
+    ) {
+        return StrategicPosture::StageOutsideHill {
+            hill_pos,
+            stage_pos: safe_stage_pos,
+            capture_radius,
+        };
+    }
+
+    fight_back()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3412,18 +3537,14 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
     }
 
     let make_stage_outside_hill = || {
-        let stage_pos = terrain.choose_high_ground_staging(
-            snapshot.army_center,
+        resolve_stage_outside_hill_posture(
             hill_pos,
-            LMOTH_CAPTURE_RADIUS + 2 * WORLD_UNITS_PER_CELL,
-            LMOTH_CAPTURE_RADIUS + 7 * WORLD_UNITS_PER_CELL,
+            LMOTH_CAPTURE_RADIUS,
+            params,
+            snapshot,
+            terrain,
             influence,
-        );
-        StrategicPosture::StageOutsideHill {
-            hill_pos,
-            stage_pos,
-            capture_radius: LMOTH_CAPTURE_RADIUS,
-        }
+        )
     };
 
     if active_enemy_teams >= 2 && rival_teams_on_hill.len() >= 2 {

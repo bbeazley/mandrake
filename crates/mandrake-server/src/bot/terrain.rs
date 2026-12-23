@@ -567,6 +567,49 @@ impl TerrainGrid {
         best.map_or(army_center, |(_, pos)| pos)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn choose_safe_high_ground_staging(
+        &self,
+        army_center: (i32, i32),
+        reference_pos: (i32, i32),
+        min_standoff_wu: i32,
+        max_standoff_wu: i32,
+        avoid_pos: (i32, i32),
+        min_avoid_dist_wu: i32,
+        influence: &InfluenceGrid,
+    ) -> Option<(i32, i32)> {
+        let mut best: Option<(i64, (i32, i32))> = None;
+        for (idx, tile) in self.tiles.iter().enumerate() {
+            if !tile.is_walkable() || tile.media == MediaDepth::Deep {
+                continue;
+            }
+            let d_ref = distance2d(
+                tile.center.0 - reference_pos.0,
+                tile.center.1 - reference_pos.1,
+            );
+            if d_ref < min_standoff_wu || d_ref > max_standoff_wu {
+                continue;
+            }
+            let d_avoid = distance2d(tile.center.0 - avoid_pos.0, tile.center.1 - avoid_pos.1);
+            if d_avoid < min_avoid_dist_wu {
+                continue;
+            }
+            let d_army = distance2d(tile.center.0 - army_center.0, tile.center.1 - army_center.1);
+            let dry_bonus = if tile.media == MediaDepth::Dry {
+                800i64
+            } else {
+                0
+            };
+            let score = dry_bonus + i64::from(tile.mean_z) * 5 + i64::from(d_avoid)
+                - i64::from(d_army) / 2
+                - i64::from(influence.enemy_threat[idx]) * 6;
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, tile.center));
+            }
+        }
+        best.map(|(_, pos)| pos)
+    }
+
     pub fn corridor_approach_penalty(&self, origin: (i32, i32), goal: (i32, i32)) -> (i32, u16) {
         let origin_tile = self.tile_at_world(origin.0, origin.1);
         let goal_tile = self.tile_at_world(goal.0, goal.1);
