@@ -46,6 +46,7 @@ pub struct UnitProfile {
     pub self_detonation_untargeted: bool,
     pub heal_untargeted: bool,
     pub is_undead: bool,
+    pub can_throw_carried: bool,
     pub primary_damage_mod_mask: u16,
 }
 
@@ -145,6 +146,7 @@ pub fn default_melee_profile() -> UnitProfile {
         self_detonation_untargeted: false,
         heal_untargeted: false,
         is_undead: false,
+        can_throw_carried: false,
         primary_damage_mod_mask: 0,
     }
 }

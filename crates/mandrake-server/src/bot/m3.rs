@@ -1135,6 +1135,7 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
 
     let mut has_healer = false;
     let mut heal_untargeted = false;
+    let mut can_throw_carried = false;
 
     let mut has_explosive = false;
     let mut explosive_duds_in_water = false;
@@ -1157,6 +1158,7 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
             heal_untargeted |= (atk.flags & ATTACK_FLAG_ALWAYS_IN_RANGE) != 0;
             continue;
         }
+        can_throw_carried |= (atk.flags & M3_ATTACK_FLAG_USES_CARRIED) != 0;
 
         let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
         let traits = atk
@@ -1258,6 +1260,7 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
         is_undead: mons.flags & MONS_DEF_FLAG_UNDEAD != 0,
+        can_throw_carried,
         primary_damage_mod_mask: if primary_damage_mod_mask != 0 {
             primary_damage_mod_mask
         } else {

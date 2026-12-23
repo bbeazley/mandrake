@@ -44,12 +44,41 @@ const FF_STOP_COOLDOWN_TICKS: u32 = 10;
 const ARTILLERY_ATKLOC_COOLDOWN_TICKS: u32 = 25;
 const FOCUS_HYSTERESIS_TICKS: u32 = 20;
 const SCAVENGE_MAX_DIST_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
+const SCAVENGE_EXPLOSIVE_MAX_DIST_WU: i32 = 20 * WORLD_UNITS_PER_CELL;
+const SCAVENGE_EXPLOSIVE_PRIORITY_THRESHOLD: i32 = 700;
 const SCAVENGE_ENEMY_CLOSE_RANGE_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
 const PICKUP_ITEM_RESERVATION_TICKS: u32 = 150;
 const PICKUP_ITEM_RETRY_RESERVATION_TICKS: u32 = 360;
 const PICKUP_MOVE_PROTECT_TICKS: u32 = 90;
+const PICKUP_EXPLOSIVE_MOVE_PROTECT_TICKS: u32 = 150;
 const PICKUP_UNIT_COOLDOWN_TICKS: u32 = 180;
 const MAX_PICKUP_ATTEMPTS_PER_ITEM: u8 = 2;
+const SCAVENGED_CLOSE_IN_MAX_DIST_WU: i32 = 16 * WORLD_UNITS_PER_CELL;
+const SCAVENGED_CLOSE_IN_COOLDOWN_TICKS: u32 = 20;
+const WIGHT_POP_OPENING_SECS: u32 = 30;
+const WIGHT_POP_ENEMY_ABORT_DIST_WU: i32 = 18 * WORLD_UNITS_PER_CELL;
+const WIGHT_POP_CARRIER_STAGE_DIST_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
+const WIGHT_POP_CARRIER_MAX_RECRUIT_DIST_WU: i32 = 20 * WORLD_UNITS_PER_CELL;
+const WIGHT_POP_SCOOP_SETTLE_SECS: u32 = 2;
+const WIGHT_POP_SCOOP_MAX_SECS: u32 = 6;
+const WIGHT_POP_MAX_CARRIERS: usize = 3;
+
+#[derive(Debug, Clone)]
+struct ActiveWightPop {
+    wight_id: u16,
+    healer_id: u16,
+    carrier_ids: Vec<u16>,
+    pop_pos: (i32, i32),
+    popped_at_tick: Option<u32>,
+    carriers_staged_until: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WightPopState {
+    rolled: Option<bool>,
+    active: Option<ActiveWightPop>,
+    completed: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PickupReservation {
@@ -74,6 +103,7 @@ pub struct MicroMemoryState {
     special_until: BTreeMap<u16, u32>,
     satchel_cooldown_until: BTreeMap<u16, u32>,
     scavenged_cooldown_until: BTreeMap<u16, u32>,
+    scavenged_move_until: BTreeMap<u16, u32>,
     combat_special_cooldown_until: BTreeMap<u16, u32>,
     pending_satchel_retreat: BTreeMap<u16, SatchelRetreat>,
     healed_target_until: BTreeMap<u16, u32>,
@@ -90,6 +120,7 @@ pub struct MicroMemoryState {
     flight_juke_rolls: BTreeMap<(u16, i32), bool>,
     focus_pos: Option<(i32, i32)>,
     focus_updated_tick: u32,
+    wight_pop: WightPopState,
 }
 
 impl MicroMemoryState {
@@ -131,9 +162,32 @@ impl MicroMemoryState {
         self.focus_pos
     }
 
+    pub fn wight_pop_opening_enabled(&self) -> Option<bool> {
+        self.wight_pop.rolled
+    }
+
+    pub fn is_unit_held_for_wight_pop(&self, unit_id: u16) -> bool {
+        let Some(active) = self.wight_pop.active.as_ref() else {
+            return false;
+        };
+        if active.popped_at_tick.is_none() {
+            unit_id == active.wight_id
+                || unit_id == active.healer_id
+                || active.carrier_ids.contains(&unit_id)
+        } else {
+            active.carrier_ids.contains(&unit_id)
+        }
+    }
+
     pub fn is_unit_micro_moving(&self, unit_id: u16, tick: u32) -> bool {
         tick < self.evasion_move_until.get(&unit_id).copied().unwrap_or(0)
             || tick < self.kite_move_until.get(&unit_id).copied().unwrap_or(0)
+            || tick
+                < self
+                    .scavenged_move_until
+                    .get(&unit_id)
+                    .copied()
+                    .unwrap_or(0)
             || tick < self.pickup_move_until.get(&unit_id).map_or(0, |r| r.until)
             || self
                 .pending_satchel_retreat
@@ -605,6 +659,21 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
             params,
             terrain,
             snapshot,
+            memory,
+            budget_left - out.len(),
+        ));
+    }
+
+    if out.len() < budget_left {
+        out.extend(handle_wight_pop_opening(
+            world,
+            encoder,
+            tick,
+            bot_net_id,
+            bot_team,
+            roles,
+            snapshot,
+            rng,
             memory,
             budget_left - out.len(),
         ));
@@ -1316,8 +1385,9 @@ fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>
             continue;
         }
         let id = u.id;
-        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
-            > params.attention_radius_wu
+        if !memory.is_unit_held_for_wight_pop(u.id)
+            && distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+                > params.attention_radius_wu
         {
             continue;
         }
@@ -2086,8 +2156,9 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             continue;
         };
         let id = u.id;
-        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
-            > params.attention_radius_wu
+        if !memory.is_unit_held_for_wight_pop(u.id)
+            && distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+                > params.attention_radius_wu
         {
             continue;
         }
@@ -2431,6 +2502,318 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn handle_wight_pop_opening<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
+    world: &W,
+    encoder: &E,
+    tick: u32,
+    bot_net_id: u8,
+    bot_team: i16,
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    rng: &mut BotRng,
+    memory: &mut MicroMemoryState,
+    budget_left: usize,
+) -> Vec<CommandPacket> {
+    if memory.wight_pop.completed || memory.wight_pop.rolled == Some(false) {
+        return Vec::new();
+    }
+
+    let tps = world.ticks_per_second().max(1);
+    let opening_elapsed = tick.saturating_sub(world.planning_time());
+    if opening_elapsed > WIGHT_POP_OPENING_SECS * tps {
+        memory.wight_pop.active = None;
+        memory.wight_pop.completed = true;
+        return Vec::new();
+    }
+
+    let enemy_near =
+        |pos: (i32, i32)| -> bool {
+            snapshot.enemy_points.iter().any(|&(ep, _)| {
+                distance2d(ep.0 - pos.0, ep.1 - pos.1) <= WIGHT_POP_ENEMY_ABORT_DIST_WU
+            }) || (0..world.unit_count()).any(|idx| {
+                world.unit(idx).is_some_and(|u| {
+                    u.is_enemy_perceivable(world, bot_team)
+                        && distance2d(u.position.0 - pos.0, u.position.1 - pos.1)
+                            <= WIGHT_POP_ENEMY_ABORT_DIST_WU
+                })
+            })
+        };
+
+    if memory.wight_pop.active.is_none() {
+        if snapshot.friendly_detonators.is_empty() || snapshot.friendly_healers.is_empty() {
+            return Vec::new();
+        }
+
+        let ready_healers: Vec<(usize, u16, (i32, i32))> = snapshot
+            .friendly_healers
+            .iter()
+            .copied()
+            .filter_map(|idx| {
+                let u = world.unit(idx)?;
+                let action = world.healer_action(idx)?;
+                match action {
+                    HealerAction::Ready { untargeted: false }
+                    | HealerAction::EquipInventorySlot { .. } => Some((idx, u.id, u.position)),
+                    HealerAction::Ready { untargeted: true } => None,
+                }
+            })
+            .collect();
+        if ready_healers.is_empty() {
+            return Vec::new();
+        }
+
+        let undead_wights: Vec<(usize, u16, (i32, i32))> = snapshot
+            .friendly_detonators
+            .iter()
+            .copied()
+            .filter_map(|idx| {
+                let u = world.unit(idx)?;
+                let p = roles.unit_profile(world, idx);
+                (p.role == UnitRole::Detonator && p.is_undead).then_some((idx, u.id, u.position))
+            })
+            .collect();
+        if undead_wights.is_empty() {
+            return Vec::new();
+        }
+
+        let all_carriers: Vec<(usize, u16, (i32, i32))> = snapshot
+            .friendly_vanguard
+            .iter()
+            .chain(snapshot.friendly_ranged.iter())
+            .copied()
+            .filter_map(|idx| {
+                let u = world.unit(idx)?;
+                let p = roles.unit_profile(world, idx);
+                p.can_throw_carried.then_some((idx, u.id, u.position))
+            })
+            .collect();
+        if all_carriers.is_empty() {
+            return Vec::new();
+        }
+
+        let Some(&(wight_idx, wight_id, wight_pos)) =
+            undead_wights.iter().min_by_key(|&&(_, wid, wpos)| {
+                let min_h = ready_healers
+                    .iter()
+                    .map(|&(_, _, hpos)| distance2d(wpos.0 - hpos.0, wpos.1 - hpos.1))
+                    .min()
+                    .unwrap_or(i32::MAX);
+                (min_h, wid)
+            })
+        else {
+            return Vec::new();
+        };
+        let _ = wight_idx;
+
+        if enemy_near(wight_pos) {
+            memory.wight_pop.completed = true;
+            return Vec::new();
+        }
+
+        let rolled = match memory.wight_pop.rolled {
+            Some(v) => v,
+            None => {
+                let v = rng.next_range(0, 100) < 50;
+                memory.wight_pop.rolled = Some(v);
+                v
+            }
+        };
+        if !rolled {
+            memory.wight_pop.completed = true;
+            return Vec::new();
+        }
+
+        let Some(&(_, healer_id, _)) = ready_healers.iter().min_by_key(|&&(_, hid, hpos)| {
+            (distance2d(wight_pos.0 - hpos.0, wight_pos.1 - hpos.1), hid)
+        }) else {
+            return Vec::new();
+        };
+
+        let mut nearby_carriers: Vec<(i32, u16)> = all_carriers
+            .iter()
+            .filter_map(|&(_, cid, cpos)| {
+                let d = distance2d(wight_pos.0 - cpos.0, wight_pos.1 - cpos.1);
+                (d <= WIGHT_POP_CARRIER_MAX_RECRUIT_DIST_WU).then_some((d, cid))
+            })
+            .collect();
+        if nearby_carriers.is_empty() {
+            nearby_carriers = all_carriers
+                .iter()
+                .map(|&(_, cid, cpos)| {
+                    (distance2d(wight_pos.0 - cpos.0, wight_pos.1 - cpos.1), cid)
+                })
+                .collect();
+        }
+        nearby_carriers.sort_unstable();
+        let carrier_ids: Vec<u16> = nearby_carriers
+            .into_iter()
+            .take(WIGHT_POP_MAX_CARRIERS)
+            .map(|(_, cid)| cid)
+            .collect();
+
+        memory.wight_pop.active = Some(ActiveWightPop {
+            wight_id,
+            healer_id,
+            carrier_ids,
+            pop_pos: wight_pos,
+            popped_at_tick: None,
+            carriers_staged_until: 0,
+        });
+    }
+
+    let Some(mut state) = memory.wight_pop.active.clone() else {
+        return Vec::new();
+    };
+
+    let live_wight = snapshot
+        .friendly_detonators
+        .iter()
+        .copied()
+        .find_map(|idx| {
+            let u = world.unit(idx)?;
+            (u.id == state.wight_id).then_some((idx, u))
+        });
+
+    if let Some((_, wight)) = live_wight {
+        state.pop_pos = wight.position;
+    }
+
+    if enemy_near(state.pop_pos) {
+        memory.wight_pop.active = None;
+        memory.wight_pop.completed = true;
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+
+    if let Some((wight_idx, wight)) = live_wight {
+        let live_healer = snapshot.friendly_healers.iter().copied().find_map(|idx| {
+            let u = world.unit(idx)?;
+            (u.id == state.healer_id).then_some((idx, u))
+        });
+        let Some((healer_idx, healer)) = live_healer else {
+            memory.wight_pop.active = None;
+            memory.wight_pop.completed = true;
+            return Vec::new();
+        };
+
+        let Some(action) = world.healer_action(healer_idx) else {
+            memory.wight_pop.active = None;
+            memory.wight_pop.completed = true;
+            return Vec::new();
+        };
+
+        if out.len() < budget_left
+            && tick >= memory.special_until.get(&healer.id).copied().unwrap_or(0)
+            && !(healer.has_target_order && healer.target_slot == Some(wight_idx))
+        {
+            match action {
+                HealerAction::EquipInventorySlot {
+                    projectile_def_index,
+                    slot,
+                } => {
+                    if projectile_def_index >= 0
+                        && let Some(pkt) = encoder.encode_inventory(
+                            bot_net_id,
+                            projectile_def_index,
+                            slot,
+                            &[healer.id],
+                        )
+                    {
+                        memory.special_until.insert(healer.id, tick + 10);
+                        out.push(pkt);
+                    }
+                }
+                HealerAction::Ready { untargeted: false } => {
+                    if let Some(pkt) = encoder.encode_target(
+                        bot_net_id,
+                        TARGET_FLAG_SPECIAL,
+                        &[healer.id],
+                        &[wight.id],
+                    ) {
+                        memory
+                            .special_until
+                            .insert(healer.id, tick + SPECIAL_COOLDOWN_TICKS);
+                        out.push(pkt);
+                    }
+                }
+                HealerAction::Ready { untargeted: true } => {
+                    memory.wight_pop.active = None;
+                    memory.wight_pop.completed = true;
+                    return Vec::new();
+                }
+            }
+        }
+
+        if out.len() < budget_left && tick >= state.carriers_staged_until {
+            let far_carriers: Vec<u16> = snapshot
+                .friendly_vanguard
+                .iter()
+                .chain(snapshot.friendly_ranged.iter())
+                .copied()
+                .filter_map(|idx| {
+                    let u = world.unit(idx)?;
+                    if !state.carrier_ids.contains(&u.id) || memory.is_unit_micro_moving(u.id, tick)
+                    {
+                        return None;
+                    }
+                    let d = distance2d(
+                        u.position.0 - wight.position.0,
+                        u.position.1 - wight.position.1,
+                    );
+                    (d > WIGHT_POP_CARRIER_STAGE_DIST_WU).then_some(u.id)
+                })
+                .collect();
+            if !far_carriers.is_empty()
+                && let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &far_carriers,
+                    &[wight.position],
+                    None,
+                    None,
+                )
+            {
+                state.carriers_staged_until = tick + 60;
+                out.push(pkt);
+            }
+        }
+
+        memory.wight_pop.active = Some(state);
+    } else {
+        let popped_at = *state.popped_at_tick.get_or_insert(tick);
+        let since_pop = tick.saturating_sub(popped_at);
+        if since_pop >= WIGHT_POP_SCOOP_MAX_SECS * tps {
+            memory.wight_pop.active = None;
+            memory.wight_pop.completed = true;
+        } else if since_pop >= WIGHT_POP_SCOOP_SETTLE_SECS * tps {
+            let pus_nearby = world.pickable_items().iter().any(|item| {
+                (item.is_explosive || item.priority >= SCAVENGE_EXPLOSIVE_PRIORITY_THRESHOLD)
+                    && distance2d(
+                        item.position.0 - state.pop_pos.0,
+                        item.position.1 - state.pop_pos.1,
+                    ) <= 10 * WORLD_UNITS_PER_CELL
+            });
+            let carrier_picking_up = state.carrier_ids.iter().any(|&cid| {
+                memory
+                    .pickup_move_until
+                    .get(&cid)
+                    .is_some_and(|r| tick < r.until)
+            });
+            if !pus_nearby && !carrier_picking_up {
+                memory.wight_pop.active = None;
+                memory.wight_pop.completed = true;
+            } else {
+                memory.wight_pop.active = Some(state);
+            }
+        } else {
+            memory.wight_pop.active = Some(state);
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
     world: &W,
     encoder: &E,
@@ -2667,8 +3050,9 @@ fn handle_satchel_traps<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>
         {
             continue;
         }
-        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
-            > params.attention_radius_wu
+        if !memory.is_unit_held_for_wight_pop(u.id)
+            && distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+                > params.attention_radius_wu
         {
             continue;
         }
@@ -2868,8 +3252,9 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
         {
             continue;
         }
-        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
-            > params.attention_radius_wu
+        if !memory.is_unit_held_for_wight_pop(u.id)
+            && distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+                > params.attention_radius_wu
         {
             continue;
         }
@@ -2917,6 +3302,7 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                         params,
                         false,
                         0,
+                        blast_radius_wu > 0,
                     )
                     .is_some()
                 };
@@ -2940,6 +3326,7 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 attack_location_only,
                 use_special_flag,
             } => {
+                let prefer_ranged = blast_radius_wu > 0;
                 let Some((_target_idx, target_id, impact_pos)) = find_best_safe_special_target(
                     world,
                     roles,
@@ -2954,7 +3341,30 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     params,
                     false,
                     0,
+                    prefer_ranged,
                 ) else {
+                    if prefer_ranged
+                        && let Some(move_pos) = find_scavenged_close_in_position(
+                            world,
+                            roles,
+                            bot_team,
+                            u_idx,
+                            range_wu,
+                            blast_radius_wu,
+                            media_extinguished,
+                            params,
+                        )
+                        && let Some(pkt) =
+                            encoder.encode_movement(bot_net_id, &[u.id], &[move_pos], None, None)
+                    {
+                        memory
+                            .scavenged_move_until
+                            .insert(u.id, tick + SCAVENGED_CLOSE_IN_COOLDOWN_TICKS);
+                        memory
+                            .scavenged_cooldown_until
+                            .insert(u.id, tick + SCAVENGED_CLOSE_IN_COOLDOWN_TICKS);
+                        out.push(pkt);
+                    }
                     continue;
                 };
                 let pkt = if attack_location_only {
@@ -3064,8 +3474,9 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
         {
             continue;
         }
-        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
-            > params.attention_radius_wu
+        if !memory.is_unit_held_for_wight_pop(u.id)
+            && distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+                > params.attention_radius_wu
         {
             continue;
         }
@@ -3115,6 +3526,7 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                         params,
                         true,
                         min_value_threshold,
+                        false,
                     )
                     .is_some()
                 };
@@ -3152,6 +3564,7 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     params,
                     true,
                     min_value_threshold,
+                    false,
                 ) else {
                     continue;
                 };
@@ -3216,6 +3629,78 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
 }
 
 #[allow(clippy::too_many_arguments)]
+fn find_scavenged_close_in_position<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    shooter_idx: usize,
+    range_wu: i32,
+    blast_radius_wu: i32,
+    media_extinguished: bool,
+    params: &BotParams,
+) -> Option<(i32, i32)> {
+    let shooter = world.unit(shooter_idx)?;
+    let shooter_pos = shooter.position;
+    let max_reach = range_wu.max(WORLD_UNITS_PER_CELL);
+    if max_reach >= SCAVENGED_CLOSE_IN_MAX_DIST_WU {
+        return None;
+    }
+    let check_wet = media_extinguished && params.enable_wet_dud_gate;
+    let mut best: Option<(i32, (i32, i32))> = None;
+
+    for idx in 0..world.unit_count() {
+        let Some(enemy) = world.unit(idx) else {
+            continue;
+        };
+        if !enemy.is_enemy_perceivable(world, bot_team) {
+            continue;
+        }
+        let ep = roles.unit_profile(world, idx);
+        let role_bonus = match ep.role {
+            UnitRole::ExplosiveArtillery => 1_200,
+            UnitRole::RangedDirect => 900,
+            _ => continue,
+        };
+        let dist = distance2d(
+            enemy.position.0 - shooter_pos.0,
+            enemy.position.1 - shooter_pos.1,
+        );
+        if dist <= max_reach || dist > SCAVENGED_CLOSE_IN_MAX_DIST_WU {
+            continue;
+        }
+        if check_wet && world.is_point_wet_for_explosives(enemy.position) {
+            continue;
+        }
+        let ff = friendly_fire_score_with_weights_view(
+            world,
+            roles,
+            bot_team,
+            enemy.position,
+            blast_radius_wu,
+            params.ff_margin_wu,
+            params.ff_ally_weight_pct,
+        );
+        if ff <= 0 {
+            continue;
+        }
+        let score = role_bonus + ff - dist / 16;
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, enemy.position));
+        }
+    }
+
+    let (_, target_pos) = best?;
+    let dx = target_pos.0 - shooter_pos.0;
+    let dy = target_pos.1 - shooter_pos.1;
+    let dist = distance2d(dx, dy).max(1);
+    let desired_standoff = (max_reach - WORLD_UNITS_PER_CELL).max(WORLD_UNITS_PER_CELL);
+    let step = (dist - desired_standoff).max(WORLD_UNITS_PER_CELL);
+    let move_x = shooter_pos.0 + ((i64::from(dx) * i64::from(step)) / i64::from(dist)) as i32;
+    let move_y = shooter_pos.1 + ((i64::from(dy) * i64::from(step)) / i64::from(dist)) as i32;
+    Some((move_x, move_y))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
@@ -3230,6 +3715,7 @@ fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
     params: &BotParams,
     require_high_value_or_cluster: bool,
     min_value_threshold: i32,
+    prefer_ranged_artillery: bool,
 ) -> Option<(usize, u16, (i32, i32))> {
     let shooter = world.unit(shooter_idx)?;
     let shooter_pos = shooter.position;
@@ -3290,6 +3776,15 @@ fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
 
         let mut cluster_count = 0i32;
         let mut cluster_value = 0i32;
+        let mut role_priority_bonus = 0i32;
+        if prefer_ranged_artillery {
+            let ep = roles.unit_profile(world, idx);
+            role_priority_bonus += match ep.role {
+                UnitRole::ExplosiveArtillery => 1_200,
+                UnitRole::RangedDirect => 900,
+                _ => 0,
+            };
+        }
         for other_idx in 0..world.unit_count() {
             let Some(other) = world.unit(other_idx) else {
                 continue;
@@ -3303,6 +3798,13 @@ fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
                 let op = roles.unit_profile(world, other_idx);
                 cluster_count += 1;
                 cluster_value = cluster_value.saturating_add(other.combat_value(&op));
+                if prefer_ranged_artillery && other_idx != idx {
+                    role_priority_bonus += match op.role {
+                        UnitRole::ExplosiveArtillery => 400,
+                        UnitRole::RangedDirect => 300,
+                        _ => 0,
+                    };
+                }
             }
         }
 
@@ -3316,7 +3818,7 @@ fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
             continue;
         }
 
-        let total_score = ff + cluster_value + objective_bonus - (dist / 16);
+        let total_score = ff + cluster_value + objective_bonus + role_priority_bonus - (dist / 16);
         if best.is_none_or(|(b, _, _, _)| total_score > b) {
             best = Some((total_score, idx, enemy.id, impact));
         }
@@ -3483,8 +3985,9 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
         }) {
             continue;
         }
-        if distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
-            > params.attention_radius_wu
+        if !memory.is_unit_held_for_wight_pop(u.id)
+            && distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
+                > params.attention_radius_wu
         {
             continue;
         }
@@ -3541,6 +4044,13 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             break;
         }
         let key = (item.object_index, item.object_identifier);
+        let is_high_prio_explosive =
+            item.is_explosive || item.priority >= SCAVENGE_EXPLOSIVE_PRIORITY_THRESHOLD;
+        let max_dist = if is_high_prio_explosive {
+            SCAVENGE_EXPLOSIVE_MAX_DIST_WU
+        } else {
+            SCAVENGE_MAX_DIST_WU
+        };
         let mut best_unit: Option<(i32, usize, u16)> = None;
         for &u_idx in &candidate_units {
             if assigned_units.contains(&u_idx) {
@@ -3556,7 +4066,7 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 u.position.0 - item.position.0,
                 u.position.1 - item.position.1,
             );
-            if dist > SCAVENGE_MAX_DIST_WU {
+            if dist > max_dist {
                 continue;
             }
             if segment_hits_any_hazard(u.position, item.position, &active_hazards) {
@@ -3593,10 +4103,15 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             memory
                 .pickup_unit_cooldown_until
                 .insert(u_id, tick + PICKUP_UNIT_COOLDOWN_TICKS);
+            let protect_ticks = if is_high_prio_explosive {
+                PICKUP_EXPLOSIVE_MOVE_PROTECT_TICKS
+            } else {
+                PICKUP_MOVE_PROTECT_TICKS
+            };
             memory.pickup_move_until.insert(
                 u_id,
                 PickupReservation {
-                    until: tick + PICKUP_MOVE_PROTECT_TICKS,
+                    until: tick + protect_ticks,
                     item_key: key,
                     position: item.position,
                 },
@@ -3808,6 +4323,7 @@ mod tests {
                 self_detonation_untargeted: false,
                 heal_untargeted: false,
                 is_undead: false,
+                can_throw_carried: false,
                 primary_damage_mod_mask: 0,
             }
         }

@@ -1,13 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mandrake_common::FourCC;
 use mandrake_rec::{CommandPacket, CommandPayload, CommandType, WORLD_UNITS_PER_CELL};
 use mandrake_server::bot::roles::default_melee_profile;
 use mandrake_server::bot::{
     BotBrain, BotCommandEncoder, BotDifficulty, BotPlayerInfo, BotWorldView, CellTerrainSample,
-    GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GENERAL_SPECIAL, Myth2EngineWorldView,
-    ObjectiveFlagView, ProjectileFlightView, TARGET_FLAG_SPECIAL, UnitProfile, UnitRole,
-    UnitSpecialAction, UnitView,
+    GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GENERAL_SPECIAL, HealerAction,
+    Myth2EngineWorldView, ObjectiveFlagView, PickableItemView, ProjectileFlightView,
+    TARGET_FLAG_SPECIAL, UnitProfile, UnitRole, UnitSpecialAction, UnitView,
 };
 use mandrake_sim::attack_ai::MonsterCombat;
 use mandrake_sim::engine_rng::{
@@ -27,6 +27,9 @@ struct MockWorld {
     scavenged: BTreeMap<usize, UnitSpecialAction>,
     satchels: BTreeMap<usize, UnitSpecialAction>,
     combat_specials: BTreeMap<usize, UnitSpecialAction>,
+    healers: BTreeMap<usize, HealerAction>,
+    pickable: Vec<PickableItemView>,
+    pickup_capable: BTreeSet<usize>,
 }
 
 impl MockWorld {
@@ -61,6 +64,9 @@ impl MockWorld {
             scavenged: BTreeMap::new(),
             satchels: BTreeMap::new(),
             combat_specials: BTreeMap::new(),
+            healers: BTreeMap::new(),
+            pickable: Vec::new(),
+            pickup_capable: BTreeSet::new(),
         }
     }
 
@@ -207,6 +213,18 @@ impl BotWorldView for MockWorld {
         self.combat_specials.get(&unit_slot).copied()
     }
 
+    fn healer_action(&self, unit_slot: usize) -> Option<HealerAction> {
+        self.healers.get(&unit_slot).copied()
+    }
+
+    fn pickable_items(&self) -> Vec<PickableItemView> {
+        self.pickable.clone()
+    }
+
+    fn can_unit_pick_up(&self, unit_slot: usize, _item: &PickableItemView) -> bool {
+        self.pickup_capable.contains(&unit_slot)
+    }
+
     fn flight_count(&self) -> usize {
         0
     }
@@ -333,6 +351,33 @@ impl BotCommandEncoder for MockEncoder {
         unit_ids: &[u16],
     ) -> Option<CommandPacket> {
         mandrake_server::bot::encode_inventory(bot_net_id, projectile_definition, slot, unit_ids)
+    }
+
+    fn encode_pick_up(
+        &self,
+        bot_net_id: u8,
+        object_index: i16,
+        object_identifier: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        if unit_ids.is_empty() || object_index < 0 || object_identifier == 0 {
+            return None;
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&object_index.to_be_bytes());
+        raw.extend_from_slice(&object_identifier.to_be_bytes());
+        raw.extend_from_slice(&(unit_ids.len() as u16).to_be_bytes());
+        for &id in unit_ids {
+            raw.extend_from_slice(&id.to_be_bytes());
+        }
+        Some(CommandPacket::parse(
+            0,
+            bot_net_id,
+            CommandType::PickUp.to_u8(),
+            &raw,
+        ))
     }
 }
 
@@ -852,4 +897,252 @@ fn myth2_world_view_resolves_scavenged_satchel_and_combat_specials_from_tags() {
         })
     ));
     assert!(view2.combat_special_action(1).is_none());
+}
+
+fn build_wight_pop_opening_world(tick: u32, enemy_cell: (i32, i32)) -> MockWorld {
+    let mut world = MockWorld::new(tick);
+    let healer_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::HealerSupport,
+        unit_weight: 350,
+        ..default_melee_profile()
+    });
+    let wight_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::Detonator,
+        blast_radius: 3 * WORLD_UNITS_PER_CELL,
+        unit_weight: 200,
+        is_undead: true,
+        ..default_melee_profile()
+    });
+    let ghol_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::MeleeVanguard,
+        unit_weight: 200,
+        can_throw_carried: true,
+        ..default_melee_profile()
+    });
+
+    let healer_slot = world.add_unit(10, healer_def, 0, 0, (4, 16), 200);
+    let _wight_slot = world.add_unit(11, wight_def, 0, 0, (6, 16), 100);
+    let _ghol_slot = world.add_unit(12, ghol_def, 0, 0, (5, 17), 200);
+    world
+        .healers
+        .insert(healer_slot, HealerAction::Ready { untargeted: false });
+
+    world.add_unit(20, 0, 1, 1, enemy_cell, 200);
+    world
+}
+
+#[test]
+fn wight_pop_opening_roll_is_deterministic_and_roughly_half() {
+    let world = build_wight_pop_opening_world(10, (30, 16));
+    let mut enabled_count = 0usize;
+
+    for seed in 1u32..=100 {
+        let mut brain = BotBrain::with_difficulty(seed, 1, 0, BotDifficulty::Hard);
+        let _ = brain.tick_view(&world, &MockEncoder);
+        let rolled = brain.micro_memory().wight_pop_opening_enabled();
+        assert!(
+            rolled.is_some(),
+            "seed {seed} should roll wight-pop opening"
+        );
+
+        let mut replay_brain = BotBrain::with_difficulty(seed, 1, 0, BotDifficulty::Hard);
+        let _ = replay_brain.tick_view(&world, &MockEncoder);
+        assert_eq!(
+            rolled,
+            replay_brain.micro_memory().wight_pop_opening_enabled(),
+            "seed {seed} roll must be deterministic"
+        );
+
+        if rolled == Some(true) {
+            enabled_count += 1;
+        }
+    }
+
+    assert!(
+        (40..=60).contains(&enabled_count),
+        "expected ~50% wight-pop roll rate across 100 seeds, got {enabled_count}"
+    );
+}
+
+#[test]
+fn wight_pop_opening_heals_wight_and_holds_it_from_flanking() {
+    let mut world = build_wight_pop_opening_world(20, (30, 16));
+    let enabled_seed = (1u32..=100)
+        .find(|&seed| {
+            let mut check_brain = BotBrain::with_difficulty(seed, 1, 0, BotDifficulty::Hard);
+            let _ = check_brain.tick_view(&world, &MockEncoder);
+            check_brain.micro_memory().wight_pop_opening_enabled() == Some(true)
+        })
+        .expect("at least one seed should enable wight-pop opening");
+
+    let mut brain = BotBrain::with_difficulty(enabled_seed, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+
+    let healed_wight = pkts.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::Target(t)
+                if t.flags == TARGET_FLAG_SPECIAL
+                    && t.unit_ids == vec![10]
+                    && t.target_ids == vec![11]
+        )
+    });
+    assert!(
+        healed_wight,
+        "Journeyman should target friendly Wight with special heal, got {pkts:?}"
+    );
+    assert!(brain.micro_memory().is_unit_held_for_wight_pop(11));
+
+    let wight_moved = pkts.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::Movement(m) if m.unit_ids.contains(&11)
+        )
+    });
+    assert!(
+        !wight_moved,
+        "Wight should be held for popping rather than sent flanking"
+    );
+
+    world.tick = 40;
+    world.units[3].position = (14 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL);
+    let _ = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        !brain.micro_memory().is_unit_held_for_wight_pop(11),
+        "opening should abort cleanly once enemy approaches within 18 cells"
+    );
+}
+
+#[test]
+fn pus_carrying_ghol_prioritizes_dwarf_and_archer_over_melee() {
+    let mut world = MockWorld::new(60);
+    let ghol_slot = world.add_unit(10, 0, 0, 0, (10, 16), 200);
+    world.add_unit(20, 0, 1, 1, (14, 16), 200);
+    world.add_unit(21, 1, 1, 1, (17, 16), 200);
+    world.scavenged.insert(
+        ghol_slot,
+        UnitSpecialAction::ReadyTargeted {
+            min_range_wu: WORLD_UNITS_PER_CELL,
+            range_wu: 10 * WORLD_UNITS_PER_CELL,
+            blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+            projectile_speed: 256,
+            media_extinguished: false,
+            high_arc: true,
+            attack_location_only: false,
+            use_special_flag: true,
+        },
+    );
+
+    let mut brain = BotBrain::with_difficulty(42, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+    let hit_dwarf = pkts.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::Target(t)
+                if t.flags == TARGET_FLAG_SPECIAL
+                    && t.unit_ids == vec![10]
+                    && t.target_ids == vec![21]
+        )
+    });
+    assert!(
+        hit_dwarf,
+        "pus-carrying Ghol should prioritize enemy Dwarf over closer melee, got {pkts:?}"
+    );
+
+    let mut world2 = MockWorld::new(60);
+    let ghol_slot2 = world2.add_unit(10, 0, 0, 0, (10, 16), 200);
+    world2.add_unit(20, 0, 1, 1, (14, 16), 200);
+    world2.add_unit(22, 2, 1, 1, (17, 16), 200);
+    world2.scavenged.insert(
+        ghol_slot2,
+        UnitSpecialAction::ReadyTargeted {
+            min_range_wu: WORLD_UNITS_PER_CELL,
+            range_wu: 10 * WORLD_UNITS_PER_CELL,
+            blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+            projectile_speed: 256,
+            media_extinguished: false,
+            high_arc: true,
+            attack_location_only: false,
+            use_special_flag: true,
+        },
+    );
+
+    let mut brain2 = BotBrain::with_difficulty(42, 1, 0, BotDifficulty::Hard);
+    let pkts2 = brain2.tick_view(&world2, &MockEncoder);
+    let hit_archer = pkts2.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::Target(t)
+                if t.flags == TARGET_FLAG_SPECIAL
+                    && t.unit_ids == vec![10]
+                    && t.target_ids == vec![22]
+        )
+    });
+    assert!(
+        hit_archer,
+        "pus-carrying Ghol should prioritize enemy Archer over closer melee, got {pkts2:?}"
+    );
+}
+
+#[test]
+fn pus_carrying_ghol_closes_in_and_widens_explosive_pickup_range() {
+    let mut world = MockWorld::new(60);
+    let ghol_slot = world.add_unit(10, 0, 0, 0, (8, 16), 200);
+    world.add_unit(21, 1, 1, 1, (21, 16), 200);
+    world.scavenged.insert(
+        ghol_slot,
+        UnitSpecialAction::ReadyTargeted {
+            min_range_wu: WORLD_UNITS_PER_CELL,
+            range_wu: 10 * WORLD_UNITS_PER_CELL,
+            blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+            projectile_speed: 256,
+            media_extinguished: false,
+            high_arc: true,
+            attack_location_only: false,
+            use_special_flag: true,
+        },
+    );
+
+    let mut brain = BotBrain::with_difficulty(42, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+    let closed_in = pkts.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::Movement(m) if m.unit_ids == vec![10]
+        )
+    });
+    assert!(
+        closed_in,
+        "pus-carrying Ghol just outside throw range should close in on enemy Dwarf, got {pkts:?}"
+    );
+
+    let mut pickup_world = MockWorld::new(60);
+    let ghol_slot = pickup_world.add_unit(10, 0, 0, 0, (4, 16), 200);
+    pickup_world.pickup_capable.insert(ghol_slot);
+    pickup_world.pickable.push(PickableItemView {
+        object_index: 5,
+        object_identifier: 77,
+        position: (20 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL),
+        priority: 800,
+        is_explosive: true,
+    });
+
+    let mut pickup_brain = BotBrain::with_difficulty(42, 1, 0, BotDifficulty::Hard);
+    let pickup_pkts = pickup_brain.tick_view(&pickup_world, &MockEncoder);
+    let picked_up = pickup_pkts.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::PickUp(pu)
+                if pu.object_index == 5
+                    && pu.object_identifier == 77
+                    && pu.unit_ids == vec![10]
+        )
+    });
+    assert!(
+        picked_up,
+        "Ghol should pick up high-priority explosive pus within widened 20-cell range, got {pickup_pkts:?}"
+    );
 }

@@ -208,6 +208,7 @@ fn make_profile(role: UnitRole, weight: i32) -> UnitProfile {
         self_detonation_untargeted: false,
         heal_untargeted: false,
         is_undead: false,
+        can_throw_carried: false,
         primary_damage_mod_mask: 0,
     }
 }

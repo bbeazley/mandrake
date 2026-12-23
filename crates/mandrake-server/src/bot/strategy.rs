@@ -983,6 +983,7 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             .filter(|&idx| {
                 world.unit(idx).is_some_and(|u| {
                     !micro_memory.is_unit_micro_moving(u.id, tick)
+                        && !micro_memory.is_unit_held_for_wight_pop(u.id)
                         && !is_melee_locked_in_close_combat(
                             world,
                             roles,
@@ -2738,7 +2739,8 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 let u = world.unit(idx)?;
                 (!u.skip_ranged_squad_move
                     && !u.has_target_order
-                    && !micro_memory.is_unit_micro_moving(u.id, tick))
+                    && !micro_memory.is_unit_micro_moving(u.id, tick)
+                    && !micro_memory.is_unit_held_for_wight_pop(u.id))
                 .then_some(u.id)
             })
             .collect();
@@ -2808,16 +2810,23 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
         let ids: Vec<u16> = snapshot
             .friendly_detonators
             .iter()
-            .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+            .filter_map(|&idx| {
+                let u = world.unit(idx)?;
+                (!micro_memory.is_unit_micro_moving(u.id, tick)
+                    && !micro_memory.is_unit_held_for_wight_pop(u.id))
+                .then_some(u.id)
+            })
             .collect();
-        if should_send_squad_move(
-            &memory.detonator,
-            det_goal,
-            det_facing,
-            ids.len(),
-            tick,
-            hysteresis_wu,
-        ) {
+        if !ids.is_empty()
+            && should_send_squad_move(
+                &memory.detonator,
+                det_goal,
+                det_facing,
+                ids.len(),
+                tick,
+                hysteresis_wu,
+            )
+        {
             let start = squad_center_for_ids(
                 world,
                 &snapshot.friendly_detonators,
