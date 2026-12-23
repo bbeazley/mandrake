@@ -16,6 +16,7 @@ pub use crate::bot::myth2::{
 };
 
 pub const MELEE_RANGE_THRESHOLD_WU: i32 = 2 * WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
+pub const NORMAL_DAMAGE_MODIFIER: i16 = 0x100;
 pub(crate) const MIN_SIGNIFICANT_AOE_RADIUS_WU: i32 = WORLD_UNITS_PER_CELL / 2;
 pub(crate) const DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
 pub(crate) const DEFAULT_PROJECTILE_SPEED_WU: i32 = 256;
@@ -45,6 +46,36 @@ pub struct UnitProfile {
     pub self_detonation_untargeted: bool,
     pub heal_untargeted: bool,
     pub is_undead: bool,
+    pub primary_damage_mod_mask: u16,
+}
+
+pub(crate) fn damage_modifier_index(damage_type: i16, damage_flags: u16) -> Option<usize> {
+    if damage_type < 0 {
+        return None;
+    }
+    match damage_type as u16 {
+        0 => Some(2),
+        1 | 9 => Some(4),
+        2 | 3 => None,
+        6 => Some(6),
+        8 => Some(3),
+        10 => Some(7),
+        11 => Some(8),
+        _ => Some(usize::from((damage_flags >> 3) & 1)),
+    }
+}
+
+pub fn effective_damage_modifier(damage_mod_mask: u16, target_modifiers: &[i16; 9]) -> i16 {
+    if damage_mod_mask == 0 {
+        return NORMAL_DAMAGE_MODIFIER;
+    }
+    let mut best = 0i16;
+    for (idx, &modifier) in target_modifiers.iter().enumerate() {
+        if damage_mod_mask & (1u16 << idx) != 0 {
+            best = best.max(modifier.max(0));
+        }
+    }
+    best
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,5 +145,6 @@ pub fn default_melee_profile() -> UnitProfile {
         self_detonation_untargeted: false,
         heal_untargeted: false,
         is_undead: false,
+        primary_damage_mod_mask: 0,
     }
 }

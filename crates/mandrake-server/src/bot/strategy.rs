@@ -2800,6 +2800,8 @@ fn evaluate_body_count_posture<W: BotWorldView + ?Sized>(
         && i64::from(snapshot.our_value) * 100
             < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct)
         && rivals_closer_to_each_other_than_us(snapshot);
+    let sandwiched_ffa = active_enemy_teams >= 2 && is_sandwiched_in_ffa(snapshot);
+    let hold_ffa = outnumbered_ffa || sandwiched_ffa;
 
     let (target_pos, target_val) = select_target_enemy_cluster(snapshot, params);
     let trade = estimate_engagement_trade(
@@ -2825,7 +2827,7 @@ fn evaluate_body_count_posture<W: BotWorldView + ?Sized>(
     if let Some(eval) = policy_eval {
         let w = params.policy_weight_pct.clamp(0, 100);
         let mut priors = [0i32; 4];
-        if outnumbered_ffa && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
+        if hold_ffa && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
             priors[MacroAction::HoldOrCrestPerch.index()] += 950;
             priors[MacroAction::RetreatOrDisengage.index()] += 700;
         }
@@ -2912,7 +2914,7 @@ fn evaluate_body_count_posture<W: BotWorldView + ?Sized>(
                     && trade.net_score < -100
                 {
                     make_poke()
-                } else if (outnumbered_ffa || trade.net_score < -450)
+                } else if (hold_ffa || trade.net_score < -450)
                     && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL
                 {
                     make_hold()
@@ -2923,7 +2925,7 @@ fn evaluate_body_count_posture<W: BotWorldView + ?Sized>(
                 }
             }
             MacroAction::RetreatOrDisengage => {
-                if (outnumbered_ffa || trade.net_score < -450)
+                if (hold_ffa || trade.net_score < -450)
                     && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL
                 {
                     make_hold()
@@ -2946,7 +2948,7 @@ fn evaluate_body_count_posture<W: BotWorldView + ?Sized>(
         };
     }
 
-    if outnumbered_ffa && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
+    if hold_ffa && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
         let anchor_pos = terrain.choose_high_ground_staging(
             snapshot.army_center,
             primary_threat,
@@ -3299,7 +3301,7 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         }
     }
 
-    if active_enemy_teams >= 2 && rival_teams_on_hill.len() >= 2 {
+    let make_stage_outside_hill = || {
         let stage_pos = terrain.choose_high_ground_staging(
             snapshot.army_center,
             hill_pos,
@@ -3307,11 +3309,15 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
             LMOTH_CAPTURE_RADIUS + 7 * WORLD_UNITS_PER_CELL,
             influence,
         );
-        return StrategicPosture::StageOutsideHill {
+        StrategicPosture::StageOutsideHill {
             hill_pos,
             stage_pos,
             capture_radius: LMOTH_CAPTURE_RADIUS,
-        };
+        }
+    };
+
+    if active_enemy_teams >= 2 && rival_teams_on_hill.len() >= 2 {
+        return make_stage_outside_hill();
     }
 
     let weak_holder = rival_teams_on_hill.len() == 1
@@ -3324,6 +3330,42 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
             capture_radius: LMOTH_CAPTURE_RADIUS,
             threat_pos,
         };
+    }
+
+    if rival_teams_on_hill.is_empty() {
+        let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
+        let outnumbered = i64::from(snapshot.our_value) * 100
+            < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct);
+        let policy_prefers_stage = policy_eval.is_some_and(|eval| {
+            let w = params.policy_weight_pct.clamp(0, 100);
+            let stage_s = (eval.macro_logits[MacroAction::StageNearObjective.index()] * w) / 100;
+            let contest_s = (eval.macro_logits[MacroAction::ContestObjective.index()] * w) / 100;
+            stage_s > contest_s + 150
+        });
+        if outnumbered || policy_prefers_stage {
+            return make_stage_outside_hill();
+        }
+        return StrategicPosture::ControlHill {
+            hill_pos,
+            capture_radius: LMOTH_CAPTURE_RADIUS,
+            threat_pos,
+        };
+    }
+
+    if active_enemy_teams >= 2 {
+        if let Some(eval) = policy_eval {
+            let w = params.policy_weight_pct.clamp(0, 100);
+            let contest_s = (eval.macro_logits[MacroAction::ContestObjective.index()] * w) / 100;
+            let stage_s = (eval.macro_logits[MacroAction::StageNearObjective.index()] * w) / 100;
+            if contest_s > stage_s {
+                return StrategicPosture::ControlHill {
+                    hill_pos,
+                    capture_radius: LMOTH_CAPTURE_RADIUS,
+                    threat_pos,
+                };
+            }
+        }
+        return make_stage_outside_hill();
     }
 
     if let Some(eval) = policy_eval {
@@ -3341,7 +3383,7 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         }
     }
 
-    let posture = evaluate_body_count_posture(
+    evaluate_body_count_posture(
         world,
         params,
         snapshot,
@@ -3351,16 +3393,7 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         active_enemy_teams,
         policy_eval,
         rng,
-    );
-    if rival_teams_on_hill.is_empty() && matches!(posture, StrategicPosture::HoldHighGround { .. })
-    {
-        return StrategicPosture::ControlHill {
-            hill_pos,
-            capture_radius: LMOTH_CAPTURE_RADIUS,
-            threat_pos,
-        };
-    }
-    posture
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4482,6 +4515,38 @@ fn cluster_enemies(raw: &[(usize, i16, (i32, i32), i32)]) -> Vec<EnemyCluster> {
         }
     }
     clusters
+}
+
+fn is_sandwiched_in_ffa(snapshot: &WorldSnapshot) -> bool {
+    if snapshot.enemy_by_team.len() < 2 {
+        return false;
+    }
+    let threat_radius = 14 * WORLD_UNITS_PER_CELL;
+    let nearby: Vec<&EnemyCluster> = snapshot
+        .enemy_clusters
+        .iter()
+        .filter(|c| {
+            distance2d(
+                c.center.0 - snapshot.army_center.0,
+                c.center.1 - snapshot.army_center.1,
+            ) <= threat_radius
+        })
+        .collect();
+    for (i, a) in nearby.iter().enumerate() {
+        let ax = i64::from(a.center.0 - snapshot.army_center.0);
+        let ay = i64::from(a.center.1 - snapshot.army_center.1);
+        for b in nearby.iter().skip(i + 1) {
+            if a.team == b.team {
+                continue;
+            }
+            let bx = i64::from(b.center.0 - snapshot.army_center.0);
+            let by = i64::from(b.center.1 - snapshot.army_center.1);
+            if ax * bx + ay * by <= 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn rivals_closer_to_each_other_than_us(snapshot: &WorldSnapshot) -> bool {

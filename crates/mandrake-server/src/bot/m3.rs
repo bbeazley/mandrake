@@ -27,8 +27,8 @@ use mandrake_sim::engine_move::trig_tables;
 use crate::bot::commands;
 use crate::bot::roles::{
     DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU, DEFAULT_PROJECTILE_SPEED_WU, HIGH_DAMAGE_LINEAR_THRESHOLD,
-    MAX_PROJ_TREE_DEPTH, MELEE_RANGE_THRESHOLD_WU, MIN_SIGNIFICANT_AOE_RADIUS_WU, UnitProfile,
-    UnitRole, default_melee_profile,
+    MAX_PROJ_TREE_DEPTH, MELEE_RANGE_THRESHOLD_WU, MIN_SIGNIFICANT_AOE_RADIUS_WU,
+    NORMAL_DAMAGE_MODIFIER, UnitProfile, UnitRole, damage_modifier_index, default_melee_profile,
 };
 use crate::bot::terrain::MediaDepth;
 use crate::bot::world::{
@@ -439,6 +439,25 @@ impl BotWorldView for M3WorldView<'_> {
             is_vip,
             is_prey,
         })
+    }
+
+    fn unit_damage_modifiers(&self, unit_slot: usize) -> [i16; 9] {
+        let Some(m) = self.sim.monsters.get(unit_slot) else {
+            return [NORMAL_DAMAGE_MODIFIER; 9];
+        };
+        if let Some(arti_tag) = m.carried_artifact
+            && let Some(arti) = self.sim.data.artifact_defs.get(&arti_tag)
+            && (arti.flags & 0x1_0000) == 0
+        {
+            return arti.effect_modifiers;
+        }
+        self.sim
+            .data
+            .monster_defs
+            .get(&m.monster_tag)
+            .and_then(|d| d.object_tag)
+            .and_then(|ot| self.sim.data.object_defs.get(&ot))
+            .map_or([NORMAL_DAMAGE_MODIFIER; 9], |od| od.effect_modifiers)
     }
 
     fn healer_action(&self, unit_slot: usize) -> Option<HealerAction> {
@@ -1093,6 +1112,7 @@ struct M3ProjectileTraits {
     has_bouncing_submunitions: bool,
     detonates_without_target: bool,
     speed: i32,
+    damage_mod_mask: u16,
 }
 
 impl M3ProjectileTraits {
@@ -1125,6 +1145,8 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
     let mut best_proj_speed = 0i32;
     let mut best_recovery_ticks = 0i32;
     let mut has_non_suicide_ranged = false;
+    let mut primary_damage_mod_mask = 0u16;
+    let mut fallback_damage_mod_mask = 0u16;
 
     for atk in &mons.attacks {
         if !atk.is_valid() {
@@ -1165,13 +1187,25 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
             continue;
         }
 
+        let is_special_atk = atk.is_special();
         if atk_max > MELEE_RANGE_THRESHOLD_WU {
             has_non_suicide_ranged = true;
         }
-        if atk_max >= best_combat_max_range {
+        if atk_max > best_combat_max_range {
             best_combat_max_range = atk_max;
             best_combat_min_range = atk_min;
             best_recovery_ticks = i32::from(atk.recovery).max(0);
+            if !is_special_atk {
+                primary_damage_mod_mask = traits.damage_mod_mask;
+            }
+            fallback_damage_mod_mask = traits.damage_mod_mask;
+        } else if atk_max == best_combat_max_range {
+            best_combat_min_range = atk_min;
+            best_recovery_ticks = i32::from(atk.recovery).max(0);
+            if !is_special_atk {
+                primary_damage_mod_mask |= traits.damage_mod_mask;
+            }
+            fallback_damage_mod_mask |= traits.damage_mod_mask;
         }
 
         let speed = i32::from(atk.velocity)
@@ -1224,6 +1258,11 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
         is_undead: mons.flags & MONS_DEF_FLAG_UNDEAD != 0,
+        primary_damage_mod_mask: if primary_damage_mod_mask != 0 {
+            primary_damage_mod_mask
+        } else {
+            fallback_damage_mod_mask
+        },
     }
 }
 
@@ -1427,6 +1466,13 @@ fn direct_m3_projectile_traits(data: &M3Data, proj: &ProjectileDef) -> M3Project
             i32::from(ligh.damage.radius_min).max(0) + i32::from(ligh.damage.radius_delta).max(0);
         radius = radius.max(lr);
     }
+    let mut damage_mod_mask = 0u16;
+    if positive_dmg && let Some(idx) = damage_modifier_index(dmg.damage_type, dmg.flags) {
+        damage_mod_mask |= 1u16 << idx;
+    }
+    if has_lightning {
+        damage_mod_mask |= 1u16 << 3;
+    }
 
     M3ProjectileTraits {
         deals_positive_damage: positive_dmg,
@@ -1436,6 +1482,7 @@ fn direct_m3_projectile_traits(data: &M3Data, proj: &ProjectileDef) -> M3Project
         has_bouncing_submunitions: false,
         detonates_without_target: flags & PROJ_FLAG_DETONATES_WITHOUT_TARGET != 0,
         speed: i32::from(proj.i16_at(0x20)).max(0),
+        damage_mod_mask,
     }
 }
 
@@ -1450,6 +1497,7 @@ fn merge_m3_sub_traits(
     dst.area_flag |= sub.area_flag;
     dst.has_chain_lightning |= sub.has_chain_lightning;
     dst.detonates_without_target |= sub.detonates_without_target;
+    dst.damage_mod_mask |= sub.damage_mod_mask;
     if is_mobile_sub
         && sub.deals_positive_damage
         && (spawn_count > 1 || sub.blast_radius > 0 || sub.area_flag)

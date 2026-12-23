@@ -1,7 +1,7 @@
 use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::distance2d;
 
-use crate::bot::roles::UnitProfile;
+use crate::bot::roles::{NORMAL_DAMAGE_MODIFIER, UnitProfile, effective_damage_modifier};
 use crate::bot::strategy::GAME_TYPE_HUNTING;
 use crate::bot::terrain::MediaDepth;
 
@@ -328,6 +328,22 @@ pub trait BotWorldView {
     fn unit_count(&self) -> usize;
 
     fn unit(&self, slot: usize) -> Option<UnitView>;
+
+    fn unit_damage_modifiers(&self, _unit_slot: usize) -> [i16; 9] {
+        [NORMAL_DAMAGE_MODIFIER; 9]
+    }
+
+    fn attack_damage_modifier(&self, attacker_slot: usize, target_slot: usize) -> i16 {
+        let Some(attacker) = self.unit(attacker_slot) else {
+            return NORMAL_DAMAGE_MODIFIER;
+        };
+        let profile =
+            self.refine_unit_profile(attacker_slot, self.classify_definition(attacker.definition));
+        effective_damage_modifier(
+            profile.primary_damage_mod_mask,
+            &self.unit_damage_modifiers(target_slot),
+        )
+    }
 
     fn healer_action(&self, _unit_slot: usize) -> Option<HealerAction> {
         None

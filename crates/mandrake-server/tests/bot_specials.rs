@@ -683,6 +683,7 @@ fn make_myth2_monster_def(
     mons[o + 0x3a..o + 0x3c].copy_from_slice(&mana.to_be_bytes());
     let mut def = MonsterDefinition::from_bytes(tag, &mons).expect("valid synthetic mons");
     def.object_vitality = 200;
+    def.object_modifiers = [0x100; 9];
     def
 }
 

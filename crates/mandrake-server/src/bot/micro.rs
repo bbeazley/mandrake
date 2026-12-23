@@ -14,7 +14,10 @@ use crate::bot::myth2::{self, Myth2EngineWorldView, Myth2WorldView, estimate_mon
 use crate::bot::params::BotParams;
 use crate::bot::policy::{TacticalPolicyNet, extract_target_features_view};
 use crate::bot::rng::BotRng;
-use crate::bot::roles::{DEFAULT_PROJECTILE_SPEED_WU, RoleCache, UnitProfile, UnitRole};
+use crate::bot::roles::{
+    DEFAULT_PROJECTILE_SPEED_WU, NORMAL_DAMAGE_MODIFIER, RoleCache, UnitProfile, UnitRole,
+    effective_damage_modifier,
+};
 use crate::bot::strategy::{
     GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE, GAME_TYPE_CAPTURES, GAME_TYPE_HUNTING,
     GAME_TYPE_STEAL_THE_BACON, WorldSnapshot,
@@ -932,6 +935,11 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
         if !enemy.is_enemy_perceivable(world, bot_team) {
             continue;
         }
+        let target_mods = world.unit_damage_modifiers(idx);
+        let dmg_mod = effective_damage_modifier(profile.primary_damage_mod_mask, &target_mods);
+        if dmg_mod <= 0 {
+            continue;
+        }
         let dist = distance2d(enemy.position.0 - art_pos.0, enemy.position.1 - art_pos.1);
         if dist < profile.min_range || dist > profile.max_range {
             continue;
@@ -1149,6 +1157,18 @@ pub fn find_best_safe_artillery_target_with_policy(
     )
 }
 
+fn damage_modifier_score_adjustment(dmg_mod: i16) -> i32 {
+    let normal = i32::from(NORMAL_DAMAGE_MODIFIER);
+    let m = i32::from(dmg_mod.max(0));
+    if m < normal {
+        ((m - normal) * 500) / normal
+    } else if m > normal {
+        (((m - normal) * 300) / normal).min(500)
+    } else {
+        0
+    }
+}
+
 pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
@@ -1170,6 +1190,11 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
             continue;
         };
         if !enemy.is_enemy_perceivable(world, bot_team) {
+            continue;
+        }
+        let target_mods = world.unit_damage_modifiers(idx);
+        let dmg_mod = effective_damage_modifier(profile.primary_damage_mod_mask, &target_mods);
+        if dmg_mod <= 0 {
             continue;
         }
         let dist = distance2d(enemy.position.0 - art_pos.0, enemy.position.1 - art_pos.1);
@@ -1241,7 +1266,13 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
         let objective_bonus = prey_bonus
             + enemy_vip_bonus(world, enemy.is_vip, 2_000)
             + enemy_ball_carrier_bonus(world, bot_team, enemy.position, 1_000);
-        let total_score = ff + role_bonus + objective_bonus + policy_bonus - (dist / 32) - wet_pen;
+        let total_score = ff
+            + role_bonus
+            + objective_bonus
+            + policy_bonus
+            + damage_modifier_score_adjustment(dmg_mod)
+            - (dist / 32)
+            - wet_pen;
         if best.is_none_or(|(b, _)| total_score > b) {
             best = Some((total_score, idx));
         }
@@ -1572,6 +1603,21 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         if !enemy.is_enemy_perceivable(world, bot_team) {
             continue;
         }
+        let target_mods = world.unit_damage_modifiers(idx);
+        let mut can_damage_count = 0i32;
+        let mut mod_sum = 0i32;
+        for &r_idx in &focused_ranged {
+            let mask = roles.unit_profile(world, r_idx).primary_damage_mod_mask;
+            let m = effective_damage_modifier(mask, &target_mods);
+            if m > 0 {
+                can_damage_count += 1;
+                mod_sum += i32::from(m);
+            }
+        }
+        if can_damage_count == 0 {
+            continue;
+        }
+        let avg_dmg_mod = (mod_sum / focused_ranged.len().max(1) as i32) as i16;
         let dist = distance2d(
             enemy.position.0 - ranged_center.0,
             enemy.position.1 - ranged_center.1,
@@ -1609,8 +1655,12 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         let objective_bonus = prey_bonus
             + enemy_vip_bonus(world, enemy.is_vip, 3_000)
             + enemy_ball_carrier_bonus(world, bot_team, enemy.position, 1_500);
-        let heuristic_score =
-            role_priority + objective_bonus + low_hp_bonus + in_range_bonus - (dist / 8);
+        let heuristic_score = role_priority
+            + objective_bonus
+            + low_hp_bonus
+            + in_range_bonus
+            + damage_modifier_score_adjustment(avg_dmg_mod)
+            - (dist / 8);
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
             let t_feats = extract_target_features_view(
@@ -1648,10 +1698,15 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         return Vec::new();
     }
 
+    let target_mods = world.unit_damage_modifiers(target_idx);
     let attackers: Vec<u16> = focused_ranged
         .into_iter()
         .filter_map(|idx| {
             let u = world.unit(idx)?;
+            let mask = roles.unit_profile(world, idx).primary_damage_mod_mask;
+            if effective_damage_modifier(mask, &target_mods) <= 0 {
+                return None;
+            }
             if u.has_target_order && u.target_slot == Some(target_idx) {
                 return None;
             }
@@ -1715,8 +1770,10 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
                 && let Some(tu) = world.unit(t)
                 && tu.is_enemy_perceivable(world, bot_team)
             {
+                let mask = roles.unit_profile(world, idx).primary_damage_mod_mask;
+                let cur_mod = effective_damage_modifier(mask, &world.unit_damage_modifiers(t));
                 let d = distance2d(tu.position.0 - u.position.0, tu.position.1 - u.position.1);
-                if d <= 4 * WORLD_UNITS_PER_CELL {
+                if cur_mod > 0 && d <= 4 * WORLD_UNITS_PER_CELL {
                     return false;
                 }
             }
@@ -1743,6 +1800,21 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         if !enemy.is_enemy_perceivable(world, bot_team) {
             continue;
         }
+        let target_mods = world.unit_damage_modifiers(idx);
+        let mut can_damage_count = 0i32;
+        let mut mod_sum = 0i32;
+        for &m_idx in &ready_melee {
+            let mask = roles.unit_profile(world, m_idx).primary_damage_mod_mask;
+            let m = effective_damage_modifier(mask, &target_mods);
+            if m > 0 {
+                can_damage_count += 1;
+                mod_sum += i32::from(m);
+            }
+        }
+        if can_damage_count == 0 {
+            continue;
+        }
+        let avg_dmg_mod = (mod_sum / ready_melee.len().max(1) as i32) as i16;
         let ep = roles.unit_profile(world, idx);
         if ep.role == UnitRole::Detonator {
             continue;
@@ -1776,7 +1848,8 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         if role_bonus <= 250 && wounded_bonus < 150 && dist > 3 * WORLD_UNITS_PER_CELL {
             continue;
         }
-        let heuristic_score = role_bonus + wounded_bonus - (dist / 4);
+        let heuristic_score =
+            role_bonus + wounded_bonus + damage_modifier_score_adjustment(avg_dmg_mod) - (dist / 4);
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
             let t_feats = extract_target_features_view(
@@ -1813,10 +1886,15 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
     }
 
     let target_pos = target.position;
+    let target_mods = world.unit_damage_modifiers(target_idx);
     let attackers: Vec<u16> = ready_melee
         .into_iter()
         .filter_map(|idx| {
             let u = world.unit(idx)?;
+            let mask = roles.unit_profile(world, idx).primary_damage_mod_mask;
+            if effective_damage_modifier(mask, &target_mods) <= 0 {
+                return None;
+            }
             if distance2d(u.position.0 - target_pos.0, u.position.1 - target_pos.1)
                 > 6 * WORLD_UNITS_PER_CELL
             {
@@ -3683,6 +3761,7 @@ mod tests {
                 self_detonation_untargeted: false,
                 heal_untargeted: false,
                 is_undead: false,
+                primary_damage_mod_mask: 0,
             }
         }
 

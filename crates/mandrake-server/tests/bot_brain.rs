@@ -29,9 +29,9 @@ use mandrake_sim::statistics::{Statistics, UnitCosts, UnitRow, UnitStatistics};
 use mandrake_sim::{Simulation, UnitEntity};
 use mandrake_tag::object::ObjectDefinition;
 use mandrake_tag::projectile::{
-    DAMAGE_FLAG_AREA, PROJECTILE_DEFINITION_SIZE, PROJECTILE_FLAG_DETONATES_AT_CREATION,
-    PROJECTILE_FLAG_DETONATES_WITHOUT_TARGET, PROJECTILE_GROUP_DEFINITION_SIZE,
-    ProjectileDefinition, ProjectileGroupDefinition,
+    DAMAGE_FLAG_AREA, DAMAGE_FLAG_PROJECTILE, PROJECTILE_DEFINITION_SIZE,
+    PROJECTILE_FLAG_DETONATES_AT_CREATION, PROJECTILE_FLAG_DETONATES_WITHOUT_TARGET,
+    PROJECTILE_GROUP_DEFINITION_SIZE, ProjectileDefinition, ProjectileGroupDefinition,
 };
 use mandrake_tag::{SequenceHeader, SequenceWorldBounds};
 
@@ -230,6 +230,7 @@ fn add_monster_def(
 
     let mut def = MonsterDefinition::from_bytes(tag, &mons).expect("valid synthetic mons");
     def.object_vitality = 400;
+    def.object_modifiers = [0x100; 9];
     let idx = world.monster_definitions.len();
     world.monster_definitions.push(def);
     idx
@@ -4108,5 +4109,170 @@ fn squad_orders_plan_dry_bridge_for_artillery_and_flank_arc_around_threat() {
         (2..=4).contains(&flank_move.waypoints.len()),
         "flank wing should arc around enemy threat with 2..=4 waypoints, got {:?}",
         flank_move.waypoints
+    );
+}
+
+#[test]
+fn archers_skip_piercing_immune_target_and_focus_damageable_enemy() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+
+    let piercing_arrow = FourCC::new(*b"ppar");
+    register_proj(
+        &mut sim.engine,
+        piercing_arrow,
+        0,
+        5,
+        DAMAGE_FLAG_PROJECTILE,
+        75,
+        0,
+        320,
+        None,
+        None,
+    );
+    let piercing_archer_def = add_monster_def(
+        &mut sim.engine,
+        FourCC::new(*b"parc"),
+        3,
+        0,
+        0,
+        piercing_arrow,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        12 * WORLD_UNITS_PER_CELL as i16,
+        320,
+    );
+    let stygian_def = add_monster_def(
+        &mut sim.engine,
+        FourCC::new(*b"styg"),
+        5,
+        0,
+        0,
+        FourCC::new(*b"pswd"),
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    sim.engine.monster_definitions[stygian_def].object_modifiers[1] = 0;
+
+    let (_, arch1) = spawn_unit(&mut sim, piercing_archer_def, 1, 0, (12, 20), 300, 300);
+    let (_, arch2) = spawn_unit(&mut sim, piercing_archer_def, 1, 0, (12, 21), 300, 300);
+    let (_, immune_knight_id) = spawn_unit(&mut sim, stygian_def, 2, 1, (17, 20), 100, 400);
+    let (_, damageable_war_id) = spawn_unit(&mut sim, defs.warrior, 2, 1, (20, 20), 400, 400);
+
+    let view = Myth2WorldView::new(&sim);
+    assert_eq!(view.attack_damage_modifier(0, 2), 0);
+    assert_eq!(view.attack_damage_modifier(0, 3), 0x100);
+
+    let mut bot = BotBrain::new(91, 1, 0);
+    let cmds = bot.tick_at(&sim, 60);
+    let target_cmd = cmds.iter().find_map(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) if t.unit_ids.contains(&arch1) || t.unit_ids.contains(&arch2) => {
+            Some(t)
+        }
+        _ => None,
+    });
+    let target = target_cmd.expect("archers should focus-fire the damageable warrior");
+    assert_eq!(
+        target.target_ids,
+        vec![damageable_war_id],
+        "archers must skip the piercing-immune Stygian Knight ({immune_knight_id}) and target the damageable warrior"
+    );
+
+    let (mut immune_only_sim, _) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    immune_only_sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    register_proj(
+        &mut immune_only_sim.engine,
+        piercing_arrow,
+        0,
+        5,
+        DAMAGE_FLAG_PROJECTILE,
+        75,
+        0,
+        320,
+        None,
+        None,
+    );
+    let archer_def_2 = add_monster_def(
+        &mut immune_only_sim.engine,
+        FourCC::new(*b"parc"),
+        3,
+        0,
+        0,
+        piercing_arrow,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        12 * WORLD_UNITS_PER_CELL as i16,
+        320,
+    );
+    let stygian_def_2 = add_monster_def(
+        &mut immune_only_sim.engine,
+        FourCC::new(*b"styg"),
+        5,
+        0,
+        0,
+        FourCC::new(*b"pswd"),
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    immune_only_sim.engine.monster_definitions[stygian_def_2].object_modifiers[1] = 0;
+    let (_, lone_arch) = spawn_unit(&mut immune_only_sim, archer_def_2, 1, 0, (12, 20), 300, 300);
+    let (_, only_immune_id) = spawn_unit(
+        &mut immune_only_sim,
+        stygian_def_2,
+        2,
+        1,
+        (18, 20),
+        400,
+        400,
+    );
+
+    let mut bot_only = BotBrain::new(92, 1, 0);
+    let cmds_only = bot_only.tick_at(&immune_only_sim, 60);
+    let shot_immune = cmds_only.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&lone_arch) && t.target_ids.contains(&only_immune_id)
+        }
+        _ => false,
+    });
+    assert!(
+        !shot_immune,
+        "archers must not waste arrows focus-firing a piercing-immune target"
+    );
+}
+
+#[test]
+fn lmoth_three_team_ffa_with_uncontested_hill_contests_or_stages_at_hill_instead_of_rushing_neighbor()
+ {
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = LMOTH_ENDGAME_TICKS + 4_000;
+    sim.engine
+        .flag_data
+        .new_flag(9010, None, -1, -1, 0, 0, hill_pos);
+
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 10), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (11, 10), 400, 400);
+    // Nearby neighbor team away from the hill flag
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (10, 22), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (11, 22), 400, 400);
+    // Third team on the opposite side, also not on the hill yet
+    spawn_unit(&mut sim, defs.warrior, 3, 2, (38, 38), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 3, 2, (39, 38), 400, 400);
+
+    let mut bot = BotBrain::new(93, 1, 0);
+    let _ = bot.tick_at(&sim, 0);
+    let plan = bot.strategic_plan().expect("strategic plan computed");
+    assert_eq!(plan.active_enemy_teams, 2);
+    assert!(
+        matches!(
+            plan.posture,
+            StrategicPosture::ControlHill { hill_pos: hp, .. }
+                | StrategicPosture::StageOutsideHill { hill_pos: hp, .. }
+                if hp == hill_pos
+        ),
+        "3-team LMOTH FFA with uncontested hill must contest or stage near the hill instead of rushing nearest neighbor, got {:?}",
+        plan.posture
     );
 }

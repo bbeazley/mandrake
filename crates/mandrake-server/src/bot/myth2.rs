@@ -24,8 +24,8 @@ use mandrake_tag::projectile::{
 use crate::bot::commands;
 use crate::bot::roles::{
     DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU, DEFAULT_PROJECTILE_SPEED_WU, HIGH_DAMAGE_LINEAR_THRESHOLD,
-    MAX_PROJ_TREE_DEPTH, MELEE_RANGE_THRESHOLD_WU, MIN_SIGNIFICANT_AOE_RADIUS_WU, UnitProfile,
-    UnitRole, default_melee_profile,
+    MAX_PROJ_TREE_DEPTH, MELEE_RANGE_THRESHOLD_WU, MIN_SIGNIFICANT_AOE_RADIUS_WU,
+    NORMAL_DAMAGE_MODIFIER, UnitProfile, UnitRole, damage_modifier_index, default_melee_profile,
 };
 use crate::bot::strategy::{GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING};
 use crate::bot::terrain::MediaDepth;
@@ -226,6 +226,10 @@ impl BotWorldView for Myth2WorldView<'_> {
 
     fn unit(&self, slot: usize) -> Option<UnitView> {
         engine_unit_view(&self.sim.engine, slot)
+    }
+
+    fn unit_damage_modifiers(&self, unit_slot: usize) -> [i16; 9] {
+        engine_unit_damage_modifiers(&self.sim.engine, unit_slot)
     }
 
     fn healer_action(&self, unit_slot: usize) -> Option<HealerAction> {
@@ -513,6 +517,10 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
 
     fn unit(&self, slot: usize) -> Option<UnitView> {
         engine_unit_view(self.world, slot)
+    }
+
+    fn unit_damage_modifiers(&self, unit_slot: usize) -> [i16; 9] {
+        engine_unit_damage_modifiers(self.world, unit_slot)
     }
 
     fn healer_action(&self, unit_slot: usize) -> Option<HealerAction> {
@@ -1754,6 +1762,8 @@ fn classify_from_attacks(
     let mut best_proj_speed = 0i32;
     let mut best_recovery_ticks = 0i32;
     let mut has_non_suicide_ranged = false;
+    let mut primary_damage_mod_mask = 0u16;
+    let mut fallback_damage_mod_mask = 0u16;
 
     for atk in attacks {
         if attack_is_healing(catalog, atk) {
@@ -1791,13 +1801,25 @@ fn classify_from_attacks(
             continue;
         }
 
+        let is_special_atk = atk.flags & ATTACK_FLAG_SPECIAL != 0;
         if atk_max > MELEE_RANGE_THRESHOLD_WU {
             has_non_suicide_ranged = true;
         }
-        if atk_max >= best_combat_max_range {
+        if atk_max > best_combat_max_range {
             best_combat_max_range = atk_max;
             best_combat_min_range = atk_min;
             best_recovery_ticks = i32::from(atk.recovery).max(0);
+            if !is_special_atk {
+                primary_damage_mod_mask = traits.damage_mod_mask;
+            }
+            fallback_damage_mod_mask = traits.damage_mod_mask;
+        } else if atk_max == best_combat_max_range {
+            best_combat_min_range = atk_min;
+            best_recovery_ticks = i32::from(atk.recovery).max(0);
+            if !is_special_atk {
+                primary_damage_mod_mask |= traits.damage_mod_mask;
+            }
+            fallback_damage_mod_mask |= traits.damage_mod_mask;
         }
 
         let speed = i32::from(atk.velocity)
@@ -1849,7 +1871,21 @@ fn classify_from_attacks(
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
         is_undead: def.flags & MONSTER_DEF_FLAG_UNDEAD != 0,
+        primary_damage_mod_mask: if primary_damage_mod_mask != 0 {
+            primary_damage_mod_mask
+        } else {
+            fallback_damage_mod_mask
+        },
     }
+}
+
+fn engine_unit_damage_modifiers(world: &EngineWorld, unit_slot: usize) -> [i16; 9] {
+    if unit_slot >= world.monsters.len() {
+        return [NORMAL_DAMAGE_MODIFIER; 9];
+    }
+    world
+        .effect_modifiers(unit_slot)
+        .unwrap_or([NORMAL_DAMAGE_MODIFIER; 9])
 }
 
 fn compute_unit_weight(def: &MonsterDefinition, role: UnitRole) -> i32 {
@@ -1911,6 +1947,7 @@ struct ProjectileTraits {
     has_bouncing_submunitions: bool,
     detonates_without_target: bool,
     speed: i32,
+    damage_mod_mask: u16,
 }
 
 impl ProjectileTraits {
@@ -1987,6 +2024,13 @@ fn direct_projectile_traits(
     let has_lightning = lightning_tag(proj).is_some()
         || catalog.lightnings.contains_key(&proj.tag_id)
         || (proj.flags & 0x0100_0000 != 0);
+    let mut damage_mod_mask = 0u16;
+    if positive_dmg && let Some(idx) = damage_modifier_index(dmg.damage_type, dmg.flags) {
+        damage_mod_mask |= 1u16 << idx;
+    }
+    if has_lightning {
+        damage_mod_mask |= 1u16 << 3;
+    }
 
     ProjectileTraits {
         deals_positive_damage: positive_dmg,
@@ -1996,6 +2040,7 @@ fn direct_projectile_traits(
         has_bouncing_submunitions: false,
         detonates_without_target: proj.flags & PROJECTILE_FLAG_DETONATES_WITHOUT_TARGET != 0,
         speed: i32::from(proj.speed).max(0),
+        damage_mod_mask,
     }
 }
 
@@ -2010,6 +2055,7 @@ fn merge_sub_traits(
     dst.area_flag |= sub.area_flag;
     dst.has_chain_lightning |= sub.has_chain_lightning;
     dst.detonates_without_target |= sub.detonates_without_target;
+    dst.damage_mod_mask |= sub.damage_mod_mask;
     if is_mobile_sub
         && sub.deals_positive_damage
         && (spawn_count > 1 || sub.blast_radius > 0 || sub.area_flag)
