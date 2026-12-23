@@ -1829,6 +1829,16 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         if dist > pounce_window {
             continue;
         }
+        let local_enemy_value =
+            local_enemy_value_near(snapshot, enemy.position, 8 * WORLD_UNITS_PER_CELL);
+        let any_safe_attacker = ready_melee.iter().any(|&m_idx| {
+            world.unit(m_idx).is_some_and(|u| {
+                !is_isolated_melee_suicide(u.position, enemy.position, local_enemy_value, snapshot)
+            })
+        });
+        if !any_safe_attacker {
+            continue;
+        }
         let prey_bonus = if world.game_type() == GAME_TYPE_HUNTING && enemy.is_prey {
             2_000
         } else {
@@ -1887,6 +1897,7 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
 
     let target_pos = target.position;
     let target_mods = world.unit_damage_modifiers(target_idx);
+    let local_enemy_value = local_enemy_value_near(snapshot, target_pos, 8 * WORLD_UNITS_PER_CELL);
     let attackers: Vec<u16> = ready_melee
         .into_iter()
         .filter_map(|idx| {
@@ -1898,6 +1909,9 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
             if distance2d(u.position.0 - target_pos.0, u.position.1 - target_pos.1)
                 > 6 * WORLD_UNITS_PER_CELL
             {
+                return None;
+            }
+            if is_isolated_melee_suicide(u.position, target_pos, local_enemy_value, snapshot) {
                 return None;
             }
             if segment_hits_any_hazard(u.position, target_pos, &explosive_hazards) {
@@ -1916,6 +1930,39 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         return vec![pkt];
     }
     Vec::new()
+}
+
+fn local_enemy_value_near(snapshot: &WorldSnapshot, pos: (i32, i32), radius_wu: i32) -> i32 {
+    snapshot
+        .enemy_points
+        .iter()
+        .filter(|&&(epos, _)| distance2d(epos.0 - pos.0, epos.1 - pos.1) <= radius_wu)
+        .map(|&(_, val)| val)
+        .fold(0i32, i32::saturating_add)
+}
+
+fn is_isolated_melee_suicide(
+    unit_pos: (i32, i32),
+    target_pos: (i32, i32),
+    local_enemy_value: i32,
+    snapshot: &WorldSnapshot,
+) -> bool {
+    const SELF_DEFENSE_RANGE_WU: i32 = 3 * WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
+    const LOCAL_FORCE_RADIUS_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
+    if distance2d(unit_pos.0 - target_pos.0, unit_pos.1 - target_pos.1) <= SELF_DEFENSE_RANGE_WU {
+        return false;
+    }
+    let local_friendly_value: i32 = snapshot
+        .friendly_points
+        .iter()
+        .filter(|&&(fpos, _)| {
+            distance2d(fpos.0 - unit_pos.0, fpos.1 - unit_pos.1) <= LOCAL_FORCE_RADIUS_WU
+                || distance2d(fpos.0 - target_pos.0, fpos.1 - target_pos.1) <= LOCAL_FORCE_RADIUS_WU
+        })
+        .map(|&(_, val)| val)
+        .fold(0i32, i32::saturating_add);
+    local_enemy_value > local_friendly_value.saturating_mul(2)
+        && snapshot.our_value > local_friendly_value.saturating_mul(2)
 }
 
 #[derive(Debug, Clone, Copy)]

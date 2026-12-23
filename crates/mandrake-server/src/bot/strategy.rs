@@ -209,6 +209,7 @@ pub struct SquadMemoryState {
     pub vanguard: SquadOrderMemory,
     pub vanguard_flank: SquadOrderMemory,
     pub vanguard_scout: SquadOrderMemory,
+    pub vanguard_regroup: SquadOrderMemory,
     pub ranged: SquadOrderMemory,
     pub artillery: SquadOrderMemory,
     pub healer: SquadOrderMemory,
@@ -975,17 +976,93 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
     );
 
     if !snapshot.friendly_vanguard.is_empty() && out.len() < budget_left {
-        let free_indices: Vec<usize> = snapshot
+        let mut free_indices: Vec<usize> = snapshot
             .friendly_vanguard
             .iter()
             .copied()
             .filter(|&idx| {
                 world.unit(idx).is_some_and(|u| {
                     !micro_memory.is_unit_micro_moving(u.id, tick)
-                        && !is_melee_locked_in_close_combat(world, idx, tight_ring)
+                        && !is_melee_locked_in_close_combat(
+                            world,
+                            roles,
+                            idx,
+                            plan,
+                            snapshot,
+                            vanguard_goal,
+                        )
                 })
             })
             .collect();
+
+        if !matches!(plan.posture, StrategicPosture::CommitHill { .. })
+            && !snapshot.enemy_clusters.is_empty()
+            && snapshot.friendly_points.len() >= 4
+        {
+            let mut overextended_indices = Vec::new();
+            free_indices.retain(|&idx| {
+                if is_overextended_vanguard_unit(world, idx, snapshot) {
+                    overextended_indices.push(idx);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !overextended_indices.is_empty() && out.len() < budget_left {
+                let overextended_ids: Vec<u16> = overextended_indices
+                    .iter()
+                    .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+                    .collect();
+                if !overextended_ids.is_empty() {
+                    let regroup_goal = snapshot.army_center;
+                    let regroup_facing = arctangent(
+                        threat_pos.0.wrapping_sub(regroup_goal.0),
+                        threat_pos.1.wrapping_sub(regroup_goal.1),
+                    );
+                    if should_send_squad_move(
+                        &memory.vanguard_regroup,
+                        regroup_goal,
+                        regroup_facing,
+                        overextended_ids.len(),
+                        tick,
+                        hysteresis_wu,
+                    ) {
+                        let start = squad_center_for_ids(
+                            world,
+                            &overextended_indices,
+                            &overextended_ids,
+                            snapshot.army_center,
+                        );
+                        let waypoints = terrain.plan_waypoints(
+                            start,
+                            regroup_goal,
+                            Some(influence),
+                            PathOptions {
+                                avoid_wet: false,
+                                enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                                max_waypoints: MAX_WAYPOINTS,
+                            },
+                        );
+                        if let Some(pkt) = encoder.encode_movement(
+                            bot_net_id,
+                            &overextended_ids,
+                            &waypoints,
+                            Some(FORMATION_SHORT_LINE),
+                            Some(regroup_facing),
+                        ) {
+                            record_squad_move(
+                                &mut memory.vanguard_regroup,
+                                regroup_goal,
+                                regroup_facing,
+                                overextended_ids.len(),
+                                tick,
+                            );
+                            out.push(pkt);
+                        }
+                    }
+                }
+            }
+        }
 
         if let StrategicPosture::FlankAttack {
             center_goal,
@@ -995,8 +1072,32 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
         } = plan.posture
             && free_indices.len() >= 2
         {
-            let (center_ids, flank_ids, scout_id) =
+            let (mut center_ids, mut flank_ids, mut scout_id) =
                 partition_vanguard_wings(world, roles, &free_indices, params, scout_goal.is_some());
+
+            if !flank_ids.is_empty() && flank_ids.len() <= 2 {
+                let flank_val = unit_ids_combat_value(world, roles, &free_indices, &flank_ids);
+                let (enemy_val, enemy_count) =
+                    enemy_strength_near(snapshot, flank_goal, 7 * WORLD_UNITS_PER_CELL);
+                if enemy_count >= 3
+                    && enemy_val > flank_val.saturating_mul(2)
+                    && snapshot.our_value > flank_val.saturating_mul(2)
+                {
+                    center_ids.append(&mut flank_ids);
+                }
+            }
+            if let (Some(sid), Some(s_goal)) = (scout_id, scout_goal) {
+                let scout_val = unit_ids_combat_value(world, roles, &free_indices, &[sid]);
+                let (enemy_val, enemy_count) =
+                    enemy_strength_near(snapshot, s_goal, 7 * WORLD_UNITS_PER_CELL);
+                if enemy_count >= 4
+                    && enemy_val > scout_val.saturating_mul(3)
+                    && snapshot.our_value > scout_val.saturating_mul(2)
+                {
+                    center_ids.push(sid);
+                    scout_id = None;
+                }
+            }
 
             let center_facing = arctangent(
                 threat_pos.0.wrapping_sub(center_goal.0),
@@ -1880,7 +1981,7 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 })
             });
             let defense_count = if home_under_threat {
-                ((by_home_dist.len() * 3 + 1) / 4).max(1)
+                ((by_home_dist.len() * 3 + 2) / 4).max(1)
             } else {
                 (by_home_dist.len() / 3)
                     .max(1)
@@ -3332,6 +3433,13 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         };
     }
 
+    if active_enemy_teams >= 2
+        && world.game_state() == 2
+        && world.game_timer() > LMOTH_ENDGAME_TICKS * 2
+    {
+        return make_stage_outside_hill();
+    }
+
     if rival_teams_on_hill.is_empty() {
         let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
         let outnumbered = i64::from(snapshot.our_value) * 100
@@ -4651,26 +4759,134 @@ fn record_squad_move(
 
 fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
     world: &W,
+    roles: &mut RoleCache,
     idx: usize,
-    on_hill_duty: bool,
+    plan: &StrategicPlan,
+    snapshot: &WorldSnapshot,
+    move_goal: (i32, i32),
 ) -> bool {
-    if on_hill_duty {
-        return false;
-    }
     let Some(u) = world.unit(idx) else {
         return false;
     };
     if u.in_melee_swing {
         return true;
     }
+    if let StrategicPosture::CommitHill {
+        hill_pos,
+        capture_radius,
+        ..
+    } = plan.posture
+        && distance2d(u.position.0 - hill_pos.0, u.position.1 - hill_pos.1)
+            > capture_radius + WORLD_UNITS_PER_CELL
+    {
+        return false;
+    }
     if u.has_target_order
         && let Some(t) = u.target_slot
         && let Some(tm) = world.unit(t)
+        && distance2d(tm.position.0 - u.position.0, tm.position.1 - u.position.1)
+            <= 2 * WORLD_UNITS_PER_CELL
     {
-        return distance2d(tm.position.0 - u.position.0, tm.position.1 - u.position.1)
-            <= 2 * WORLD_UNITS_PER_CELL;
+        return true;
+    }
+    let profile = roles.unit_profile(world, idx);
+    let threat_range = if profile.base_speed <= 35 {
+        5 * WORLD_UNITS_PER_CELL
+    } else {
+        4 * WORLD_UNITS_PER_CELL
+    };
+    let goal_dist = distance2d(move_goal.0 - u.position.0, move_goal.1 - u.position.1);
+    if goal_dist > WORLD_UNITS_PER_CELL / 2 {
+        let gx = i64::from(move_goal.0 - u.position.0);
+        let gy = i64::from(move_goal.1 - u.position.1);
+        for &(epos, _) in &snapshot.enemy_points {
+            if distance2d(epos.0 - u.position.0, epos.1 - u.position.1) <= threat_range {
+                let ex = i64::from(epos.0 - u.position.0);
+                let ey = i64::from(epos.1 - u.position.1);
+                if ex * gx + ey * gy <= 0 {
+                    return true;
+                }
+            }
+        }
     }
     false
+}
+
+fn is_overextended_vanguard_unit<W: BotWorldView + ?Sized>(
+    world: &W,
+    idx: usize,
+    snapshot: &WorldSnapshot,
+) -> bool {
+    const OVEREXTEND_FROM_ARMY_WU: i32 = 9 * WORLD_UNITS_PER_CELL;
+    const LOCAL_SUPPORT_RADIUS_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
+    const ENEMY_APPROACH_RADIUS_WU: i32 = 14 * WORLD_UNITS_PER_CELL;
+
+    let Some(u) = world.unit(idx) else {
+        return false;
+    };
+    let dist_from_army = distance2d(
+        u.position.0 - snapshot.army_center.0,
+        u.position.1 - snapshot.army_center.1,
+    );
+    if dist_from_army <= OVEREXTEND_FROM_ARMY_WU {
+        return false;
+    }
+
+    let local_friendly_val: i32 = snapshot
+        .friendly_points
+        .iter()
+        .filter(|&&(fpos, _)| {
+            distance2d(fpos.0 - u.position.0, fpos.1 - u.position.1) <= LOCAL_SUPPORT_RADIUS_WU
+        })
+        .map(|&(_, val)| val)
+        .fold(0i32, i32::saturating_add);
+    if snapshot.our_value <= local_friendly_val.saturating_mul(2) {
+        return false;
+    }
+
+    snapshot.enemy_clusters.iter().any(|cluster| {
+        let unit_to_enemy = distance2d(
+            cluster.center.0 - u.position.0,
+            cluster.center.1 - u.position.1,
+        );
+        let army_to_enemy = distance2d(
+            cluster.center.0 - snapshot.army_center.0,
+            cluster.center.1 - snapshot.army_center.1,
+        );
+        unit_to_enemy <= ENEMY_APPROACH_RADIUS_WU
+            && unit_to_enemy + 4 * WORLD_UNITS_PER_CELL < army_to_enemy
+            && cluster.combat_value > local_friendly_val.saturating_mul(2)
+    })
+}
+
+fn enemy_strength_near(snapshot: &WorldSnapshot, pos: (i32, i32), radius_wu: i32) -> (i32, usize) {
+    let mut val = 0i32;
+    let mut count = 0usize;
+    for &(epos, eval) in &snapshot.enemy_points {
+        if distance2d(epos.0 - pos.0, epos.1 - pos.1) <= radius_wu {
+            val = val.saturating_add(eval);
+            count += 1;
+        }
+    }
+    (val, count)
+}
+
+fn unit_ids_combat_value<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    indices: &[usize],
+    ids: &[u16],
+) -> i32 {
+    let mut total = 0i32;
+    for &idx in indices {
+        if let Some(u) = world.unit(idx)
+            && ids.contains(&u.id)
+        {
+            let profile = roles.unit_profile(world, idx);
+            total = total.saturating_add(u.combat_value(&profile));
+        }
+    }
+    total
 }
 
 fn offset_relative_to_axis(
@@ -5175,7 +5391,7 @@ mod tests {
 
     #[test]
     fn lmoth_multi_team_zero_rivals_on_hill_never_stalls_outside() {
-        let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS + 4_000, hill_center(), -1);
+        let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS + 1_000, hill_center(), -1);
         world.add_unit(0, (8, 24), 400);
         world.add_unit(0, (9, 24), 400);
         world.add_unit(1, (40, 8), 400);

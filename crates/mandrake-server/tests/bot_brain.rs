@@ -4276,3 +4276,157 @@ fn lmoth_three_team_ffa_with_uncontested_hill_contests_or_stages_at_hill_instead
         plan.posture
     );
 }
+
+#[test]
+fn slow_melee_threatened_by_nearby_enemy_does_not_retreat_on_hill_duty() {
+    let hill_pos = (10 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = LMOTH_ENDGAME_TICKS + 1_000;
+    sim.engine
+        .flag_data
+        .new_flag(9020, None, 0, 0, 0, 0, hill_pos);
+    sim.engine.monster_definitions[defs.warrior].speed = 24;
+
+    let (_, slow_melee_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (24, 24), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (28, 24), 400, 400);
+
+    let mut bot = BotBrain::new(94, 1, 0);
+    let orders = bot.tick_at(&sim, 0);
+    assert!(matches!(
+        bot.strategic_plan().unwrap().posture,
+        StrategicPosture::ControlHill { .. }
+    ));
+    let pulled_away = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids.contains(&slow_melee_id)
+                && m.waypoints
+                    .first()
+                    .is_some_and(|wp| wp.x < 24 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(
+        !pulled_away,
+        "slow melee unit with an enemy 4 cells away must not be pulled backward toward the hill: {orders:?}"
+    );
+
+    sim.engine.game.timer = LMOTH_ENDGAME_TICKS - 100;
+    let mut endgame_bot = BotBrain::new(95, 1, 0);
+    let endgame_orders = endgame_bot.tick_at(&sim, 0);
+    assert!(matches!(
+        endgame_bot.strategic_plan().unwrap().posture,
+        StrategicPosture::CommitHill { .. }
+    ));
+    let committed_to_hill = endgame_orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids.contains(&slow_melee_id)
+                && m.waypoints
+                    .first()
+                    .is_some_and(|wp| wp.x < 16 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(
+        committed_to_hill,
+        "endgame CommitHill far from hill without an active swing may still commit to hill: {endgame_orders:?}"
+    );
+}
+
+#[test]
+fn early_game_three_team_lmoth_ffa_stages_outside_hill() {
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = LMOTH_ENDGAME_TICKS * 2 + 2_000;
+    sim.engine
+        .flag_data
+        .new_flag(9021, None, -1, -1, 0, 0, hill_pos);
+
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (10, 24), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (11, 24), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (38, 10), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (39, 10), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 3, 2, (38, 38), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 3, 2, (39, 38), 400, 400);
+
+    for use_policy in [true, false] {
+        let mut params = BotParams::NORMAL;
+        params.use_learned_policy = use_policy;
+        let mut bot = BotBrain::with_params(96, 1, 0, params);
+        let _ = bot.tick_at(&sim, 0);
+        let plan = bot.strategic_plan().expect("strategic plan computed");
+        assert!(
+            matches!(
+                plan.posture,
+                StrategicPosture::StageOutsideHill {
+                    hill_pos: hp,
+                    capture_radius: LMOTH_CAPTURE_RADIUS,
+                    ..
+                } if hp == hill_pos
+            ),
+            "early-game 3-team LMOTH FFA must stage outside hill (use_policy={use_policy}), got {:?}",
+            plan.posture
+        );
+    }
+}
+
+#[test]
+fn isolated_fast_melee_vanguard_regroups_instead_of_charging_stronger_enemy_alone() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    let fast_melee_def = add_monster_def(
+        &mut sim.engine,
+        FourCC::new(*b"mfst"),
+        1,
+        0,
+        0,
+        FourCC::new(*b"pswd"),
+        0,
+        WORLD_UNITS_PER_CELL as i16,
+        0,
+    );
+    sim.engine.monster_definitions[fast_melee_def].speed = 60;
+
+    for dy in 0..3 {
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (6, 23 + dy), 400, 400);
+        spawn_unit(&mut sim, defs.archer, 1, 0, (5, 23 + dy), 300, 300);
+    }
+    let (_, fwd_a) = spawn_unit(&mut sim, fast_melee_def, 1, 0, (24, 24), 400, 400);
+    let (_, fwd_b) = spawn_unit(&mut sim, fast_melee_def, 1, 0, (24, 25), 400, 400);
+
+    for dy in 0..5 {
+        spawn_unit(&mut sim, defs.warrior, 2, 1, (29, 22 + dy), 400, 400);
+        spawn_unit(&mut sim, defs.archer, 2, 1, (30, 22 + dy), 300, 300);
+    }
+
+    let mut bot = BotBrain::with_difficulty(97, 1, 0, BotDifficulty::Hard);
+    let mut orders = bot.tick_at(&sim, 0);
+    orders.extend(bot.tick_at(&sim, 20));
+    orders.extend(bot.tick_at(&sim, 40));
+
+    let charged_alone = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => t.unit_ids.contains(&fwd_a) || t.unit_ids.contains(&fwd_b),
+        _ => false,
+    });
+    assert!(
+        !charged_alone,
+        "isolated forward melee units must not charge alone into a much larger enemy army: {orders:?}"
+    );
+
+    let regrouped_back = orders.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Movement(m) => {
+            (m.unit_ids.contains(&fwd_a) || m.unit_ids.contains(&fwd_b))
+                && m.waypoints
+                    .last()
+                    .is_some_and(|wp| wp.x < 18 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(
+        regrouped_back,
+        "overextended forward melee units must receive a regroup movement order back toward the main army: {orders:?}"
+    );
+}
