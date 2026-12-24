@@ -30,6 +30,11 @@ use crate::bot::world::{
 
 const DEFAULT_FF_MARGIN_WU: i32 = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
 const DETONATOR_EVADE_RADIUS_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
+const DETONATOR_SAFETY_MIN_CLEARANCE_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
+const DETONATOR_SAFETY_THREAT_RANGE_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
+const DETONATOR_SAFETY_FRIENDLY_VALUE_MIN: i32 = 300;
+const DETONATOR_SAFETY_COOLDOWN_TICKS: u32 = 36;
+const DETONATOR_SAFETY_MOVE_PROTECT_TICKS: u32 = 30;
 const EVASION_COOLDOWN_TICKS: u32 = 24;
 const EVASION_MOVE_PROTECT_TICKS: u32 = 16;
 const KITE_MOVE_PROTECT_TICKS: u32 = 14;
@@ -107,6 +112,8 @@ pub struct MicroMemoryState {
     kite_until: BTreeMap<u16, u32>,
     kite_move_until: BTreeMap<u16, u32>,
     special_until: BTreeMap<u16, u32>,
+    detonator_safety_until: BTreeMap<u16, u32>,
+    detonator_safety_move_until: BTreeMap<u16, u32>,
     satchel_cooldown_until: BTreeMap<u16, u32>,
     scavenged_cooldown_until: BTreeMap<u16, u32>,
     scavenged_move_until: BTreeMap<u16, u32>,
@@ -188,6 +195,12 @@ impl MicroMemoryState {
 
     pub fn is_unit_micro_moving(&self, unit_id: u16, tick: u32) -> bool {
         tick < self.evasion_move_until.get(&unit_id).copied().unwrap_or(0)
+            || tick
+                < self
+                    .detonator_safety_move_until
+                    .get(&unit_id)
+                    .copied()
+                    .unwrap_or(0)
             || tick < self.kite_move_until.get(&unit_id).copied().unwrap_or(0)
             || tick
                 < self
@@ -595,6 +608,7 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
             bot_net_id,
             bot_team,
             params,
+            terrain,
             roles,
             snapshot,
             memory,
@@ -4510,6 +4524,7 @@ fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?S
     bot_net_id: u8,
     bot_team: i16,
     params: &BotParams,
+    terrain: &TerrainGrid,
     roles: &mut RoleCache,
     snapshot: &WorldSnapshot,
     memory: &mut MicroMemoryState,
@@ -4529,15 +4544,20 @@ fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?S
             continue;
         };
         let det_id = det.id;
-        if tick < memory.special_until.get(&det_id).copied().unwrap_or(0) {
-            continue;
-        }
         let det_profile = roles.unit_profile(world, det_idx);
         let blast = det_profile.blast_radius.max(3 * WORLD_UNITS_PER_CELL);
+        let safe_clearance = (det_profile.blast_radius + 2 * WORLD_UNITS_PER_CELL)
+            .max(DETONATOR_SAFETY_MIN_CLEARANCE_WU);
 
         let mut adj_enemy_value = 0i32;
         let mut nearest_enemy_in_blast: Option<(i32, u16)> = None;
+        let mut nearest_enemy: Option<(i32, (i32, i32))> = None;
         let mut adj_friendly_value = 0i32;
+        let mut nearby_friendly_value = 0i32;
+        let mut friendly_sum_x = 0i64;
+        let mut friendly_sum_y = 0i64;
+        let mut friendly_weight_sum = 0i64;
+        let mut nearby_friendly_positions: Vec<(i32, i32)> = Vec::new();
 
         for idx in 0..world.unit_count() {
             if idx == det_idx {
@@ -4547,42 +4567,239 @@ fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?S
                 continue;
             };
             let d = distance2d(u.position.0 - det.position.0, u.position.1 - det.position.1);
-            if d <= blast && u.is_enemy_perceivable(world, bot_team) {
-                let p = roles.unit_profile(world, idx);
-                adj_enemy_value = adj_enemy_value.saturating_add(u.combat_value(&p));
-                if nearest_enemy_in_blast.is_none_or(|(bd, _)| d < bd) {
-                    nearest_enemy_in_blast = Some((d, u.id));
+            if u.is_enemy_perceivable(world, bot_team) {
+                if nearest_enemy.is_none_or(|(bd, _)| d < bd) {
+                    nearest_enemy = Some((d, u.position));
                 }
-            } else if d <= blast + WORLD_UNITS_PER_CELL
-                && u.is_friendly_or_allied_present(world, bot_team)
-            {
+                if d <= blast {
+                    let p = roles.unit_profile(world, idx);
+                    adj_enemy_value = adj_enemy_value.saturating_add(u.combat_value(&p));
+                    if nearest_enemy_in_blast.is_none_or(|(bd, _)| d < bd) {
+                        nearest_enemy_in_blast = Some((d, u.id));
+                    }
+                }
+            } else if u.is_friendly_or_allied_present(world, bot_team) {
                 let p = roles.unit_profile(world, idx);
-                adj_friendly_value = adj_friendly_value.saturating_add(u.combat_value(&p));
+                let val = u.combat_value(&p);
+                if d <= blast + WORLD_UNITS_PER_CELL {
+                    adj_friendly_value = adj_friendly_value.saturating_add(val);
+                }
+                if p.role != UnitRole::Detonator {
+                    if d <= safe_clearance {
+                        let w = i64::from(val.max(1));
+                        nearby_friendly_value = nearby_friendly_value.saturating_add(val);
+                        friendly_sum_x += i64::from(u.position.0) * w;
+                        friendly_sum_y += i64::from(u.position.1) * w;
+                        friendly_weight_sum += w;
+                    }
+                    if d <= safe_clearance + 6 * WORLD_UNITS_PER_CELL {
+                        nearby_friendly_positions.push(u.position);
+                    }
+                }
             }
         }
 
-        let cost = i64::from(det_profile.unit_weight.max(100));
-        let worth_cost = i64::from(adj_enemy_value) * 100 >= cost * worth_ratio;
-        let minimal_friendly_splash = adj_friendly_value * 4 <= adj_enemy_value;
+        let can_detonate = tick >= memory.special_until.get(&det_id).copied().unwrap_or(0);
+        if can_detonate {
+            let cost = i64::from(det_profile.unit_weight.max(100));
+            let worth_cost = i64::from(adj_enemy_value) * 100 >= cost * worth_ratio;
+            let minimal_friendly_splash = i64::from(adj_friendly_value) * 4
+                <= i64::from(adj_enemy_value)
+                && adj_friendly_value <= adj_enemy_value;
 
-        if worth_cost && minimal_friendly_splash {
-            let pkt = if det_profile.self_detonation_untargeted {
-                encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[det_id])
-            } else if let Some((_, eid)) = nearest_enemy_in_blast {
-                encoder.encode_target(bot_net_id, 0, &[det_id], &[eid])
-            } else {
-                encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[det_id])
-            };
-            if let Some(pkt) = pkt {
+            if worth_cost && minimal_friendly_splash {
+                let pkt = if det_profile.self_detonation_untargeted {
+                    encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[det_id])
+                } else if let Some((_, eid)) = nearest_enemy_in_blast {
+                    encoder.encode_target(bot_net_id, 0, &[det_id], &[eid])
+                } else {
+                    encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[det_id])
+                };
+                if let Some(pkt) = pkt {
+                    memory
+                        .special_until
+                        .insert(det_id, tick + SPECIAL_COOLDOWN_TICKS);
+                    out.push(pkt);
+                    continue;
+                }
+            }
+        }
+
+        if memory.is_unit_held_for_wight_pop(det_id)
+            || tick
+                < memory
+                    .detonator_safety_until
+                    .get(&det_id)
+                    .copied()
+                    .unwrap_or(0)
+        {
+            continue;
+        }
+
+        if nearby_friendly_value >= DETONATOR_SAFETY_FRIENDLY_VALUE_MIN
+            && friendly_weight_sum > 0
+            && let Some((enemy_dist, enemy_pos)) = nearest_enemy
+            && enemy_dist <= DETONATOR_SAFETY_THREAT_RANGE_WU
+        {
+            let friendly_center = (
+                (friendly_sum_x / friendly_weight_sum) as i32,
+                (friendly_sum_y / friendly_weight_sum) as i32,
+            );
+            let escape_pos = choose_detonator_escape_point(
+                world,
+                terrain,
+                det.position,
+                friendly_center,
+                enemy_pos,
+                &nearby_friendly_positions,
+                safe_clearance,
+            );
+            if let Some(pkt) =
+                encoder.encode_movement(bot_net_id, &[det_id], &[escape_pos], None, None)
+            {
                 memory
-                    .special_until
-                    .insert(det_id, tick + SPECIAL_COOLDOWN_TICKS);
+                    .detonator_safety_until
+                    .insert(det_id, tick + DETONATOR_SAFETY_COOLDOWN_TICKS);
+                memory
+                    .detonator_safety_move_until
+                    .insert(det_id, tick + DETONATOR_SAFETY_MOVE_PROTECT_TICKS);
                 out.push(pkt);
             }
         }
     }
 
     out
+}
+
+fn choose_detonator_escape_point<W: BotWorldView + ?Sized>(
+    world: &W,
+    terrain: &TerrainGrid,
+    det_pos: (i32, i32),
+    friendly_center: (i32, i32),
+    enemy_pos: (i32, i32),
+    friendly_positions: &[(i32, i32)],
+    safe_clearance: i32,
+) -> (i32, i32) {
+    let (map_w, map_h) = world.map_cells();
+    let min_bound = WORLD_UNITS_PER_CELL;
+    let max_x = ((map_w - 1).max(1) * WORLD_UNITS_PER_CELL).max(min_bound);
+    let max_y = ((map_h - 1).max(1) * WORLD_UNITS_PER_CELL).max(min_bound);
+    let clamp_to_map = |pt: (i32, i32)| -> (i32, i32) {
+        (pt.0.clamp(min_bound, max_x), pt.1.clamp(min_bound, max_y))
+    };
+
+    let step = safe_clearance.max(6 * WORLD_UNITS_PER_CELL);
+    let mut candidates: Vec<(i32, i32)> = Vec::with_capacity(14);
+
+    let ax = det_pos.0 - friendly_center.0;
+    let ay = det_pos.1 - friendly_center.1;
+    let (ux, uy) = if ax != 0 || ay != 0 {
+        let len = distance2d(ax, ay).max(1);
+        (
+            ((i64::from(ax) * i64::from(step)) / i64::from(len)) as i32,
+            ((i64::from(ay) * i64::from(step)) / i64::from(len)) as i32,
+        )
+    } else {
+        let ex = enemy_pos.0 - det_pos.0;
+        let ey = enemy_pos.1 - det_pos.1;
+        let len = distance2d(ex, ey).max(1);
+        if ex != 0 || ey != 0 {
+            (
+                ((-i64::from(ey) * i64::from(step)) / i64::from(len)) as i32,
+                ((i64::from(ex) * i64::from(step)) / i64::from(len)) as i32,
+            )
+        } else {
+            (step, 0)
+        }
+    };
+    let px = -uy;
+    let py = ux;
+
+    for &(dx, dy) in &[
+        (ux, uy),
+        ((ux * 7 + px * 7) / 10, (uy * 7 + py * 7) / 10),
+        ((ux * 7 - px * 7) / 10, (uy * 7 - py * 7) / 10),
+        (px, py),
+        (-px, -py),
+        (step, 0),
+        (-step, 0),
+        (0, step),
+        (0, -step),
+        ((step * 7) / 10, (step * 7) / 10),
+        ((step * 7) / 10, -(step * 7) / 10),
+        (-(step * 7) / 10, (step * 7) / 10),
+        (-(step * 7) / 10, -(step * 7) / 10),
+    ] {
+        candidates.push(clamp_to_map((
+            det_pos.0.saturating_add(dx),
+            det_pos.1.saturating_add(dy),
+        )));
+    }
+
+    let mut best: Option<(i64, (i32, i32))> = None;
+    let cur_enemy_dist = distance2d(enemy_pos.0 - det_pos.0, enemy_pos.1 - det_pos.1);
+
+    for cand in candidates {
+        let tile = terrain.tile_at_world(cand.0, cand.1);
+        let mid = ((det_pos.0 + cand.0) / 2, (det_pos.1 + cand.1) / 2);
+        let mid_tile = terrain.tile_at_world(mid.0, mid.1);
+        let walk_score = if tile.is_walkable() && mid_tile.is_walkable() {
+            0i64
+        } else if tile.is_walkable() {
+            -12_000
+        } else {
+            -50_000
+        };
+        let media_score = match tile.media {
+            MediaDepth::Dry => 800i64,
+            MediaDepth::Shallow => -500,
+            MediaDepth::Deep => -20_000,
+        } + if mid_tile.media == MediaDepth::Deep {
+            -12_000
+        } else {
+            0
+        };
+
+        let min_friendly_dist = friendly_positions
+            .iter()
+            .map(|&fp| distance2d(cand.0 - fp.0, cand.1 - fp.1))
+            .min()
+            .unwrap_or(step);
+        let clear_bonus = if min_friendly_dist >= safe_clearance {
+            10_000i64
+                + i64::from(min_friendly_dist.min(safe_clearance + 3 * WORLD_UNITS_PER_CELL)) * 2
+        } else {
+            i64::from(min_friendly_dist) * 3 - 8_000
+        };
+
+        let mut closer_penalty = 0i64;
+        for &fp in friendly_positions {
+            let d_now = distance2d(det_pos.0 - fp.0, det_pos.1 - fp.1);
+            let d_cand = distance2d(cand.0 - fp.0, cand.1 - fp.1);
+            if d_cand < d_now && d_cand < safe_clearance {
+                closer_penalty += i64::from(safe_clearance - d_cand) * 2;
+            }
+        }
+
+        let center_dist = distance2d(cand.0 - friendly_center.0, cand.1 - friendly_center.1);
+        let cand_enemy_dist = distance2d(enemy_pos.0 - cand.0, enemy_pos.1 - cand.1);
+        let flank_bias = if cand_enemy_dist <= cur_enemy_dist + 2 * WORLD_UNITS_PER_CELL {
+            600i64
+        } else {
+            0
+        };
+
+        let score = walk_score + media_score + clear_bonus + i64::from(center_dist) + flank_bias
+            - closer_penalty;
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, cand));
+        }
+    }
+
+    best.map_or_else(
+        || clamp_to_map(radial_step_away(det_pos, friendly_center, step)),
+        |(_, pos)| pos,
+    )
 }
 
 #[cfg(test)]

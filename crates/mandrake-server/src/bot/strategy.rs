@@ -5137,18 +5137,28 @@ fn choose_detonator_goal<W: BotWorldView + ?Sized>(
         .max()
         .unwrap_or(3 * WORLD_UNITS_PER_CELL)
         .max(3 * WORLD_UNITS_PER_CELL);
-    let safe_sep = max_blast + 2 * WORLD_UNITS_PER_CELL;
+    let safe_sep = (max_blast + 2 * WORLD_UNITS_PER_CELL).max(6 * WORLD_UNITS_PER_CELL);
 
     let mut repel_points: Vec<(i32, i32)> = friendly_anchors.to_vec();
+    let mut friendly_unit_positions: Vec<(i32, i32)> = Vec::new();
     for squad in [
         &snapshot.friendly_vanguard,
         &snapshot.friendly_ranged,
         &snapshot.friendly_artillery,
         &snapshot.friendly_healers,
+        &snapshot.friendly_vips,
     ] {
         if !squad.is_empty() {
             repel_points.push(crate::bot::world::unit_centerpoint(world, squad));
+            for &idx in squad {
+                if let Some(u) = world.unit(idx) {
+                    friendly_unit_positions.push(u.position);
+                }
+            }
         }
+    }
+    if !friendly_unit_positions.is_empty() {
+        repel_points.push(snapshot.army_center);
     }
 
     let det_center = crate::bot::world::unit_centerpoint(world, &snapshot.friendly_detonators);
@@ -5160,6 +5170,7 @@ fn choose_detonator_goal<W: BotWorldView + ?Sized>(
     let min_clearance = |pt: (i32, i32)| -> i32 {
         repel_points
             .iter()
+            .chain(friendly_unit_positions.iter())
             .map(|&fp| distance2d(pt.0 - fp.0, pt.1 - fp.1))
             .min()
             .unwrap_or(i32::MAX)
@@ -5172,7 +5183,21 @@ fn choose_detonator_goal<W: BotWorldView + ?Sized>(
         return target_cluster;
     }
 
+    let (map_w, map_h) = world.map_cells();
+    let min_bound = WORLD_UNITS_PER_CELL;
+    let max_x = ((map_w - 1).max(1) * WORLD_UNITS_PER_CELL).max(min_bound);
+    let max_y = ((map_h - 1).max(1) * WORLD_UNITS_PER_CELL).max(min_bound);
+    let clamp_to_map = |pt: (i32, i32)| -> (i32, i32) {
+        (pt.0.clamp(min_bound, max_x), pt.1.clamp(min_bound, max_y))
+    };
+
     let flank_lat = safe_sep + 2 * WORLD_UNITS_PER_CELL;
+    let wide_lat = flank_lat + 2 * WORLD_UNITS_PER_CELL;
+    let forward_off = if hold_detonators {
+        0
+    } else {
+        2 * WORLD_UNITS_PER_CELL
+    };
     let base_point = if hold_detonators {
         front_anchor
     } else {
@@ -5181,8 +5206,28 @@ fn choose_detonator_goal<W: BotWorldView + ?Sized>(
             (front_anchor.1 + target_cluster.1) / 2,
         )
     };
-    let left_cand = offset_relative_to_axis(base_point, threat_pos, 0, flank_lat);
-    let right_cand = offset_relative_to_axis(base_point, threat_pos, 0, -flank_lat);
+    let axis_threat = if distance2d(base_point.0 - threat_pos.0, base_point.1 - threat_pos.1)
+        >= WORLD_UNITS_PER_CELL
+    {
+        threat_pos
+    } else {
+        (base_point.0 + WORLD_UNITS_PER_CELL, base_point.1)
+    };
+
+    let point_to_seg_dist = |p: (i32, i32), a: (i32, i32), b: (i32, i32)| -> i32 {
+        let abx = i64::from(b.0 - a.0);
+        let aby = i64::from(b.1 - a.1);
+        let len_sq = abx * abx + aby * aby;
+        if len_sq <= 0 {
+            return distance2d(p.0 - a.0, p.1 - a.1);
+        }
+        let apx = i64::from(p.0 - a.0);
+        let apy = i64::from(p.1 - a.1);
+        let dot = (apx * abx + apy * aby).clamp(0, len_sq);
+        let proj_x = a.0 + ((abx * dot) / len_sq) as i32;
+        let proj_y = a.1 + ((aby * dot) / len_sq) as i32;
+        distance2d(p.0 - proj_x, p.1 - proj_y)
+    };
 
     let score_flank = |pt: (i32, i32)| -> i64 {
         let tile = terrain.tile_at_world(pt.0, pt.1);
@@ -5192,16 +5237,51 @@ fn choose_detonator_goal<W: BotWorldView + ?Sized>(
             MediaDepth::Shallow => -400,
             MediaDepth::Deep => -12_000,
         };
-        let clearance = i64::from(min_clearance(pt).min(safe_sep + 4 * WORLD_UNITS_PER_CELL));
+        let clr = min_clearance(pt);
+        let clearance = if clr >= safe_sep {
+            6_000i64 + i64::from(clr.min(safe_sep + 4 * WORLD_UNITS_PER_CELL)) * 2
+        } else {
+            i64::from(clr) * 3 - 6_000
+        };
+        let crosses_friendly = repel_points.iter().any(|&fp| {
+            let start_d = distance2d(det_center.0 - fp.0, det_center.1 - fp.1);
+            start_d >= safe_sep && point_to_seg_dist(fp, det_center, pt) < safe_sep
+        });
+        let crossing_penalty = if crosses_friendly { 12_000i64 } else { 0 };
         let dist_det = i64::from(distance2d(pt.0 - det_center.0, pt.1 - det_center.1));
-        walk + media + clearance * 3 - dist_det / 2
+        walk + media + clearance - crossing_penalty - dist_det / 2
     };
 
-    let (mut goal, preferred_sign) = if score_flank(left_cand) >= score_flank(right_cand) {
-        (left_cand, 1)
-    } else {
-        (right_cand, -1)
-    };
+    let candidates = [
+        (0, flank_lat, 1),
+        (0, -flank_lat, -1),
+        (-forward_off, flank_lat, 1),
+        (-forward_off, -flank_lat, -1),
+        (0, wide_lat, 1),
+        (0, -wide_lat, -1),
+    ];
+    let mut best_cand: Option<(i64, (i32, i32), i32)> = None;
+    for &(back, lat, sign) in &candidates {
+        let pt = clamp_to_map(offset_relative_to_axis(base_point, axis_threat, back, lat));
+        let score = score_flank(pt);
+        if best_cand.is_none_or(|(b, _, _)| score > b) {
+            best_cand = Some((score, pt, sign));
+        }
+    }
+    let (mut goal, preferred_sign) = best_cand.map_or_else(
+        || {
+            (
+                clamp_to_map(offset_relative_to_axis(
+                    base_point,
+                    axis_threat,
+                    0,
+                    flank_lat,
+                )),
+                1,
+            )
+        },
+        |(_, pt, sign)| (pt, sign),
+    );
 
     for _ in 0..3 {
         let mut push_x = 0i64;
@@ -5218,7 +5298,7 @@ fn choose_detonator_goal<W: BotWorldView + ?Sized>(
                     push_y += (i64::from(dy) * i64::from(deficit)) / i64::from(d);
                 } else {
                     let fallback =
-                        offset_relative_to_axis(fp, threat_pos, 0, preferred_sign * safe_sep);
+                        offset_relative_to_axis(fp, axis_threat, 0, preferred_sign * safe_sep);
                     push_x += i64::from(fallback.0 - fp.0);
                     push_y += i64::from(fallback.1 - fp.1);
                 }
@@ -5228,26 +5308,26 @@ fn choose_detonator_goal<W: BotWorldView + ?Sized>(
         if !pushed {
             break;
         }
-        goal = (
+        goal = clamp_to_map((
             goal.0.saturating_add(push_x as i32),
             goal.1.saturating_add(push_y as i32),
-        );
+        ));
     }
 
     if !terrain.tile_at_world(goal.0, goal.1).is_walkable()
         || terrain.tile_at_world(goal.0, goal.1).media == MediaDepth::Deep
         || min_clearance(goal) < safe_sep
     {
-        goal = separate_squad_goal(
+        goal = clamp_to_map(separate_squad_goal(
             goal,
             base_point,
-            threat_pos,
+            axis_threat,
             &repel_points,
             safe_sep,
             preferred_sign,
             true,
             terrain,
-        );
+        ));
     }
 
     goal

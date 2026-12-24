@@ -1333,3 +1333,113 @@ fn single_unit_scavenged_close_in_respects_cooldown_and_dest_hysteresis() {
         "single-unit scavenged close-in must not re-issue Move within cooldown/hysteresis: {second:?}"
     );
 }
+
+#[test]
+fn detonator_moves_clear_of_friendly_blob_when_enemy_approaches_and_respects_cooldown() {
+    let mut world = MockWorld::new(60);
+    let wight_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::Detonator,
+        blast_radius: 3 * WORLD_UNITS_PER_CELL,
+        unit_weight: 200,
+        is_undead: true,
+        self_detonation_untargeted: true,
+        ..default_melee_profile()
+    });
+
+    world.add_unit(10, wight_def, 0, 0, (12, 16), 100);
+    world.add_unit(11, 0, 0, 0, (11, 16), 200);
+    world.add_unit(12, 2, 0, 0, (11, 15), 200);
+    let enemy_slot = world.add_unit(20, 2, 1, 1, (20, 16), 200);
+
+    let mut brain = BotBrain::with_difficulty(501, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+
+    let det_move = pkts.iter().find_map(|p| match &p.payload {
+        CommandPayload::Movement(m) if m.unit_ids == vec![10] => m.waypoints.last().copied(),
+        _ => None,
+    });
+    let dest = det_move.expect("detonator near valuable friendlies under threat must relocate");
+    let friendly_center = (11 * WORLD_UNITS_PER_CELL, 15 * WORLD_UNITS_PER_CELL + 256);
+    let dx = (dest.x - friendly_center.0) as i64;
+    let dy = (dest.y - friendly_center.1) as i64;
+    let dist_sq = dx * dx + dy * dy;
+    let min_clear = i64::from(5 * WORLD_UNITS_PER_CELL);
+    assert!(
+        dist_sq >= min_clear * min_clear,
+        "detonator escape waypoint ({}, {}) must clear friendly cluster by at least 5 cells",
+        dest.x,
+        dest.y
+    );
+
+    world.tick = 70;
+    let during_cooldown = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        !during_cooldown
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::Movement(m) if m.unit_ids.contains(&10))),
+        "detonator safety move must respect cooldown and not thrash: {during_cooldown:?}"
+    );
+
+    world.tick = 120;
+    world.units[enemy_slot].position = (13 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL);
+    let near_allies = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        !near_allies.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_SPECIAL && g.unit_ids.contains(&10)
+        )),
+        "detonator must not self-detonate when friendly value in blast exceeds enemy value: {near_allies:?}"
+    );
+}
+
+#[test]
+fn strategy_squad_orders_keep_detonator_offset_clear_of_friendly_clusters() {
+    let mut world = MockWorld::new(60);
+    let wight_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::Detonator,
+        blast_radius: 3 * WORLD_UNITS_PER_CELL,
+        unit_weight: 200,
+        is_undead: true,
+        self_detonation_untargeted: true,
+        ..default_melee_profile()
+    });
+
+    world.add_unit(10, wight_def, 0, 0, (10, 12), 100);
+    world.add_unit(11, 0, 0, 0, (10, 16), 200);
+    world.add_unit(12, 0, 0, 0, (11, 16), 200);
+    world.add_unit(13, 2, 0, 0, (9, 16), 200);
+    world.add_unit(20, 0, 1, 1, (26, 16), 200);
+    world.add_unit(21, 2, 1, 1, (27, 16), 200);
+
+    let mut brain = BotBrain::with_difficulty(502, 1, 0, BotDifficulty::Hard);
+    let mut pkts = brain.tick_view(&world, &MockEncoder);
+    world.tick = 120;
+    pkts.extend(brain.tick_view(&world, &MockEncoder));
+
+    let det_goal = pkts.iter().find_map(|p| match &p.payload {
+        CommandPayload::Movement(m) if m.unit_ids == vec![10] => m.waypoints.last().copied(),
+        _ => None,
+    });
+    let goal = det_goal.unwrap_or_else(|| {
+        panic!("strategy should issue a staging/approach move for live detonator: {pkts:?}")
+    });
+
+    let friendly_positions = [
+        (10 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL),
+        (11 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL),
+        (9 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL),
+    ];
+    let min_sep = i64::from(6 * WORLD_UNITS_PER_CELL);
+    for &(fx, fy) in &friendly_positions {
+        let dx = i64::from(goal.x - fx);
+        let dy = i64::from(goal.y - fy);
+        assert!(
+            dx * dx + dy * dy >= min_sep * min_sep,
+            "detonator strategy goal ({}, {}) must stay at least 6 cells clear of friendly unit ({fx}, {fy})",
+            goal.x,
+            goal.y
+        );
+    }
+}
