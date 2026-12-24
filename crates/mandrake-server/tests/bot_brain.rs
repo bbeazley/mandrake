@@ -4550,3 +4550,168 @@ fn lmoth_staged_outside_hill_engages_or_repositions_when_enemy_approaches() {
         other => panic!("unexpected posture when outnumbered enemy approaches staging: {other:?}"),
     }
 }
+
+#[test]
+fn combat_specials_batch_target_spec_and_respect_cooldown() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let special_archer = add_monster_def(
+        &mut sim.engine,
+        FourCC::new(*b"spca"),
+        200,
+        0x0080,
+        0,
+        FourCC::new(*b"parw"),
+        2 * WORLD_UNITS_PER_CELL as i16,
+        10 * WORLD_UNITS_PER_CELL as i16,
+        320,
+    );
+
+    let mut archer_slots = Vec::new();
+    let mut archer_ids = Vec::new();
+    for dy in 0..5 {
+        let (slot, id) = spawn_unit(&mut sim, special_archer, 1, 0, (14, 20 + dy), 300, 300);
+        archer_slots.push(slot);
+        archer_ids.push(id);
+    }
+    let (enemy_slot_a, enemy_id_a) = spawn_unit(&mut sim, defs.warrior, 2, 1, (20, 22), 400, 400);
+    let (enemy_slot_b, enemy_id_b) = spawn_unit(&mut sim, defs.warrior, 2, 1, (21, 22), 400, 400);
+
+    let mut bot = BotBrain::with_params(2001, 1, 0, BotParams::HARD);
+    let step0 = bot.tick_at(&sim, 0);
+    let special_targets: Vec<&mandrake_rec::TargetCommand> = step0
+        .iter()
+        .filter_map(|pkt| match &pkt.payload {
+            CommandPayload::Target(t) if t.flags == TARGET_FLAG_SPECIAL => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        special_targets.len(),
+        1,
+        "five archers targeting the same enemy with a combat special must emit ONE batched TargetSpec packet: {special_targets:?}"
+    );
+    let mut got_units = special_targets[0].unit_ids.clone();
+    got_units.sort_unstable();
+    let mut expected_units = archer_ids.clone();
+    expected_units.sort_unstable();
+    assert_eq!(
+        got_units, expected_units,
+        "batched combat-special TargetSpec must include all five ready archers"
+    );
+    let chosen_target_id = special_targets[0].target_ids[0];
+    let chosen_target_slot = if chosen_target_id == enemy_id_a {
+        enemy_slot_a
+    } else {
+        assert_eq!(chosen_target_id, enemy_id_b);
+        enemy_slot_b
+    };
+
+    for tick in [10u32, 20, 30, 60] {
+        let step = bot.tick_at(&sim, tick);
+        let re_emitted = step.iter().any(|pkt| {
+            matches!(
+                &pkt.payload,
+                CommandPayload::Target(t) if t.flags == TARGET_FLAG_SPECIAL
+            )
+        });
+        assert!(
+            !re_emitted,
+            "combat specials must not re-spam during cooldown at tick {tick}: {step:?}"
+        );
+    }
+
+    for &slot in &archer_slots {
+        sim.engine.monsters[slot].flags |= 0x08;
+        sim.engine.combat_mut(slot).target = chosen_target_slot as i16;
+    }
+    let step95 = bot.tick_at(&sim, 95);
+    let redundant = step95.iter().any(|pkt| {
+        matches!(
+            &pkt.payload,
+            CommandPayload::Target(t)
+                if t.flags == TARGET_FLAG_SPECIAL && t.target_ids.contains(&chosen_target_id)
+        )
+    });
+    assert!(
+        !redundant,
+        "archers already holding an active target order on the chosen target must not be re-ordered: {step95:?}"
+    );
+}
+
+#[test]
+fn healer_respects_extended_cooldown_and_active_target_order() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (42, 42), 400, 400);
+    let (_, wounded1_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (16, 16), 120, 400);
+    let (_, wounded2_id) = spawn_unit(&mut sim, defs.warrior, 1, 0, (16, 18), 110, 400);
+    let (healer_idx, healer_id) =
+        spawn_unit(&mut sim, defs.innate_healer, 1, 0, (14, 17), 300, 300);
+
+    let mut bot = BotBrain::with_params(2002, 1, 0, BotParams::HARD);
+    let step0 = bot.tick_at(&sim, 0);
+    let first_heals: Vec<&mandrake_rec::TargetCommand> = step0
+        .iter()
+        .filter_map(|pkt| match &pkt.payload {
+            CommandPayload::Target(t)
+                if t.flags == TARGET_FLAG_SPECIAL && t.unit_ids.contains(&healer_id) =>
+            {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        first_heals.len(),
+        1,
+        "healer must emit initial heal TargetSpec: {first_heals:?}"
+    );
+    let first_target = first_heals[0].target_ids[0];
+    let second_target = if first_target == wounded1_id {
+        wounded2_id
+    } else {
+        wounded1_id
+    };
+
+    let step30 = bot.tick_at(&sim, 30);
+    let early_reissue = step30.iter().any(|pkt| {
+        matches!(
+            &pkt.payload,
+            CommandPayload::Target(t)
+                if t.flags == TARGET_FLAG_SPECIAL && t.unit_ids.contains(&healer_id)
+        )
+    });
+    assert!(
+        !early_reissue,
+        "healer must not be re-ordered at tick 30 before its extended cooldown expires: {step30:?}"
+    );
+
+    sim.engine.monsters[healer_idx].flags |= 0x08;
+    let step65 = bot.tick_at(&sim, 65);
+    let interrupted = step65.iter().any(|pkt| {
+        matches!(
+            &pkt.payload,
+            CommandPayload::Target(t)
+                if t.flags == TARGET_FLAG_SPECIAL && t.unit_ids.contains(&healer_id)
+        )
+    });
+    assert!(
+        !interrupted,
+        "healer still walking with an active target order must not be interrupted at tick 65: {step65:?}"
+    );
+
+    sim.engine.monsters[healer_idx].flags &= !0x08;
+    let step70 = bot.tick_at(&sim, 70);
+    let healed_second = step70.iter().any(|pkt| {
+        matches!(
+            &pkt.payload,
+            CommandPayload::Target(t)
+                if t.flags == TARGET_FLAG_SPECIAL
+                    && t.unit_ids == vec![healer_id]
+                    && t.target_ids == vec![second_target]
+        )
+    });
+    assert!(
+        healed_second,
+        "healer must heal the second wounded ally once idle and off cooldown: {step70:?}"
+    );
+}

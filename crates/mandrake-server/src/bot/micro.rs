@@ -35,11 +35,12 @@ const EVASION_MOVE_PROTECT_TICKS: u32 = 16;
 const KITE_MOVE_PROTECT_TICKS: u32 = 14;
 const SINGLE_UNIT_KITE_COOLDOWN_TICKS: i32 = 35;
 const SPECIAL_COOLDOWN_TICKS: u32 = 25;
+const HEALER_SPECIAL_COOLDOWN_TICKS: u32 = 60;
 const SCAVENGED_EQUIP_COOLDOWN_TICKS: u32 = 12;
 const SCAVENGED_USE_COOLDOWN_TICKS: u32 = 45;
 const SATCHEL_TRAP_COOLDOWN_TICKS: u32 = 90;
 const SATCHEL_RETREAT_DELAY_TICKS: u32 = 10;
-const COMBAT_SPECIAL_COOLDOWN_TICKS: u32 = 60;
+const COMBAT_SPECIAL_COOLDOWN_TICKS: u32 = 90;
 const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
 const FF_STOP_COOLDOWN_TICKS: u32 = 40;
 const ARTILLERY_ATKLOC_COOLDOWN_TICKS: u32 = 25;
@@ -3012,7 +3013,7 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 if let Some(pkt) = pkt {
                     memory
                         .special_until
-                        .insert(healer_id, tick + SPECIAL_COOLDOWN_TICKS);
+                        .insert(healer_id, tick + HEALER_SPECIAL_COOLDOWN_TICKS);
                     if !untargeted {
                         memory
                             .healed_target_until
@@ -3284,6 +3285,17 @@ fn handle_satchel_traps<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>
     out
 }
 
+struct SpecialTargetBatch {
+    unit_ids: Vec<u16>,
+    impact_pos: (i32, i32),
+    use_special_flag: bool,
+}
+
+struct SpecialAttackLocBatch {
+    impact_pos: (i32, i32),
+    unit_ids: Vec<u16>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
     world: &W,
@@ -3309,10 +3321,12 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
         .chain(snapshot.friendly_artillery.iter())
         .copied();
 
+    let mut equip_batches: BTreeMap<(i16, i16), Vec<u16>> = BTreeMap::new();
+    let mut target_batches: BTreeMap<(u16, u16), SpecialTargetBatch> = BTreeMap::new();
+    let mut attack_loc_batches: BTreeMap<(u16, bool), SpecialAttackLocBatch> = BTreeMap::new();
+    let mut untargeted_units: Vec<u16> = Vec::new();
+
     for u_idx in candidates {
-        if out.len() >= budget_left {
-            break;
-        }
         let Some(u) = world.unit(u_idx) else {
             continue;
         };
@@ -3381,14 +3395,11 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     )
                     .is_some()
                 };
-                if has_target
-                    && let Some(pkt) =
-                        encoder.encode_inventory(bot_net_id, projectile_def_index, slot, &[u.id])
-                {
-                    memory
-                        .scavenged_cooldown_until
-                        .insert(u.id, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
-                    out.push(pkt);
+                if has_target {
+                    equip_batches
+                        .entry((projectile_def_index, slot))
+                        .or_default()
+                        .push(u.id);
                 }
             }
             UnitSpecialAction::ReadyTargeted {
@@ -3402,7 +3413,7 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 use_special_flag,
             } => {
                 let prefer_ranged = blast_radius_wu > 0;
-                let Some((_target_idx, target_id, impact_pos)) = find_best_safe_special_target(
+                let Some((target_idx, target_id, impact_pos)) = find_best_safe_special_target(
                     world,
                     roles,
                     bot_team,
@@ -3418,7 +3429,8 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     0,
                     prefer_ranged,
                 ) else {
-                    if prefer_ranged
+                    if out.len() < budget_left
+                        && prefer_ranged
                         && let Some(move_pos) = find_scavenged_close_in_position(
                             world,
                             roles,
@@ -3461,35 +3473,41 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     }
                     continue;
                 };
-                let pkt = if attack_location_only {
-                    encoder.encode_attack_location(
-                        bot_net_id,
-                        impact_pos,
-                        use_special_flag,
-                        &[u.id],
-                    )
+                if attack_location_only {
+                    if u.has_attack_location_order
+                        && distance2d(
+                            u.attack_location.0 - impact_pos.0,
+                            u.attack_location.1 - impact_pos.1,
+                        ) <= WORLD_UNITS_PER_CELL
+                    {
+                        continue;
+                    }
+                    attack_loc_batches
+                        .entry((target_id, use_special_flag))
+                        .or_insert_with(|| SpecialAttackLocBatch {
+                            impact_pos,
+                            unit_ids: Vec::new(),
+                        })
+                        .unit_ids
+                        .push(u.id);
                 } else {
+                    if u.has_target_order && u.target_slot == Some(target_idx) {
+                        continue;
+                    }
                     let flags = if use_special_flag {
                         TARGET_FLAG_SPECIAL
                     } else {
                         0
                     };
-                    encoder
-                        .encode_target(bot_net_id, flags, &[u.id], &[target_id])
-                        .or_else(|| {
-                            encoder.encode_attack_location(
-                                bot_net_id,
-                                impact_pos,
-                                use_special_flag,
-                                &[u.id],
-                            )
+                    target_batches
+                        .entry((target_id, flags))
+                        .or_insert_with(|| SpecialTargetBatch {
+                            unit_ids: Vec::new(),
+                            impact_pos,
+                            use_special_flag,
                         })
-                };
-                if let Some(pkt) = pkt {
-                    memory
-                        .scavenged_cooldown_until
-                        .insert(u.id, tick + SCAVENGED_USE_COOLDOWN_TICKS);
-                    out.push(pkt);
+                        .unit_ids
+                        .push(u.id);
                 }
             }
             UnitSpecialAction::ReadyUntargeted {
@@ -3507,14 +3525,97 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     params,
                 )
                 .is_some_and(|(val, _)| val > 0)
-                    && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[u.id])
                 {
-                    memory
-                        .scavenged_cooldown_until
-                        .insert(u.id, tick + SCAVENGED_USE_COOLDOWN_TICKS);
-                    out.push(pkt);
+                    untargeted_units.push(u.id);
                 }
             }
+        }
+    }
+
+    let mut target_list: Vec<_> = target_batches.into_iter().collect();
+    target_list.sort_by(|a, b| {
+        b.1.unit_ids
+            .len()
+            .cmp(&a.1.unit_ids.len())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for ((target_id, flags), batch) in target_list {
+        if out.len() >= budget_left {
+            break;
+        }
+        let pkt = encoder
+            .encode_target(bot_net_id, flags, &batch.unit_ids, &[target_id])
+            .or_else(|| {
+                encoder.encode_attack_location(
+                    bot_net_id,
+                    batch.impact_pos,
+                    batch.use_special_flag,
+                    &batch.unit_ids,
+                )
+            });
+        if let Some(pkt) = pkt {
+            for uid in batch.unit_ids {
+                memory
+                    .scavenged_cooldown_until
+                    .insert(uid, tick + SCAVENGED_USE_COOLDOWN_TICKS);
+            }
+            out.push(pkt);
+        }
+    }
+
+    let mut attack_loc_list: Vec<_> = attack_loc_batches.into_iter().collect();
+    attack_loc_list.sort_by(|a, b| {
+        b.1.unit_ids
+            .len()
+            .cmp(&a.1.unit_ids.len())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for ((_, use_special_flag), batch) in attack_loc_list {
+        if out.len() >= budget_left {
+            break;
+        }
+        if let Some(pkt) = encoder.encode_attack_location(
+            bot_net_id,
+            batch.impact_pos,
+            use_special_flag,
+            &batch.unit_ids,
+        ) {
+            for uid in batch.unit_ids {
+                memory
+                    .scavenged_cooldown_until
+                    .insert(uid, tick + SCAVENGED_USE_COOLDOWN_TICKS);
+            }
+            out.push(pkt);
+        }
+    }
+
+    if out.len() < budget_left
+        && !untargeted_units.is_empty()
+        && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &untargeted_units)
+    {
+        for uid in untargeted_units {
+            memory
+                .scavenged_cooldown_until
+                .insert(uid, tick + SCAVENGED_USE_COOLDOWN_TICKS);
+        }
+        out.push(pkt);
+    }
+
+    let mut equip_list: Vec<_> = equip_batches.into_iter().collect();
+    equip_list.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    for ((projectile_def_index, slot), unit_ids) in equip_list {
+        if out.len() >= budget_left {
+            break;
+        }
+        if let Some(pkt) =
+            encoder.encode_inventory(bot_net_id, projectile_def_index, slot, &unit_ids)
+        {
+            for uid in unit_ids {
+                memory
+                    .scavenged_cooldown_until
+                    .insert(uid, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
+            }
+            out.push(pkt);
         }
     }
 
@@ -3550,10 +3651,12 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
         .chain(snapshot.friendly_artillery.iter())
         .copied();
 
+    let mut equip_batches: BTreeMap<(i16, i16), Vec<u16>> = BTreeMap::new();
+    let mut target_batches: BTreeMap<(u16, u16), SpecialTargetBatch> = BTreeMap::new();
+    let mut attack_loc_batches: BTreeMap<(u16, bool), SpecialAttackLocBatch> = BTreeMap::new();
+    let mut untargeted_units: Vec<u16> = Vec::new();
+
     for u_idx in candidates {
-        if out.len() >= budget_left {
-            break;
-        }
         let Some(u) = world.unit(u_idx) else {
             continue;
         };
@@ -3624,14 +3727,11 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     )
                     .is_some()
                 };
-                if worthy
-                    && let Some(pkt) =
-                        encoder.encode_inventory(bot_net_id, projectile_def_index, slot, &[u.id])
-                {
-                    memory
-                        .combat_special_cooldown_until
-                        .insert(u.id, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
-                    out.push(pkt);
+                if worthy {
+                    equip_batches
+                        .entry((projectile_def_index, slot))
+                        .or_default()
+                        .push(u.id);
                 }
             }
             UnitSpecialAction::ReadyTargeted {
@@ -3644,7 +3744,7 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 attack_location_only,
                 use_special_flag,
             } => {
-                let Some((_target_idx, target_id, impact_pos)) = find_best_safe_special_target(
+                let Some((target_idx, target_id, impact_pos)) = find_best_safe_special_target(
                     world,
                     roles,
                     bot_team,
@@ -3662,35 +3762,41 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 ) else {
                     continue;
                 };
-                let pkt = if attack_location_only {
-                    encoder.encode_attack_location(
-                        bot_net_id,
-                        impact_pos,
-                        use_special_flag,
-                        &[u.id],
-                    )
+                if attack_location_only {
+                    if u.has_attack_location_order
+                        && distance2d(
+                            u.attack_location.0 - impact_pos.0,
+                            u.attack_location.1 - impact_pos.1,
+                        ) <= WORLD_UNITS_PER_CELL
+                    {
+                        continue;
+                    }
+                    attack_loc_batches
+                        .entry((target_id, use_special_flag))
+                        .or_insert_with(|| SpecialAttackLocBatch {
+                            impact_pos,
+                            unit_ids: Vec::new(),
+                        })
+                        .unit_ids
+                        .push(u.id);
                 } else {
+                    if u.has_target_order && u.target_slot == Some(target_idx) {
+                        continue;
+                    }
                     let flags = if use_special_flag {
                         TARGET_FLAG_SPECIAL
                     } else {
                         0
                     };
-                    encoder
-                        .encode_target(bot_net_id, flags, &[u.id], &[target_id])
-                        .or_else(|| {
-                            encoder.encode_attack_location(
-                                bot_net_id,
-                                impact_pos,
-                                use_special_flag,
-                                &[u.id],
-                            )
+                    target_batches
+                        .entry((target_id, flags))
+                        .or_insert_with(|| SpecialTargetBatch {
+                            unit_ids: Vec::new(),
+                            impact_pos,
+                            use_special_flag,
                         })
-                };
-                if let Some(pkt) = pkt {
-                    memory
-                        .combat_special_cooldown_until
-                        .insert(u.id, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
-                    out.push(pkt);
+                        .unit_ids
+                        .push(u.id);
                 }
             }
             UnitSpecialAction::ReadyUntargeted {
@@ -3708,14 +3814,97 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     params,
                 )
                 .is_some_and(|(val, cnt)| val >= min_value_threshold || cnt >= min_cluster_count)
-                    && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &[u.id])
                 {
-                    memory
-                        .combat_special_cooldown_until
-                        .insert(u.id, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
-                    out.push(pkt);
+                    untargeted_units.push(u.id);
                 }
             }
+        }
+    }
+
+    let mut target_list: Vec<_> = target_batches.into_iter().collect();
+    target_list.sort_by(|a, b| {
+        b.1.unit_ids
+            .len()
+            .cmp(&a.1.unit_ids.len())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for ((target_id, flags), batch) in target_list {
+        if out.len() >= budget_left {
+            break;
+        }
+        let pkt = encoder
+            .encode_target(bot_net_id, flags, &batch.unit_ids, &[target_id])
+            .or_else(|| {
+                encoder.encode_attack_location(
+                    bot_net_id,
+                    batch.impact_pos,
+                    batch.use_special_flag,
+                    &batch.unit_ids,
+                )
+            });
+        if let Some(pkt) = pkt {
+            for uid in batch.unit_ids {
+                memory
+                    .combat_special_cooldown_until
+                    .insert(uid, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
+            }
+            out.push(pkt);
+        }
+    }
+
+    let mut attack_loc_list: Vec<_> = attack_loc_batches.into_iter().collect();
+    attack_loc_list.sort_by(|a, b| {
+        b.1.unit_ids
+            .len()
+            .cmp(&a.1.unit_ids.len())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for ((_, use_special_flag), batch) in attack_loc_list {
+        if out.len() >= budget_left {
+            break;
+        }
+        if let Some(pkt) = encoder.encode_attack_location(
+            bot_net_id,
+            batch.impact_pos,
+            use_special_flag,
+            &batch.unit_ids,
+        ) {
+            for uid in batch.unit_ids {
+                memory
+                    .combat_special_cooldown_until
+                    .insert(uid, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
+            }
+            out.push(pkt);
+        }
+    }
+
+    if out.len() < budget_left
+        && !untargeted_units.is_empty()
+        && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SPECIAL, &untargeted_units)
+    {
+        for uid in untargeted_units {
+            memory
+                .combat_special_cooldown_until
+                .insert(uid, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
+        }
+        out.push(pkt);
+    }
+
+    let mut equip_list: Vec<_> = equip_batches.into_iter().collect();
+    equip_list.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    for ((projectile_def_index, slot), unit_ids) in equip_list {
+        if out.len() >= budget_left {
+            break;
+        }
+        if let Some(pkt) =
+            encoder.encode_inventory(bot_net_id, projectile_def_index, slot, &unit_ids)
+        {
+            for uid in unit_ids {
+                memory
+                    .combat_special_cooldown_until
+                    .insert(uid, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
+            }
+            out.push(pkt);
         }
     }
 
