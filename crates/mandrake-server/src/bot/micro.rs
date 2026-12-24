@@ -36,7 +36,12 @@ const DETONATOR_SAFETY_FRIENDLY_VALUE_MIN: i32 = 300;
 const DETONATOR_SAFETY_COOLDOWN_TICKS: u32 = 36;
 const DETONATOR_SAFETY_MOVE_PROTECT_TICKS: u32 = 30;
 const EVASION_COOLDOWN_TICKS: u32 = 24;
+const SCATTER_EVASION_COOLDOWN_TICKS: u32 = 75;
 const EVASION_MOVE_PROTECT_TICKS: u32 = 16;
+const ENGAGED_MELEE_RANGE_WU: i32 = 2 * WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
+const RANGED_FOCUS_SAME_TARGET_COOLDOWN_TICKS: u32 = 30;
+const RANGED_FOCUS_SWITCH_COOLDOWN_TICKS: u32 = 75;
+const RANGED_FOCUS_STICKINESS_BONUS: i32 = 180;
 const KITE_MOVE_PROTECT_TICKS: u32 = 14;
 const SINGLE_UNIT_KITE_COOLDOWN_TICKS: i32 = 35;
 const SPECIAL_COOLDOWN_TICKS: u32 = 25;
@@ -1722,6 +1727,8 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         .unwrap_or(8 * WORLD_UNITS_PER_CELL);
     let engage_window = max_range + 2 * WORLD_UNITS_PER_CELL;
 
+    let prev_ranged_target = memory.last_ranged_target;
+    let mut prev_target_alive_in_window = false;
     let mut best_target: Option<(i32, usize)> = None;
     for idx in 0..world.unit_count() {
         let Some(enemy) = world.unit(idx) else {
@@ -1764,6 +1771,10 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
                 continue;
             }
         }
+        let is_prev_target = prev_ranged_target.is_some_and(|(last_id, _)| last_id == enemy.id);
+        if is_prev_target {
+            prev_target_alive_in_window = true;
+        }
         let enemy_profile = roles.unit_profile(world, idx);
         let role_priority = match enemy_profile.role {
             UnitRole::Detonator => 2_000,
@@ -1788,6 +1799,11 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
             + in_range_bonus
             + damage_modifier_score_adjustment(avg_dmg_mod)
             - (dist / 8);
+        let stickiness_bonus = if is_prev_target {
+            RANGED_FOCUS_STICKINESS_BONUS
+        } else {
+            0
+        };
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
             let t_feats = extract_target_features_view(
@@ -1800,9 +1816,9 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
                 idx,
             );
             let learned = policy.score_target(&t_feats);
-            ((heuristic_score * (100 - w / 2)) / 100) + ((learned * 2 * w) / 100)
+            ((heuristic_score * (100 - w / 2)) / 100) + ((learned * 2 * w) / 100) + stickiness_bonus
         } else {
-            heuristic_score
+            heuristic_score + stickiness_bonus
         };
         if best_target.is_none_or(|(b, _)| score > b) {
             best_target = Some((score, idx));
@@ -1818,11 +1834,17 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
     let target_pos = target.position;
     let target_z = target.z.max(world.sample_ground_z(target_pos));
     let target_id = target.id;
-    if let Some((last_id, last_tick)) = memory.last_ranged_target
-        && last_id == target_id
-        && tick.saturating_sub(last_tick) < 30
-    {
-        return Vec::new();
+    if let Some((last_id, last_tick)) = memory.last_ranged_target {
+        let elapsed = tick.saturating_sub(last_tick);
+        if last_id == target_id && elapsed < RANGED_FOCUS_SAME_TARGET_COOLDOWN_TICKS {
+            return Vec::new();
+        }
+        if last_id != target_id
+            && prev_target_alive_in_window
+            && elapsed < RANGED_FOCUS_SWITCH_COOLDOWN_TICKS
+        {
+            return Vec::new();
+        }
     }
 
     let target_mods = world.unit_damage_modifiers(target_idx);
@@ -1830,12 +1852,28 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         .into_iter()
         .filter_map(|idx| {
             let u = world.unit(idx)?;
-            let mask = roles.unit_profile(world, idx).primary_damage_mod_mask;
+            if u.in_melee_swing {
+                return None;
+            }
+            let profile = roles.unit_profile(world, idx);
+            let mask = profile.primary_damage_mod_mask;
             if effective_damage_modifier(mask, &target_mods) <= 0 {
                 return None;
             }
-            if u.has_target_order && u.target_slot == Some(target_idx) {
-                return None;
+            if u.has_target_order {
+                if u.target_slot == Some(target_idx) {
+                    return None;
+                }
+                if let Some(cur_slot) = u.target_slot
+                    && let Some(cur_enemy) = world.unit(cur_slot)
+                    && cur_enemy.is_enemy_perceivable(world, bot_team)
+                    && distance2d(
+                        cur_enemy.position.0 - u.position.0,
+                        cur_enemy.position.1 - u.position.1,
+                    ) <= profile.max_range + WORLD_UNITS_PER_CELL
+                {
+                    return None;
+                }
             }
             if params.enable_ballistic_los {
                 let sz = u.z.max(world.sample_ground_z(u.position));
@@ -2260,10 +2298,18 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
                 distance2d(ep.0 - u.position.0, ep.1 - u.position.1)
                     <= WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL * 3) / 4
             });
+        let engaged_melee = snapshot.friendly_vanguard.contains(&f_idx)
+            && (u.in_melee_swing
+                || snapshot.enemy_points.iter().any(|&(ep, _)| {
+                    distance2d(ep.0 - u.position.0, ep.1 - u.position.1) <= ENGAGED_MELEE_RANGE_WU
+                }));
 
         let mut hit_flight = None;
         for fh in &flight_hazards {
             if locked_in_swordfight && !fh.is_explosive {
+                continue;
+            }
+            if engaged_melee && fh.is_explosive {
                 continue;
             }
             if fh.is_stationary_explosive && fh.countdown <= 0 && !fh.enemy_owned {
@@ -2326,17 +2372,17 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             .iter()
             .filter_map(|&idx| world.unit(idx).map(|u| u.id))
             .collect();
-        for &id in &ids {
-            memory
-                .evasion_until
-                .insert(id, tick + EVASION_COOLDOWN_TICKS);
-            memory
-                .evasion_move_until
-                .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
-        }
 
         if fh.is_explosive && ids.len() >= 3 {
             if let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SCATTER, &ids) {
+                for &id in &ids {
+                    memory
+                        .evasion_until
+                        .insert(id, tick + SCATTER_EVASION_COOLDOWN_TICKS);
+                    memory
+                        .evasion_move_until
+                        .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
+                }
                 return vec![pkt];
             }
         } else if fh.velocity.0 != 0 || fh.velocity.1 != 0 {
@@ -2353,6 +2399,14 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             );
             let form = (ids.len() >= 2).then_some(FORMATION_LOOSE_LINE);
             if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[juke_dest], form, None) {
+                for &id in &ids {
+                    memory
+                        .evasion_until
+                        .insert(id, tick + EVASION_COOLDOWN_TICKS);
+                    memory
+                        .evasion_move_until
+                        .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
+                }
                 return vec![pkt];
             }
         } else if fh.is_stationary_explosive {
@@ -2361,15 +2415,39 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             let escape = radial_step_away(group_center, fh.impact, step);
             let form = (ids.len() >= 2).then_some(FORMATION_LOOSE_LINE);
             if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[escape], form, None) {
+                for &id in &ids {
+                    memory
+                        .evasion_until
+                        .insert(id, tick + EVASION_COOLDOWN_TICKS);
+                    memory
+                        .evasion_move_until
+                        .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
+                }
                 return vec![pkt];
             }
         } else if ids.len() >= 2 {
             if let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SCATTER, &ids) {
+                for &id in &ids {
+                    memory
+                        .evasion_until
+                        .insert(id, tick + SCATTER_EVASION_COOLDOWN_TICKS);
+                    memory
+                        .evasion_move_until
+                        .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
+                }
                 return vec![pkt];
             }
         } else if let Some(u0) = world.unit(threatened_by_flight[0]) {
             let fallback = radial_step_away(u0.position, fh.impact, params.juke_step_wu);
             if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[fallback], None, None) {
+                for &id in &ids {
+                    memory
+                        .evasion_until
+                        .insert(id, tick + EVASION_COOLDOWN_TICKS);
+                    memory
+                        .evasion_move_until
+                        .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
+                }
                 return vec![pkt];
             }
         }
@@ -2380,23 +2458,31 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             .iter()
             .filter_map(|&idx| world.unit(idx).map(|u| u.id))
             .collect();
-        for &id in &ids {
-            memory
-                .evasion_until
-                .insert(id, tick + EVASION_COOLDOWN_TICKS);
-            memory
-                .evasion_move_until
-                .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
-        }
 
         if ids.len() >= 2 {
             if let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_SCATTER, &ids) {
+                for &id in &ids {
+                    memory
+                        .evasion_until
+                        .insert(id, tick + SCATTER_EVASION_COOLDOWN_TICKS);
+                    memory
+                        .evasion_move_until
+                        .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
+                }
                 return vec![pkt];
             }
         } else if let Some(u0) = world.unit(threatened_by_point[0]) {
             let fallback =
                 radial_step_away(u0.position, primary_point_pos, 4 * WORLD_UNITS_PER_CELL);
             if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[fallback], None, None) {
+                for &id in &ids {
+                    memory
+                        .evasion_until
+                        .insert(id, tick + EVASION_COOLDOWN_TICKS);
+                    memory
+                        .evasion_move_until
+                        .insert(id, tick + EVASION_MOVE_PROTECT_TICKS);
+                }
                 return vec![pkt];
             }
         }
@@ -3303,6 +3389,7 @@ struct SpecialTargetBatch {
     unit_ids: Vec<u16>,
     impact_pos: (i32, i32),
     use_special_flag: bool,
+    has_ranged: bool,
 }
 
 struct SpecialAttackLocBatch {
@@ -3406,6 +3493,7 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                         false,
                         0,
                         blast_radius_wu > 0,
+                        None,
                     )
                     .is_some()
                 };
@@ -3442,6 +3530,7 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     false,
                     0,
                     prefer_ranged,
+                    None,
                 ) else {
                     if out.len() < budget_left
                         && prefer_ranged
@@ -3519,6 +3608,7 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                             unit_ids: Vec::new(),
                             impact_pos,
                             use_special_flag,
+                            has_ranged: false,
                         })
                         .unit_ids
                         .push(u.id);
@@ -3670,6 +3760,13 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
     let mut attack_loc_batches: BTreeMap<(u16, bool), SpecialAttackLocBatch> = BTreeMap::new();
     let mut untargeted_units: Vec<u16> = Vec::new();
 
+    let fresh_ranged_target_id = memory
+        .last_ranged_target
+        .filter(|&(_, last_tick)| {
+            tick.saturating_sub(last_tick) < RANGED_FOCUS_SWITCH_COOLDOWN_TICKS
+        })
+        .map(|(last_id, _)| last_id);
+
     for u_idx in candidates {
         let Some(u) = world.unit(u_idx) else {
             continue;
@@ -3693,6 +3790,12 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
         }
         let Some(action) = world.combat_special_action(u_idx) else {
             continue;
+        };
+        let is_ranged = roles.unit_profile(world, u_idx).role == UnitRole::RangedDirect;
+        let preferred_target_id = if is_ranged {
+            fresh_ranged_target_id
+        } else {
+            None
         };
 
         match action {
@@ -3738,6 +3841,7 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                         true,
                         min_value_threshold,
                         false,
+                        preferred_target_id,
                     )
                     .is_some()
                 };
@@ -3773,6 +3877,7 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     true,
                     min_value_threshold,
                     false,
+                    preferred_target_id,
                 ) else {
                     continue;
                 };
@@ -3802,15 +3907,16 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     } else {
                         0
                     };
-                    target_batches
-                        .entry((target_id, flags))
-                        .or_insert_with(|| SpecialTargetBatch {
+                    let batch = target_batches.entry((target_id, flags)).or_insert_with(|| {
+                        SpecialTargetBatch {
                             unit_ids: Vec::new(),
                             impact_pos,
                             use_special_flag,
-                        })
-                        .unit_ids
-                        .push(u.id);
+                            has_ranged: false,
+                        }
+                    });
+                    batch.has_ranged |= is_ranged;
+                    batch.unit_ids.push(u.id);
                 }
             }
             UnitSpecialAction::ReadyUntargeted {
@@ -3857,6 +3963,16 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 )
             });
         if let Some(pkt) = pkt {
+            if batch.has_ranged
+                && !memory
+                    .last_ranged_target
+                    .is_some_and(|(last_id, last_tick)| {
+                        last_id == target_id
+                            && tick.saturating_sub(last_tick) < RANGED_FOCUS_SWITCH_COOLDOWN_TICKS
+                    })
+            {
+                memory.last_ranged_target = Some((target_id, tick));
+            }
             for uid in batch.unit_ids {
                 memory
                     .combat_special_cooldown_until
@@ -4013,6 +4129,7 @@ fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
     require_high_value_or_cluster: bool,
     min_value_threshold: i32,
     prefer_ranged_artillery: bool,
+    preferred_target_id: Option<u16>,
 ) -> Option<(usize, u16, (i32, i32))> {
     let shooter = world.unit(shooter_idx)?;
     let shooter_pos = shooter.position;
@@ -4021,6 +4138,7 @@ fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
     let check_wet = media_extinguished && params.enable_wet_dud_gate;
     let cluster_radius = blast_radius_wu.max(2 * WORLD_UNITS_PER_CELL);
     let mut best: Option<(i32, usize, u16, (i32, i32))> = None;
+    let mut preferred_hit: Option<(usize, u16, (i32, i32))> = None;
 
     for idx in 0..world.unit_count() {
         let Some(enemy) = world.unit(idx) else {
@@ -4115,13 +4233,17 @@ fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
             continue;
         }
 
+        if preferred_target_id == Some(enemy.id) {
+            preferred_hit = Some((idx, enemy.id, impact));
+        }
+
         let total_score = ff + cluster_value + objective_bonus + role_priority_bonus - (dist / 16);
         if best.is_none_or(|(b, _, _, _)| total_score > b) {
             best = Some((total_score, idx, enemy.id, impact));
         }
     }
 
-    best.map(|(_, idx, id, impact)| (idx, id, impact))
+    preferred_hit.or_else(|| best.map(|(_, idx, id, impact)| (idx, id, impact)))
 }
 
 #[allow(clippy::too_many_arguments)]

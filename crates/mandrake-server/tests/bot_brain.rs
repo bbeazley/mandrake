@@ -4944,3 +4944,184 @@ fn game_plan_ffa_clash_detection_triggers_decisive_commit_on_weakened_team() {
         other => panic!("expected Advance onto weakened FFA team, got {other:?}"),
     }
 }
+
+#[test]
+fn ranged_focus_fire_sticks_to_target_and_skips_attacking_or_engaged_archers() {
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (arch1_slot, arch1_id) = spawn_unit(&mut sim, defs.archer, 1, 0, (12, 20), 300, 300);
+    let (arch2_slot, arch2_id) = spawn_unit(&mut sim, defs.archer, 1, 0, (12, 21), 300, 300);
+    let (enemy_a_slot, enemy_a_id) = spawn_unit(&mut sim, defs.warrior, 2, 1, (19, 20), 350, 400);
+    let (enemy_b_slot, enemy_b_id) = spawn_unit(&mut sim, defs.warrior, 2, 1, (20, 21), 400, 400);
+
+    let mut bot = BotBrain::with_params(2101, 1, 0, BotParams::HARD);
+    let step0 = bot.tick_at(&sim, 0);
+    let initial_target = step0
+        .iter()
+        .find_map(|pkt| match &pkt.payload {
+            CommandPayload::Target(t)
+                if t.unit_ids.contains(&arch1_id) && t.unit_ids.contains(&arch2_id) =>
+            {
+                t.target_ids.first().copied()
+            }
+            _ => None,
+        })
+        .expect("archers must focus-fire initial target at tick 0");
+    assert_eq!(initial_target, enemy_a_id);
+
+    sim.engine.monsters[enemy_b_slot].object.vitality = 80;
+    for tick in [15u32, 30, 45, 60] {
+        let step = bot.tick_at(&sim, tick);
+        let switched = step.iter().any(|pkt| match &pkt.payload {
+            CommandPayload::Target(t) => t.target_ids.contains(&enemy_b_id),
+            _ => false,
+        });
+        assert!(
+            !switched,
+            "ranged focus-fire must not switch to a different target before the 75-tick switch cooldown (tick {tick}): {step:?}"
+        );
+    }
+
+    sim.engine.monsters[arch1_slot].mode = 8;
+    sim.engine.monsters[arch2_slot].flags |= 0x08;
+    sim.engine.combat_mut(arch2_slot).target = enemy_a_slot as i16;
+    let step80 = bot.tick_at(&sim, 80);
+    let interrupted = step80.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&arch1_id) || t.unit_ids.contains(&arch2_id)
+        }
+        _ => false,
+    });
+    assert!(
+        !interrupted,
+        "archers that are mid-attack or already targeting a live in-range enemy must not be interrupted: {step80:?}"
+    );
+
+    sim.engine.monsters[arch1_slot].mode = 6;
+    let step90 = bot.tick_at(&sim, 90);
+    let arch1_switched = step90.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::Target(t) => {
+            t.unit_ids == vec![arch1_id] && t.target_ids == vec![enemy_b_id]
+        }
+        _ => false,
+    });
+    assert!(
+        arch1_switched,
+        "idle archer without an active target order should switch to the higher-priority target once cooldown elapses while engaged archer stays undisturbed: {step90:?}"
+    );
+}
+
+#[test]
+fn engaged_melee_skip_explosive_flight_scatter_and_unengaged_scatter_respects_cooldown() {
+    let (mut engaged_sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    spawn_unit(&mut engaged_sim, defs.warrior, 1, 0, (20, 20), 400, 400);
+    spawn_unit(&mut engaged_sim, defs.warrior, 1, 0, (20, 21), 400, 400);
+    spawn_unit(&mut engaged_sim, defs.warrior, 1, 0, (21, 20), 400, 400);
+    spawn_unit(&mut engaged_sim, defs.warrior, 2, 1, (22, 20), 400, 400);
+
+    let mut engaged_bot = BotBrain::with_params(
+        2102,
+        1,
+        0,
+        BotParams {
+            juke_chance_pct: 100,
+            ..BotParams::HARD
+        },
+    );
+    let _ = engaged_bot.tick_at(&engaged_sim, 0);
+
+    let flight_def = std::sync::Arc::clone(&engaged_sim.engine.catalog.flights[&defs.bomb_proj]);
+    let desc = mandrake_sim::projectiles::LaunchDescriptor {
+        flags: 0,
+        position: [15 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL, 400],
+        velocity: [220, 20, -30],
+        facing: 0,
+        elevation: 0,
+        owner_object: -1,
+    };
+    let incoming = FlightProjectile::launch(1, &flight_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+    engaged_sim
+        .engine
+        .projectile_records
+        .push(Box::new(incoming));
+
+    let _ = engaged_bot.tick_at(&engaged_sim, 10);
+    let step30 = engaged_bot.tick_at(&engaged_sim, 30);
+    let scattered_engaged = step30.iter().any(|pkt| {
+        matches!(
+            &pkt.payload,
+            CommandPayload::General(g) if g.action == GENERAL_SCATTER
+        )
+    });
+    assert!(
+        !scattered_engaged,
+        "melee units locked in close combat must not be issued GENERAL_SCATTER on incoming explosive flights: {step30:?}"
+    );
+
+    let (mut open_sim, open_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    let (_, ow1) = spawn_unit(&mut open_sim, open_defs.warrior, 1, 0, (20, 20), 400, 400);
+    let (_, ow2) = spawn_unit(&mut open_sim, open_defs.warrior, 1, 0, (20, 21), 400, 400);
+    let (_, ow3) = spawn_unit(&mut open_sim, open_defs.warrior, 1, 0, (21, 20), 400, 400);
+    spawn_unit(&mut open_sim, open_defs.warrior, 2, 1, (40, 20), 400, 400);
+
+    let mut open_bot = BotBrain::with_params(
+        2103,
+        1,
+        0,
+        BotParams {
+            juke_chance_pct: 100,
+            ..BotParams::HARD
+        },
+    );
+    let _ = open_bot.tick_at(&open_sim, 0);
+
+    let open_flight_def =
+        std::sync::Arc::clone(&open_sim.engine.catalog.flights[&open_defs.bomb_proj]);
+    let incoming1 =
+        FlightProjectile::launch(10, &open_flight_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+    open_sim.engine.projectile_records.push(Box::new(incoming1));
+
+    let _ = open_bot.tick_at(&open_sim, 10);
+    let step30 = open_bot.tick_at(&open_sim, 30);
+    let scattered_first = step30.iter().any(|pkt| match &pkt.payload {
+        CommandPayload::General(g) => {
+            g.action == GENERAL_SCATTER
+                && g.unit_ids.contains(&ow1)
+                && g.unit_ids.contains(&ow2)
+                && g.unit_ids.contains(&ow3)
+        }
+        _ => false,
+    });
+    assert!(
+        scattered_first,
+        "unengaged melee clump must still scatter from an incoming explosive flight: {step30:?}"
+    );
+
+    open_sim.engine.projectile_records.clear();
+    let incoming2 =
+        FlightProjectile::launch(11, &open_flight_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+    open_sim.engine.projectile_records.push(Box::new(incoming2));
+    let _ = open_bot.tick_at(&open_sim, 40);
+    let step70 = open_bot.tick_at(&open_sim, 70);
+    let scattered_during_cooldown = step70.iter().any(|pkt| {
+        matches!(
+            &pkt.payload,
+            CommandPayload::General(g) if g.action == GENERAL_SCATTER
+        )
+    });
+    assert!(
+        !scattered_during_cooldown,
+        "scatter evasion must respect the 75-tick cooldown before scattering again: {step70:?}"
+    );
+
+    let step110 = open_bot.tick_at(&open_sim, 110);
+    let scattered_after_cooldown = step110.iter().any(|pkt| {
+        matches!(
+            &pkt.payload,
+            CommandPayload::General(g) if g.action == GENERAL_SCATTER
+        )
+    });
+    assert!(
+        scattered_after_cooldown,
+        "unengaged melee clump may scatter again once the 75-tick scatter cooldown expires: {step110:?}"
+    );
+}
