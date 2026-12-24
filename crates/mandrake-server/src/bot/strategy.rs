@@ -4864,14 +4864,26 @@ fn should_send_squad_move(
         return true;
     };
     let shifted = distance2d(goal.0 - last_goal.0, goal.1 - last_goal.1);
+    let elapsed = tick.saturating_sub(mem.last_tick);
+    if unit_count == 1 {
+        let single_hysteresis = hysteresis_wu.max(3 * WORLD_UNITS_PER_CELL);
+        if shifted >= single_hysteresis.saturating_mul(2) {
+            return true;
+        }
+        if shifted >= single_hysteresis && elapsed >= 45 {
+            return true;
+        }
+        let facing_diff = mandrake_sim::engine_rng::angular_difference(facing, mem.last_facing);
+        return facing_diff >= 0x2000 && elapsed >= 60;
+    }
     if shifted >= hysteresis_wu {
         return true;
     }
     let facing_diff = mandrake_sim::engine_rng::angular_difference(facing, mem.last_facing);
-    if facing_diff >= 0x2000 && tick.saturating_sub(mem.last_tick) >= 40 {
+    if facing_diff >= 0x2000 && elapsed >= 40 {
         return true;
     }
-    unit_count > mem.unit_count && tick.saturating_sub(mem.last_tick) >= 40
+    unit_count > mem.unit_count && elapsed >= 40
 }
 
 fn record_squad_move(

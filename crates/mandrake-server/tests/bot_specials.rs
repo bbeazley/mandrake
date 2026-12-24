@@ -5,7 +5,7 @@ use mandrake_rec::{CommandPacket, CommandPayload, CommandType, WORLD_UNITS_PER_C
 use mandrake_server::bot::roles::default_melee_profile;
 use mandrake_server::bot::{
     BotBrain, BotCommandEncoder, BotDifficulty, BotPlayerInfo, BotWorldView, CellTerrainSample,
-    GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GENERAL_SPECIAL, HealerAction,
+    GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GENERAL_SPECIAL, GENERAL_STOP, HealerAction,
     Myth2EngineWorldView, ObjectiveFlagView, PickableItemView, ProjectileFlightView,
     TARGET_FLAG_SPECIAL, UnitProfile, UnitRole, UnitSpecialAction, UnitView,
 };
@@ -1144,5 +1144,192 @@ fn pus_carrying_ghol_closes_in_and_widens_explosive_pickup_range() {
     assert!(
         picked_up,
         "Ghol should pick up high-priority explosive pus within widened 20-cell range, got {pickup_pkts:?}"
+    );
+}
+
+#[test]
+fn artillery_prefers_flank_edge_blast_over_stop_and_respects_long_stop_cooldown() {
+    let mut world = MockWorld::new(60);
+    let art_slot = world.add_unit(10, 1, 0, 0, (10, 20), 200);
+    let ally1_slot = world.add_unit(11, 0, 0, 0, (14, 20), 200);
+    let ally2_slot = world.add_unit(12, 0, 0, 0, (20, 20), 200);
+    world.units[ally1_slot].position.0 = 13 * WORLD_UNITS_PER_CELL + 256;
+    world.units[ally2_slot].position.0 = 20 * WORLD_UNITS_PER_CELL + 256;
+    let enemy_slot = world.add_unit(20, 0, 1, 1, (17, 20), 200);
+    world.units[art_slot].has_target_order = true;
+    world.units[art_slot].target_slot = Some(enemy_slot);
+
+    let mut brain = BotBrain::with_difficulty(42, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+    let issued_atkloc = pkts
+        .iter()
+        .any(|p| matches!(&p.payload, CommandPayload::AttackLocation(a) if a.unit_ids == vec![10]));
+    let issued_stop = pkts.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )
+    });
+    assert!(
+        issued_atkloc && !issued_stop,
+        "artillery should find a flank edge-blast AttackLocation instead of stopping: {pkts:?}"
+    );
+
+    let mut boxed = MockWorld::new(60);
+    let art_slot = boxed.add_unit(10, 1, 0, 0, (10, 20), 200);
+    boxed.add_unit(11, 0, 0, 0, (16, 20), 200);
+    boxed.add_unit(12, 0, 0, 0, (18, 20), 200);
+    boxed.add_unit(13, 0, 0, 0, (17, 19), 200);
+    boxed.add_unit(14, 0, 0, 0, (17, 21), 200);
+    let enemy_slot = boxed.add_unit(20, 0, 1, 1, (17, 20), 200);
+    boxed.units[art_slot].has_target_order = true;
+    boxed.units[art_slot].target_slot = Some(enemy_slot);
+
+    let mut stop_brain = BotBrain::with_difficulty(43, 1, 0, BotDifficulty::Hard);
+    let p60 = stop_brain.tick_view(&boxed, &MockEncoder);
+    assert!(
+        p60.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "actively aiming artillery with no safe blast point must stop: {p60:?}"
+    );
+
+    boxed.tick = 80;
+    let p80 = stop_brain.tick_view(&boxed, &MockEncoder);
+    assert!(
+        !p80.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "artillery STOP cooldown must suppress repeated STOP within 20 ticks: {p80:?}"
+    );
+
+    boxed.tick = 120;
+    boxed.units[art_slot].has_target_order = false;
+    boxed.units[art_slot].target_slot = None;
+    let p120 = stop_brain.tick_view(&boxed, &MockEncoder);
+    assert!(
+        !p120.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "idle artillery without an active target or AttackLocation must not emit STOP: {p120:?}"
+    );
+}
+
+#[test]
+fn mid_combat_suppresses_non_essential_scavenge_pickups() {
+    let mut world = MockWorld::new(60);
+    let ghol_slot = world.add_unit(10, 0, 0, 0, (10, 20), 200);
+    world.add_unit(11, 0, 0, 0, (18, 20), 200);
+    let enemy_slot = world.add_unit(20, 0, 1, 1, (24, 20), 200);
+    world.pickup_capable.insert(ghol_slot);
+    world.pickable.push(PickableItemView {
+        object_index: 5,
+        object_identifier: 77,
+        position: (11 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+        priority: 800,
+        is_explosive: true,
+    });
+
+    let mut brain = BotBrain::with_difficulty(44, 1, 0, BotDifficulty::Hard);
+    let during_clash = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        !during_clash
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::PickUp(_))),
+        "scavenge PickUp must be suppressed while friendly army is in close combat: {during_clash:?}"
+    );
+
+    world.tick = 90;
+    world.units[enemy_slot].position = (40 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL);
+    let after_clash = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        after_clash.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::PickUp(pu)
+                if pu.object_index == 5 && pu.object_identifier == 77 && pu.unit_ids == vec![10]
+        )),
+        "scavenge PickUp should resume once enemies are outside close combat range: {after_clash:?}"
+    );
+}
+
+#[test]
+fn melee_pounce_skips_healthy_frontline_melee_and_caps_attackers_on_high_value_targets() {
+    let mut world = MockWorld::new(60);
+    for i in 0..6 {
+        world.add_unit(
+            10 + i,
+            0,
+            0,
+            0,
+            (17 + (i as i32 % 2), 19 + (i as i32 / 2)),
+            200,
+        );
+    }
+    world.add_unit(20, 0, 1, 1, (20, 19), 200);
+    world.add_unit(21, 0, 1, 1, (20, 20), 200);
+    world.add_unit(22, 0, 1, 1, (20, 21), 200);
+
+    let mut brain = BotBrain::with_difficulty(45, 1, 0, BotDifficulty::Hard);
+    let melee_only = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        !melee_only
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::Target(_))),
+        "melee pounce must not pile onto healthy frontline enemy melee: {melee_only:?}"
+    );
+
+    world.tick = 90;
+    world.add_unit(25, 1, 1, 1, (21, 20), 200);
+    let with_artillery = brain.tick_view(&world, &MockEncoder);
+    let pounce_cmd = with_artillery.iter().find_map(|p| match &p.payload {
+        CommandPayload::Target(t) if t.target_ids == vec![25] => Some(t),
+        _ => None,
+    });
+    let pounce = pounce_cmd.expect("melee should pounce on nearby enemy artillery");
+    assert!(
+        !pounce.unit_ids.is_empty() && pounce.unit_ids.len() <= 3,
+        "melee pounce must cap attackers to at most 3 units, got {:?}",
+        pounce.unit_ids
+    );
+}
+
+#[test]
+fn single_unit_scavenged_close_in_respects_cooldown_and_dest_hysteresis() {
+    let mut world = MockWorld::new(60);
+    let ghol_slot = world.add_unit(10, 0, 0, 0, (8, 16), 200);
+    world.add_unit(21, 1, 1, 1, (21, 16), 200);
+    world.scavenged.insert(
+        ghol_slot,
+        UnitSpecialAction::ReadyTargeted {
+            min_range_wu: WORLD_UNITS_PER_CELL,
+            range_wu: 10 * WORLD_UNITS_PER_CELL,
+            blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+            projectile_speed: 256,
+            media_extinguished: false,
+            high_arc: true,
+            attack_location_only: false,
+            use_special_flag: true,
+        },
+    );
+
+    let mut brain = BotBrain::with_difficulty(46, 1, 0, BotDifficulty::Hard);
+    let first = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        first
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::Movement(m) if m.unit_ids == vec![10])),
+        "initial scavenged close-in move should be emitted: {first:?}"
+    );
+
+    world.tick = 85;
+    let second = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        !second
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::Movement(m) if m.unit_ids == vec![10])),
+        "single-unit scavenged close-in must not re-issue Move within cooldown/hysteresis: {second:?}"
     );
 }

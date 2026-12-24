@@ -33,6 +33,7 @@ const DETONATOR_EVADE_RADIUS_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
 const EVASION_COOLDOWN_TICKS: u32 = 24;
 const EVASION_MOVE_PROTECT_TICKS: u32 = 16;
 const KITE_MOVE_PROTECT_TICKS: u32 = 14;
+const SINGLE_UNIT_KITE_COOLDOWN_TICKS: i32 = 35;
 const SPECIAL_COOLDOWN_TICKS: u32 = 25;
 const SCAVENGED_EQUIP_COOLDOWN_TICKS: u32 = 12;
 const SCAVENGED_USE_COOLDOWN_TICKS: u32 = 45;
@@ -40,13 +41,16 @@ const SATCHEL_TRAP_COOLDOWN_TICKS: u32 = 90;
 const SATCHEL_RETREAT_DELAY_TICKS: u32 = 10;
 const COMBAT_SPECIAL_COOLDOWN_TICKS: u32 = 60;
 const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
-const FF_STOP_COOLDOWN_TICKS: u32 = 10;
+const FF_STOP_COOLDOWN_TICKS: u32 = 40;
 const ARTILLERY_ATKLOC_COOLDOWN_TICKS: u32 = 25;
 const FOCUS_HYSTERESIS_TICKS: u32 = 20;
+const MELEE_POUNCE_GLOBAL_COOLDOWN_TICKS: u32 = 45;
+const MELEE_POUNCE_SAME_TARGET_COOLDOWN_TICKS: u32 = 90;
 const SCAVENGE_MAX_DIST_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
 const SCAVENGE_EXPLOSIVE_MAX_DIST_WU: i32 = 20 * WORLD_UNITS_PER_CELL;
 const SCAVENGE_EXPLOSIVE_PRIORITY_THRESHOLD: i32 = 700;
 const SCAVENGE_ENEMY_CLOSE_RANGE_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
+const SCAVENGE_ARMY_COMBAT_SUPPRESS_RANGE_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
 const PICKUP_ITEM_RESERVATION_TICKS: u32 = 150;
 const PICKUP_ITEM_RETRY_RESERVATION_TICKS: u32 = 360;
 const PICKUP_MOVE_PROTECT_TICKS: u32 = 90;
@@ -54,7 +58,8 @@ const PICKUP_EXPLOSIVE_MOVE_PROTECT_TICKS: u32 = 150;
 const PICKUP_UNIT_COOLDOWN_TICKS: u32 = 180;
 const MAX_PICKUP_ATTEMPTS_PER_ITEM: u8 = 2;
 const SCAVENGED_CLOSE_IN_MAX_DIST_WU: i32 = 16 * WORLD_UNITS_PER_CELL;
-const SCAVENGED_CLOSE_IN_COOLDOWN_TICKS: u32 = 20;
+const SCAVENGED_CLOSE_IN_COOLDOWN_TICKS: u32 = 45;
+const SCAVENGED_CLOSE_IN_DEST_HYSTERESIS_TICKS: u32 = 90;
 const WIGHT_POP_OPENING_SECS: u32 = 30;
 const WIGHT_POP_ENEMY_ABORT_DIST_WU: i32 = 18 * WORLD_UNITS_PER_CELL;
 const WIGHT_POP_CARRIER_STAGE_DIST_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
@@ -104,6 +109,7 @@ pub struct MicroMemoryState {
     satchel_cooldown_until: BTreeMap<u16, u32>,
     scavenged_cooldown_until: BTreeMap<u16, u32>,
     scavenged_move_until: BTreeMap<u16, u32>,
+    scavenged_move_dest: BTreeMap<u16, ((i32, i32), u32)>,
     combat_special_cooldown_until: BTreeMap<u16, u32>,
     pending_satchel_retreat: BTreeMap<u16, SatchelRetreat>,
     healed_target_until: BTreeMap<u16, u32>,
@@ -841,8 +847,10 @@ fn handle_friendly_fire_gate_and_artillery<
                 .copied()
                 .unwrap_or(0);
 
-        let current_unsafe =
-            is_current_artillery_aim_unsafe(world, roles, bot_team, art_idx, &profile, params);
+        let active_aim_unsafe =
+            is_active_artillery_aim_unsafe(world, roles, bot_team, art_idx, &profile, params);
+        let current_unsafe = active_aim_unsafe
+            || is_auto_engage_artillery_unsafe(world, roles, bot_team, art_idx, &profile, params);
         let best_safe_target = find_best_safe_artillery_target_view(
             world, roles, bot_team, art_idx, &profile, params, policy,
         );
@@ -910,12 +918,12 @@ fn handle_friendly_fire_gate_and_artillery<
             }
         } else if (params.enable_focus_fire || current_unsafe)
             && atkloc_ready
-            && (!art.has_attack_location_order || current_unsafe)
+            && (!art.has_attack_location_order || active_aim_unsafe)
             && let Some(edge_pt) =
                 find_best_edge_blast_point_view(world, roles, bot_team, art_idx, &profile, params)
         {
             atkloc_cmds.push((art_id, edge_pt));
-        } else if current_unsafe {
+        } else if active_aim_unsafe {
             let cooldown_end = memory.ff_stop_until.get(&art_id).copied().unwrap_or(0);
             if tick >= cooldown_end {
                 stop_units.push(art_id);
@@ -1010,7 +1018,7 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
             continue;
         }
         let dist = distance2d(enemy.position.0 - art_pos.0, enemy.position.1 - art_pos.1);
-        if dist < profile.min_range || dist > profile.max_range {
+        if dist + blast < profile.min_range || dist > profile.max_range + blast {
             continue;
         }
         let Some(nearest_friendly) = friendly_positions
@@ -1022,49 +1030,62 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
         };
         let dx = enemy.position.0 - nearest_friendly.0;
         let dy = enemy.position.1 - nearest_friendly.1;
-        let dir_len = distance2d(dx, dy);
-        if dir_len <= 0 {
+        if distance2d(dx, dy) <= 0 {
             continue;
         }
-        for offset in [blast / 2, (blast * 3) / 4] {
-            if offset <= 0 {
+        let candidate_rays = [
+            (dx, dy),
+            (dx - dy, dx + dy),
+            (dx + dy, dy - dx),
+            (-dy, dx),
+            (dy, -dx),
+        ];
+        let offsets = [blast / 2, (blast * 3) / 4, blast.saturating_sub(64)];
+        for (rx, ry) in candidate_rays {
+            let ray_len = distance2d(rx, ry);
+            if ray_len <= 0 {
                 continue;
             }
-            let raw_pt = (
-                enemy.position.0
-                    + ((i64::from(dx) * i64::from(offset)) / i64::from(dir_len)) as i32,
-                enemy.position.1
-                    + ((i64::from(dy) * i64::from(offset)) / i64::from(dir_len)) as i32,
-            );
-            let pt = clamp_point_to_range(art_pos, raw_pt, profile.max_range);
-            let pt_dist = distance2d(pt.0 - art_pos.0, pt.1 - art_pos.1);
-            if pt_dist < profile.min_range || pt_dist > profile.max_range {
-                continue;
-            }
-            if check_wet && is_impact_wet_with_roll(world, art_pos, pt) {
-                continue;
-            }
-            if params.enable_ballistic_los {
-                let pt_z = world.sample_ground_z(pt);
-                if !world.has_clear_ballistic_los(art_pos, art_z, pt, pt_z, true) {
+            for offset in offsets {
+                if offset <= 0 {
                     continue;
                 }
-            }
-            let ff = friendly_fire_score_with_weights_view(
-                world,
-                roles,
-                bot_team,
-                pt,
-                profile.blast_radius,
-                params.ff_margin_wu,
-                params.ff_ally_weight_pct,
-            );
-            if ff <= 0 {
-                continue;
-            }
-            let score = ff - (pt_dist / 32);
-            if best.is_none_or(|(b, _)| score > b) {
-                best = Some((score, pt));
+                let raw_pt = (
+                    enemy.position.0
+                        + ((i64::from(rx) * i64::from(offset)) / i64::from(ray_len)) as i32,
+                    enemy.position.1
+                        + ((i64::from(ry) * i64::from(offset)) / i64::from(ray_len)) as i32,
+                );
+                let pt = clamp_point_to_range(art_pos, raw_pt, profile.max_range);
+                let pt_dist = distance2d(pt.0 - art_pos.0, pt.1 - art_pos.1);
+                if pt_dist < profile.min_range || pt_dist > profile.max_range {
+                    continue;
+                }
+                if check_wet && is_impact_wet_with_roll(world, art_pos, pt) {
+                    continue;
+                }
+                if params.enable_ballistic_los {
+                    let pt_z = world.sample_ground_z(pt);
+                    if !world.has_clear_ballistic_los(art_pos, art_z, pt, pt_z, true) {
+                        continue;
+                    }
+                }
+                let ff = friendly_fire_score_with_weights_view(
+                    world,
+                    roles,
+                    bot_team,
+                    pt,
+                    profile.blast_radius,
+                    params.ff_margin_wu,
+                    params.ff_ally_weight_pct,
+                );
+                if ff <= 0 {
+                    continue;
+                }
+                let score = ff - (pt_dist / 32);
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, pt));
+                }
             }
         }
     }
@@ -1091,7 +1112,7 @@ fn is_impact_wet_with_roll<W: BotWorldView + ?Sized>(
     world.is_point_wet_for_explosives(ahead)
 }
 
-fn is_current_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
+fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
     bot_team: i16,
@@ -1142,11 +1163,24 @@ fn is_current_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
             params.ff_margin_wu,
             params.ff_ally_weight_pct,
         );
-        if score <= 0 {
-            return true;
-        }
+        return score <= 0;
     }
 
+    false
+}
+
+fn is_auto_engage_artillery_unsafe<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    art_idx: usize,
+    profile: &UnitProfile,
+    params: &BotParams,
+) -> bool {
+    let Some(art) = world.unit(art_idx) else {
+        return false;
+    };
+    let check_wet = params.enable_wet_dud_gate && profile.duds_in_water;
     let auto_engage_range = art.auto_engage_range.max(profile.max_range);
     let mut nearest_enemy: Option<(i32, usize)> = None;
     for idx in 0..world.unit_count() {
@@ -1472,6 +1506,9 @@ fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>
         )
     };
     let dest = choose_best_kite_destination(terrain, group_center, raw_dest, threat_pos);
+    if distance2d(dest.0 - group_center.0, dest.1 - group_center.1) < WORLD_UNITS_PER_CELL {
+        return Vec::new();
+    }
     let facing = arctangent(
         threat_pos.0.wrapping_sub(dest.0),
         threat_pos.1.wrapping_sub(dest.1),
@@ -1483,7 +1520,12 @@ fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>
     let form = (ids.len() >= 2).then_some(FORMATION_LOOSE_LINE);
 
     if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[dest], form, Some(facing)) {
-        let cooldown = params.kite_cooldown_ticks.max(20) as u32;
+        let min_cooldown = if ids.len() == 1 {
+            SINGLE_UNIT_KITE_COOLDOWN_TICKS
+        } else {
+            20
+        };
+        let cooldown = params.kite_cooldown_ticks.max(min_cooldown) as u32;
         for &id in &ids {
             memory.kite_until.insert(id, tick + cooldown);
             memory
@@ -1818,6 +1860,11 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
     if budget_left == 0 || snapshot.friendly_vanguard.is_empty() {
         return Vec::new();
     }
+    if let Some((_, last_tick)) = memory.last_melee_target
+        && tick.saturating_sub(last_tick) < MELEE_POUNCE_GLOBAL_COOLDOWN_TICKS
+    {
+        return Vec::new();
+    }
     let ready_melee: Vec<usize> = snapshot
         .friendly_vanguard
         .iter()
@@ -1917,6 +1964,25 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
         let objective_bonus = prey_bonus
             + enemy_vip_bonus(world, enemy.is_vip, 2_500)
             + enemy_ball_carrier_bonus(world, bot_team, enemy.position, 1_200);
+        if ep.role == UnitRole::MeleeVanguard && objective_bonus == 0 {
+            if enemy.hp_percent() > 40 {
+                continue;
+            }
+            let in_melee_ball = (0..world.unit_count()).any(|other_idx| {
+                other_idx != idx
+                    && world.unit(other_idx).is_some_and(|other| {
+                        other.is_enemy_perceivable(world, bot_team)
+                            && roles.unit_profile(world, other_idx).role == UnitRole::MeleeVanguard
+                            && distance2d(
+                                other.position.0 - enemy.position.0,
+                                other.position.1 - enemy.position.1,
+                            ) <= 3 * WORLD_UNITS_PER_CELL
+                    })
+            });
+            if in_melee_ball {
+                continue;
+            }
+        }
         let role_bonus = match ep.role {
             UnitRole::ExplosiveArtillery => 1_400,
             UnitRole::HealerSupport => 1_100,
@@ -1925,9 +1991,6 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
             UnitRole::Detonator => -5_000,
         } + objective_bonus;
         let wounded_bonus = (100 - enemy.hp_percent()).clamp(0, 100) * 5;
-        if role_bonus <= 250 && wounded_bonus < 150 && dist > 3 * WORLD_UNITS_PER_CELL {
-            continue;
-        }
         let heuristic_score =
             role_bonus + wounded_bonus + damage_modifier_score_adjustment(avg_dmg_mod) - (dist / 4);
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
@@ -1960,15 +2023,23 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
     let target_id = target.id;
     if let Some((last_id, last_tick)) = memory.last_melee_target
         && last_id == target_id
-        && tick.saturating_sub(last_tick) < 25
+        && tick.saturating_sub(last_tick) < MELEE_POUNCE_SAME_TARGET_COOLDOWN_TICKS
     {
         return Vec::new();
     }
 
     let target_pos = target.position;
+    let target_role = roles.unit_profile(world, target_idx).role;
+    let target_is_high_value = matches!(
+        target_role,
+        UnitRole::ExplosiveArtillery | UnitRole::HealerSupport
+    ) || (world.game_type() == GAME_TYPE_HUNTING && target.is_prey)
+        || enemy_vip_bonus(world, target.is_vip, 1) > 0
+        || enemy_ball_carrier_bonus(world, bot_team, target_pos, 1) > 0;
+    let max_attackers = if target_is_high_value { 3 } else { 2 };
     let target_mods = world.unit_damage_modifiers(target_idx);
     let local_enemy_value = local_enemy_value_near(snapshot, target_pos, 8 * WORLD_UNITS_PER_CELL);
-    let attackers: Vec<u16> = ready_melee
+    let mut ranked_attackers: Vec<(i32, u16)> = ready_melee
         .into_iter()
         .filter_map(|idx| {
             let u = world.unit(idx)?;
@@ -1976,9 +2047,8 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
             if effective_damage_modifier(mask, &target_mods) <= 0 {
                 return None;
             }
-            if distance2d(u.position.0 - target_pos.0, u.position.1 - target_pos.1)
-                > 6 * WORLD_UNITS_PER_CELL
-            {
+            let d = distance2d(u.position.0 - target_pos.0, u.position.1 - target_pos.1);
+            if d > 6 * WORLD_UNITS_PER_CELL {
                 return None;
             }
             if is_isolated_melee_suicide(u.position, target_pos, local_enemy_value, snapshot) {
@@ -1987,9 +2057,14 @@ fn handle_melee_assault_focus<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?
             if segment_hits_any_hazard(u.position, target_pos, &explosive_hazards) {
                 return None;
             }
-            Some(u.id)
+            Some((d, u.id))
         })
-        .take(5)
+        .collect();
+    ranked_attackers.sort_by_key(|&(d, id)| (d, id));
+    let attackers: Vec<u16> = ranked_attackers
+        .into_iter()
+        .take(max_attackers)
+        .map(|(_, id)| id)
         .collect();
     if attackers.is_empty() {
         return Vec::new();
@@ -3354,16 +3429,35 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                             media_extinguished,
                             params,
                         )
-                        && let Some(pkt) =
-                            encoder.encode_movement(bot_net_id, &[u.id], &[move_pos], None, None)
                     {
-                        memory
-                            .scavenged_move_until
-                            .insert(u.id, tick + SCAVENGED_CLOSE_IN_COOLDOWN_TICKS);
-                        memory
-                            .scavenged_cooldown_until
-                            .insert(u.id, tick + SCAVENGED_CLOSE_IN_COOLDOWN_TICKS);
-                        out.push(pkt);
+                        let same_dest_recent = memory.scavenged_move_dest.get(&u.id).is_some_and(
+                            |&(prev_pos, until)| {
+                                tick < until
+                                    && distance2d(move_pos.0 - prev_pos.0, move_pos.1 - prev_pos.1)
+                                        < 2 * WORLD_UNITS_PER_CELL
+                            },
+                        );
+                        if !same_dest_recent
+                            && let Some(pkt) = encoder.encode_movement(
+                                bot_net_id,
+                                &[u.id],
+                                &[move_pos],
+                                None,
+                                None,
+                            )
+                        {
+                            memory
+                                .scavenged_move_until
+                                .insert(u.id, tick + SCAVENGED_CLOSE_IN_COOLDOWN_TICKS);
+                            memory
+                                .scavenged_cooldown_until
+                                .insert(u.id, tick + SCAVENGED_CLOSE_IN_COOLDOWN_TICKS);
+                            memory.scavenged_move_dest.insert(
+                                u.id,
+                                (move_pos, tick + SCAVENGED_CLOSE_IN_DEST_HYSTERESIS_TICKS),
+                            );
+                            out.push(pkt);
+                        }
                     }
                     continue;
                 };
@@ -3954,6 +4048,21 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
         }
     }
 
+    let army_in_close_combat = !enemy_positions.is_empty()
+        && snapshot
+            .friendly_vanguard
+            .iter()
+            .chain(snapshot.friendly_ranged.iter())
+            .chain(snapshot.friendly_artillery.iter())
+            .any(|&f_idx| {
+                world.unit(f_idx).is_some_and(|u| {
+                    enemy_positions.iter().any(|&epos| {
+                        distance2d(u.position.0 - epos.0, u.position.1 - epos.1)
+                            <= SCAVENGE_ARMY_COMBAT_SUPPRESS_RANGE_WU
+                    })
+                })
+            });
+
     let mut candidate_units: Vec<usize> = Vec::new();
     for &f_idx in snapshot
         .friendly_vanguard
@@ -3965,6 +4074,9 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
         let Some(u) = world.unit(f_idx) else {
             continue;
         };
+        if army_in_close_combat && !memory.is_unit_held_for_wight_pop(u.id) {
+            continue;
+        }
         if u.in_melee_swing
             || u.has_target_order
             || u.has_attack_location_order
