@@ -331,6 +331,24 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         nearest_enemy_dist_and_team(snapshot);
     let (friendly_count, distinct_roles) = friendly_composition_stats(snapshot);
     let close_contact = nearest_enemy_dist <= EMERGENCY_CONTACT_DIST_WU;
+    let enemy_on_high_ground = nearest_enemy_pos.is_some_and(|epos| {
+        let sample_dz = world.sample_ground_z(epos) - world.sample_ground_z(snapshot.army_center);
+        let terrain_dz = terrain.tile_at_world(epos.0, epos.1).mean_z
+            - terrain
+                .tile_at_world(snapshot.army_center.0, snapshot.army_center.1)
+                .mean_z;
+        let dz = if sample_dz != 0 {
+            sample_dz
+        } else {
+            terrain_dz
+        };
+        dz >= 256
+    });
+    let enemy_uphill_hold = enemy_on_high_ground
+        && snapshot.our_ranged_value > 0
+        && !close_contact
+        && strongest_enemy > 0
+        && i64::from(snapshot.our_value) * 100 < i64::from(strongest_enemy) * 140;
     let lmoth_endgame = is_lmoth_endgame_override_view(world, bot_team, snapshot.army_center);
     let protect_lead = is_protect_lead_eligible(world, snapshot, strongest_enemy);
 
@@ -408,7 +426,9 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         if !skip_opening {
             return third_party;
         }
-        let next = if should_play_defensive_hold(
+        let next = if enemy_uphill_hold {
+            GamePhase::SkirmishAndTrade
+        } else if should_play_defensive_hold(
             plan.doctrine,
             snapshot,
             strongest_enemy,
@@ -470,7 +490,9 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
                         plan.doctrine,
                         GameDoctrine::TempoPush | GameDoctrine::WideFlankPincer
                     );
-                    if (strong_advantage && active_enemy_teams <= 1) || push_doctrine {
+                    if !enemy_uphill_hold
+                        && ((strong_advantage && active_enemy_teams <= 1) || push_doctrine)
+                    {
                         plan.transition(
                             GamePhase::DecisiveCommit {
                                 target_team: nearest_enemy_team,
@@ -507,9 +529,10 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
             } else if !committed {
                 if protect_lead && plan.doctrine != GameDoctrine::TempoPush {
                     plan.transition(GamePhase::ProtectLead, tick);
-                } else if strongest_enemy > 0
-                    && i64::from(snapshot.our_value) * 100 < i64::from(strongest_enemy) * 85
-                    && !close_contact
+                } else if enemy_uphill_hold
+                    || (strongest_enemy > 0
+                        && i64::from(snapshot.our_value) * 100 < i64::from(strongest_enemy) * 85
+                        && !close_contact)
                 {
                     plan.transition(GamePhase::SkirmishAndTrade, tick);
                 }

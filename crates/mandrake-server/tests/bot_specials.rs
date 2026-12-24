@@ -7,7 +7,7 @@ use mandrake_server::bot::{
     BotBrain, BotCommandEncoder, BotDifficulty, BotPlayerInfo, BotWorldView, CellTerrainSample,
     GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GENERAL_SPECIAL, GENERAL_STOP, HealerAction,
     Myth2EngineWorldView, ObjectiveFlagView, PickableItemView, ProjectileFlightView,
-    TARGET_FLAG_SPECIAL, UnitProfile, UnitRole, UnitSpecialAction, UnitView,
+    StrategicPosture, TARGET_FLAG_SPECIAL, UnitProfile, UnitRole, UnitSpecialAction, UnitView,
 };
 use mandrake_sim::attack_ai::MonsterCombat;
 use mandrake_sim::engine_rng::{
@@ -24,6 +24,7 @@ struct MockWorld {
     profiles: Vec<UnitProfile>,
     flags: Vec<ObjectiveFlagView>,
     wet_all: bool,
+    high_ground_min_x: Option<i32>,
     scavenged: BTreeMap<usize, UnitSpecialAction>,
     satchels: BTreeMap<usize, UnitSpecialAction>,
     combat_specials: BTreeMap<usize, UnitSpecialAction>,
@@ -61,6 +62,7 @@ impl MockWorld {
             ],
             flags: Vec::new(),
             wet_all: false,
+            high_ground_min_x: None,
             scavenged: BTreeMap::new(),
             satchels: BTreeMap::new(),
             combat_specials: BTreeMap::new(),
@@ -174,8 +176,12 @@ impl BotWorldView for MockWorld {
         CellTerrainSample::default()
     }
 
-    fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
-        0
+    fn sample_ground_z(&self, pos: (i32, i32)) -> i32 {
+        if self.high_ground_min_x.is_some_and(|min_x| pos.0 >= min_x) {
+            512
+        } else {
+            0
+        }
     }
 
     fn is_point_wet_for_explosives(&self, _pos: (i32, i32)) -> bool {
@@ -1442,4 +1448,135 @@ fn strategy_squad_orders_keep_detonator_offset_clear_of_friendly_clusters() {
             goal.y
         );
     }
+}
+
+#[test]
+fn fast_melee_stretched_ahead_of_slower_melee_rallies_near_main_body() {
+    let mut world = MockWorld::new(60);
+    let slow_melee_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::MeleeVanguard,
+        base_speed: 24,
+        unit_weight: 200,
+        ..default_melee_profile()
+    });
+    let fast_melee_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::MeleeVanguard,
+        base_speed: 52,
+        unit_weight: 220,
+        ..default_melee_profile()
+    });
+
+    for i in 0..6 {
+        world.add_unit(10 + i, slow_melee_def, 0, 0, (8, 13 + i as i32), 200);
+    }
+    for i in 0..4 {
+        world.add_unit(20 + i, fast_melee_def, 0, 0, (15, 14 + i as i32), 200);
+    }
+    for i in 0..10 {
+        world.add_unit(
+            30 + i,
+            slow_melee_def,
+            1,
+            1,
+            (25 + (i as i32 % 2), 13 + (i as i32 / 2)),
+            200,
+        );
+    }
+
+    let mut brain = BotBrain::with_difficulty(601, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+
+    let fast_rally = pkts.iter().find_map(|p| match &p.payload {
+        CommandPayload::Movement(m) if (20..24).all(|id| m.unit_ids.contains(&id)) => {
+            m.waypoints.last().copied()
+        }
+        _ => None,
+    });
+    let rally_wp = fast_rally.unwrap_or_else(|| {
+        panic!("stretched fast melee should receive a rally movement order: {pkts:?}")
+    });
+    assert!(
+        rally_wp.x <= 12 * WORLD_UNITS_PER_CELL,
+        "fast melee stretched 7 cells ahead must rally near slower main body (x <= 12 cells), got x={}",
+        rally_wp.x / WORLD_UNITS_PER_CELL
+    );
+
+    let slow_advance = pkts.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => {
+            (10..16).all(|id| m.unit_ids.contains(&id))
+                && m.waypoints
+                    .last()
+                    .is_some_and(|wp| wp.x >= 14 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(
+        slow_advance,
+        "slower melee main body should continue advancing forward to catch up: {pkts:?}"
+    );
+}
+
+#[test]
+fn medium_melee_group_stays_unified_instead_of_splitting_flank_wing() {
+    let mut world = MockWorld::new(60);
+    for i in 0..8 {
+        world.add_unit(10 + i, 0, 0, 0, (8, 12 + i as i32), 200);
+    }
+    for i in 0..7 {
+        world.add_unit(20 + i, 0, 1, 1, (24, 12 + i as i32), 200);
+    }
+    world.add_unit(27, 1, 1, 1, (25, 16), 200);
+
+    for seed in [701u32, 702, 703, 704, 705] {
+        let mut brain = BotBrain::with_difficulty(seed, 1, 0, BotDifficulty::Hard);
+        let pkts = brain.tick_view(&world, &MockEncoder);
+        let plan = brain.strategic_plan().expect("strategic plan computed");
+        assert!(
+            !matches!(plan.posture, StrategicPosture::FlankAttack { .. }),
+            "8 melee against equal-strength enemy must not split into FlankAttack (seed={seed}): {:?}",
+            plan.posture
+        );
+        let unified_move = pkts.iter().any(|p| match &p.payload {
+            CommandPayload::Movement(m) => m.unit_ids.len() == 8,
+            _ => false,
+        });
+        assert!(
+            unified_move,
+            "all 8 melee units must advance together in one unified front (seed={seed}): {pkts:?}"
+        );
+    }
+
+    let mut uphill_world = MockWorld::new(300);
+    uphill_world.high_ground_min_x = Some(20 * WORLD_UNITS_PER_CELL);
+    for i in 0..10 {
+        uphill_world.add_unit(10 + i, 0, 0, 0, (8, 11 + i as i32), 200);
+    }
+    for i in 0..4 {
+        uphill_world.add_unit(30 + i, 2, 0, 0, (6, 13 + i as i32), 200);
+    }
+    for i in 0..10 {
+        uphill_world.add_unit(
+            40 + i,
+            0,
+            1,
+            1,
+            (24 + (i as i32 % 2), 11 + (i as i32 / 2)),
+            200,
+        );
+    }
+    for i in 0..4 {
+        uphill_world.add_unit(50 + i, 2, 1, 1, (26, 13 + i as i32), 200);
+    }
+    let mut uphill_brain = BotBrain::with_difficulty(706, 1, 0, BotDifficulty::Hard);
+    let _ = uphill_brain.tick_view(&uphill_world, &MockEncoder);
+    uphill_world.tick = 600;
+    let _ = uphill_brain.tick_view(&uphill_world, &MockEncoder);
+    let uphill_plan = uphill_brain.strategic_plan().expect("uphill plan computed");
+    assert!(
+        matches!(uphill_plan.posture, StrategicPosture::PokeAndScreen { .. }),
+        "army with ranged facing compact enemy ball on high ground must prefer PokeAndScreen, got {:?}",
+        uphill_plan.posture
+    );
 }

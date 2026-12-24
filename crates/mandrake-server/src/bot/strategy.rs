@@ -1028,6 +1028,7 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             })
             .collect();
 
+        let mut handled_regroup = false;
         if !matches!(plan.posture, StrategicPosture::CommitHill { .. })
             && !snapshot.enemy_clusters.is_empty()
             && snapshot.friendly_points.len() >= 4
@@ -1042,6 +1043,7 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 }
             });
             if !overextended_indices.is_empty() && out.len() < budget_left {
+                handled_regroup = true;
                 let overextended_ids: Vec<u16> = overextended_indices
                     .iter()
                     .filter_map(|&idx| world.unit(idx).map(|u| u.id))
@@ -1092,6 +1094,84 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                             );
                             out.push(pkt);
                         }
+                    }
+                }
+            }
+        }
+
+        let cohesive_march_posture = matches!(
+            plan.posture,
+            StrategicPosture::Advance { .. }
+                | StrategicPosture::FlankAttack { .. }
+                | StrategicPosture::ControlHill { .. }
+                | StrategicPosture::ControlTerritories { .. }
+                | StrategicPosture::HuntPrey { .. }
+                | StrategicPosture::AssassinHunt { .. }
+                | StrategicPosture::CaptureTheFlag { .. }
+        );
+        if !handled_regroup
+            && cohesive_march_posture
+            && !snapshot.enemy_clusters.is_empty()
+            && free_indices.len() >= 2
+            && out.len() < budget_left
+            && let Some((paced_indices, rally_goal)) = partition_stretched_vanguard(
+                world,
+                roles,
+                &free_indices,
+                snapshot,
+                terrain,
+                influence,
+                threat_pos,
+            )
+        {
+            free_indices.retain(|idx| !paced_indices.contains(idx));
+            let paced_ids: Vec<u16> = paced_indices
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+                .collect();
+            if !paced_ids.is_empty() {
+                let rally_facing = arctangent(
+                    threat_pos.0.wrapping_sub(rally_goal.0),
+                    threat_pos.1.wrapping_sub(rally_goal.1),
+                );
+                let pace_form = if aoe_nearby {
+                    FORMATION_LOOSE_LINE
+                } else if paced_ids.len() <= 5 {
+                    FORMATION_SHORT_LINE
+                } else {
+                    FORMATION_LONG_LINE
+                };
+                if should_send_squad_move(
+                    &memory.vanguard_regroup,
+                    rally_goal,
+                    rally_facing,
+                    paced_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                ) {
+                    let start = squad_center_for_ids(
+                        world,
+                        &paced_indices,
+                        &paced_ids,
+                        snapshot.army_center,
+                    );
+                    let waypoints =
+                        terrain.plan_waypoints(start, rally_goal, None, PathOptions::default());
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &paced_ids,
+                        &waypoints,
+                        Some(pace_form),
+                        Some(rally_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.vanguard_regroup,
+                            rally_goal,
+                            rally_facing,
+                            paced_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
                     }
                 }
             }
@@ -2991,12 +3071,39 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
         target_pos.1 - snapshot.army_center.1,
     );
     let terrain_pen = trade.uphill_penalty + trade.wet_penalty + trade.choke_penalty;
-    let unfavorable_approach = nearest_enemy_dist >= 8 * WORLD_UNITS_PER_CELL
+    let sample_dz = world.sample_ground_z(target_pos) - world.sample_ground_z(snapshot.army_center);
+    let terrain_dz = terrain.tile_at_world(target_pos.0, target_pos.1).mean_z
+        - terrain
+            .tile_at_world(snapshot.army_center.0, snapshot.army_center.1)
+            .mean_z;
+    let enemy_elevation_advantage = if sample_dz != 0 {
+        sample_dz
+    } else {
+        terrain_dz
+    };
+    let enemy_on_high_ground = enemy_elevation_advantage >= 256;
+    let (_, compact_enemy_count) =
+        enemy_strength_near(snapshot, target_pos, 8 * WORLD_UNITS_PER_CELL);
+    let enemy_is_compact_ball = compact_enemy_count >= 6;
+    let clear_value_advantage =
+        i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 125;
+    let overwhelming_advantage =
+        i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 150;
+    let uphill_poke_preferred = enemy_on_high_ground
+        && nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
+        && i64::from(snapshot.our_value) * 100 < i64::from(target_val.max(1)) * 140;
+    let unfavorable_approach = (nearest_enemy_dist >= 8 * WORLD_UNITS_PER_CELL
         && dist_to_target >= 8 * WORLD_UNITS_PER_CELL
         && terrain_pen >= 420
-        && trade.net_score < -150;
-    let can_flank = params.enable_flanking
-        && snapshot.friendly_vanguard.len() >= params.flank_min_vanguard.max(2) as usize;
+        && trade.net_score < -150)
+        || uphill_poke_preferred;
+    let big_vanguard_flank = snapshot.friendly_vanguard.len() >= 10
+        && (clear_value_advantage || !(enemy_is_compact_ball && enemy_on_high_ground));
+    let anti_aoe_overwhelming_flank = !snapshot.enemy_aoe_positions.is_empty()
+        && snapshot.friendly_vanguard.len() >= params.flank_min_vanguard.max(4) as usize
+        && overwhelming_advantage
+        && !(enemy_is_compact_ball && enemy_on_high_ground);
+    let can_flank = params.enable_flanking && (big_vanguard_flank || anti_aoe_overwhelming_flank);
 
     let make_poke = || {
         let desired_standoff = (snapshot.our_max_range_wu - WORLD_UNITS_PER_CELL)
@@ -3167,9 +3274,10 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
             MacroAction::HoldOrCrestPerch => {
                 if params.enable_poke_and_screen
                     && snapshot.our_ranged_value > 0
-                    && nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
-                    && terrain_pen >= 340
-                    && trade.net_score < -100
+                    && (uphill_poke_preferred
+                        || (nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
+                            && terrain_pen >= 340
+                            && trade.net_score < -100))
                 {
                     make_poke()
                 } else if (hold_ffa || trade.net_score < -450)
@@ -3189,9 +3297,10 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
                     make_hold()
                 } else if params.enable_poke_and_screen
                     && snapshot.our_ranged_value > 0
-                    && nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
-                    && terrain_pen >= 340
-                    && trade.net_score < -100
+                    && (uphill_poke_preferred
+                        || (nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
+                            && terrain_pen >= 340
+                            && trade.net_score < -100))
                 {
                     make_poke()
                 } else if can_flank && !snapshot.enemy_aoe_positions.is_empty() {
@@ -5139,6 +5248,102 @@ fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
         }
     }
     false
+}
+
+fn partition_stretched_vanguard<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    free_indices: &[usize],
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    threat_pos: (i32, i32),
+) -> Option<(Vec<usize>, (i32, i32))> {
+    const PACE_LEAD_TRIGGER_WU: i32 = 4 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2;
+    const PACE_LEAD_PULL_WU: i32 = 4 * WORLD_UNITS_PER_CELL;
+    const PACE_MIN_ENEMY_DIST_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
+    const PACE_RALLY_AHEAD_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
+
+    let mut units: Vec<(usize, (i32, i32), i32)> = Vec::with_capacity(free_indices.len());
+    for &idx in free_indices {
+        if let Some(u) = world.unit(idx) {
+            let speed = roles.unit_profile(world, idx).base_speed;
+            units.push((idx, u.position, speed));
+        }
+    }
+    if units.len() < 2 {
+        return None;
+    }
+
+    let min_speed = units.iter().map(|&(_, _, s)| s).min().unwrap_or(0);
+    let max_speed = units.iter().map(|&(_, _, s)| s).max().unwrap_or(0);
+    let bulk_center = if max_speed - min_speed >= 4 {
+        let slow_thresh = min_speed + (max_speed - min_speed) / 3;
+        let mut sx = 0i64;
+        let mut sy = 0i64;
+        let mut count = 0i64;
+        for &(_, pos, speed) in &units {
+            if speed <= slow_thresh {
+                sx += i64::from(pos.0);
+                sy += i64::from(pos.1);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            ((sx / count) as i32, (sy / count) as i32)
+        } else {
+            snapshot.army_center
+        }
+    } else {
+        snapshot.army_center
+    };
+
+    let adx = threat_pos.0 - bulk_center.0;
+    let ady = threat_pos.1 - bulk_center.1;
+    let alen = distance2d(adx, ady);
+    if alen < 4 * WORLD_UNITS_PER_CELL {
+        return None;
+    }
+
+    let mut any_triggered = false;
+    let mut paced = Vec::new();
+    for &(idx, pos, _) in &units {
+        let ux = pos.0 - bulk_center.0;
+        let uy = pos.1 - bulk_center.1;
+        let proj = ((i64::from(ux) * i64::from(adx) + i64::from(uy) * i64::from(ady))
+            / i64::from(alen)) as i32;
+        let enemy_dist = nearest_enemy_position(snapshot, pos)
+            .map_or(i32::MAX, |ep| distance2d(ep.0 - pos.0, ep.1 - pos.1));
+        if enemy_dist > PACE_MIN_ENEMY_DIST_WU {
+            if proj > PACE_LEAD_TRIGGER_WU {
+                any_triggered = true;
+            }
+            if proj > PACE_LEAD_PULL_WU {
+                paced.push(idx);
+            }
+        }
+    }
+
+    if !any_triggered || paced.is_empty() {
+        return None;
+    }
+
+    let raw_rally = (
+        bulk_center.0
+            + ((i64::from(adx) * i64::from(PACE_RALLY_AHEAD_WU)) / i64::from(alen)) as i32,
+        bulk_center.1
+            + ((i64::from(ady) * i64::from(PACE_RALLY_AHEAD_WU)) / i64::from(alen)) as i32,
+    );
+    let rally_goal = if terrain
+        .tile_at_world(raw_rally.0, raw_rally.1)
+        .is_walkable()
+    {
+        raw_rally
+    } else {
+        terrain.choose_vanguard_anchor(bulk_center, raw_rally, PACE_RALLY_AHEAD_WU, influence)
+    };
+
+    Some((paced, rally_goal))
 }
 
 fn is_overextended_vanguard_unit<W: BotWorldView + ?Sized>(
