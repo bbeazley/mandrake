@@ -599,6 +599,14 @@ impl MetaserverRecordingStream {
         }
     }
 
+    /// Starts the stream over on a new connection, for a game already under way: the caller sends the
+    /// header it kept, and the next [`Self::drain_command_chunks`] sends every command from the first.
+    pub fn restart_after_header(&mut self) {
+        self.active = true;
+        self.header_sent = true;
+        self.streamed_commands = 0;
+    }
+
     pub fn build_header_chunks(
         &mut self,
         game: &NewGameData,

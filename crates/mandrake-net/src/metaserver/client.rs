@@ -4,12 +4,13 @@ use crate::game_kind::GameKind;
 use crate::metaserver::crypto::{
     AuthType, DhKeyPair, SESSION_KEY_LEN, password_challenge_response,
 };
+use crate::metaserver::declaration::ClientDeclaration;
 use crate::metaserver::wire::{
     BUDDY_LIST_SLOTS, BuddyEntry, ChatPacket, DEFAULT_LOGIN_PORT, FrameSplitter, GameListEntry,
     GamePlayerTeams, GameScorePacket, HostProxyConnect, LoginPacket, MetaserverGameBlob,
     MetaserverPacket, MetaserverPlayerData, MetaserverWireError, OrderMember, PROTOCOL_VERSION,
     PlayerAuxData, PlayerInfoReply, PlayerListEntry, PlayerSearchEntry, ROOM_TOKEN_LEN, RoomInfo,
-    message_code, verb,
+    RoomMove, message_code, verb,
 };
 use crate::player_data::{
     BUILD_NUMBER, GAMEPLAY_VERSION, M3_BUILD_NUMBER, M3_PLAYER_VERSION, TFL_BUILD_NUMBER,
@@ -29,6 +30,9 @@ pub struct LoginConfig {
     pub player_data: MetaserverPlayerData,
     pub language: u32,
     pub game_kind: GameKind,
+    /// What this client says it is, stamped into the player data it sends in rooms (see
+    /// [`super::declaration`]); `None` sends the player data as it is.
+    pub declaration: Option<ClientDeclaration>,
 }
 
 impl Default for LoginConfig {
@@ -43,6 +47,7 @@ impl Default for LoginConfig {
             player_data: MetaserverPlayerData::default(),
             language: 0,
             game_kind: GameKind::Myth2,
+            declaration: None,
         }
     }
 }
@@ -52,6 +57,21 @@ impl LoginConfig {
         self.game_kind = game_kind;
         self
     }
+
+    pub fn with_declaration(mut self, declaration: ClientDeclaration) -> Self {
+        self.declaration = Some(declaration);
+        self
+    }
+}
+
+/// The metaserver's request to move to another room ([`super::wire::kind::ROOM_MOVE`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomMoveRequest {
+    pub target: RoomTarget,
+    /// Seconds until the current room goes away; 0 if unknown.
+    pub in_seconds: u16,
+    /// MacRoman text; empty for none.
+    pub reason: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +102,9 @@ pub enum MetaserverEvent {
     },
     RoomList(Vec<RoomInfo>),
     ConnectRoom(RoomTarget),
+    /// The metaserver asks this client to move to another room. Sent only to a client whose declaration
+    /// says it takes it.
+    MoveRoom(RoomMoveRequest),
     RoomEntered {
         room_id: i16,
         user_id: u32,
@@ -327,6 +350,23 @@ impl MetaserverClient {
             room_type: room.room_type,
             room_flags: room.room_flags,
         };
+        self.begin_room_login(target, dh, now_ms)
+    }
+
+    /// Like [`Self::connect_room`], for a room given by address rather than found in the room list: where
+    /// a room move sends the client. The caller dials `target` and feeds the new connection to this client.
+    pub fn connect_room_target(&mut self, target: RoomTarget, now_ms: u64) -> Option<RoomTarget> {
+        self.room_token?;
+        self.begin_room_login(target, DhKeyPair::generate(), now_ms)
+    }
+
+    fn begin_room_login(
+        &mut self,
+        target: RoomTarget,
+        dh: DhKeyPair,
+        now_ms: u64,
+    ) -> Option<RoomTarget> {
+        let room_id = target.room_id;
         self.splitter.reset();
         self.out.clear();
         self.session_key = None;
@@ -426,15 +466,48 @@ impl MetaserverClient {
         true
     }
 
+    /// Where a room move goes: the packet's address (or the login server's, if it names none), with the
+    /// room's type and flags from the room list when the room is in it.
+    fn room_move_request(&self, mv: RoomMove) -> RoomMoveRequest {
+        let host = if mv.host != 0 && mv.host != u32::MAX {
+            let [a, b, c, d] = mv.host.to_be_bytes();
+            format!("{a}.{b}.{c}.{d}")
+        } else {
+            self.config.login_host.clone()
+        };
+        let listed = self.rooms.iter().find(|r| r.room_id == mv.room_id);
+        RoomMoveRequest {
+            target: RoomTarget {
+                room_id: mv.room_id,
+                host,
+                port: mv.port,
+                room_type: listed.map_or(0, |r| r.room_type),
+                room_flags: listed.map_or(0, |r| r.room_flags),
+            },
+            in_seconds: mv.in_seconds,
+            reason: mv.reason,
+        }
+    }
+
     pub fn set_player_data(&mut self, data: &MetaserverPlayerData, now_ms: u64) -> bool {
         self.player_data = data.clone();
         self.raw_player_data = data.to_bytes();
         if !self.is_in_room() {
             return false;
         }
-        let raw = self.raw_player_data.clone();
+        let raw = self.room_player_data();
         self.queue_packet(&MetaserverPacket::SetPlayerData(raw), now_ms);
         true
+    }
+
+    /// The player data to send in a room: as it is, with this client's declaration stamped in. The
+    /// metaserver's own copy (which replaces ours at login) lacks it, so it is stamped on every send.
+    fn room_player_data(&self) -> Vec<u8> {
+        let mut raw = self.raw_player_data.clone();
+        if let Some(decl) = &self.config.declaration {
+            decl.stamp(&mut raw);
+        }
+        raw
     }
 
     pub fn set_in_game(&mut self, in_game: bool, now_ms: u64) -> bool {
@@ -717,7 +790,7 @@ impl MetaserverClient {
                                 now_ms,
                             );
                         }
-                        let raw = self.raw_player_data.clone();
+                        let raw = self.room_player_data();
                         self.queue_packet(&MetaserverPacket::SetPlayerData(raw), now_ms);
                     }
                     _ => {}
@@ -921,6 +994,12 @@ impl MetaserverClient {
             }
             MetaserverPacket::HostProxyConnect(proxy) => {
                 events.push(MetaserverEvent::HostProxyConnect(proxy));
+            }
+            MetaserverPacket::RoomMove(mv) => {
+                // Only a client that declared it takes the packet acts on it; to any other it's noise.
+                if self.config.declaration.is_some_and(|d| d.takes_room_move()) {
+                    events.push(MetaserverEvent::MoveRoom(self.room_move_request(mv)));
+                }
             }
             MetaserverPacket::DataChunkRequest {
                 file_type,

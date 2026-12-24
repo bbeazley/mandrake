@@ -1843,6 +1843,7 @@ mod native {
 
         fn sample_login_config() -> LoginConfig {
             LoginConfig {
+                declaration: None,
                 login_host: "192.0.2.1".to_owned(),
                 login_port: 6321,
                 login: b"player".to_vec(),

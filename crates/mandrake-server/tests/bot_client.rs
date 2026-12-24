@@ -646,6 +646,7 @@ fn metaserver_discovery_resolves_listed_game_and_joins() {
     let mut host_meta = TestMetaConn::connect(
         login_addr,
         LoginConfig {
+            declaration: None,
             login_host: login_addr.ip().to_string(),
             login_port: login_addr.port(),
             login: b"HostUser".to_vec(),

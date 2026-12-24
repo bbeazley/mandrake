@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub mod client;
 pub mod crypto;
+pub mod declaration;
 pub mod wire;
 
 pub fn is_private_or_special_ip(ip: IpAddr) -> bool {
