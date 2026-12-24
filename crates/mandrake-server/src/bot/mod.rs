@@ -5,6 +5,7 @@ pub mod m3;
 pub mod micro;
 pub mod myth2;
 pub mod params;
+pub mod plan;
 pub mod policy;
 pub mod rng;
 pub mod roles;
@@ -15,7 +16,7 @@ pub mod trace;
 pub mod trading;
 pub mod world;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +40,12 @@ pub use micro::{
 };
 pub use myth2::{Myth2EngineWorldView, Myth2WorldView};
 pub use params::{BotDifficulty, BotParams, ParamSpec, TUNABLE_I32_PARAMS};
+pub use plan::{
+    CLAIM_ARRIVAL_DIST_WU, DEFAULT_MIN_COMMIT_TICKS, EMERGENCY_CONTACT_DIST_WU,
+    FFA_CLASH_PAIR_DIST_WU, FFA_CLASH_VALUE_LOSS_MIN, GameDoctrine, GamePhase, GamePlan,
+    OPENING_FORM_UP_TICKS, OPENING_SKIP_ENEMY_DIST_WU, ThirdPartyOpportunity,
+    detect_third_party_opportunity, select_doctrine, update_game_plan,
+};
 pub use policy::{
     FormationChoice, MASKED_LOGIT, MacroAction, POLICY_FEATURES, POLICY_FORMATIONS, POLICY_HIDDEN,
     POLICY_MACRO_ACTIONS, POLICY_Q8_ONE, POLICY_TARGET_FEATURES, PolicyEvaluation,
@@ -66,7 +73,7 @@ pub use terrain::{
     has_clear_ballistic_los, is_point_wet_for_explosives, sample_ground_z,
 };
 pub use tfl::TflWorldView;
-pub use trading::{plan_unit_trade, verify_trade_invariants};
+pub use trading::{plan_unit_trade, plan_unit_trade_with_doctrine, verify_trade_invariants};
 pub use world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
     ObjectiveFlagView, PickableItemView, ProjectileFlightView, UnitSpecialAction, UnitTradeRowView,
@@ -121,6 +128,7 @@ pub struct BotBrain {
     delegation_planned: bool,
     delegation_queue: VecDeque<(i16, Vec<u16>)>,
     sent_command_ticks: VecDeque<u32>,
+    game_plan: Option<GamePlan>,
     strategic_plan: Option<StrategicPlan>,
     squad_memory: strategy::SquadMemoryState,
     micro_memory: MicroMemoryState,
@@ -207,6 +215,7 @@ impl BotBrain {
             delegation_planned: false,
             delegation_queue: VecDeque::new(),
             sent_command_ticks: VecDeque::with_capacity(MAX_COMMANDS_PER_SECOND + 1),
+            game_plan: None,
             strategic_plan: None,
             squad_memory: strategy::SquadMemoryState::default(),
             micro_memory: MicroMemoryState::default(),
@@ -245,8 +254,33 @@ impl BotBrain {
         (self.bot_slot as u32).saturating_mul(BOT_STAGGER_TICKS)
     }
 
+    pub fn game_plan(&self) -> Option<&GamePlan> {
+        self.game_plan.as_ref()
+    }
+
     pub fn strategic_plan(&self) -> Option<&StrategicPlan> {
         self.strategic_plan.as_ref()
+    }
+
+    fn ensure_game_plan<W: BotWorldView + ?Sized>(&mut self, world: &W, tick: u32, bot_team: i16) {
+        if self.game_plan.is_some() {
+            return;
+        }
+        let mut enemy_teams = BTreeSet::new();
+        for idx in 0..world.unit_count() {
+            if let Some(u) = world.unit(idx)
+                && u.is_enemy_perceivable(world, bot_team)
+                && u.team >= 0
+            {
+                enemy_teams.insert(u.team);
+            }
+        }
+        let doctrine = plan::select_doctrine(&mut self.rng, world.game_type(), enemy_teams.len());
+        self.game_plan = Some(GamePlan::new(
+            doctrine,
+            tick,
+            plan::DEFAULT_MIN_COMMIT_TICKS,
+        ));
     }
 
     pub fn resolve_identity_view<W: BotWorldView + ?Sized>(
@@ -332,17 +366,20 @@ impl BotBrain {
         }
 
         if world.is_pre_game() {
+            self.ensure_game_plan(world, tick, identity.team);
             if !self.unit_trade_sent && self.remaining_budget() > 0 {
                 if !world.is_team_captain(identity.player_index, identity.team) {
                     self.unit_trade_sent = true;
                 } else if let Some(view) = world.unit_trading_view(identity.team) {
                     self.unit_trade_sent = true;
+                    let doctrine = self.game_plan.as_ref().map(|p| p.doctrine);
                     if !view.already_applied
-                        && let Some(counts) = trading::plan_unit_trade(
+                        && let Some(counts) = trading::plan_unit_trade_with_doctrine(
                             world,
                             &mut self.roles,
                             &view,
                             self.difficulty,
+                            doctrine,
                             &mut self.rng,
                         )
                         && let Some(pkt) = encoder.encode_unit_adjustment(self.bot_net_id, &counts)
@@ -428,7 +465,19 @@ impl BotBrain {
         let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
 
         if due_strategic {
-            self.strategic_plan = Some(strategy::evaluate_strategic_plan_view(
+            self.ensure_game_plan(world, tick, identity.team);
+            if let Some(gp) = self.game_plan.as_mut() {
+                plan::update_game_plan(
+                    gp,
+                    world,
+                    tick,
+                    identity.team,
+                    &snapshot,
+                    terrain,
+                    &influence,
+                );
+            }
+            self.strategic_plan = Some(strategy::evaluate_strategic_plan_view_with_plan(
                 world,
                 tick,
                 identity.team,
@@ -438,6 +487,7 @@ impl BotBrain {
                 &influence,
                 &mut self.roles,
                 &self.policy,
+                self.game_plan.as_ref(),
                 &mut self.rng,
             ));
         }

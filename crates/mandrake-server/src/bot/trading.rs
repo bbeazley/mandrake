@@ -1,6 +1,7 @@
 use mandrake_rec::WORLD_UNITS_PER_CELL;
 
 use crate::bot::params::BotDifficulty;
+use crate::bot::plan::GameDoctrine;
 use crate::bot::rng::BotRng;
 use crate::bot::roles::{RoleCache, UnitProfile, UnitRole};
 use crate::bot::strategy::{
@@ -73,11 +74,46 @@ struct EvaluatedRow {
     tie_break: u32,
 }
 
+fn apply_doctrine_role_shifts(
+    mut shares: [i64; ROLE_COUNT],
+    doctrine: Option<GameDoctrine>,
+) -> [i64; ROLE_COUNT] {
+    match doctrine {
+        Some(GameDoctrine::HighGroundAnchor) => {
+            shares[ROLE_MELEE] = (shares[ROLE_MELEE] - 60).max(200);
+            shares[ROLE_RANGED] += 40;
+            shares[ROLE_ARTILLERY] += 20;
+        }
+        Some(GameDoctrine::TempoPush | GameDoctrine::WideFlankPincer) => {
+            shares[ROLE_MELEE] += 50;
+            shares[ROLE_RANGED] = (shares[ROLE_RANGED] - 20).max(120);
+            shares[ROLE_ARTILLERY] = (shares[ROLE_ARTILLERY] - 30).max(60);
+        }
+        Some(GameDoctrine::PatientThirdParty) => {
+            shares[ROLE_MELEE] = (shares[ROLE_MELEE] - 30).max(220);
+            shares[ROLE_RANGED] += 30;
+        }
+        None => {}
+    }
+    shares
+}
+
 pub fn plan_unit_trade<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
     view: &UnitTradingView,
     difficulty: BotDifficulty,
+    rng: &mut BotRng,
+) -> Option<Vec<i16>> {
+    plan_unit_trade_with_doctrine(world, roles, view, difficulty, None, rng)
+}
+
+pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    view: &UnitTradingView,
+    difficulty: BotDifficulty,
+    doctrine: Option<GameDoctrine>,
     rng: &mut BotRng,
 ) -> Option<Vec<i16>> {
     if view.already_applied || view.rows.is_empty() || difficulty == BotDifficulty::Easy {
@@ -296,7 +332,7 @@ pub fn plan_unit_trade<W: BotWorldView + ?Sized>(
         return None;
     }
 
-    let base_shares = base_role_shares(world.game_type());
+    let base_shares = apply_doctrine_role_shifts(base_role_shares(world.game_type()), doctrine);
     let present_sum: i64 = (0..ROLE_COUNT)
         .filter(|&r| role_present[r])
         .map(|r| base_shares[r])

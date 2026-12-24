@@ -594,3 +594,162 @@ fn fast_durable_melee_outweighs_slow_cheap_melee_and_excessive_heavy_artillery()
         }
     }
 }
+
+#[test]
+fn doctrine_aware_trading_shifts_melee_and_ranged_while_preserving_safety_caps() {
+    use mandrake_server::bot::{
+        BotRng, GameDoctrine, RoleCache, plan_unit_trade_with_doctrine, verify_trade_invariants,
+    };
+
+    let world = PreGameTradingWorld {
+        tick: 1,
+        profiles: vec![
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 300,
+                base_speed: 48,
+                attack_recovery_ticks: 22,
+                ..make_profile(UnitRole::MeleeVanguard, 300)
+            },
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                max_range: 16 * 512,
+                unit_weight: 200,
+                base_speed: 42,
+                attack_recovery_ticks: 30,
+                can_throw_carried: false,
+                ..make_profile(UnitRole::RangedDirect, 200)
+            },
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                max_range: 6 * 512,
+                unit_weight: 200,
+                base_speed: 60,
+                attack_recovery_ticks: 24,
+                can_throw_carried: true,
+                ..make_profile(UnitRole::RangedDirect, 200)
+            },
+            UnitProfile {
+                role: UnitRole::ExplosiveArtillery,
+                max_range: 10 * 512,
+                blast_radius: 2 * 512,
+                unit_weight: 480,
+                base_speed: 36,
+                attack_recovery_ticks: 40,
+                ..make_profile(UnitRole::ExplosiveArtillery, 480)
+            },
+            UnitProfile {
+                role: UnitRole::HealerSupport,
+                unit_weight: 400,
+                base_speed: 44,
+                ..make_profile(UnitRole::HealerSupport, 400)
+            },
+        ],
+        trade_view: UnitTradingView {
+            available_points: 10,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 3,
+                    initial_count: 10,
+                    min_count: 0,
+                    max_count: 20,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 16,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 10,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 5,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 4,
+                    cost: 4,
+                    initial_count: 2,
+                    min_count: 0,
+                    max_count: 3,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    let total_budget = 10 * 3 + 4 * 2 + 4 * 2 + 5 + 2 * 4 + 10;
+    let mut hg_melee_sum = 0i32;
+    let mut hg_ranged_sum = 0i32;
+    let mut tempo_melee_sum = 0i32;
+    let mut tempo_ranged_sum = 0i32;
+
+    for seed in 1..=20u32 {
+        let mut roles = RoleCache::default();
+        let mut rng_hg = BotRng::new(seed, 1);
+        let hg = plan_unit_trade_with_doctrine(
+            &world,
+            &mut roles,
+            &world.trade_view,
+            BotDifficulty::Hard,
+            Some(GameDoctrine::HighGroundAnchor),
+            &mut rng_hg,
+        )
+        .expect("HighGroundAnchor trade");
+
+        let mut rng_tp = BotRng::new(seed, 1);
+        let tp = plan_unit_trade_with_doctrine(
+            &world,
+            &mut roles,
+            &world.trade_view,
+            BotDifficulty::Hard,
+            Some(GameDoctrine::TempoPush),
+            &mut rng_tp,
+        )
+        .expect("TempoPush trade");
+
+        for counts in [&hg, &tp] {
+            assert!(verify_trade_invariants(
+                &world.trade_view,
+                counts,
+                total_budget
+            ));
+            assert_eq!(counts[4], 1, "healer count must remain capped at 1");
+            assert!(counts[2] <= 2, "carry-throwers must remain capped at 2");
+            assert!(
+                counts[1] > counts[2],
+                "long-range archers must outnumber carry-throwers: {counts:?}"
+            );
+            assert!(counts[3] <= 3, "total artillery must remain capped at 3");
+        }
+
+        hg_melee_sum += i32::from(hg[0]);
+        hg_ranged_sum += i32::from(hg[1]);
+        tempo_melee_sum += i32::from(tp[0]);
+        tempo_ranged_sum += i32::from(tp[1]);
+    }
+
+    assert!(
+        tempo_melee_sum > hg_melee_sum,
+        "TempoPush should buy more melee than HighGroundAnchor: tempo={tempo_melee_sum} hg={hg_melee_sum}"
+    );
+    assert!(
+        hg_ranged_sum > tempo_ranged_sum,
+        "HighGroundAnchor should buy more ranged than TempoPush: hg={hg_ranged_sum} tempo={tempo_ranged_sum}"
+    );
+}

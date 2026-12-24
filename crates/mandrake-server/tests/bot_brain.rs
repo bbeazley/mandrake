@@ -3982,6 +3982,8 @@ fn squad_orders_plan_dry_bridge_for_artillery_and_flank_arc_around_threat() {
         active_enemy_teams: 1,
         learned_macro: None,
         recommended_formation: None,
+        doctrine: None,
+        phase: None,
         updated_tick: 10,
     };
     let mut squad_mem = SquadMemoryState::default();
@@ -4076,6 +4078,8 @@ fn squad_orders_plan_dry_bridge_for_artillery_and_flank_arc_around_threat() {
         active_enemy_teams: 1,
         learned_macro: None,
         recommended_formation: None,
+        doctrine: None,
+        phase: None,
         updated_tick: 10,
     };
     let mut flank_mem = SquadMemoryState::default();
@@ -4714,4 +4718,229 @@ fn healer_respects_extended_cooldown_and_active_target_order() {
         healed_second,
         "healer must heal the second wounded ally once idle and off cooldown: {step70:?}"
     );
+}
+
+#[test]
+fn game_plan_doctrine_selection_is_deterministic_and_diverse_across_bots() {
+    use mandrake_server::bot::{BotRng, GameDoctrine, select_doctrine};
+    use std::collections::BTreeMap;
+
+    for net_id in 0..16u8 {
+        let mut r1 = BotRng::new(0x1357_9bdf, net_id);
+        let mut r2 = BotRng::new(0x1357_9bdf, net_id);
+        assert_eq!(
+            select_doctrine(&mut r1, GAME_TYPE_BODY_COUNT, 1),
+            select_doctrine(&mut r2, GAME_TYPE_BODY_COUNT, 1),
+            "doctrine selection must be deterministic for identical seed and net_id"
+        );
+    }
+
+    let mut duel_counts: BTreeMap<GameDoctrine, usize> = BTreeMap::new();
+    let mut ffa_counts: BTreeMap<GameDoctrine, usize> = BTreeMap::new();
+    for net_id in 0..64u8 {
+        let mut r_duel = BotRng::new(42, net_id);
+        *duel_counts
+            .entry(select_doctrine(&mut r_duel, GAME_TYPE_BODY_COUNT, 1))
+            .or_insert(0) += 1;
+        let mut r_ffa = BotRng::new(42, net_id);
+        *ffa_counts
+            .entry(select_doctrine(&mut r_ffa, GAME_TYPE_BODY_COUNT, 3))
+            .or_insert(0) += 1;
+    }
+
+    assert!(
+        duel_counts.len() >= 3,
+        "1v1 doctrine selection must produce diverse doctrines across bots: {duel_counts:?}"
+    );
+    assert!(
+        ffa_counts.len() >= 3,
+        "FFA doctrine selection must produce diverse doctrines across bots: {ffa_counts:?}"
+    );
+    let ffa_third_party = ffa_counts
+        .get(&GameDoctrine::PatientThirdParty)
+        .copied()
+        .unwrap_or(0);
+    let duel_third_party = duel_counts
+        .get(&GameDoctrine::PatientThirdParty)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        ffa_third_party > duel_third_party,
+        "FFA should weight PatientThirdParty more heavily than 1v1: ffa={ffa_counts:?} duel={duel_counts:?}"
+    );
+}
+
+#[test]
+fn game_plan_phase_commitment_prevents_sixty_tick_posture_whiplash() {
+    use mandrake_server::bot::strategy::{
+        build_world_snapshot, evaluate_strategic_plan_view_with_plan,
+    };
+    use mandrake_server::bot::{
+        BotRng, DEFAULT_MIN_COMMIT_TICKS, GameDoctrine, GamePhase, GamePlan, RoleCache,
+        TacticalPolicyNet, update_game_plan,
+    };
+
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    for cy in 6..14 {
+        for cx in 6..14 {
+            sim.engine.heights[(cy * 48 + cx) as usize] = (450, 0);
+        }
+    }
+    for dy in 0..3 {
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (9, 8 + dy), 400, 400);
+        spawn_unit(&mut sim, defs.archer, 1, 0, (7, 8 + dy), 300, 300);
+    }
+    let (e1, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (32, 10), 400, 400);
+    let (e2, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (33, 10), 400, 400);
+    let (e3, _) = spawn_unit(&mut sim, defs.archer, 2, 1, (34, 10), 300, 300);
+
+    let mut roles = RoleCache::default();
+    let params = BotParams::HARD;
+    let policy = TacticalPolicyNet::TRAINED_V3;
+    let mut rng = BotRng::new(77, 1);
+    let mut gp = GamePlan::new(GameDoctrine::HighGroundAnchor, 0, DEFAULT_MIN_COMMIT_TICKS);
+    gp.active_play_start_tick = Some(0);
+    gp.phase = GamePhase::SkirmishAndTrade;
+    gp.phase_entered_tick = 0;
+
+    let terrain = TerrainGrid::from_world(&sim.engine);
+    let mut postures = Vec::new();
+    for step in 0..6u32 {
+        let tick = step * 60;
+        if step == 2 {
+            sim.engine.monsters[e1].object.vitality = 260;
+            sim.engine.monsters[e2].object.vitality = 260;
+            sim.engine.monsters[e3].object.vitality = 200;
+        }
+        let view = Myth2WorldView::new(&sim);
+        let snap = build_world_snapshot(&sim, &mut roles, 1, 0);
+        let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+        let _ = update_game_plan(&mut gp, &view, tick, 0, &snap, &terrain, &inf);
+        assert_eq!(
+            gp.phase,
+            GamePhase::SkirmishAndTrade,
+            "committed phase must not flip at tick {tick} before min_commit_ticks"
+        );
+        let sp = evaluate_strategic_plan_view_with_plan(
+            &view,
+            tick,
+            0,
+            &params,
+            &snap,
+            &terrain,
+            &inf,
+            &mut roles,
+            &policy,
+            Some(&gp),
+            &mut rng,
+        );
+        postures.push(sp.posture);
+    }
+    assert!(
+        postures
+            .iter()
+            .all(|p| matches!(p, StrategicPosture::PokeAndScreen { .. })),
+        "committed SkirmishAndTrade with ranged must stay in PokeAndScreen without 60-tick whiplash: {postures:?}"
+    );
+
+    let after_commit_tick = DEFAULT_MIN_COMMIT_TICKS + 60;
+    let view = Myth2WorldView::new(&sim);
+    let snap = build_world_snapshot(&sim, &mut roles, 1, 0);
+    let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+    let _ = update_game_plan(&mut gp, &view, after_commit_tick, 0, &snap, &terrain, &inf);
+    assert!(
+        matches!(gp.phase, GamePhase::DecisiveCommit { .. }),
+        "once min_commit_ticks elapses with a clear value advantage, bot should transition to DecisiveCommit, got {:?}",
+        gp.phase
+    );
+}
+
+#[test]
+fn game_plan_ffa_clash_detection_triggers_decisive_commit_on_weakened_team() {
+    use mandrake_server::bot::strategy::{
+        build_world_snapshot, evaluate_strategic_plan_view_with_plan,
+    };
+    use mandrake_server::bot::{
+        BotRng, DEFAULT_MIN_COMMIT_TICKS, GameDoctrine, GamePhase, GamePlan, RoleCache,
+        TacticalPolicyNet, update_game_plan,
+    };
+
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+
+    for dy in 0..3 {
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (6, 8 + dy), 400, 400);
+        spawn_unit(&mut sim, defs.archer, 1, 0, (4, 8 + dy), 300, 300);
+    }
+
+    let mut team1_units = Vec::new();
+    for dy in 0..3 {
+        let (idx, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (28, 28 + dy), 400, 400);
+        team1_units.push(idx);
+    }
+    for dy in 0..3 {
+        spawn_unit(&mut sim, defs.warrior, 3, 2, (32, 28 + dy), 400, 400);
+    }
+
+    let mut roles = RoleCache::default();
+    let params = BotParams::HARD;
+    let policy = TacticalPolicyNet::TRAINED_V3;
+    let mut rng = BotRng::new(91, 1);
+    let terrain = TerrainGrid::from_world(&sim.engine);
+
+    let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, DEFAULT_MIN_COMMIT_TICKS);
+    gp.active_play_start_tick = Some(0);
+    gp.phase = GamePhase::SkirmishAndTrade;
+    gp.phase_entered_tick = 0;
+
+    let view0 = Myth2WorldView::new(&sim);
+    let snap0 = build_world_snapshot(&sim, &mut roles, 1, 0);
+    let inf0 = terrain.build_influence(&snap0.friendly_points, &snap0.enemy_points);
+    let opp0 = update_game_plan(&mut gp, &view0, 60, 0, &snap0, &terrain, &inf0);
+    assert!(opp0.is_none());
+    assert_eq!(gp.phase, GamePhase::SkirmishAndTrade);
+
+    for &idx in &team1_units {
+        sim.engine.monsters[idx].object.vitality = 120;
+    }
+
+    let view1 = Myth2WorldView::new(&sim);
+    let snap1 = build_world_snapshot(&sim, &mut roles, 1, 0);
+    let inf1 = terrain.build_influence(&snap1.friendly_points, &snap1.enemy_points);
+    let opp1 = update_game_plan(&mut gp, &view1, 120, 0, &snap1, &terrain, &inf1)
+        .expect("brawling enemy teams losing >=150 value must trigger ThirdPartyOpportunity");
+    assert_eq!(opp1.target_team, 1);
+    assert!(opp1.value_lost >= 150);
+    assert_eq!(
+        gp.phase,
+        GamePhase::DecisiveCommit {
+            target_team: Some(1)
+        }
+    );
+
+    let sp = evaluate_strategic_plan_view_with_plan(
+        &view1,
+        120,
+        0,
+        &params,
+        &snap1,
+        &terrain,
+        &inf1,
+        &mut roles,
+        &policy,
+        Some(&gp),
+        &mut rng,
+    );
+    match sp.posture {
+        StrategicPosture::Advance { target_pos } => {
+            let team1_center = (28 * WORLD_UNITS_PER_CELL, 29 * WORLD_UNITS_PER_CELL);
+            assert!(
+                distance2d(target_pos.0 - team1_center.0, target_pos.1 - team1_center.1)
+                    < 4 * WORLD_UNITS_PER_CELL,
+                "DecisiveCommit must target weakened brawling team 1, got target_pos={target_pos:?}"
+            );
+        }
+        other => panic!("expected Advance onto weakened FFA team, got {other:?}"),
+    }
 }

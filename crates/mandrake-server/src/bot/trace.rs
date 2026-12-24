@@ -104,6 +104,7 @@ pub struct BotTraceSummary {
     pub net_id: u8,
     pub team: i16,
     pub name: String,
+    pub doctrine: Option<&'static str>,
     pub recorded_cmds: u32,
     pub predicted_cmds: u32,
     pub max_quiet_gap: QuietGap,
@@ -118,6 +119,7 @@ pub struct TraceRow {
     pub tick: u32,
     pub timer: i32,
     pub bot_net_id: u8,
+    pub phase: Option<&'static str>,
     pub posture: String,
     pub active_enemies: usize,
     pub our_val: i32,
@@ -151,6 +153,7 @@ struct BotTracker {
     player_index: i16,
     team: i16,
     name: String,
+    doctrine: Option<&'static str>,
     recorded_cmds: u32,
     predicted_cmds: u32,
     window_rec_cmds: u32,
@@ -158,6 +161,7 @@ struct BotTracker {
     quiet_gap: QuietGapTracker,
     posture_ticks: BTreeMap<&'static str, u32>,
     prev_posture_variant: Option<&'static str>,
+    prev_phase_variant: Option<&'static str>,
     start_alive_units: Option<usize>,
     end_alive_units: usize,
     eliminated_tick: Option<u32>,
@@ -170,6 +174,7 @@ impl BotTracker {
             player_index,
             team,
             name,
+            doctrine: None,
             recorded_cmds: 0,
             predicted_cmds: 0,
             window_rec_cmds: 0,
@@ -177,6 +182,7 @@ impl BotTracker {
             quiet_gap: QuietGapTracker::new(0),
             posture_ticks: BTreeMap::new(),
             prev_posture_variant: None,
+            prev_phase_variant: None,
             start_alive_units: None,
             end_alive_units: 0,
             eliminated_tick: None,
@@ -189,6 +195,7 @@ impl BotTracker {
             net_id: self.net_id,
             team: self.team,
             name: self.name,
+            doctrine: self.doctrine,
             recorded_cmds: self.recorded_cmds,
             predicted_cmds: self.predicted_cmds,
             max_quiet_gap: self.quiet_gap.finish(active_end),
@@ -382,18 +389,31 @@ pub fn trace_film(cfg: &TraceFilmConfig) -> anyhow::Result<TraceFilmReport> {
             }
 
             let plan = brain.strategic_plan();
+            if tr.doctrine.is_none()
+                && let Some(gp) = brain.game_plan()
+            {
+                tr.doctrine = Some(gp.doctrine.as_str());
+            }
             let variant = plan.map(|p| posture_variant_name(&p.posture));
             if let Some(v) = variant {
                 *tr.posture_ticks.entry(v).or_insert(0) += 1;
             }
+            let phase_variant = plan
+                .and_then(|p| p.phase)
+                .map(|ph| ph.variant_name())
+                .or_else(|| brain.game_plan().map(|gp| gp.phase.variant_name()));
 
             let posture_changed = variant != tr.prev_posture_variant && variant.is_some();
             if posture_changed {
                 tr.prev_posture_variant = variant;
             }
+            let phase_changed = phase_variant != tr.prev_phase_variant && phase_variant.is_some();
+            if phase_changed {
+                tr.prev_phase_variant = phase_variant;
+            }
 
             let show_bot = cfg.filter_bot.is_none_or(|id| id == net_id);
-            if show_bot && (posture_changed || periodic) {
+            if show_bot && (posture_changed || phase_changed || periodic) {
                 let posture = plan.map_or_else(
                     || String::from("None"),
                     |p| format_posture_compact(&p.posture),
@@ -402,6 +422,7 @@ pub fn trace_film(cfg: &TraceFilmConfig) -> anyhow::Result<TraceFilmReport> {
                     tick: t,
                     timer,
                     bot_net_id: net_id,
+                    phase: phase_variant,
                     posture,
                     active_enemies: plan.map_or(0, |p| p.active_enemy_teams),
                     our_val: plan.map_or(0, |p| p.our_value),
@@ -488,8 +509,8 @@ pub fn format_trace_report(report: &TraceFilmReport) -> String {
     let _ = writeln!(out, "\n=== Per-Bot Summary ===");
     let _ = writeln!(
         out,
-        "{:<6} {:<20} {:>8} {:>9} {:>22} {:>16}  Posture Ticks",
-        "NetID", "Name", "RecCmds", "PredCmds", "MaxQuietGap", "Alive(Start->End)"
+        "{:<6} {:<20} {:<18} {:>8} {:>9} {:>22} {:>16}  Posture Ticks",
+        "NetID", "Name", "Doctrine", "RecCmds", "PredCmds", "MaxQuietGap", "Alive(Start->End)"
     );
     for s in &report.summaries {
         let gap_str = format!(
@@ -507,9 +528,10 @@ pub fn format_trace_report(report: &TraceFilmReport) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "{:<6} {:<20} {:>8} {:>9} {:>22} {:>16}  {}",
+            "{:<6} {:<20} {:<18} {:>8} {:>9} {:>22} {:>16}  {}",
             s.net_id,
             s.name,
+            s.doctrine.unwrap_or("-"),
             s.recorded_cmds,
             s.predicted_cmds,
             gap_str,
@@ -521,13 +543,13 @@ pub fn format_trace_report(report: &TraceFilmReport) -> String {
     let _ = writeln!(out, "\n=== Chronological Trace ===");
     let _ = writeln!(
         out,
-        "{:>6} {:>7} {:>3} {:>3} {:>6} {:>6} {:>5} {:>4} {:>4}  Posture",
-        "Tick", "Timer", "Bot", "EnT", "OurVal", "EnVal", "Alive", "Rec", "Pred"
+        "{:>6} {:>7} {:>3} {:>3} {:>6} {:>6} {:>5} {:>4} {:>4}  {:<17} Posture",
+        "Tick", "Timer", "Bot", "EnT", "OurVal", "EnVal", "Alive", "Rec", "Pred", "Phase"
     );
     for r in &report.rows {
         let _ = writeln!(
             out,
-            "{:>6} {:>7} {:>3} {:>3} {:>6} {:>6} {:>5} {:>4} {:>4}  {}",
+            "{:>6} {:>7} {:>3} {:>3} {:>6} {:>6} {:>5} {:>4} {:>4}  {:<17} {}",
             r.tick,
             r.timer,
             r.bot_net_id,
@@ -537,6 +559,7 @@ pub fn format_trace_report(report: &TraceFilmReport) -> String {
             r.alive_units,
             r.rec_cmds,
             r.pred_cmds,
+            r.phase.unwrap_or("-"),
             r.posture,
         );
     }
