@@ -32,6 +32,7 @@ const MAX_TOTAL_ARTILLERY_COUNT: i32 = 3;
 const SUPER_UNIT_MIN_COST: i64 = 6;
 const HIGH_TIER_SUPER_UNIT_MIN_COST: i64 = 10;
 const HEALER_SCALING_SUPER_UNIT_MIN_COST: i64 = 8;
+const RARE_ELITE_MAX_COUNT: i16 = 2;
 const LARGE_ARMY_HEALER_BUDGET: i64 = 80;
 const SUPER_UNIT_HEALER_ROLE_SHARE: i64 = 160;
 
@@ -68,13 +69,21 @@ fn is_heavy_artillery(profile: &UnitProfile) -> bool {
             || profile.min_range >= HEAVY_ARTILLERY_MIN_RANGE_WU)
 }
 
-fn is_super_unit(profile: &UnitProfile, cost: i64) -> bool {
-    cost >= SUPER_UNIT_MIN_COST
-        && !profile.can_throw_carried
+fn is_super_unit(profile: &UnitProfile, cost: i64, max_count: i16) -> bool {
+    if profile.can_throw_carried {
+        return false;
+    }
+    if cost >= SUPER_UNIT_MIN_COST
         && matches!(
             profile.role,
             UnitRole::MeleeVanguard | UnitRole::RangedDirect
         )
+    {
+        return true;
+    }
+    cost >= HIGH_TIER_SUPER_UNIT_MIN_COST
+        && max_count <= RARE_ELITE_MAX_COUNT
+        && !matches!(profile.role, UnitRole::Detonator | UnitRole::HealerSupport)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -180,7 +189,9 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             if is_true_long_range(&profile) {
                 has_true_long_range = true;
             }
-            if is_super_unit(&profile, cost) && cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
+            if is_super_unit(&profile, cost, row.max_count)
+                && cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST
+            {
                 has_healer_scaling_super_unit = true;
             }
         }
@@ -219,7 +230,8 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         let r_idx = role_index(profile.role);
         let can_trade = row.tradable && row.min_count < row.max_count;
         let jitter = i64::from(rng.next_range(-jitter_span, jitter_span));
-        let base_val = i64::from(profile.unit_weight.max(100));
+        // Floor by mesh cost so custom elite units with low monster-tag weights are still drafted.
+        let base_val = i64::from(profile.unit_weight).max(cost * 100).max(100);
         let adjusted_val = ((base_val * (100 + jitter)) / 100).max(1);
         let base_eff = if cost > 0 {
             (adjusted_val * 100) / cost
@@ -227,7 +239,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             adjusted_val * 100
         };
 
-        let super_unit = is_super_unit(profile, cost);
+        let super_unit = is_super_unit(profile, cost, row.max_count);
         let mut quality_mult = 100i64;
         match profile.role {
             UnitRole::MeleeVanguard => {
@@ -286,17 +298,22 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
                 }
             }
             UnitRole::ExplosiveArtillery => {
-                if profile.attack_recovery_ticks > HEAVY_ARTILLERY_RECOVERY_TICKS {
-                    quality_mult = (quality_mult * 82) / 100;
-                }
-                if profile.min_range >= HEAVY_ARTILLERY_MIN_RANGE_WU {
-                    quality_mult = (quality_mult * 88) / 100;
+                if !super_unit {
+                    if profile.attack_recovery_ticks > HEAVY_ARTILLERY_RECOVERY_TICKS {
+                        quality_mult = (quality_mult * 82) / 100;
+                    }
+                    if profile.min_range >= HEAVY_ARTILLERY_MIN_RANGE_WU {
+                        quality_mult = (quality_mult * 88) / 100;
+                    }
                 }
                 if role_max_speed[ROLE_ARTILLERY] > 0 && profile.base_speed > 0 {
                     let speed_ratio = ((i64::from(profile.base_speed) * 100)
                         / i64::from(role_max_speed[ROLE_ARTILLERY]))
                     .clamp(40, 100);
-                    let speed_mult = 80 + (speed_ratio * 25) / 100;
+                    let mut speed_mult = 80 + (speed_ratio * 25) / 100;
+                    if super_unit {
+                        speed_mult = speed_mult.max(100);
+                    }
                     quality_mult = (quality_mult * speed_mult) / 100;
                 }
             }

@@ -1166,3 +1166,247 @@ fn healer_cap_scales_with_high_cost_super_units_and_budget() {
         }
     }
 }
+
+#[test]
+fn low_weight_high_cost_super_units_are_drafted_and_scale_healers() {
+    use mandrake_server::bot::verify_trade_invariants;
+
+    let world = PreGameTradingWorld {
+        tick: 1,
+        profiles: vec![
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 400,
+                base_speed: 44,
+                attack_recovery_ticks: 40,
+                ..make_profile(UnitRole::MeleeVanguard, 400)
+            },
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 400,
+                base_speed: 38,
+                attack_recovery_ticks: 75,
+                ..make_profile(UnitRole::MeleeVanguard, 400)
+            },
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 200,
+                base_speed: 48,
+                attack_recovery_ticks: 22,
+                ..make_profile(UnitRole::MeleeVanguard, 200)
+            },
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 300,
+                base_speed: 46,
+                attack_recovery_ticks: 28,
+                ..make_profile(UnitRole::MeleeVanguard, 300)
+            },
+            UnitProfile {
+                role: UnitRole::HealerSupport,
+                unit_weight: 400,
+                base_speed: 44,
+                ..make_profile(UnitRole::HealerSupport, 400)
+            },
+            UnitProfile {
+                role: UnitRole::ExplosiveArtillery,
+                min_range: 5 * 512,
+                max_range: 18 * 512,
+                blast_radius: 3 * 512,
+                unit_weight: 500,
+                base_speed: 30,
+                attack_recovery_ticks: 90,
+                ..make_profile(UnitRole::ExplosiveArtillery, 500)
+            },
+            UnitProfile {
+                role: UnitRole::Detonator,
+                unit_weight: 350,
+                base_speed: 36,
+                ..make_profile(UnitRole::Detonator, 350)
+            },
+        ],
+        trade_view: UnitTradingView {
+            available_points: 0,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 12,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 2,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 16,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 1,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 2,
+                    initial_count: 18,
+                    min_count: 0,
+                    max_count: 24,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 3,
+                    initial_count: 12,
+                    min_count: 0,
+                    max_count: 16,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 4,
+                    cost: 4,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 5,
+                    cost: 6,
+                    initial_count: 2,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 6,
+                    cost: 4,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 3,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    let total_budget = 18 * 2 + 12 * 3 + 4 + 2 * 6 + 4;
+    for seed in 1..=25 {
+        for diff in [BotDifficulty::Normal, BotDifficulty::Hard] {
+            let counts = decode_trade_counts(&world, seed, diff);
+            assert!(verify_trade_invariants(
+                &world.trade_view,
+                &counts,
+                total_budget
+            ));
+            assert!(
+                counts[0] + counts[1] >= 1,
+                "bot must draft at least one zero-initial high-cost super-unit (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+            assert!(
+                (2..=3).contains(&counts[4]),
+                "healers must scale to 2-3 once super-units are drafted (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn rare_high_cost_artillery_elite_qualifies_as_super_unit() {
+    use mandrake_server::bot::verify_trade_invariants;
+
+    let world = PreGameTradingWorld {
+        tick: 1,
+        profiles: vec![
+            UnitProfile {
+                role: UnitRole::ExplosiveArtillery,
+                min_range: 4 * 512,
+                max_range: 14 * 512,
+                blast_radius: 2 * 512,
+                unit_weight: 400,
+                base_speed: 38,
+                attack_recovery_ticks: 80,
+                ..make_profile(UnitRole::ExplosiveArtillery, 400)
+            },
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 200,
+                base_speed: 48,
+                attack_recovery_ticks: 22,
+                ..make_profile(UnitRole::MeleeVanguard, 200)
+            },
+            UnitProfile {
+                role: UnitRole::ExplosiveArtillery,
+                max_range: 10 * 512,
+                blast_radius: 2 * 512,
+                unit_weight: 500,
+                base_speed: 36,
+                attack_recovery_ticks: 40,
+                ..make_profile(UnitRole::ExplosiveArtillery, 500)
+            },
+            UnitProfile {
+                role: UnitRole::HealerSupport,
+                unit_weight: 400,
+                base_speed: 44,
+                ..make_profile(UnitRole::HealerSupport, 400)
+            },
+        ],
+        trade_view: UnitTradingView {
+            available_points: 0,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 12,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 2,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 2,
+                    initial_count: 20,
+                    min_count: 0,
+                    max_count: 24,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 5,
+                    initial_count: 2,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 4,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    let total_budget = 20 * 2 + 2 * 5 + 4;
+    for seed in 1..=25 {
+        for diff in [BotDifficulty::Normal, BotDifficulty::Hard] {
+            let counts = decode_trade_counts(&world, seed, diff);
+            assert!(verify_trade_invariants(
+                &world.trade_view,
+                &counts,
+                total_budget
+            ));
+            assert!(
+                counts[0] >= 1,
+                "rare high-cost artillery elite must be drafted as a super-unit (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+            assert!(
+                counts[3] >= 2,
+                "rare high-cost artillery elite must trigger healer scaling (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+        }
+    }
+}
