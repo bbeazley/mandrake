@@ -303,3 +303,294 @@ fn easy_bot_skips_pre_game_unit_trading() {
         "easy difficulty bot should keep default army without trading"
     );
 }
+
+fn decode_trade_counts(world: &PreGameTradingWorld, seed: u32, diff: BotDifficulty) -> Vec<i16> {
+    let mut roster = BotMatchRoster::with_game_difficulty(seed, &[1], GameKind::Myth2, diff);
+    let cmds = roster.tick_view(world, &Myth2TestEncoder);
+    assert_eq!(cmds.len(), 1, "expected one unit adjustment command");
+    let raw = cmds[0].wire_payload();
+    let n = i16::from_be_bytes([raw[2], raw[3]]) as usize;
+    (0..n)
+        .map(|i| i16::from_be_bytes([raw[4 + 2 * i], raw[5 + 2 * i]]))
+        .collect()
+}
+
+#[test]
+fn healer_support_is_capped_at_one_even_with_large_budget() {
+    let world = PreGameTradingWorld {
+        tick: 1,
+        profiles: vec![
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 300,
+                base_speed: 48,
+                attack_recovery_ticks: 22,
+                ..make_profile(UnitRole::MeleeVanguard, 300)
+            },
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                max_range: 16 * 512,
+                unit_weight: 200,
+                base_speed: 42,
+                attack_recovery_ticks: 30,
+                ..make_profile(UnitRole::RangedDirect, 200)
+            },
+            UnitProfile {
+                role: UnitRole::ExplosiveArtillery,
+                max_range: 10 * 512,
+                blast_radius: 2 * 512,
+                unit_weight: 500,
+                base_speed: 36,
+                attack_recovery_ticks: 40,
+                ..make_profile(UnitRole::ExplosiveArtillery, 500)
+            },
+            UnitProfile {
+                role: UnitRole::HealerSupport,
+                unit_weight: 400,
+                base_speed: 44,
+                ..make_profile(UnitRole::HealerSupport, 400)
+            },
+        ],
+        trade_view: UnitTradingView {
+            available_points: 20,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 3,
+                    initial_count: 10,
+                    min_count: 0,
+                    max_count: 16,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 12,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 5,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 4,
+                    initial_count: 2,
+                    min_count: 0,
+                    max_count: 3,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    for seed in 1..=20 {
+        for diff in [BotDifficulty::Normal, BotDifficulty::Hard] {
+            let counts = decode_trade_counts(&world, seed, diff);
+            assert_eq!(
+                counts[3], 1,
+                "healer count must be capped at 1 (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn long_range_archers_are_not_displaced_by_short_range_carry_throwers() {
+    let world = PreGameTradingWorld {
+        tick: 1,
+        profiles: vec![
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 300,
+                base_speed: 48,
+                attack_recovery_ticks: 22,
+                ..make_profile(UnitRole::MeleeVanguard, 300)
+            },
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                max_range: 16 * 512,
+                unit_weight: 200,
+                base_speed: 42,
+                attack_recovery_ticks: 30,
+                can_throw_carried: false,
+                ..make_profile(UnitRole::RangedDirect, 200)
+            },
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                max_range: 6 * 512,
+                unit_weight: 200,
+                base_speed: 60,
+                attack_recovery_ticks: 24,
+                can_throw_carried: true,
+                ..make_profile(UnitRole::RangedDirect, 200)
+            },
+            UnitProfile {
+                role: UnitRole::HealerSupport,
+                unit_weight: 400,
+                base_speed: 44,
+                ..make_profile(UnitRole::HealerSupport, 400)
+            },
+        ],
+        trade_view: UnitTradingView {
+            available_points: 0,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 3,
+                    initial_count: 10,
+                    min_count: 0,
+                    max_count: 12,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 10,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 10,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 4,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 2,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    for seed in 1..=25 {
+        for diff in [BotDifficulty::Normal, BotDifficulty::Hard] {
+            let counts = decode_trade_counts(&world, seed, diff);
+            assert!(
+                counts[1] >= 4,
+                "bot must keep a healthy long-range archer core (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+            assert!(
+                counts[2] <= 2,
+                "short-range carry-thrower must be capped and not displace archers (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+            assert!(
+                counts[1] > counts[2],
+                "archers must outnumber short-range carry-throwers (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn fast_durable_melee_outweighs_slow_cheap_melee_and_excessive_heavy_artillery() {
+    let world = PreGameTradingWorld {
+        tick: 1,
+        profiles: vec![
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 100,
+                base_speed: 25,
+                attack_recovery_ticks: 45,
+                is_undead: true,
+                ..make_profile(UnitRole::MeleeVanguard, 100)
+            },
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 300,
+                base_speed: 52,
+                attack_recovery_ticks: 22,
+                is_undead: true,
+                ..make_profile(UnitRole::MeleeVanguard, 300)
+            },
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                max_range: 16 * 512,
+                unit_weight: 200,
+                base_speed: 42,
+                attack_recovery_ticks: 30,
+                ..make_profile(UnitRole::RangedDirect, 200)
+            },
+            UnitProfile {
+                role: UnitRole::ExplosiveArtillery,
+                min_range: 5 * 512,
+                max_range: 18 * 512,
+                blast_radius: 3 * 512,
+                unit_weight: 400,
+                base_speed: 30,
+                attack_recovery_ticks: 100,
+                ..make_profile(UnitRole::ExplosiveArtillery, 400)
+            },
+        ],
+        trade_view: UnitTradingView {
+            available_points: 0,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 1,
+                    initial_count: 16,
+                    min_count: 0,
+                    max_count: 24,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 3,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 12,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 10,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 4,
+                    initial_count: 3,
+                    min_count: 0,
+                    max_count: 6,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    for seed in 1..=25 {
+        for diff in [BotDifficulty::Normal, BotDifficulty::Hard] {
+            let counts = decode_trade_counts(&world, seed, diff);
+            let slow_spend = i32::from(counts[0]);
+            let fast_spend = i32::from(counts[1]) * 3;
+            assert!(
+                fast_spend > slow_spend * 2,
+                "fast durable melee must dominate melee budget over slow cheap melee (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+            assert!(
+                counts[3] <= 2,
+                "slow heavy artillery must be capped at 2 (seed={seed}, diff={diff:?}, counts={counts:?})"
+            );
+        }
+    }
+}

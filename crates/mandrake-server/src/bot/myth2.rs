@@ -1772,7 +1772,10 @@ fn classify_from_attacks(
             heal_untargeted |= atk.flags & ATTACK_FLAG_SELF_UNTARGETED != 0;
             continue;
         }
-        can_throw_carried |= atk.flags & ATTACK_FLAG_USES_CARRIED != 0;
+        if atk.flags & ATTACK_FLAG_USES_CARRIED != 0 {
+            can_throw_carried = true;
+            continue;
+        }
 
         let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
         let traits = atk

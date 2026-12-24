@@ -1,6 +1,8 @@
+use mandrake_rec::WORLD_UNITS_PER_CELL;
+
 use crate::bot::params::BotDifficulty;
 use crate::bot::rng::BotRng;
-use crate::bot::roles::{RoleCache, UnitRole};
+use crate::bot::roles::{RoleCache, UnitProfile, UnitRole};
 use crate::bot::strategy::{
     GAME_TYPE_ASSASSIN, GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL,
     GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_TERRITORIES,
@@ -8,14 +10,29 @@ use crate::bot::strategy::{
 use crate::bot::world::{BotWorldView, UnitTradingView};
 
 const ROLE_COUNT: usize = 5;
+const ROLE_MELEE: usize = 0;
+const ROLE_RANGED: usize = 1;
+const ROLE_ARTILLERY: usize = 2;
+const ROLE_DETONATOR: usize = 3;
+const ROLE_HEALER: usize = 4;
+
+const LONG_RANGE_THRESHOLD_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
+const VERY_LONG_RANGE_THRESHOLD_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
+const HEAVY_ARTILLERY_MIN_RANGE_WU: i32 = 4 * WORLD_UNITS_PER_CELL;
+const HEAVY_ARTILLERY_RECOVERY_TICKS: i32 = 60;
+
+const MAX_HEALER_COUNT: i32 = 1;
+const MAX_UTILITY_SKIRMISHER_COUNT: i32 = 2;
+const MAX_HEAVY_ARTILLERY_COUNT: i32 = 2;
+const MAX_TOTAL_ARTILLERY_COUNT: i32 = 3;
 
 fn role_index(role: UnitRole) -> usize {
     match role {
-        UnitRole::MeleeVanguard => 0,
-        UnitRole::RangedDirect => 1,
-        UnitRole::ExplosiveArtillery => 2,
-        UnitRole::Detonator => 3,
-        UnitRole::HealerSupport => 4,
+        UnitRole::MeleeVanguard => ROLE_MELEE,
+        UnitRole::RangedDirect => ROLE_RANGED,
+        UnitRole::ExplosiveArtillery => ROLE_ARTILLERY,
+        UnitRole::Detonator => ROLE_DETONATOR,
+        UnitRole::HealerSupport => ROLE_HEALER,
     }
 }
 
@@ -25,9 +42,21 @@ fn base_role_shares(game_type: i16) -> [i64; ROLE_COUNT] {
         | GAME_TYPE_KING_OF_THE_HILL
         | GAME_TYPE_LAST_MAN_ON_THE_HILL
         | GAME_TYPE_TERRITORIES
-        | GAME_TYPE_ASSASSIN => [340, 220, 240, 70, 130],
-        _ => [400, 260, 180, 60, 100],
+        | GAME_TYPE_ASSASSIN => [400, 260, 180, 70, 90],
+        _ => [430, 270, 150, 60, 90],
     }
+}
+
+fn is_true_long_range(profile: &UnitProfile) -> bool {
+    profile.role == UnitRole::RangedDirect
+        && !profile.can_throw_carried
+        && profile.max_range >= LONG_RANGE_THRESHOLD_WU
+}
+
+fn is_heavy_artillery(profile: &UnitProfile) -> bool {
+    profile.role == UnitRole::ExplosiveArtillery
+        && (profile.attack_recovery_ticks > HEAVY_ARTILLERY_RECOVERY_TICKS
+            || profile.min_range >= HEAVY_ARTILLERY_MIN_RANGE_WU)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +66,9 @@ struct EvaluatedRow {
     min_count: i16,
     max_count: i16,
     tradable: bool,
+    is_utility_skirmisher: bool,
+    is_true_long_range: bool,
+    is_heavy_artillery: bool,
     efficiency: i64,
     tie_break: u32,
 }
@@ -62,13 +94,20 @@ pub fn plan_unit_trade<W: BotWorldView + ?Sized>(
 
     let jitter_span = match difficulty {
         BotDifficulty::Easy => return None,
-        BotDifficulty::Normal => 8,
-        BotDifficulty::Hard => 4,
+        BotDifficulty::Normal => 5,
+        BotDifficulty::Hard => 3,
     };
 
     let mut initial_spent = 0i64;
-    let mut evaluated = Vec::with_capacity(view.rows.len());
+    let mut profiles = Vec::with_capacity(view.rows.len());
     let mut role_present = [false; ROLE_COUNT];
+    let mut role_max_speed = [0i32; ROLE_COUNT];
+    let mut role_any_max_speed = [0i32; ROLE_COUNT];
+    let mut has_true_long_range = false;
+    let mut has_durable_melee = false;
+    let mut has_non_utility_melee = false;
+    let mut has_non_utility_combat = false;
+    let mut has_frontline = false;
 
     for row in &view.rows {
         let cost = i64::from(row.cost.max(0));
@@ -76,23 +115,142 @@ pub fn plan_unit_trade<W: BotWorldView + ?Sized>(
         let profile = roles.definition_profile_for(world, row.monster_def_index);
         let r_idx = role_index(profile.role);
         let can_trade = row.tradable && row.min_count < row.max_count;
-        if row.max_count > 0 && (can_trade || row.initial_count > 0) {
+        let active = row.max_count > 0 && (can_trade || row.initial_count > 0);
+        if active {
             role_present[r_idx] = true;
+            role_any_max_speed[r_idx] = role_any_max_speed[r_idx].max(profile.base_speed);
+            if !profile.can_throw_carried {
+                role_max_speed[r_idx] = role_max_speed[r_idx].max(profile.base_speed);
+            }
+            if is_true_long_range(&profile) {
+                has_true_long_range = true;
+            }
         }
+        if can_trade && !profile.can_throw_carried {
+            match profile.role {
+                UnitRole::MeleeVanguard => {
+                    has_non_utility_melee = true;
+                    has_non_utility_combat = true;
+                    has_frontline = true;
+                    if cost >= 2 {
+                        has_durable_melee = true;
+                    }
+                }
+                UnitRole::RangedDirect => {
+                    has_non_utility_combat = true;
+                    has_frontline = true;
+                }
+                UnitRole::ExplosiveArtillery => {
+                    has_non_utility_combat = true;
+                }
+                UnitRole::Detonator | UnitRole::HealerSupport => {}
+            }
+        }
+        profiles.push(profile);
+    }
+
+    for r in 0..ROLE_COUNT {
+        if role_max_speed[r] == 0 {
+            role_max_speed[r] = role_any_max_speed[r];
+        }
+    }
+
+    let mut evaluated = Vec::with_capacity(view.rows.len());
+    for (row, profile) in view.rows.iter().zip(&profiles) {
+        let cost = i64::from(row.cost.max(0));
+        let r_idx = role_index(profile.role);
+        let can_trade = row.tradable && row.min_count < row.max_count;
         let jitter = i64::from(rng.next_range(-jitter_span, jitter_span));
         let base_val = i64::from(profile.unit_weight.max(100));
         let adjusted_val = ((base_val * (100 + jitter)) / 100).max(1);
-        let efficiency = if cost > 0 {
+        let base_eff = if cost > 0 {
             (adjusted_val * 100) / cost
         } else {
             adjusted_val * 100
         };
+
+        let mut quality_mult = 100i64;
+        match profile.role {
+            UnitRole::MeleeVanguard => {
+                if role_max_speed[ROLE_MELEE] > 0 && profile.base_speed > 0 {
+                    let speed_ratio = ((i64::from(profile.base_speed) * 100)
+                        / i64::from(role_max_speed[ROLE_MELEE]))
+                    .clamp(25, 100);
+                    let speed_mult = 40 + (speed_ratio * 80) / 100;
+                    quality_mult = (quality_mult * speed_mult) / 100;
+                }
+                if profile.attack_recovery_ticks > 0 {
+                    let rec_mult = if profile.attack_recovery_ticks <= 25 {
+                        108
+                    } else if profile.attack_recovery_ticks <= 45 {
+                        100
+                    } else if profile.attack_recovery_ticks <= 75 {
+                        85
+                    } else {
+                        75
+                    };
+                    quality_mult = (quality_mult * rec_mult) / 100;
+                }
+                if cost == 1 && has_durable_melee && !profile.can_throw_carried {
+                    quality_mult = (quality_mult * 82) / 100;
+                }
+                if profile.can_throw_carried && has_non_utility_melee {
+                    quality_mult = (quality_mult * 72) / 100;
+                }
+            }
+            UnitRole::RangedDirect => {
+                if profile.can_throw_carried {
+                    quality_mult = (quality_mult * 45) / 100;
+                }
+                let range_mult = if profile.max_range >= VERY_LONG_RANGE_THRESHOLD_WU {
+                    115
+                } else if profile.max_range >= LONG_RANGE_THRESHOLD_WU {
+                    100
+                } else if has_true_long_range {
+                    55
+                } else {
+                    85
+                };
+                quality_mult = (quality_mult * range_mult) / 100;
+                if profile.attack_recovery_ticks > 0 {
+                    let rec_mult = if profile.attack_recovery_ticks <= 35 {
+                        105
+                    } else if profile.attack_recovery_ticks <= 60 {
+                        100
+                    } else {
+                        85
+                    };
+                    quality_mult = (quality_mult * rec_mult) / 100;
+                }
+            }
+            UnitRole::ExplosiveArtillery => {
+                if profile.attack_recovery_ticks > HEAVY_ARTILLERY_RECOVERY_TICKS {
+                    quality_mult = (quality_mult * 82) / 100;
+                }
+                if profile.min_range >= HEAVY_ARTILLERY_MIN_RANGE_WU {
+                    quality_mult = (quality_mult * 88) / 100;
+                }
+                if role_max_speed[ROLE_ARTILLERY] > 0 && profile.base_speed > 0 {
+                    let speed_ratio = ((i64::from(profile.base_speed) * 100)
+                        / i64::from(role_max_speed[ROLE_ARTILLERY]))
+                    .clamp(40, 100);
+                    let speed_mult = 80 + (speed_ratio * 25) / 100;
+                    quality_mult = (quality_mult * speed_mult) / 100;
+                }
+            }
+            UnitRole::Detonator | UnitRole::HealerSupport => {}
+        }
+
+        let efficiency = ((base_eff * quality_mult) / 100).max(1);
         evaluated.push(EvaluatedRow {
             role_idx: r_idx,
             cost,
             min_count: row.min_count,
             max_count: row.max_count,
             tradable: can_trade,
+            is_utility_skirmisher: profile.can_throw_carried,
+            is_true_long_range: is_true_long_range(profile),
+            is_heavy_artillery: is_heavy_artillery(profile),
             efficiency,
             tie_break: rng.next_u32(),
         });
@@ -103,6 +261,9 @@ pub fn plan_unit_trade<W: BotWorldView + ?Sized>(
     let mut counts = Vec::with_capacity(view.rows.len());
     let mut spent = 0i64;
     let mut role_spend = [0i64; ROLE_COUNT];
+    let mut role_count = [0i32; ROLE_COUNT];
+    let mut utility_skirmisher_count = 0i32;
+    let mut heavy_artillery_count = 0i32;
 
     for (row, eval) in view.rows.iter().zip(&evaluated) {
         let start = if eval.tradable {
@@ -117,9 +278,17 @@ pub fn plan_unit_trade<W: BotWorldView + ?Sized>(
         if start < row.min_count || start > row.max_count {
             return None;
         }
-        let row_spend = i64::from(start.max(0)) * eval.cost;
+        let start_i32 = i32::from(start.max(0));
+        let row_spend = i64::from(start_i32) * eval.cost;
         spent = spent.saturating_add(row_spend);
         role_spend[eval.role_idx] = role_spend[eval.role_idx].saturating_add(row_spend);
+        role_count[eval.role_idx] = role_count[eval.role_idx].saturating_add(start_i32);
+        if eval.is_utility_skirmisher {
+            utility_skirmisher_count = utility_skirmisher_count.saturating_add(start_i32);
+        }
+        if eval.is_heavy_artillery {
+            heavy_artillery_count = heavy_artillery_count.saturating_add(start_i32);
+        }
         counts.push(start);
     }
 
@@ -164,23 +333,50 @@ pub fn plan_unit_trade<W: BotWorldView + ?Sized>(
                 continue;
             }
             let r = eval.role_idx;
+            if r == ROLE_HEALER && role_count[ROLE_HEALER] >= MAX_HEALER_COUNT {
+                continue;
+            }
+            if eval.is_utility_skirmisher
+                && has_non_utility_combat
+                && utility_skirmisher_count >= MAX_UTILITY_SKIRMISHER_COUNT
+            {
+                continue;
+            }
+            if r == ROLE_ARTILLERY
+                && has_frontline
+                && role_count[ROLE_ARTILLERY] >= MAX_TOTAL_ARTILLERY_COUNT
+            {
+                continue;
+            }
+            if eval.is_heavy_artillery
+                && has_frontline
+                && heavy_artillery_count >= MAX_HEAVY_ARTILLERY_COUNT
+            {
+                continue;
+            }
+
             let cur_r = role_spend[r];
             let tgt_r = target_spend[r];
-            let mult = if cur_r == 0 && tgt_r > 0 {
+            let allow_missing_bonus =
+                !(r == ROLE_RANGED && has_true_long_range && !eval.is_true_long_range);
+            let mult = if cur_r == 0 && tgt_r > 0 && allow_missing_bonus {
                 missing_role_bonus
             } else if cur_r < tgt_r {
                 let deficit_pct = ((tgt_r - cur_r) * 100) / tgt_r.max(1);
                 100 + (deficit_pct * 80) / 100
-            } else if r == 3 || r == 4 {
-                25
+            } else if r == ROLE_ARTILLERY || r == ROLE_DETONATOR || r == ROLE_HEALER {
+                20
             } else {
                 let excess_pct = ((cur_r - tgt_r) * 100) / tgt_r.max(1);
                 (100 - (excess_pct * 45) / 100).max(35)
             };
 
             let mut score = (eval.efficiency * mult) / 100;
-            if counts[i] == 0 && eval.cost > 0 {
+            if counts[i] == 0 && eval.cost > 0 && allow_missing_bonus {
                 score = (score * 108) / 100;
+            } else if counts[i] > 0 {
+                let dim = (100 - i64::from(counts[i]).saturating_mul(2).min(15)).max(85);
+                score = (score * dim) / 100;
             }
 
             let better = match best_idx {
@@ -198,9 +394,16 @@ pub fn plan_unit_trade<W: BotWorldView + ?Sized>(
             break;
         };
         counts[chosen] = counts[chosen].saturating_add(1);
-        let cost = evaluated[chosen].cost;
-        remaining -= cost;
-        role_spend[evaluated[chosen].role_idx] += cost;
+        let eval = evaluated[chosen];
+        remaining -= eval.cost;
+        role_spend[eval.role_idx] += eval.cost;
+        role_count[eval.role_idx] = role_count[eval.role_idx].saturating_add(1);
+        if eval.is_utility_skirmisher {
+            utility_skirmisher_count = utility_skirmisher_count.saturating_add(1);
+        }
+        if eval.is_heavy_artillery {
+            heavy_artillery_count = heavy_artillery_count.saturating_add(1);
+        }
     }
 
     if !verify_trade_invariants(view, &counts, total_budget) {
