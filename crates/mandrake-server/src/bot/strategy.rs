@@ -5529,7 +5529,7 @@ fn choose_detonator_goal<W: BotWorldView + ?Sized>(
         .max()
         .unwrap_or(3 * WORLD_UNITS_PER_CELL)
         .max(3 * WORLD_UNITS_PER_CELL);
-    let safe_sep = (max_blast + 2 * WORLD_UNITS_PER_CELL).max(6 * WORLD_UNITS_PER_CELL);
+    let safe_sep = (max_blast + 3 * WORLD_UNITS_PER_CELL).max(9 * WORLD_UNITS_PER_CELL);
 
     let mut repel_points: Vec<(i32, i32)> = friendly_anchors.to_vec();
     let mut friendly_unit_positions: Vec<(i32, i32)> = Vec::new();

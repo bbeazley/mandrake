@@ -30,11 +30,13 @@ use crate::bot::world::{
 
 const DEFAULT_FF_MARGIN_WU: i32 = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
 const DETONATOR_EVADE_RADIUS_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
-const DETONATOR_SAFETY_MIN_CLEARANCE_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
-const DETONATOR_SAFETY_THREAT_RANGE_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
+const DETONATOR_SAFETY_MIN_CLEARANCE_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
+const DETONATOR_SAFETY_THREAT_RANGE_WU: i32 = 18 * WORLD_UNITS_PER_CELL;
 const DETONATOR_SAFETY_FRIENDLY_VALUE_MIN: i32 = 300;
 const DETONATOR_SAFETY_COOLDOWN_TICKS: u32 = 36;
 const DETONATOR_SAFETY_MOVE_PROTECT_TICKS: u32 = 30;
+const URGENT_EXPLOSIVE_THREAT_RANGE_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
+const URGENT_EXPLOSIVE_THREAT_BONUS: i32 = 350;
 const EVASION_COOLDOWN_TICKS: u32 = 24;
 const SCATTER_EVASION_COOLDOWN_TICKS: u32 = 75;
 const EVASION_MOVE_PROTECT_TICKS: u32 = 16;
@@ -1805,6 +1807,44 @@ fn choose_best_kite_destination(
     best.map_or(desired, |(_, pos)| pos)
 }
 
+fn explosive_carrier_blast_radius(action: UnitSpecialAction) -> i32 {
+    match action {
+        UnitSpecialAction::EquipInventorySlot {
+            blast_radius_wu, ..
+        }
+        | UnitSpecialAction::ReadyTargeted {
+            blast_radius_wu, ..
+        } => blast_radius_wu,
+        UnitSpecialAction::ReadyUntargeted {
+            effect_radius_wu,
+            friendly_fire_hazard,
+        } => {
+            if friendly_fire_hazard {
+                effect_radius_wu
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn is_urgent_explosive_threat<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    unit_idx: usize,
+    unit_pos: (i32, i32),
+) -> bool {
+    let is_explosive = roles.unit_profile(world, unit_idx).role == UnitRole::Detonator
+        || world
+            .scavenged_item_action(unit_idx)
+            .is_some_and(|action| explosive_carrier_blast_radius(action) > 0);
+    is_explosive
+        && snapshot.friendly_points.iter().any(|&(fp, _)| {
+            distance2d(fp.0 - unit_pos.0, fp.1 - unit_pos.1) <= URGENT_EXPLOSIVE_THREAT_RANGE_WU
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
     world: &W,
@@ -1850,7 +1890,8 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
 
     let prev_ranged_target = memory.last_ranged_target;
     let mut prev_target_alive_in_window = false;
-    let mut best_target: Option<(i32, usize)> = None;
+    let mut prev_target_is_urgent = false;
+    let mut best_target: Option<(i32, usize, bool)> = None;
     for idx in 0..world.unit_count() {
         let Some(enemy) = world.unit(idx) else {
             continue;
@@ -1892,17 +1933,27 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
                 continue;
             }
         }
+        let is_urgent = is_urgent_explosive_threat(world, roles, snapshot, idx, enemy.position);
         let is_prev_target = prev_ranged_target.is_some_and(|(last_id, _)| last_id == enemy.id);
         if is_prev_target {
             prev_target_alive_in_window = true;
+            prev_target_is_urgent = is_urgent;
         }
         let enemy_profile = roles.unit_profile(world, idx);
-        let role_priority = match enemy_profile.role {
+        let is_explosive_carrier = world
+            .scavenged_item_action(idx)
+            .is_some_and(|action| explosive_carrier_blast_radius(action) > 0);
+        let base_role_priority = match enemy_profile.role {
             UnitRole::Detonator => 2_000,
             UnitRole::ExplosiveArtillery => 1_200,
             UnitRole::HealerSupport => 900,
             UnitRole::RangedDirect => 600,
             UnitRole::MeleeVanguard => 200,
+        };
+        let role_priority = if is_explosive_carrier {
+            base_role_priority.max(1_200)
+        } else {
+            base_role_priority
         };
         let low_hp_bonus = (100 - enemy.hp_percent()).clamp(0, 100) * 6;
         let in_range_bonus = if dist <= max_range { 400 } else { 0 };
@@ -1925,6 +1976,11 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         } else {
             0
         };
+        let urgent_bonus = if is_urgent {
+            URGENT_EXPLOSIVE_THREAT_BONUS
+        } else {
+            0
+        };
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
             let t_feats = extract_target_features_view(
@@ -1937,16 +1993,19 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
                 idx,
             );
             let learned = policy.score_target(&t_feats);
-            ((heuristic_score * (100 - w / 2)) / 100) + ((learned * 2 * w) / 100) + stickiness_bonus
+            ((heuristic_score * (100 - w / 2)) / 100)
+                + ((learned * 2 * w) / 100)
+                + stickiness_bonus
+                + urgent_bonus
         } else {
-            heuristic_score + stickiness_bonus
+            heuristic_score + stickiness_bonus + urgent_bonus
         };
-        if best_target.is_none_or(|(b, _)| score > b) {
-            best_target = Some((score, idx));
+        if best_target.is_none_or(|(b, _, _)| score > b) {
+            best_target = Some((score, idx, is_urgent));
         }
     }
 
-    let Some((_, target_idx)) = best_target else {
+    let Some((_, target_idx, target_is_urgent)) = best_target else {
         return Vec::new();
     };
     let Some(target) = world.unit(target_idx) else {
@@ -1960,9 +2019,11 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
         if last_id == target_id && elapsed < RANGED_FOCUS_SAME_TARGET_COOLDOWN_TICKS {
             return Vec::new();
         }
+        let urgent_override = target_is_urgent && !prev_target_is_urgent;
         if last_id != target_id
             && prev_target_alive_in_window
             && elapsed < RANGED_FOCUS_SWITCH_COOLDOWN_TICKS
+            && !urgent_override
         {
             return Vec::new();
         }
@@ -1992,6 +2053,14 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
                         cur_enemy.position.0 - u.position.0,
                         cur_enemy.position.1 - u.position.1,
                     ) <= profile.max_range + WORLD_UNITS_PER_CELL
+                    && !(target_is_urgent
+                        && !is_urgent_explosive_threat(
+                            world,
+                            roles,
+                            snapshot,
+                            cur_slot,
+                            cur_enemy.position,
+                        ))
                 {
                     return None;
                 }
@@ -2347,6 +2416,14 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             let profile = roles.unit_profile(world, idx);
             if profile.role == UnitRole::Detonator {
                 point_hazards.push((u.position, DETONATOR_EVADE_RADIUS_WU));
+            } else if let Some(action) = world.scavenged_item_action(idx) {
+                let blast_radius_wu = explosive_carrier_blast_radius(action);
+                if blast_radius_wu > 0 {
+                    point_hazards.push((
+                        u.position,
+                        (blast_radius_wu + 2 * WORLD_UNITS_PER_CELL).max(DETONATOR_EVADE_RADIUS_WU),
+                    ));
+                }
             }
         }
 

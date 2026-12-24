@@ -5,9 +5,10 @@ use mandrake_rec::{CommandPacket, CommandPayload, CommandType, WORLD_UNITS_PER_C
 use mandrake_server::bot::roles::default_melee_profile;
 use mandrake_server::bot::{
     BotBrain, BotCommandEncoder, BotDifficulty, BotPlayerInfo, BotWorldView, CellTerrainSample,
-    GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GENERAL_SPECIAL, GENERAL_STOP, HealerAction,
-    Myth2EngineWorldView, ObjectiveFlagView, PickableItemView, ProjectileFlightView,
-    StrategicPosture, TARGET_FLAG_SPECIAL, UnitProfile, UnitRole, UnitSpecialAction, UnitView,
+    GAME_TYPE_BODY_COUNT, GAME_TYPE_KING_OF_THE_HILL, GENERAL_SCATTER, GENERAL_SPECIAL,
+    GENERAL_STOP, HealerAction, Myth2EngineWorldView, ObjectiveFlagView, PickableItemView,
+    ProjectileFlightView, StrategicPosture, TARGET_FLAG_SPECIAL, UnitProfile, UnitRole,
+    UnitSpecialAction, UnitView,
 };
 use mandrake_sim::attack_ai::MonsterCombat;
 use mandrake_sim::engine_rng::{
@@ -1751,4 +1752,132 @@ fn melee_aoe_classifies_as_vanguard_and_homing_ranged_aoe_sets_flat_trajectory()
     let mortar = view.classify_definition(2);
     assert_eq!(mortar.role, UnitRole::ExplosiveArtillery);
     assert!(!mortar.flat_trajectory_explosive);
+}
+
+#[test]
+fn friendly_units_evade_approaching_explosive_carrier() {
+    let mut world = MockWorld::new(60);
+    world.add_unit(10, 1, 0, 0, (12, 16), 200);
+    world.add_unit(11, 2, 0, 0, (12, 17), 200);
+    let carrier_slot = world.add_unit(20, 0, 1, 1, (15, 16), 200);
+    world.scavenged.insert(
+        carrier_slot,
+        UnitSpecialAction::ReadyTargeted {
+            min_range_wu: WORLD_UNITS_PER_CELL,
+            range_wu: 8 * WORLD_UNITS_PER_CELL,
+            blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+            projectile_speed: 256,
+            media_extinguished: false,
+            high_arc: true,
+            attack_location_only: false,
+            use_special_flag: true,
+        },
+    );
+
+    let mut brain = BotBrain::with_difficulty(901, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+    let evaded = pkts.iter().any(|p| match &p.payload {
+        CommandPayload::General(g) => {
+            g.action == GENERAL_SCATTER && g.unit_ids.contains(&10) && g.unit_ids.contains(&11)
+        }
+        CommandPayload::Movement(m) => {
+            (m.unit_ids.contains(&10) || m.unit_ids.contains(&11))
+                && m.waypoints
+                    .first()
+                    .is_some_and(|wp| wp.x < 12 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(
+        evaded,
+        "friendly units must evade approaching MeleeVanguard carrying an explosive item: {pkts:?}"
+    );
+}
+
+#[test]
+fn ranged_focus_fire_prioritizes_approaching_explosive_carrier_and_overrides_cooldown() {
+    let mut world = MockWorld::new(60);
+    let archer1 = world.add_unit(10, 2, 0, 0, (8, 16), 200);
+    let archer2 = world.add_unit(11, 2, 0, 0, (8, 17), 200);
+    let closer_melee = world.add_unit(20, 0, 1, 1, (13, 16), 200);
+
+    let mut brain = BotBrain::with_difficulty(902, 1, 0, BotDifficulty::Hard);
+    let first = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        first.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::Target(t) if t.target_ids == vec![20]
+        )),
+        "ranged units should initially focus-fire the closer melee unit: {first:?}"
+    );
+
+    world.tick = 80;
+    world.units[archer1].has_target_order = true;
+    world.units[archer1].target_slot = Some(closer_melee);
+    world.units[archer2].has_target_order = true;
+    world.units[archer2].target_slot = Some(closer_melee);
+    let carrier_slot = world.add_unit(21, 0, 1, 1, (15, 16), 200);
+    world.scavenged.insert(
+        carrier_slot,
+        UnitSpecialAction::ReadyTargeted {
+            min_range_wu: WORLD_UNITS_PER_CELL,
+            range_wu: 8 * WORLD_UNITS_PER_CELL,
+            blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+            projectile_speed: 256,
+            media_extinguished: false,
+            high_arc: true,
+            attack_location_only: false,
+            use_special_flag: true,
+        },
+    );
+
+    let second = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        second.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::Target(t)
+                if t.target_ids == vec![21] && (t.unit_ids.contains(&10) || t.unit_ids.contains(&11))
+        )),
+        "ranged focus-fire must switch onto approaching explosive carrier within 12 cells even during switch cooldown: {second:?}"
+    );
+}
+
+#[test]
+fn live_detonator_relocates_at_bow_range_and_enforces_eight_cell_clearance() {
+    let mut world = MockWorld::new(60);
+    let wight_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::Detonator,
+        blast_radius: 3 * WORLD_UNITS_PER_CELL,
+        unit_weight: 200,
+        is_undead: true,
+        self_detonation_untargeted: true,
+        ..default_melee_profile()
+    });
+
+    world.add_unit(10, wight_def, 0, 0, (12, 16), 100);
+    world.add_unit(11, 2, 0, 0, (10, 16), 200);
+    world.add_unit(12, 2, 0, 0, (10, 15), 200);
+    world.add_unit(20, 2, 1, 1, (26, 16), 200);
+
+    let mut brain = BotBrain::with_difficulty(903, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+
+    let det_move = pkts.iter().find_map(|p| match &p.payload {
+        CommandPayload::Movement(m) if m.unit_ids == vec![10] => m.waypoints.last().copied(),
+        _ => None,
+    });
+    let dest = det_move.expect(
+        "live detonator near friendly archers must relocate when enemy archer is 14 cells away",
+    );
+    let friendly_center = (10 * WORLD_UNITS_PER_CELL, 15 * WORLD_UNITS_PER_CELL + 256);
+    let dx = i64::from(dest.x - friendly_center.0);
+    let dy = i64::from(dest.y - friendly_center.1);
+    let min_clear = i64::from(8 * WORLD_UNITS_PER_CELL);
+    assert!(
+        dx * dx + dy * dy >= min_clear * min_clear,
+        "detonator escape waypoint ({}, {}) must enforce at least 8 cells clearance from friendly archers",
+        dest.x,
+        dest.y
+    );
 }
