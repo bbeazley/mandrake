@@ -5259,10 +5259,13 @@ fn partition_stretched_vanguard<W: BotWorldView + ?Sized>(
     influence: &InfluenceGrid,
     threat_pos: (i32, i32),
 ) -> Option<(Vec<usize>, (i32, i32))> {
-    const PACE_LEAD_TRIGGER_WU: i32 = 4 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2;
-    const PACE_LEAD_PULL_WU: i32 = 4 * WORLD_UNITS_PER_CELL;
-    const PACE_MIN_ENEMY_DIST_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
-    const PACE_RALLY_AHEAD_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
+    const PACE_LEAD_TRIGGER_WU: i32 = 2 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2;
+    const PACE_LEAD_PULL_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
+    const PACE_MIN_ENEMY_DIST_WU: i32 = 2 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2;
+    const PACE_RALLY_AHEAD_WU: i32 = WORLD_UNITS_PER_CELL / 2;
+    const RANGED_GAP_TRIGGER_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
+    const RANGED_GAP_MIN_ENEMY_DIST_WU: i32 = 3 * WORLD_UNITS_PER_CELL;
+    const RANGED_STAGING_AHEAD_WU: i32 = 6 * WORLD_UNITS_PER_CELL;
 
     let mut units: Vec<(usize, (i32, i32), i32)> = Vec::with_capacity(free_indices.len());
     for &idx in free_indices {
@@ -5301,11 +5304,42 @@ fn partition_stretched_vanguard<W: BotWorldView + ?Sized>(
     let adx = threat_pos.0 - bulk_center.0;
     let ady = threat_pos.1 - bulk_center.1;
     let alen = distance2d(adx, ady);
-    if alen < 4 * WORLD_UNITS_PER_CELL {
+    if alen < 2 * WORLD_UNITS_PER_CELL {
         return None;
     }
 
-    let mut any_triggered = false;
+    let ranged_axis = if !snapshot.friendly_ranged.is_empty() {
+        let mut rx = 0i64;
+        let mut ry = 0i64;
+        let mut rcount = 0i64;
+        for &idx in &snapshot.friendly_ranged {
+            if let Some(u) = world.unit(idx)
+                && u.alive
+            {
+                rx += i64::from(u.position.0);
+                ry += i64::from(u.position.1);
+                rcount += 1;
+            }
+        }
+        if rcount > 0 {
+            let rc = ((rx / rcount) as i32, (ry / rcount) as i32);
+            let rdx = threat_pos.0 - rc.0;
+            let rdy = threat_pos.1 - rc.1;
+            let rlen = distance2d(rdx, rdy);
+            if rlen > alen && rlen >= 2 * WORLD_UNITS_PER_CELL {
+                Some((rc, rdx, rdy, rlen))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut speed_triggered = false;
+    let mut ranged_triggered = false;
     let mut paced = Vec::new();
     for &(idx, pos, _) in &units {
         let ux = pos.0 - bulk_center.0;
@@ -5314,33 +5348,68 @@ fn partition_stretched_vanguard<W: BotWorldView + ?Sized>(
             / i64::from(alen)) as i32;
         let enemy_dist = nearest_enemy_position(snapshot, pos)
             .map_or(i32::MAX, |ep| distance2d(ep.0 - pos.0, ep.1 - pos.1));
+
+        let mut pull = false;
         if enemy_dist > PACE_MIN_ENEMY_DIST_WU {
             if proj > PACE_LEAD_TRIGGER_WU {
-                any_triggered = true;
+                speed_triggered = true;
             }
             if proj > PACE_LEAD_PULL_WU {
-                paced.push(idx);
+                pull = true;
             }
+        }
+        if let Some((rc, rdx, rdy, rlen)) = ranged_axis
+            && enemy_dist > RANGED_GAP_MIN_ENEMY_DIST_WU
+        {
+            let rux = pos.0 - rc.0;
+            let ruy = pos.1 - rc.1;
+            let rproj = ((i64::from(rux) * i64::from(rdx) + i64::from(ruy) * i64::from(rdy))
+                / i64::from(rlen)) as i32;
+            if rproj > RANGED_GAP_TRIGGER_WU {
+                ranged_triggered = true;
+                pull = true;
+            }
+        }
+        if pull {
+            paced.push(idx);
         }
     }
 
-    if !any_triggered || paced.is_empty() {
+    if (!speed_triggered && !ranged_triggered) || paced.is_empty() {
         return None;
     }
 
-    let raw_rally = (
+    let bulk_rally = (
         bulk_center.0
             + ((i64::from(adx) * i64::from(PACE_RALLY_AHEAD_WU)) / i64::from(alen)) as i32,
         bulk_center.1
             + ((i64::from(ady) * i64::from(PACE_RALLY_AHEAD_WU)) / i64::from(alen)) as i32,
     );
+    let (anchor_center, raw_rally, rally_offset) = if ranged_triggered
+        && let Some((rc, rdx, rdy, rlen)) = ranged_axis
+    {
+        let ranged_rally = (
+            rc.0 + ((i64::from(rdx) * i64::from(RANGED_STAGING_AHEAD_WU)) / i64::from(rlen)) as i32,
+            rc.1 + ((i64::from(rdy) * i64::from(RANGED_STAGING_AHEAD_WU)) / i64::from(rlen)) as i32,
+        );
+        let bulk_to_threat = distance2d(threat_pos.0 - bulk_rally.0, threat_pos.1 - bulk_rally.1);
+        let ranged_to_threat =
+            distance2d(threat_pos.0 - ranged_rally.0, threat_pos.1 - ranged_rally.1);
+        if ranged_to_threat > bulk_to_threat {
+            (rc, ranged_rally, RANGED_STAGING_AHEAD_WU)
+        } else {
+            (bulk_center, bulk_rally, PACE_RALLY_AHEAD_WU)
+        }
+    } else {
+        (bulk_center, bulk_rally, PACE_RALLY_AHEAD_WU)
+    };
     let rally_goal = if terrain
         .tile_at_world(raw_rally.0, raw_rally.1)
         .is_walkable()
     {
         raw_rally
     } else {
-        terrain.choose_vanguard_anchor(bulk_center, raw_rally, PACE_RALLY_AHEAD_WU, influence)
+        terrain.choose_vanguard_anchor(anchor_center, raw_rally, rally_offset, influence)
     };
 
     Some((paced, rally_goal))

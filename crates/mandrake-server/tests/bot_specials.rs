@@ -1881,3 +1881,99 @@ fn live_detonator_relocates_at_bow_range_and_enforces_eight_cell_clearance() {
         dest.y
     );
 }
+
+#[test]
+fn fast_melee_three_cells_ahead_still_rallies_at_close_approach() {
+    let mut world = MockWorld::new(60);
+    let slow_melee_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::MeleeVanguard,
+        base_speed: 24,
+        unit_weight: 200,
+        ..default_melee_profile()
+    });
+    let fast_melee_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::MeleeVanguard,
+        base_speed: 52,
+        unit_weight: 220,
+        ..default_melee_profile()
+    });
+
+    for i in 0..6 {
+        world.add_unit(10 + i, slow_melee_def, 0, 0, (12, 13 + i as i32), 200);
+    }
+    for i in 0..4 {
+        world.add_unit(20 + i, fast_melee_def, 0, 0, (15, 14 + i as i32), 200);
+    }
+    for i in 0..10 {
+        let slot = world.add_unit(
+            30 + i,
+            slow_melee_def,
+            1,
+            1,
+            (18 + (i as i32 % 2), 13 + (i as i32 / 2)),
+            200,
+        );
+        world.units[slot].position.0 += WORLD_UNITS_PER_CELL / 2;
+    }
+
+    let mut brain = BotBrain::with_difficulty(602, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+
+    let fast_rally = pkts.iter().find_map(|p| match &p.payload {
+        CommandPayload::Movement(m) if (20..24).all(|id| m.unit_ids.contains(&id)) => {
+            m.waypoints.last().copied()
+        }
+        _ => None,
+    });
+    let rally_wp = fast_rally.unwrap_or_else(|| {
+        panic!(
+            "fast melee 3 cells ahead and 3.5 cells from enemy should rally to slow bulk: {pkts:?}"
+        )
+    });
+    assert!(
+        rally_wp.x <= 13 * WORLD_UNITS_PER_CELL,
+        "fast melee must rally alongside slow melee bulk (x <= 13 cells), got x={}",
+        rally_wp.x / WORLD_UNITS_PER_CELL
+    );
+}
+
+#[test]
+fn vanguard_far_ahead_of_friendly_ranged_paces_to_stage_together() {
+    let mut world = MockWorld::new(60);
+    for i in 0..6 {
+        world.add_unit(10 + i, 0, 0, 0, (19, 13 + i as i32), 200);
+    }
+    for i in 0..2 {
+        world.add_unit(20 + i, 2, 0, 0, (6, 15 + i as i32), 200);
+    }
+    for i in 0..8 {
+        world.add_unit(
+            30 + i,
+            0,
+            1,
+            1,
+            (25 + (i as i32 % 2), 13 + (i as i32 / 2)),
+            200,
+        );
+    }
+
+    let mut brain = BotBrain::with_difficulty(603, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+
+    let vanguard_rally = pkts.iter().find_map(|p| match &p.payload {
+        CommandPayload::Movement(m) if (10..16).all(|id| m.unit_ids.contains(&id)) => {
+            m.waypoints.last().copied()
+        }
+        _ => None,
+    });
+    let rally_wp = vanguard_rally.unwrap_or_else(|| {
+        panic!("vanguard >10 cells ahead of friendly ranged should receive a pacing rally order: {pkts:?}")
+    });
+    assert!(
+        rally_wp.x < 16 * WORLD_UNITS_PER_CELL,
+        "vanguard 13 cells ahead of ranged must pull back to stage closer to archers (x < 16 cells), got x={}",
+        rally_wp.x / WORLD_UNITS_PER_CELL
+    );
+}
