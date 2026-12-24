@@ -753,3 +753,415 @@ fn doctrine_aware_trading_shifts_melee_and_ranged_while_preserving_safety_caps()
         "HighGroundAnchor should buy more ranged than TempoPush: hg={hg_ranged_sum} tempo={tempo_ranged_sum}"
     );
 }
+
+#[test]
+fn high_cost_super_unit_is_preserved_and_bought_over_cheap_melee() {
+    use mandrake_server::bot::verify_trade_invariants;
+
+    let profiles = vec![
+        UnitProfile {
+            role: UnitRole::MeleeVanguard,
+            unit_weight: 1200,
+            base_speed: 36,
+            attack_recovery_ticks: 80,
+            ..make_profile(UnitRole::MeleeVanguard, 1200)
+        },
+        UnitProfile {
+            role: UnitRole::MeleeVanguard,
+            unit_weight: 200,
+            base_speed: 48,
+            attack_recovery_ticks: 22,
+            ..make_profile(UnitRole::MeleeVanguard, 200)
+        },
+        UnitProfile {
+            role: UnitRole::RangedDirect,
+            max_range: 16 * 512,
+            unit_weight: 200,
+            base_speed: 42,
+            attack_recovery_ticks: 30,
+            ..make_profile(UnitRole::RangedDirect, 200)
+        },
+        UnitProfile {
+            role: UnitRole::HealerSupport,
+            unit_weight: 400,
+            base_speed: 44,
+            ..make_profile(UnitRole::HealerSupport, 400)
+        },
+    ];
+
+    let preserve_world = PreGameTradingWorld {
+        tick: 1,
+        profiles: profiles.clone(),
+        trade_view: UnitTradingView {
+            available_points: 0,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 12,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 2,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 2,
+                    initial_count: 12,
+                    min_count: 0,
+                    max_count: 20,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 10,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 4,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 3,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    let buy_world = PreGameTradingWorld {
+        tick: 1,
+        profiles,
+        trade_view: UnitTradingView {
+            available_points: 0,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 12,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 2,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 2,
+                    initial_count: 18,
+                    min_count: 0,
+                    max_count: 24,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 10,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 4,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 3,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    let total_budget = 44;
+    for seed in 1..=25 {
+        for diff in [BotDifficulty::Normal, BotDifficulty::Hard] {
+            let preserved = decode_trade_counts(&preserve_world, seed, diff);
+            assert!(verify_trade_invariants(
+                &preserve_world.trade_view,
+                &preserved,
+                total_budget
+            ));
+            assert!(
+                preserved[0] >= 1,
+                "super-unit must be preserved rather than sold for cheap melee (seed={seed}, diff={diff:?}, counts={preserved:?})"
+            );
+
+            let bought = decode_trade_counts(&buy_world, seed, diff);
+            assert!(verify_trade_invariants(
+                &buy_world.trade_view,
+                &bought,
+                total_budget
+            ));
+            assert!(
+                bought[0] >= 1,
+                "super-unit must be purchased over cheap melee (seed={seed}, diff={diff:?}, counts={bought:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn healer_cap_scales_with_high_cost_super_units_and_budget() {
+    use mandrake_server::bot::verify_trade_invariants;
+
+    let super_profiles = vec![
+        UnitProfile {
+            role: UnitRole::MeleeVanguard,
+            unit_weight: 1200,
+            base_speed: 42,
+            attack_recovery_ticks: 75,
+            ..make_profile(UnitRole::MeleeVanguard, 1200)
+        },
+        UnitProfile {
+            role: UnitRole::MeleeVanguard,
+            unit_weight: 300,
+            base_speed: 48,
+            attack_recovery_ticks: 22,
+            ..make_profile(UnitRole::MeleeVanguard, 300)
+        },
+        UnitProfile {
+            role: UnitRole::RangedDirect,
+            max_range: 16 * 512,
+            unit_weight: 200,
+            base_speed: 42,
+            attack_recovery_ticks: 30,
+            ..make_profile(UnitRole::RangedDirect, 200)
+        },
+        UnitProfile {
+            role: UnitRole::ExplosiveArtillery,
+            max_range: 10 * 512,
+            blast_radius: 2 * 512,
+            unit_weight: 500,
+            base_speed: 36,
+            attack_recovery_ticks: 40,
+            ..make_profile(UnitRole::ExplosiveArtillery, 500)
+        },
+        UnitProfile {
+            role: UnitRole::HealerSupport,
+            unit_weight: 400,
+            base_speed: 44,
+            ..make_profile(UnitRole::HealerSupport, 400)
+        },
+    ];
+
+    let medium_super_world = PreGameTradingWorld {
+        tick: 1,
+        profiles: super_profiles.clone(),
+        trade_view: UnitTradingView {
+            available_points: 10,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 12,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 2,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 3,
+                    initial_count: 8,
+                    min_count: 0,
+                    max_count: 16,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 2,
+                    initial_count: 4,
+                    min_count: 0,
+                    max_count: 12,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 5,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 3,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 4,
+                    cost: 4,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    let large_super_world = PreGameTradingWorld {
+        tick: 1,
+        profiles: super_profiles,
+        trade_view: UnitTradingView {
+            available_points: 20,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 12,
+                    initial_count: 2,
+                    min_count: 0,
+                    max_count: 3,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 3,
+                    initial_count: 12,
+                    min_count: 0,
+                    max_count: 20,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 2,
+                    initial_count: 6,
+                    min_count: 0,
+                    max_count: 16,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 5,
+                    initial_count: 1,
+                    min_count: 0,
+                    max_count: 3,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 4,
+                    cost: 4,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    let standard_large_world = PreGameTradingWorld {
+        tick: 1,
+        profiles: vec![
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 300,
+                base_speed: 48,
+                attack_recovery_ticks: 22,
+                ..make_profile(UnitRole::MeleeVanguard, 300)
+            },
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                max_range: 16 * 512,
+                unit_weight: 200,
+                base_speed: 42,
+                attack_recovery_ticks: 30,
+                ..make_profile(UnitRole::RangedDirect, 200)
+            },
+            UnitProfile {
+                role: UnitRole::ExplosiveArtillery,
+                max_range: 10 * 512,
+                blast_radius: 2 * 512,
+                unit_weight: 500,
+                base_speed: 36,
+                attack_recovery_ticks: 40,
+                ..make_profile(UnitRole::ExplosiveArtillery, 500)
+            },
+            UnitProfile {
+                role: UnitRole::HealerSupport,
+                unit_weight: 400,
+                base_speed: 44,
+                ..make_profile(UnitRole::HealerSupport, 400)
+            },
+        ],
+        trade_view: UnitTradingView {
+            available_points: 20,
+            already_applied: false,
+            rows: vec![
+                UnitTradeRowView {
+                    monster_def_index: 0,
+                    cost: 3,
+                    initial_count: 16,
+                    min_count: 0,
+                    max_count: 24,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 1,
+                    cost: 2,
+                    initial_count: 8,
+                    min_count: 0,
+                    max_count: 16,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 2,
+                    cost: 5,
+                    initial_count: 2,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+                UnitTradeRowView {
+                    monster_def_index: 3,
+                    cost: 4,
+                    initial_count: 0,
+                    min_count: 0,
+                    max_count: 4,
+                    tradable: true,
+                },
+            ],
+        },
+    };
+
+    for seed in 1..=20 {
+        for diff in [BotDifficulty::Normal, BotDifficulty::Hard] {
+            let med = decode_trade_counts(&medium_super_world, seed, diff);
+            assert!(verify_trade_invariants(
+                &medium_super_world.trade_view,
+                &med,
+                59
+            ));
+            assert!(med[0] >= 1, "expected super-unit in medium army: {med:?}");
+            assert_eq!(
+                med[4], 2,
+                "medium super-unit army should allow and buy 2 healers (seed={seed}, diff={diff:?}, counts={med:?})"
+            );
+
+            let large = decode_trade_counts(&large_super_world, seed, diff);
+            assert!(verify_trade_invariants(
+                &large_super_world.trade_view,
+                &large,
+                97
+            ));
+            assert!(
+                large[0] >= 1,
+                "expected super-unit in large army: {large:?}"
+            );
+            assert_eq!(
+                large[4], 3,
+                "large super-unit army (budget >= 80) should scale healer cap to 3 (seed={seed}, diff={diff:?}, counts={large:?})"
+            );
+
+            let std_large = decode_trade_counts(&standard_large_world, seed, diff);
+            assert!(verify_trade_invariants(
+                &standard_large_world.trade_view,
+                &std_large,
+                94
+            ));
+            assert_eq!(
+                std_large[3], 1,
+                "standard army without super-units must remain capped at 1 healer (seed={seed}, diff={diff:?}, counts={std_large:?})"
+            );
+        }
+    }
+}

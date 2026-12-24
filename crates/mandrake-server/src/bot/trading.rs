@@ -23,9 +23,17 @@ const HEAVY_ARTILLERY_MIN_RANGE_WU: i32 = 4 * WORLD_UNITS_PER_CELL;
 const HEAVY_ARTILLERY_RECOVERY_TICKS: i32 = 60;
 
 const MAX_HEALER_COUNT: i32 = 1;
+const MAX_SUPER_UNIT_HEALER_COUNT: i32 = 2;
+const MAX_LARGE_ARMY_SUPER_UNIT_HEALER_COUNT: i32 = 3;
 const MAX_UTILITY_SKIRMISHER_COUNT: i32 = 2;
 const MAX_HEAVY_ARTILLERY_COUNT: i32 = 2;
 const MAX_TOTAL_ARTILLERY_COUNT: i32 = 3;
+
+const SUPER_UNIT_MIN_COST: i64 = 6;
+const HIGH_TIER_SUPER_UNIT_MIN_COST: i64 = 10;
+const HEALER_SCALING_SUPER_UNIT_MIN_COST: i64 = 8;
+const LARGE_ARMY_HEALER_BUDGET: i64 = 80;
+const SUPER_UNIT_HEALER_ROLE_SHARE: i64 = 160;
 
 fn role_index(role: UnitRole) -> usize {
     match role {
@@ -60,6 +68,15 @@ fn is_heavy_artillery(profile: &UnitProfile) -> bool {
             || profile.min_range >= HEAVY_ARTILLERY_MIN_RANGE_WU)
 }
 
+fn is_super_unit(profile: &UnitProfile, cost: i64) -> bool {
+    cost >= SUPER_UNIT_MIN_COST
+        && !profile.can_throw_carried
+        && matches!(
+            profile.role,
+            UnitRole::MeleeVanguard | UnitRole::RangedDirect
+        )
+}
+
 #[derive(Debug, Clone, Copy)]
 struct EvaluatedRow {
     role_idx: usize,
@@ -70,6 +87,7 @@ struct EvaluatedRow {
     is_utility_skirmisher: bool,
     is_true_long_range: bool,
     is_heavy_artillery: bool,
+    is_super_unit: bool,
     efficiency: i64,
     tie_break: u32,
 }
@@ -144,6 +162,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
     let mut has_non_utility_melee = false;
     let mut has_non_utility_combat = false;
     let mut has_frontline = false;
+    let mut has_healer_scaling_super_unit = false;
 
     for row in &view.rows {
         let cost = i64::from(row.cost.max(0));
@@ -160,6 +179,9 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             }
             if is_true_long_range(&profile) {
                 has_true_long_range = true;
+            }
+            if is_super_unit(&profile, cost) && cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
+                has_healer_scaling_super_unit = true;
             }
         }
         if can_trade && !profile.can_throw_carried {
@@ -205,6 +227,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             adjusted_val * 100
         };
 
+        let super_unit = is_super_unit(profile, cost);
         let mut quality_mult = 100i64;
         match profile.role {
             UnitRole::MeleeVanguard => {
@@ -212,13 +235,16 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
                     let speed_ratio = ((i64::from(profile.base_speed) * 100)
                         / i64::from(role_max_speed[ROLE_MELEE]))
                     .clamp(25, 100);
-                    let speed_mult = 40 + (speed_ratio * 80) / 100;
+                    let mut speed_mult = 40 + (speed_ratio * 80) / 100;
+                    if super_unit {
+                        speed_mult = speed_mult.max(100);
+                    }
                     quality_mult = (quality_mult * speed_mult) / 100;
                 }
                 if profile.attack_recovery_ticks > 0 {
                     let rec_mult = if profile.attack_recovery_ticks <= 25 {
                         108
-                    } else if profile.attack_recovery_ticks <= 45 {
+                    } else if super_unit || profile.attack_recovery_ticks <= 45 {
                         100
                     } else if profile.attack_recovery_ticks <= 75 {
                         85
@@ -251,7 +277,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
                 if profile.attack_recovery_ticks > 0 {
                     let rec_mult = if profile.attack_recovery_ticks <= 35 {
                         105
-                    } else if profile.attack_recovery_ticks <= 60 {
+                    } else if super_unit || profile.attack_recovery_ticks <= 60 {
                         100
                     } else {
                         85
@@ -277,6 +303,15 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             UnitRole::Detonator | UnitRole::HealerSupport => {}
         }
 
+        if super_unit {
+            let elite_mult = if cost >= HIGH_TIER_SUPER_UNIT_MIN_COST {
+                130
+            } else {
+                118
+            };
+            quality_mult = (quality_mult * elite_mult) / 100;
+        }
+
         let efficiency = ((base_eff * quality_mult) / 100).max(1);
         evaluated.push(EvaluatedRow {
             role_idx: r_idx,
@@ -287,6 +322,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             is_utility_skirmisher: profile.can_throw_carried,
             is_true_long_range: is_true_long_range(profile),
             is_heavy_artillery: is_heavy_artillery(profile),
+            is_super_unit: super_unit,
             efficiency,
             tie_break: rng.next_u32(),
         });
@@ -300,6 +336,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
     let mut role_count = [0i32; ROLE_COUNT];
     let mut utility_skirmisher_count = 0i32;
     let mut heavy_artillery_count = 0i32;
+    let mut healer_scaling_super_unit_count = 0i32;
 
     for (row, eval) in view.rows.iter().zip(&evaluated) {
         let start = if eval.tradable {
@@ -325,6 +362,10 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         if eval.is_heavy_artillery {
             heavy_artillery_count = heavy_artillery_count.saturating_add(start_i32);
         }
+        if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
+            healer_scaling_super_unit_count =
+                healer_scaling_super_unit_count.saturating_add(start_i32);
+        }
         counts.push(start);
     }
 
@@ -332,7 +373,28 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         return None;
     }
 
-    let base_shares = apply_doctrine_role_shifts(base_role_shares(world.game_type()), doctrine);
+    for (i, (row, eval)) in view.rows.iter().zip(&evaluated).enumerate() {
+        if eval.tradable
+            && eval.is_super_unit
+            && row.initial_count > 0
+            && counts[i] == 0
+            && counts[i] < eval.max_count
+            && eval.cost <= total_budget - spent
+        {
+            counts[i] = 1;
+            spent = spent.saturating_add(eval.cost);
+            role_spend[eval.role_idx] = role_spend[eval.role_idx].saturating_add(eval.cost);
+            role_count[eval.role_idx] = role_count[eval.role_idx].saturating_add(1);
+            if eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
+                healer_scaling_super_unit_count = healer_scaling_super_unit_count.saturating_add(1);
+            }
+        }
+    }
+
+    let mut base_shares = apply_doctrine_role_shifts(base_role_shares(world.game_type()), doctrine);
+    if has_healer_scaling_super_unit {
+        base_shares[ROLE_HEALER] = base_shares[ROLE_HEALER].max(SUPER_UNIT_HEALER_ROLE_SHARE);
+    }
     let present_sum: i64 = (0..ROLE_COUNT)
         .filter(|&r| role_present[r])
         .map(|r| base_shares[r])
@@ -364,12 +426,22 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         let mut best_score = i64::MIN;
         let mut best_tie = 0u32;
 
+        let healer_cap = if healer_scaling_super_unit_count > 0 {
+            if total_budget >= LARGE_ARMY_HEALER_BUDGET {
+                MAX_LARGE_ARMY_SUPER_UNIT_HEALER_COUNT
+            } else {
+                MAX_SUPER_UNIT_HEALER_COUNT
+            }
+        } else {
+            MAX_HEALER_COUNT
+        };
+
         for (i, eval) in evaluated.iter().enumerate() {
             if !eval.tradable || counts[i] >= eval.max_count || eval.cost > remaining {
                 continue;
             }
             let r = eval.role_idx;
-            if r == ROLE_HEALER && role_count[ROLE_HEALER] >= MAX_HEALER_COUNT {
+            if r == ROLE_HEALER && role_count[ROLE_HEALER] >= healer_cap {
                 continue;
             }
             if eval.is_utility_skirmisher
@@ -439,6 +511,9 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         }
         if eval.is_heavy_artillery {
             heavy_artillery_count = heavy_artillery_count.saturating_add(1);
+        }
+        if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
+            healer_scaling_super_unit_count = healer_scaling_super_unit_count.saturating_add(1);
         }
     }
 
