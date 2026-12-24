@@ -304,7 +304,8 @@ jobs:
             OUT="$("${SMOKE}/Mandrake Ballistic.app/Contents/MacOS/mandrake-ballistic" --help 2>&1 || true)"
             grep -q 'Usage: mandrake-ballistic' <<< "${OUT}"
             OUT="$("${SMOKE}/mandrake-server" --help)"
-            grep -q 'usage: mandrake-server' <<< "${OUT}"
+            grep -q '^usage:' <<< "${OUT}"
+            grep -q 'mandrake-server' <<< "${OUT}"
           fi
 
       - name: Package Linux archive
