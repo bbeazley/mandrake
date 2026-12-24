@@ -205,6 +205,7 @@ fn make_profile(role: UnitRole, weight: i32) -> UnitProfile {
         base_speed: 12,
         attack_recovery_ticks: 15,
         duds_in_water: false,
+        flat_trajectory_explosive: false,
         self_detonation_untargeted: false,
         heal_untargeted: false,
         is_undead: false,

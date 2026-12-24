@@ -52,7 +52,8 @@ const SATCHEL_TRAP_COOLDOWN_TICKS: u32 = 90;
 const SATCHEL_RETREAT_DELAY_TICKS: u32 = 10;
 const COMBAT_SPECIAL_COOLDOWN_TICKS: u32 = 90;
 const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
-const FF_STOP_COOLDOWN_TICKS: u32 = 40;
+const FF_STOP_COOLDOWN_TICKS: u32 = 60;
+const CORRIDOR_LEAD_TICKS: i32 = 15;
 const ARTILLERY_ATKLOC_COOLDOWN_TICKS: u32 = 25;
 const FOCUS_HYSTERESIS_TICKS: u32 = 20;
 const MELEE_POUNCE_GLOBAL_COOLDOWN_TICKS: u32 = 45;
@@ -895,6 +896,15 @@ fn handle_friendly_fire_gate_and_artillery<
                     && impact_dist >= profile.min_range
                     && impact_dist <= profile.max_range
                     && !(check_wet && is_impact_wet_with_roll(world, art_pos, impact))
+                    && !(profile.flat_trajectory_explosive
+                        && has_friendly_in_firing_corridor_view(
+                            world,
+                            bot_team,
+                            art_idx,
+                            art_pos,
+                            impact,
+                            profile.blast_radius,
+                        ))
                     && (!params.enable_ballistic_los
                         || world.has_clear_ballistic_los(
                             art_pos,
@@ -1084,6 +1094,18 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
                 if check_wet && is_impact_wet_with_roll(world, art_pos, pt) {
                     continue;
                 }
+                if profile.flat_trajectory_explosive
+                    && has_friendly_in_firing_corridor_view(
+                        world,
+                        bot_team,
+                        art_idx,
+                        art_pos,
+                        pt,
+                        profile.blast_radius,
+                    )
+                {
+                    continue;
+                }
                 if params.enable_ballistic_los {
                     let pt_z = world.sample_ground_z(pt);
                     if !world.has_clear_ballistic_los(art_pos, art_z, pt, pt_z, true) {
@@ -1132,6 +1154,56 @@ fn is_impact_wet_with_roll<W: BotWorldView + ?Sized>(
     world.is_point_wet_for_explosives(ahead)
 }
 
+fn has_friendly_in_firing_corridor_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    art_idx: usize,
+    art_pos: (i32, i32),
+    impact: (i32, i32),
+    blast_radius: i32,
+) -> bool {
+    let corridor_radius = blast_radius.clamp(WORLD_UNITS_PER_CELL, 2 * WORLD_UNITS_PER_CELL);
+    let min_shooter_dist = WORLD_UNITS_PER_CELL;
+    let abx = i64::from(impact.0 - art_pos.0);
+    let aby = i64::from(impact.1 - art_pos.1);
+    let blocks_point = |p: (i32, i32)| -> bool {
+        if distance2d(p.0 - art_pos.0, p.1 - art_pos.1) <= min_shooter_dist {
+            return false;
+        }
+        let dot = i64::from(p.0 - art_pos.0) * abx + i64::from(p.1 - art_pos.1) * aby;
+        dot > 0 && point_to_segment_distance(p, art_pos, impact) <= corridor_radius
+    };
+
+    for idx in 0..world.unit_count() {
+        if idx == art_idx {
+            continue;
+        }
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        if !u.is_friendly_or_allied_present(world, bot_team) {
+            continue;
+        }
+        if blocks_point(u.position) {
+            return true;
+        }
+        if u.velocity != (0, 0) {
+            let projected = (
+                u.position
+                    .0
+                    .saturating_add(u.velocity.0.saturating_mul(CORRIDOR_LEAD_TICKS)),
+                u.position
+                    .1
+                    .saturating_add(u.velocity.1.saturating_mul(CORRIDOR_LEAD_TICKS)),
+            );
+            if blocks_point(projected) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
@@ -1149,6 +1221,18 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
         if check_wet && is_impact_wet_with_roll(world, art.position, art.attack_location) {
             return true;
         }
+        if profile.flat_trajectory_explosive
+            && has_friendly_in_firing_corridor_view(
+                world,
+                bot_team,
+                art_idx,
+                art.position,
+                art.attack_location,
+                profile.blast_radius,
+            )
+        {
+            return true;
+        }
         let score = friendly_fire_score_with_weights_view(
             world,
             roles,
@@ -1161,7 +1245,8 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
         return score <= 0;
     }
 
-    if let Some(target_idx) = art.target_slot
+    if (art.has_target_order || art.in_melee_swing)
+        && let Some(target_idx) = art.target_slot
         && let Some(target_unit) = world.unit(target_idx)
         && target_unit.id != 0
     {
@@ -1172,6 +1257,18 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
             profile.projectile_speed,
         );
         if check_wet && is_impact_wet_with_roll(world, art.position, impact) {
+            return true;
+        }
+        if profile.flat_trajectory_explosive
+            && has_friendly_in_firing_corridor_view(
+                world,
+                bot_team,
+                art_idx,
+                art.position,
+                impact,
+                profile.blast_radius,
+            )
+        {
             return true;
         }
         let score = friendly_fire_score_with_weights_view(
@@ -1225,6 +1322,18 @@ fn is_auto_engage_artillery_unsafe<W: BotWorldView + ?Sized>(
             profile.projectile_speed,
         );
         if check_wet && is_impact_wet_with_roll(world, art.position, impact) {
+            return true;
+        }
+        if profile.flat_trajectory_explosive
+            && has_friendly_in_firing_corridor_view(
+                world,
+                bot_team,
+                art_idx,
+                art.position,
+                impact,
+                profile.blast_radius,
+            )
+        {
             return true;
         }
         return friendly_fire_score_with_weights_view(
@@ -1332,6 +1441,18 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
         );
         let impact_wet = check_wet && is_impact_wet_with_roll(world, art_pos, impact);
         if impact_wet && params.wet_dud_penalty >= 2_000 {
+            continue;
+        }
+        if profile.flat_trajectory_explosive
+            && has_friendly_in_firing_corridor_view(
+                world,
+                bot_team,
+                art_idx,
+                art_pos,
+                impact,
+                profile.blast_radius,
+            )
+        {
             continue;
         }
         if params.enable_ballistic_los {
@@ -4960,6 +5081,7 @@ mod tests {
                 base_speed: 10,
                 attack_recovery_ticks: 30,
                 duds_in_water: true,
+                flat_trajectory_explosive: false,
                 self_detonation_untargeted: false,
                 heal_untargeted: false,
                 is_undead: false,

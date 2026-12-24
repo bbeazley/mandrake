@@ -1257,6 +1257,7 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
         base_speed,
         attack_recovery_ticks: best_recovery_ticks,
         duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
+        flat_trajectory_explosive: false,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
         is_undead: mons.flags & MONS_DEF_FLAG_UNDEAD != 0,

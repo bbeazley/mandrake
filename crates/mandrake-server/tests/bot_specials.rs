@@ -1580,3 +1580,175 @@ fn medium_melee_group_stays_unified_instead_of_splitting_flank_wing() {
         uphill_plan.posture
     );
 }
+
+#[test]
+fn flat_trajectory_explosive_guards_firing_corridor_and_redirects_or_stops() {
+    let mut world = MockWorld::new(60);
+    let warlock_def = world.profiles.len();
+    world.profiles.push(UnitProfile {
+        role: UnitRole::ExplosiveArtillery,
+        max_range: 12 * WORLD_UNITS_PER_CELL,
+        blast_radius: 2 * WORLD_UNITS_PER_CELL,
+        unit_weight: 400,
+        flat_trajectory_explosive: true,
+        ..default_melee_profile()
+    });
+
+    let art_slot = world.add_unit(10, warlock_def, 0, 0, (10, 16), 200);
+    world.add_unit(11, 0, 0, 0, (14, 16), 200);
+    let blocked_enemy = world.add_unit(20, 0, 1, 1, (19, 16), 200);
+    world.units[art_slot].has_target_order = true;
+    world.units[art_slot].target_slot = Some(blocked_enemy);
+
+    let mut stop_brain = BotBrain::with_difficulty(801, 1, 0, BotDifficulty::Hard);
+    let stop_pkts = stop_brain.tick_view(&world, &MockEncoder);
+    assert!(
+        !stop_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::Target(t) if t.unit_ids.contains(&10) && t.target_ids == vec![20]
+        )),
+        "flat-trajectory artillery must not target enemy through friendly in firing corridor: {stop_pkts:?}"
+    );
+    assert!(
+        stop_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "flat-trajectory artillery aiming through friendly with no safe target must stop: {stop_pkts:?}"
+    );
+
+    let mut redirect_world = MockWorld::new(60);
+    let warlock_def = redirect_world.profiles.len();
+    redirect_world.profiles.push(UnitProfile {
+        role: UnitRole::ExplosiveArtillery,
+        max_range: 12 * WORLD_UNITS_PER_CELL,
+        blast_radius: 2 * WORLD_UNITS_PER_CELL,
+        unit_weight: 400,
+        flat_trajectory_explosive: true,
+        ..default_melee_profile()
+    });
+    let art_slot = redirect_world.add_unit(10, warlock_def, 0, 0, (10, 16), 200);
+    redirect_world.add_unit(11, 0, 0, 0, (14, 16), 200);
+    let blocked_enemy = redirect_world.add_unit(20, 0, 1, 1, (19, 16), 200);
+    let _clear_enemy = redirect_world.add_unit(21, 0, 1, 1, (15, 22), 200);
+    redirect_world.units[art_slot].has_target_order = true;
+    redirect_world.units[art_slot].target_slot = Some(blocked_enemy);
+
+    let mut redirect_brain = BotBrain::with_difficulty(802, 1, 0, BotDifficulty::Hard);
+    let redirect_pkts = redirect_brain.tick_view(&redirect_world, &MockEncoder);
+    assert!(
+        redirect_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::Target(t) if t.unit_ids == vec![10] && t.target_ids == vec![21]
+        )),
+        "flat-trajectory artillery should redirect to enemy with a clear corridor: {redirect_pkts:?}"
+    );
+}
+
+#[test]
+fn idle_artillery_with_passive_target_slot_does_not_spam_stop() {
+    let mut boxed = MockWorld::new(60);
+    let art_slot = boxed.add_unit(10, 1, 0, 0, (10, 20), 200);
+    boxed.add_unit(11, 0, 0, 0, (16, 20), 200);
+    boxed.add_unit(12, 0, 0, 0, (18, 20), 200);
+    boxed.add_unit(13, 0, 0, 0, (17, 19), 200);
+    boxed.add_unit(14, 0, 0, 0, (17, 21), 200);
+    let enemy_slot = boxed.add_unit(20, 0, 1, 1, (17, 20), 200);
+
+    boxed.units[art_slot].has_target_order = false;
+    boxed.units[art_slot].has_attack_location_order = false;
+    boxed.units[art_slot].in_melee_swing = false;
+    boxed.units[art_slot].target_slot = Some(enemy_slot);
+
+    let mut brain = BotBrain::with_difficulty(803, 1, 0, BotDifficulty::Hard);
+    for tick in [60u32, 120, 180, 240] {
+        boxed.tick = tick;
+        let pkts = brain.tick_view(&boxed, &MockEncoder);
+        assert!(
+            !pkts.iter().any(|p| matches!(
+                &p.payload,
+                CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+            )),
+            "idle artillery with passive target_slot must not emit GENERAL_STOP at tick {tick}: {pkts:?}"
+        );
+    }
+
+    boxed.tick = 300;
+    boxed.units[art_slot].in_melee_swing = true;
+    let active_pkts = brain.tick_view(&boxed, &MockEncoder);
+    assert!(
+        active_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "actively attacking artillery aiming into friendlies must emit GENERAL_STOP: {active_pkts:?}"
+    );
+
+    boxed.tick = 350;
+    let cooldown_pkts = brain.tick_view(&boxed, &MockEncoder);
+    assert!(
+        !cooldown_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "GENERAL_STOP cooldown must remain active for 60 ticks: {cooldown_pkts:?}"
+    );
+}
+
+#[test]
+fn melee_aoe_classifies_as_vanguard_and_homing_ranged_aoe_sets_flat_trajectory() {
+    let mut world = EngineWorld::default();
+
+    let proj_slam = FourCC(*b"pslm");
+    let proj_fireball = FourCC(*b"pfbl");
+    let proj_mortar = FourCC(*b"pmrt");
+
+    world.catalog.insert_projectile(
+        proj_slam,
+        make_myth2_damage_proj(proj_slam, 120, 1024, 0, None),
+    );
+    world.catalog.insert_projectile(
+        proj_fireball,
+        make_myth2_damage_proj(proj_fireball, 120, 1024, 0x0000_0002, None),
+    );
+    world.catalog.insert_projectile(
+        proj_mortar,
+        make_myth2_damage_proj(proj_mortar, 150, 1536, 0x0001_0000, None),
+    );
+
+    world.monster_definitions.push(make_myth2_monster_def(
+        FourCC(*b"trow"),
+        0,
+        proj_slam,
+        (2 * WORLD_UNITS_PER_CELL) as i16,
+        0,
+    ));
+    world.monster_definitions.push(make_myth2_monster_def(
+        FourCC(*b"wrlk"),
+        0,
+        proj_fireball,
+        (10 * WORLD_UNITS_PER_CELL) as i16,
+        0,
+    ));
+    world.monster_definitions.push(make_myth2_monster_def(
+        FourCC(*b"mrtr"),
+        0,
+        proj_mortar,
+        (12 * WORLD_UNITS_PER_CELL) as i16,
+        0,
+    ));
+
+    let view = Myth2EngineWorldView::new(&world);
+
+    let trow = view.classify_definition(0);
+    assert_eq!(trow.role, UnitRole::MeleeVanguard);
+    assert!(!trow.flat_trajectory_explosive);
+
+    let warlock = view.classify_definition(1);
+    assert_eq!(warlock.role, UnitRole::ExplosiveArtillery);
+    assert!(warlock.flat_trajectory_explosive);
+
+    let mortar = view.classify_definition(2);
+    assert_eq!(mortar.role, UnitRole::ExplosiveArtillery);
+    assert!(!mortar.flat_trajectory_explosive);
+}

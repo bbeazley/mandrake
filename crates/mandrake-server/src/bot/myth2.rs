@@ -16,6 +16,7 @@ use mandrake_sim::passability::{
 };
 use mandrake_sim::projectile_groups::{ProjectileCatalog, lightning_tag};
 use mandrake_sim::projectiles::{FlightProjectile, OBJECT_AT_REST};
+use mandrake_tag::object::OBJECT_FLAG_FOLLOWS_GROUND;
 use mandrake_tag::projectile::{
     DAMAGE_FLAG_AREA, DAMAGE_FLAG_DELAYED_EXPLOSION, PROJECTILE_FLAG_DETONATES_WITHOUT_TARGET,
     ProjectileDefinition,
@@ -45,6 +46,8 @@ const MONSTER_FLAG8_HUNTING_PREY: u32 = 0x0000_2000;
 pub const OBJECT_FLAG_MEDIA_SUBMERGED: u32 = 0x0000_0080;
 pub const OBJECT_FLAG_NO_SHAPE: u32 = 0x0000_0200;
 pub const PROJECTILE_FLAG_MEDIA_EXTINGUISHED: u32 = 0x0001_0000;
+const PROJECTILE_FLAG_HOMING: u32 = 0x0000_0002;
+const PROJECTILE_FLAG_LIGHTNING: u32 = 0x0100_0000;
 pub const MONSTER_MODE_DYING: u8 = 13;
 pub const MONSTER_MODE_DEAD: u8 = 14;
 
@@ -1643,6 +1646,30 @@ pub fn is_projectile_extinguished_by_media(catalog: &ProjectileCatalog, proj_tag
         .is_some_and(|p| p.flags & PROJECTILE_FLAG_MEDIA_EXTINGUISHED != 0)
 }
 
+fn is_projectile_flat_trajectory(catalog: &ProjectileCatalog, proj_tag: FourCC) -> bool {
+    if let Some(proj) = catalog.projectiles.get(&proj_tag) {
+        if proj.flags & (PROJECTILE_FLAG_HOMING | PROJECTILE_FLAG_LIGHTNING) != 0
+            || lightning_tag(proj).is_some()
+            || catalog.lightnings.contains_key(&proj.tag_id)
+        {
+            return true;
+        }
+        if proj
+            .object
+            .and_then(|o| catalog.objects.get(&o))
+            .is_some_and(|obj| obj.flags & OBJECT_FLAG_FOLLOWS_GROUND != 0)
+        {
+            return true;
+        }
+    }
+    if let Some(fd) = catalog.flights.get(&proj_tag)
+        && (fd.physics.gravity >= 0 || fd.physics.flags & OBJECT_FLAG_FOLLOWS_GROUND != 0)
+    {
+        return true;
+    }
+    false
+}
+
 pub fn is_high_damage_linear_projectile(catalog: &ProjectileCatalog, proj_tag: FourCC) -> bool {
     let Some(proj) = catalog.projectiles.get(&proj_tag) else {
         return false;
@@ -1756,6 +1783,7 @@ fn classify_from_attacks(
 
     let mut has_explosive = false;
     let mut explosive_duds_in_water = false;
+    let mut explosive_flat_trajectory = false;
     let mut max_blast = 0i32;
 
     let mut best_combat_max_range = 0i32;
@@ -1832,9 +1860,12 @@ fn classify_from_attacks(
             .max(DEFAULT_PROJECTILE_SPEED_WU);
         best_proj_speed = best_proj_speed.max(speed);
 
-        if traits.is_explosive() {
+        if traits.is_explosive() && atk_max > MELEE_RANGE_THRESHOLD_WU {
             has_explosive = true;
             explosive_duds_in_water |= media_extinguished;
+            explosive_flat_trajectory |= atk
+                .projectile
+                .is_some_and(|p| is_projectile_flat_trajectory(catalog, p));
             max_blast = max_blast.max(traits.blast_radius.max(DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU));
         }
     }
@@ -1873,6 +1904,8 @@ fn classify_from_attacks(
         base_speed: i32::from(def.speed).max(0),
         attack_recovery_ticks: best_recovery_ticks,
         duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
+        flat_trajectory_explosive: role == UnitRole::ExplosiveArtillery
+            && explosive_flat_trajectory,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
         is_undead: def.flags & MONSTER_DEF_FLAG_UNDEAD != 0,
