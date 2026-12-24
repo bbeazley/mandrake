@@ -2188,7 +2188,7 @@ pub(crate) fn preset_popup_of(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn fps_after(step: u32, until: u32) -> FpsDisplay {
@@ -2357,7 +2357,7 @@ mod tests {
         );
     }
 
-    fn synthetic_hud(width: u32, height: u32) -> Hud {
+    pub(crate) fn synthetic_hud(width: u32, height: u32) -> Hud {
         let empty_art = || Art {
             raw: Vec::new(),
             coll: mandrake_tag::CollectionTag {

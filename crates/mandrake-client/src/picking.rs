@@ -500,9 +500,15 @@ pub(crate) struct PickWorld<'a> {
     pub(crate) scene: PickScene<'a>,
     pub(crate) selection: Vec<u32>,
     pub(crate) game: GamePicks<'a>,
+    pub(crate) overhead_map_click: Option<(i32, i32)>,
 }
 
 impl<'a> PickWorld<'a> {
+    pub(crate) fn with_overhead_map_click(mut self, point: Option<(i32, i32)>) -> Self {
+        self.overhead_map_click = point;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn myth2(
         sim: &'a dyn Myth2PickSim,
@@ -529,6 +535,7 @@ impl<'a> PickWorld<'a> {
                 local_time,
                 units: OnceCell::new(),
             }),
+            overhead_map_click: None,
         }
     }
 }
@@ -763,6 +770,9 @@ fn sort_for_walk(list: &mut [(u32, PickSurface)]) {
 
 impl selection_input::SelectionWorld for PickWorld<'_> {
     fn press_target(&mut self, cursor: (i16, i16)) -> selection_input::PressTarget {
+        if let Some(point) = self.overhead_map_click {
+            return selection_input::PressTarget::Ground { point };
+        }
         match &self.game {
             GamePicks::Myth2(g) => g.press_target(&self.scene, &self.selection, cursor),
             GamePicks::Tfl(g) => g.press_target(&self.scene, cursor),
@@ -770,6 +780,9 @@ impl selection_input::SelectionWorld for PickWorld<'_> {
     }
 
     fn pick_up_target(&mut self, cursor: (i16, i16), selection: &[u32]) -> Option<(i16, i16)> {
+        if self.overhead_map_click.is_some() {
+            return None;
+        }
         match &self.game {
             GamePicks::Myth2(g) => g.pick_up_target(&self.scene, cursor, selection),
             GamePicks::Tfl(g) => g.pick_up_target(&self.scene, cursor, selection),
@@ -777,6 +790,9 @@ impl selection_input::SelectionWorld for PickWorld<'_> {
     }
 
     fn polygon_target(&mut self, cursor: (i16, i16)) -> selection_input::PressTarget {
+        if let Some(point) = self.overhead_map_click {
+            return selection_input::PressTarget::Ground { point };
+        }
         match &self.game {
             GamePicks::Myth2(g) => g.polygon_target(&self.scene, cursor),
             GamePicks::Tfl(g) => g.surface(&self.scene, cursor),
@@ -805,6 +821,9 @@ impl selection_input::SelectionWorld for PickWorld<'_> {
     }
 
     fn gesture_point(&mut self, cursor: (i16, i16)) -> Option<(i32, i32)> {
+        if let Some(point) = self.overhead_map_click {
+            return Some(point);
+        }
         match &self.game {
             GamePicks::Myth2(g) => g.gesture_point(&self.scene, cursor),
             GamePicks::Tfl(g) => g.gesture_point(&self.scene, cursor),
@@ -1172,5 +1191,42 @@ mod tests {
             mandrake_render::mesh::block_triangles(&patched_mesh, lod.as_ref(), 10, 12).collect();
         assert_eq!(tris.len(), 8);
         assert!(tris.iter().all(|&(_, is_media)| !is_media));
+    }
+
+    #[test]
+    fn overhead_map_click_overrides_world_picks() {
+        use selection_input::SelectionWorld;
+
+        let mut raw = vec![0u8; MeshTag::HEADER_SIZE + 32 * 32 * MeshTag::CELL_SIZE];
+        raw[8..10].copy_from_slice(&1u16.to_be_bytes());
+        raw[10..12].copy_from_slice(&1u16.to_be_bytes());
+        raw[16..20].copy_from_slice(&((32 * 32 * MeshTag::CELL_SIZE) as u32).to_be_bytes());
+        let mesh = MeshTag::from_bytes(&raw).expect("synthetic mesh");
+        let sim = mandrake_sim::Simulation::new(0);
+        let camera = Camera::default();
+        let point = (12345, 67890);
+
+        let mut world = PickWorld::myth2(
+            &sim,
+            &mesh,
+            &camera,
+            (1280, 720),
+            None,
+            vec![1],
+            None,
+            ((0, 0), 0),
+        )
+        .with_overhead_map_click(Some(point));
+
+        assert_eq!(
+            world.press_target((10, 10)),
+            selection_input::PressTarget::Ground { point }
+        );
+        assert_eq!(
+            world.polygon_target((10, 10)),
+            selection_input::PressTarget::Ground { point }
+        );
+        assert_eq!(world.gesture_point((10, 10)), Some(point));
+        assert_eq!(world.pick_up_target((10, 10), &[1]), None);
     }
 }

@@ -615,6 +615,7 @@ impl<'a> PickWorld<'a> {
                 world: view.world,
                 models: view.models,
             }),
+            overhead_map_click: None,
         }
     }
 }
