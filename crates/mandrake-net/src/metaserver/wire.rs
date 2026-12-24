@@ -1495,8 +1495,9 @@ impl GameScorePacket {
     }
 }
 
-/// Set in [`GamePlayerTeamEntry::unused`] for a seat a bot plays. The original game leaves the field 0.
-pub const TEAM_ENTRY_BOT: u16 = 0x0001;
+/// Set in [`GamePlayerTeamEntry::unused`] for a seat a bot plays. The original game uses bit 0x0001 of this
+/// field (it marks each team's captain) and, in games seen on bagrada, no other bit.
+pub const TEAM_ENTRY_BOT: u16 = 0x8000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GamePlayerTeamEntry {
@@ -1504,7 +1505,8 @@ pub struct GamePlayerTeamEntry {
     /// isn't signed in).
     pub player_id: u32,
     pub team_index: i16,
-    /// 0 from the original game; Mandrake sets [`TEAM_ENTRY_BOT`] for a bot's seat.
+    /// Flags: the original game sets 0x0001 for the team's captain; Mandrake adds [`TEAM_ENTRY_BOT`] for a
+    /// bot's seat.
     pub unused: u16,
 }
 
