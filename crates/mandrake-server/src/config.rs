@@ -7,7 +7,9 @@ use anyhow::{Context, anyhow, bail, ensure};
 use mandrake_common::game_options::{
     CARRY_VETERANS, COOPERATIVE, HOST_OBSERVER, UNIT_TRADING, VETERANS,
 };
-use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, PluginList};
+use mandrake_net::game_description::{
+    FLAG_PASSWORD, GameDescription, MAX_PLUGINS, Plugin, PluginList,
+};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::m3::M3_HOST_OBSERVER;
 use mandrake_net::metaserver::wire::DEFAULT_LOGIN_PORT;
@@ -434,12 +436,14 @@ pub struct RotationEntry {
     pub map: [u8; 4],
     pub game_type: Option<i16>,
     pub time_limit_minutes: Option<i32>,
+    pub plugins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct GameConfig {
     pub description_file: Option<PathBuf>,
     pub map: Option<[u8; 4]>,
+    pub plugins: Vec<String>,
     pub game_type: Option<i16>,
     pub time_limit_minutes: Option<i32>,
     pub planning_time_seconds: Option<i32>,
@@ -527,6 +531,7 @@ impl Config {
             game: GameConfig {
                 description_file: None,
                 map: Some(DEFAULT_MYTH2_MAP),
+                plugins: Vec::new(),
                 game_type: Some(DEFAULT_MYTH2_GAME_TYPE),
                 time_limit_minutes: Some(DEFAULT_MYTH2_TIME_LIMIT_MINUTES),
                 planning_time_seconds: None,
@@ -648,21 +653,21 @@ impl Config {
             .ok_or_else(|| anyhow!("no data_dir"))?;
         let game_kind_raw = string(root.get("game_kind"), "game_kind")?;
         let game_item = root.get("game");
-        let (kind, game) = match (game_kind_raw.as_deref(), game_item) {
+        let (kind, game, has_game_plugins) = match (game_kind_raw.as_deref(), game_item) {
             (Some(_), Some(item)) if item.is_str() => {
                 bail!("game and game_kind cannot both be set as strings")
             }
             (None, Some(item)) if item.is_str() => {
                 let raw = item.as_str().expect("checked is_str");
-                (parse_game_kind(raw)?, GameConfig::default())
+                (parse_game_kind(raw)?, GameConfig::default(), false)
             }
             (raw, item) => {
                 let kind = match raw {
                     None => GameKind::Myth2,
                     Some(s) => parse_game_kind(s)?,
                 };
-                let game = match item {
-                    None => GameConfig::default(),
+                let (game, has_plugins) = match item {
+                    None => (GameConfig::default(), false),
                     Some(item) => {
                         let t = item
                             .as_table_like()
@@ -670,9 +675,14 @@ impl Config {
                         GameConfig::parse(t, base)?
                     }
                 };
-                (kind, game)
+                (kind, game, has_plugins)
             }
         };
+        ensure!(
+            kind == GameKind::Myth2
+                || (!has_game_plugins && !game.rotation.iter().any(|r| r.plugins.is_some())),
+            "[game] plugins is only supported for Myth II (game_kind = \"myth2\")"
+        );
         let tfl_wire_raw = string(root.get("tfl_wire"), "tfl_wire")?;
         let has_tfl_wire = tfl_wire_raw.is_some();
         let tfl_wire = match tfl_wire_raw.as_deref() {
@@ -925,6 +935,12 @@ impl Config {
         Ok(Some(plugin))
     }
 
+    pub fn effective_plugins_dir(&self) -> PathBuf {
+        self.plugins_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("plugins"))
+    }
+
     pub fn game_dir(&self) -> anyhow::Result<PathBuf> {
         let Some(plugins) = self
             .plugins_dir
@@ -1023,9 +1039,19 @@ impl Config {
         } else {
             g.time_limit_minutes
         };
+        let effective_plugins: Option<&[String]> = if use_first_rotation {
+            first_rotation
+                .and_then(|r| r.plugins.as_deref())
+                .or_else(|| (!g.plugins.is_empty()).then_some(g.plugins.as_slice()))
+        } else if !g.plugins.is_empty() {
+            Some(g.plugins.as_slice())
+        } else {
+            None
+        };
         if let Some(mesh) = effective_map {
             d.parameters.mesh = mesh;
             if g.description_file.is_none()
+                && effective_plugins.is_none()
                 && self.kind == GameKind::Myth2
                 && self.experimental_m3_maps
             {
@@ -1052,6 +1078,10 @@ impl Config {
                     }
                 }
             }
+        }
+        if let Some(plugin_names) = effective_plugins {
+            d.plugins = resolve_myth2_plugin_list(&self.effective_plugins_dir(), plugin_names)?;
+            d.parameters.plugin_count = d.plugins.0.len() as u16;
         }
         if let Some(t) = effective_game_type {
             d.parameters.game_type = t;
@@ -1153,7 +1183,7 @@ impl MetaserverHostConfig {
 }
 
 impl GameConfig {
-    fn parse(t: &dyn toml_edit::TableLike, base: &Path) -> anyhow::Result<GameConfig> {
+    fn parse(t: &dyn toml_edit::TableLike, base: &Path) -> anyhow::Result<(GameConfig, bool)> {
         let mut keys = TableKeys::new(t);
         let map = match string(keys.get("map"), "map")? {
             None => None,
@@ -1165,6 +1195,10 @@ impl GameConfig {
                 );
                 Some([b[0], b[1], b[2], b[3]])
             }
+        };
+        let (plugins, has_plugins) = match keys.get("plugins") {
+            None => (Vec::new(), false),
+            Some(item) => (parse_game_plugins(item, "[game] plugins")?, true),
         };
         let cooperative = match keys.get("cooperative") {
             None => None,
@@ -1231,20 +1265,24 @@ impl GameConfig {
             }
         };
         keys.finish("[game]")?;
-        Ok(GameConfig {
-            description_file,
-            map,
-            game_type,
-            time_limit_minutes,
-            planning_time_seconds,
-            difficulty,
-            max_players,
-            cooperative,
-            unit_trading,
-            veterans,
-            password,
-            rotation,
-        })
+        Ok((
+            GameConfig {
+                description_file,
+                map,
+                plugins,
+                game_type,
+                time_limit_minutes,
+                planning_time_seconds,
+                difficulty,
+                max_players,
+                cooperative,
+                unit_trading,
+                veterans,
+                password,
+                rotation,
+            },
+            has_plugins,
+        ))
     }
 }
 
@@ -1286,13 +1324,153 @@ impl RotationEntry {
                 Some(v as i32)
             }
         };
+        let plugins = match keys.get("plugins") {
+            None => None,
+            Some(item) => Some(parse_game_plugins(item, "[game.rotation] plugins")?),
+        };
         keys.finish("[game.rotation]")?;
         Ok(RotationEntry {
             map,
             game_type,
             time_limit_minutes,
+            plugins,
         })
     }
+}
+
+fn parse_game_plugins(item: &toml_edit::Item, key: &str) -> anyhow::Result<Vec<String>> {
+    let arr = item
+        .as_array()
+        .ok_or_else(|| anyhow!("{key}: must be an array of plugin names"))?;
+    ensure!(
+        arr.len() < MAX_PLUGINS,
+        "{key}: at most {} plugins",
+        MAX_PLUGINS - 1
+    );
+    let mut names = Vec::with_capacity(arr.len());
+    for v in arr.iter() {
+        let raw = v
+            .as_str()
+            .ok_or_else(|| anyhow!("{key}: plugin name is not a string"))?;
+        ensure!(!raw.trim().is_empty(), "{key}: plugin name cannot be empty");
+        ensure!(
+            !raw.bytes().any(|b| b < 0x20 || b == 0x7f),
+            "{key} {raw:?}: contains control characters"
+        );
+        names.push(raw.to_owned());
+    }
+    Ok(names)
+}
+
+struct InstalledMyth2Plugin {
+    plugin_name: String,
+    file_name: String,
+    file_stem: String,
+    header_name: String,
+    checksum: u32,
+    url: Vec<u8>,
+}
+
+fn scan_installed_myth2_plugins(plugins_dir: &Path) -> anyhow::Result<Vec<InstalledMyth2Plugin>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(plugins_dir)
+        .with_context(|| format!("plugins directory {}", plugins_dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+
+    let mut out = Vec::new();
+    for path in paths {
+        let Some(plugin_name) = mandrake_tag::tag_files::plugin_name(&path) else {
+            continue;
+        };
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(archive) = mandrake_tag::TagArchive::from_reader(Box::new(file)) else {
+            continue;
+        };
+        let header = archive.header();
+        if header.r#type != mandrake_tag::tag_files::TYPE_PLUGIN {
+            continue;
+        }
+        if header.signature != mandrake_tag::SBMonoHeader::SIG_DNG2
+            && header.signature != mandrake_tag::SBMonoHeader::SIG_MTH2
+        {
+            continue;
+        }
+        let checksum = u32::from_be_bytes(header.checksum);
+        if checksum == u32::MAX {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let file_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let header_name = header.name_as_str().trim().to_owned();
+        let url = mandrake_net::player_data::until_nul(&header.description).to_vec();
+        out.push(InstalledMyth2Plugin {
+            plugin_name,
+            file_name,
+            file_stem,
+            header_name,
+            checksum,
+            url,
+        });
+    }
+    Ok(out)
+}
+
+pub fn resolve_myth2_plugin_list(
+    plugins_dir: &Path,
+    names: &[String],
+) -> anyhow::Result<PluginList> {
+    if names.is_empty() {
+        return Ok(mandrake_session::net::plugins_for_map(&[]));
+    }
+    ensure!(
+        names.len() < MAX_PLUGINS,
+        "[game] plugins: at most {} plugins",
+        MAX_PLUGINS - 1
+    );
+    let installed = scan_installed_myth2_plugins(plugins_dir)?;
+    let mut resolved = Vec::with_capacity(names.len());
+    for spec in names {
+        let found = installed
+            .iter()
+            .find(|p| {
+                p.plugin_name.eq_ignore_ascii_case(spec) || p.file_name.eq_ignore_ascii_case(spec)
+            })
+            .or_else(|| {
+                installed
+                    .iter()
+                    .find(|p| !p.header_name.is_empty() && p.header_name.eq_ignore_ascii_case(spec))
+            })
+            .or_else(|| {
+                installed
+                    .iter()
+                    .find(|p| !p.file_stem.is_empty() && p.file_stem.eq_ignore_ascii_case(spec))
+            })
+            .ok_or_else(|| anyhow!("plugin {spec:?}: not found in {}", plugins_dir.display()))?;
+        resolved.push(Plugin {
+            checksum: found.checksum,
+            name: mandrake_rec::mac_roman::encode(&found.plugin_name),
+            url: found.url.clone(),
+        });
+    }
+    let list = mandrake_session::net::plugins_for_map(&resolved);
+    ensure!(
+        PluginList::read(&list.to_bytes()).ok().as_ref() == Some(&list),
+        "[game] plugins: plugin list does not fit in a game description"
+    );
+    Ok(list)
 }
 
 pub(crate) fn find_tfl_plugin(
@@ -2339,11 +2517,13 @@ mod tests {
                     map: *b"85gi",
                     game_type: Some(2),
                     time_limit_minutes: Some(15),
+                    plugins: None,
                 },
                 RotationEntry {
                     map: *b"10ph",
                     game_type: None,
                     time_limit_minutes: None,
+                    plugins: None,
                 },
             ]
         );
@@ -2400,5 +2580,235 @@ mod tests {
         ] {
             assert!(Config::parse(bad, base).is_err(), "{bad}");
         }
+    }
+
+    fn write_synthetic_myth2_plugin(
+        path: &Path,
+        header_name: &str,
+        url: &str,
+        checksum: u32,
+        file_type: i16,
+    ) {
+        use mandrake_tag::header::{SBMonoHeader, encode_c_string};
+        let header = SBMonoHeader {
+            r#type: file_type,
+            version: 1,
+            name: encode_c_string(header_name),
+            description: encode_c_string(url),
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: checksum.to_be_bytes(),
+            flags: 1,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let mut out = Vec::new();
+        header.write(&mut out).unwrap();
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn game_plugins_and_rotation_plugins_parse_and_validate() {
+        let base = Path::new(".");
+
+        let cfg = Config::parse(
+            "data_dir = \"d\"\n\
+             [game]\n\
+             plugins = [\"WWII Heroes 1.5\", \"WWII: Recon Deluxe\"]\n\
+             [[game.rotation]]\n\
+             map = \"85gi\"\n\
+             [[game.rotation]]\n\
+             map = \"10ph\"\n\
+             plugins = [\"Other Mod\"]\n\
+             [[game.rotation]]\n\
+             map = \"50gu\"\n\
+             plugins = []\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.game.plugins,
+            vec![
+                "WWII Heroes 1.5".to_owned(),
+                "WWII: Recon Deluxe".to_owned()
+            ]
+        );
+        assert_eq!(cfg.game.rotation[0].plugins, None);
+        assert_eq!(
+            cfg.game.rotation[1].plugins,
+            Some(vec!["Other Mod".to_owned()])
+        );
+        assert_eq!(cfg.game.rotation[2].plugins, Some(Vec::new()));
+
+        let too_many: Vec<String> = (0..MAX_PLUGINS).map(|i| format!("\"P{i}\"")).collect();
+        let too_many_toml = format!(
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [{}]\n",
+            too_many.join(", ")
+        );
+        for bad in [
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = \"ModA\"\n",
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [123]\n",
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [\"\"]\n",
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [\"   \"]\n",
+            "data_dir = \"d\"\n[game]\nmap = \"85gi\"\nplugins = [\"Bad\\nName\"]\n",
+            too_many_toml.as_str(),
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\nplugins = \"ModA\"\n",
+            "data_dir = \"d\"\n[[game.rotation]]\nmap = \"85gi\"\nplugins = [\"\"]\n",
+            "game_kind = \"tfl\"\ndata_dir = \"d\"\n[game]\nplugins = [\"ModA\"]\n",
+            "game_kind = \"myth3\"\ndata_dir = \"d\"\n[game]\nplugins = []\n",
+            "game_kind = \"tfl\"\ndata_dir = \"d\"\n[[game.rotation]]\nmap = \"58cm\"\nplugins = []\n",
+        ] {
+            assert!(Config::parse(bad, base).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn game_plugins_resolve_checksums_and_fail_cleanly_when_missing() {
+        use mandrake_tag::tag_files::{TYPE_PATCH, TYPE_PLUGIN};
+
+        let tmp = fresh_config_test_dir("game_plugins");
+        let plugins_dir = tmp.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        write_synthetic_myth2_plugin(
+            &plugins_dir.join("WWII Heroes 1.5"),
+            "WWII Heroes Internal",
+            "http://example.com/ww2",
+            0x1234_5678,
+            TYPE_PLUGIN,
+        );
+        write_synthetic_myth2_plugin(
+            &plugins_dir.join("recon_deluxe.tag"),
+            "WWII: Recon Deluxe",
+            "http://example.com/recon",
+            0x9abc_def0,
+            TYPE_PLUGIN,
+        );
+        write_synthetic_myth2_plugin(
+            &plugins_dir.join("Patch 1.5"),
+            "Patch 1.5",
+            "",
+            0xdead_beef,
+            TYPE_PATCH,
+        );
+
+        let cfg = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 map = \"85gi\"\n\
+                 plugins = [\"wwii heroes 1.5\", \"WWII: Recon Deluxe\"]\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let desc = cfg.description().unwrap();
+        assert_eq!(desc.parameters.plugin_count as usize, desc.plugins.0.len());
+        let mut active = desc.plugins.clone();
+        active.remove_gameplay_versions();
+        assert_eq!(active.0.len(), 2);
+        assert_eq!(active.0[0].name, b"WWII Heroes 1.5");
+        assert_eq!(active.0[0].checksum, 0x1234_5678);
+        assert_eq!(active.0[0].url, b"http://example.com/ww2");
+        assert_eq!(active.0[1].name, b"recon_deluxe.tag");
+        assert_eq!(active.0[1].checksum, 0x9abc_def0);
+        assert_eq!(active.0[1].url, b"http://example.com/recon");
+
+        let by_stem = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 map = \"85gi\"\n\
+                 plugins = [\"recon_deluxe\"]\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let mut stem_active = by_stem.description().unwrap().plugins;
+        stem_active.remove_gameplay_versions();
+        assert_eq!(stem_active.0.len(), 1);
+        assert_eq!(stem_active.0[0].name, b"recon_deluxe.tag");
+        assert_eq!(stem_active.0[0].checksum, 0x9abc_def0);
+
+        let first_rot_vanilla = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 plugins = [\"WWII Heroes 1.5\"]\n\
+                 [[game.rotation]]\n\
+                 map = \"85gi\"\n\
+                 plugins = []\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let mut vanilla_active = first_rot_vanilla.description().unwrap().plugins;
+        vanilla_active.remove_gameplay_versions();
+        assert!(vanilla_active.0.is_empty());
+
+        let missing = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 map = \"85gi\"\n\
+                 plugins = [\"Does Not Exist\"]\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let err = missing.description().unwrap_err().to_string();
+        assert!(err.contains("Does Not Exist"), "{err}");
+
+        let patch_only = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 [game]\n\
+                 map = \"85gi\"\n\
+                 plugins = [\"Patch 1.5\"]\n",
+                tmp.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        assert!(patch_only.description().is_err());
+
+        let mut base_desc = mandrake_session::net::host_description(
+            &mandrake_session::Text(b"Base".to_vec()),
+            &mandrake_session::Text::default(),
+            0,
+        );
+        base_desc.parameters.mesh = *b"85gi";
+        base_desc.plugins = mandrake_session::net::plugins_for_map(&[Plugin {
+            checksum: 0x1122_3344,
+            name: b"Kept Plugin".to_vec(),
+            url: Vec::new(),
+        }]);
+        base_desc.parameters.plugin_count = base_desc.plugins.0.len() as u16;
+        let desc_path = tmp.join("base.desc");
+        let wire = mandrake_net::wire::Message::new(0, 0, base_desc.to_body());
+        std::fs::write(&desc_path, wire.encode().unwrap()).unwrap();
+
+        let kept_cfg = Config::parse(
+            &format!(
+                "data_dir = {:?}\n[game]\ndescription_file = {:?}\n",
+                tmp.to_str().unwrap(),
+                desc_path.to_str().unwrap()
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+        let mut kept_active = kept_cfg.description().unwrap().plugins;
+        kept_active.remove_gameplay_versions();
+        assert_eq!(kept_active.0.len(), 1);
+        assert_eq!(kept_active.0[0].name, b"Kept Plugin");
+        assert_eq!(kept_active.0[0].checksum, 0x1122_3344);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -240,6 +240,7 @@ impl Server {
                     config.game.map.is_some() || !config.game.rotation.is_empty();
                 if config.game.description_file.is_none()
                     && has_configured_map
+                    && description.plugins.0.len() <= 1
                     && !description
                         .plugins
                         .0
@@ -2154,6 +2155,23 @@ impl Server {
         d.parameters.game_type = game_type;
         d.parameters.time_limit = time_limit_minutes.saturating_mul(1800);
         d.map_name = Vec::new();
+        if self.config.kind == GameKind::Myth2
+            && (self.config.game.description_file.is_none()
+                || entry.plugins.is_some()
+                || !self.config.game.plugins.is_empty())
+        {
+            let effective_plugins = entry
+                .plugins
+                .as_deref()
+                .unwrap_or(self.config.game.plugins.as_slice());
+            let plugin_list = crate::config::resolve_myth2_plugin_list(
+                &self.game_dir.join("plugins"),
+                effective_plugins,
+            )
+            .map_err(|e| e.to_string())?;
+            d.plugins = plugin_list;
+            d.parameters.plugin_count = d.plugins.0.len() as u16;
+        }
         let map_name = self.check_lobby_description(&d)?;
         d.map_name = map_name;
         let display_name = crate::stats::decode_myth2_text(&d.map_name);
@@ -5019,5 +5037,203 @@ mod tests {
         }
         assert_eq!(host_ep.as_host().unwrap().lobby().kept_vets(), None);
         assert!(peer_vets.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn rotation_advancement_switches_between_mod_plugins_and_vanilla() {
+        use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
+        use mandrake_tag::tag_files::{TYPE_PATCH, TYPE_PLUGIN};
+        use mandrake_tag::tagset::TYPE_FOUNDATION;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn write_synth_archive(
+            path: &Path,
+            file_type: i16,
+            version: u16,
+            name: &str,
+            checksum: u32,
+            mesh: Option<(&[u8; 4], &str)>,
+        ) {
+            let entry_count = u16::from(mesh.is_some());
+            let header = SBMonoHeader {
+                r#type: file_type,
+                version,
+                name: encode_c_string(name),
+                description: [0; 64],
+                entry_tag_count: entry_count,
+                tag_list_count: entry_count,
+                checksum: checksum.to_be_bytes(),
+                flags: 1,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_MTH2,
+            };
+            let mut out = Vec::new();
+            header.write(&mut out).unwrap();
+            if let Some((id, title)) = mesh {
+                let mut display_name = [0u8; 32];
+                display_name[..title.len()].copy_from_slice(title.as_bytes());
+                SBEntryTag {
+                    tag_id: FourCC(*id),
+                    reserved1: [0; 12],
+                    internal_name: encode_c_string(title),
+                    display_name,
+                    description: [0; 32],
+                }
+                .write(&mut out)
+                .unwrap();
+                let mut mesh_bytes = vec![0u8; 0x400];
+                mesh_bytes[0x4c..0x50].copy_from_slice(&0x0010_0001u32.to_be_bytes());
+                let offset = SBMonoHeader::SIZE + SBEntryTag::SIZE + SBTagHeader::SIZE;
+                SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: file_type as i8,
+                    name: encode_c_string(title),
+                    tag_type: FourCC(*b"mesh"),
+                    tag_id: FourCC(*id),
+                    tag_data_offset: offset as i32,
+                    tag_data_size: mesh_bytes.len() as i32,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: SBTagHeader::SIGNATURE,
+                }
+                .write(&mut out)
+                .unwrap();
+                out.extend_from_slice(&mesh_bytes);
+            }
+            std::fs::write(path, out).unwrap();
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mandrake_rot_plugins_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        let films_dir = root.join("films");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        write_synth_archive(
+            &tags_dir.join("small install"),
+            TYPE_FOUNDATION,
+            1,
+            "small install",
+            0x0102_0304,
+            Some((b"85gi", "Gimble in the Wabe")),
+        );
+        for (idx, patch) in mandrake_tag::tag_files::REQUIRED_PATCHES.iter().enumerate() {
+            write_synth_archive(
+                &plugins_dir.join(patch),
+                TYPE_PATCH,
+                (idx + 2) as u16,
+                patch,
+                0x2000 + idx as u32,
+                None,
+            );
+        }
+        write_synth_archive(
+            &plugins_dir.join("Mod Alpha"),
+            TYPE_PLUGIN,
+            1,
+            "Mod Alpha",
+            0xaaaa_1111,
+            Some((b"mod1", "Alpha Map")),
+        );
+        write_synth_archive(
+            &plugins_dir.join("Mod Beta"),
+            TYPE_PLUGIN,
+            1,
+            "Mod Beta",
+            0xbbbb_2222,
+            Some((b"mod2", "Beta Map")),
+        );
+
+        let cfg = Config::parse(
+            &format!(
+                "data_dir = {:?}\n\
+                 films_dir = {:?}\n\
+                 [game]\n\
+                 game_type = 0\n\
+                 time_limit_minutes = 10\n\
+                 plugins = [\"Mod Alpha\"]\n\
+                 [[game.rotation]]\n\
+                 map = \"mod1\"\n\
+                 [[game.rotation]]\n\
+                 map = \"mod2\"\n\
+                 plugins = [\"Mod Beta\"]\n\
+                 [[game.rotation]]\n\
+                 map = \"85gi\"\n\
+                 plugins = []\n",
+                root.to_str().unwrap(),
+                films_dir.to_str().unwrap(),
+            ),
+            Path::new("."),
+        )
+        .unwrap();
+
+        let mut server = Server::new(cfg).unwrap();
+        let active_names = |d: &GameDescription| -> Vec<(Vec<u8>, u32)> {
+            let mut list = d.plugins.clone();
+            list.remove_gameplay_versions();
+            list.0.into_iter().map(|p| (p.name, p.checksum)).collect()
+        };
+
+        assert_eq!(&server.description.parameters.mesh, b"mod1");
+        assert_eq!(
+            active_names(&server.description),
+            vec![(b"Mod Alpha".to_vec(), 0xaaaa_1111)]
+        );
+
+        let mut host_ep = Endpoint::host_at_with_mode(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            server.options(),
+            HostMode::LAN,
+            0,
+        )
+        .unwrap();
+
+        {
+            let host = host_ep.as_host_mut().unwrap();
+            let summary = server.advance_rotation(host).unwrap();
+            assert!(summary.contains("Beta Map"), "{summary}");
+            assert_eq!(&server.description.parameters.mesh, b"mod2");
+            assert_eq!(
+                active_names(&server.description),
+                vec![(b"Mod Beta".to_vec(), 0xbbbb_2222)]
+            );
+            assert_eq!(
+                server.description.parameters.plugin_count as usize,
+                server.description.plugins.0.len()
+            );
+
+            let summary = server.advance_rotation(host).unwrap();
+            assert!(summary.contains("Gimble in the Wabe"), "{summary}");
+            assert_eq!(&server.description.parameters.mesh, b"85gi");
+            assert!(active_names(&server.description).is_empty());
+            assert_eq!(
+                server.description.parameters.plugin_count as usize,
+                server.description.plugins.0.len()
+            );
+
+            let summary = server.advance_rotation(host).unwrap();
+            assert!(summary.contains("Alpha Map"), "{summary}");
+            assert_eq!(&server.description.parameters.mesh, b"mod1");
+            assert_eq!(
+                active_names(&server.description),
+                vec![(b"Mod Alpha".to_vec(), 0xaaaa_1111)]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

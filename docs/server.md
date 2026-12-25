@@ -117,6 +117,7 @@ config file's folder.
 | `[plugins]` | `allow_downloads = false`, `allow_peer_uploads = false`, `max_download_mb = 512`, optional `offered_plugins` | server-wide HTTP and peer `M2PT` plugin transfer policy: HTTP `/plugins/<checksum>` & `/api/plugins/<checksum>` remain off unless enabled; single-room and multi-room proxies strictly serve active third-party lobby plugins and never stock or patch archives |
 | `[game] description_file` | none | a type-6 message as it travels, as the base description |
 | `[game] map` | | the map's mesh tag, four characters (required unless the base has one) |
+| `[game] plugins` | `[]` | Myth II only: optional list of plugin names (filename, header name, or stem in `plugins/`) resolved with wire checksums for the initial lobby and as the default for `[[game.rotation]]` entries |
 | `[game] game_type` | | the game type (0 Body Count, 2 Last Man on the Hill, ...) |
 | `[game] time_limit_minutes` | | the time limit (1800 ticks a minute) |
 | `[game] difficulty` | | |
@@ -124,6 +125,7 @@ config file's folder.
 | `[game] cooperative` | | true/false: game option 0x80 |
 | `[game] veterans` | | true/false: game option 0x20 (when false, also clears 0x40) |
 | `[game] password` | `""` | the game's password |
+| `[[game.rotation]]` | `[]` | ordered list of map rotation entries (`map`, optional `game_type`, optional `time_limit_minutes`, and Myth II optional `plugins` override: omit to inherit `[game] plugins`, or set `plugins = []` to switch to stock maps) |
 | `[metaserver]` | none | Myth II and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
 | `[control]` | none | Myth II, one server (not with `[rooms]`): `bind`, a loopback address and port where a controlling program connects (see *A controlling program*) |
 | `[rooms]` | `enabled = false` | on-demand multi-room mode (`RoomsConfig`): `enabled`, `max_rooms` (`8`, clamped `1..=64`), `port_start`..=`port_end` (`3453`..=`3460`), `bind_addr` (`0.0.0.0`), `control_bind` (`127.0.0.1:3452`), `allow_non_loopback_control` (`false`), `idle_timeout_secs` (`120`), `empty_reap_secs` (`30`), `create_rate_limit_per_ip` (`5` per 60 s), `public_host` |
