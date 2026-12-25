@@ -2633,7 +2633,14 @@ impl Simulation {
         if run {
             self.combat.flight.replace_depth = depth + 1;
             self.engine.reserved_records.push(p.index);
+            let held = crate::explosions::ExplosionSource::of(p);
+            if let Some(s) = held {
+                self.combat.flight.detonating_records.push(s);
+            }
             let r = self.replace_with(p, tick);
+            if held.is_some() {
+                self.combat.flight.detonating_records.pop();
+            }
             self.engine.reserved_records.pop();
             if self.engine.reserved_records.is_empty() && self.engine.updating_record_depth == 0 {
                 self.engine.died_monsters_during_reserved.clear();
@@ -4110,7 +4117,7 @@ mod history_map_tests {
             owner_object: -1,
         };
         let mut replaced = crate::projectiles::FlightProjectile::launch(
-            1,
+            99,
             &old_flight,
             0,
             None,
@@ -4131,6 +4138,116 @@ mod history_map_tests {
         assert_eq!(sim.combat.flight.flights.len(), 1);
         assert_eq!(sim.combat.flight.flights[0].definition, child_tag);
         assert_ne!(sim.combat.flight.flights[0].index, replaced.index);
+    }
+
+    #[test]
+    fn replace_record_keeps_replaced_object_in_explosion_scan() {
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::engine_rng::EngineWorld::default();
+        w.cells.width = 64;
+        w.cells.height = 64;
+        w.mesh_cells = (64, 64);
+
+        let coll = FourCC::new(*b"coll");
+        let obje_tag = FourCC::new(*b"obje");
+        let old_tag = FourCC::new(*b"pold");
+        let mid_tag = FourCC::new(*b"pmid");
+
+        let mut obje_raw = vec![0u8; 64];
+        obje_raw[0x08..0x0a].copy_from_slice(&0x100i16.to_be_bytes());
+        obje_raw[0x0c..0x0e].copy_from_slice(&0x0100u16.to_be_bytes());
+        w.catalog.objects.insert(
+            obje_tag,
+            mandrake_tag::object::ObjectDefinition::from_bytes(obje_tag, &obje_raw).unwrap(),
+        );
+
+        let make_proj_raw = |flags: u32, next_5c: Option<FourCC>, delayed_explosion: bool| {
+            let mut raw = vec![0u8; 256];
+            for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+                raw[off..off + 4].fill(0xff);
+            }
+            raw[0x00..0x04].copy_from_slice(&flags.to_be_bytes());
+            raw[0x04..0x08].copy_from_slice(&coll.0);
+            raw[0x08..0x0a].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[0x1c..0x20].copy_from_slice(&obje_tag.0);
+            raw[0x20..0x22].copy_from_slice(&0x0100i16.to_be_bytes());
+            raw[0x50..0x52].copy_from_slice(&30i16.to_be_bytes());
+            if let Some(n) = next_5c {
+                raw[0x5c..0x60].copy_from_slice(&n.0);
+            }
+            if delayed_explosion {
+                raw[0x68..0x6a].copy_from_slice(&1i16.to_be_bytes());
+                raw[0x6a..0x6c].copy_from_slice(
+                    &mandrake_tag::projectile::DAMAGE_FLAG_DELAYED_EXPLOSION.to_be_bytes(),
+                );
+                raw[0x6c..0x6e].copy_from_slice(&10i16.to_be_bytes());
+                raw[0x70..0x72].copy_from_slice(&0x400i16.to_be_bytes());
+                raw[0x74..0x76].copy_from_slice(&0xc3i16.to_be_bytes());
+                raw[0x76..0x78].copy_from_slice(&0x100i16.to_be_bytes());
+            } else {
+                raw[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+            }
+            raw
+        };
+
+        let insert_proj = |w: &mut crate::engine_rng::EngineWorld, tag: FourCC, raw: &[u8]| {
+            let def = mandrake_tag::ProjectileDefinition::from_bytes(tag, raw).unwrap();
+            let flight = crate::projectiles::FlightDefinition::new(
+                &def,
+                mandrake_tag::object::ObjectPhysics::default(),
+                mandrake_tag::SequenceWorldBounds::default(),
+            );
+            w.catalog.insert_projectile(tag, def);
+            w.catalog
+                .flights
+                .insert(tag, std::sync::Arc::new(flight.clone()));
+            flight
+        };
+
+        let old_flight = insert_proj(&mut w, old_tag, &make_proj_raw(0, Some(mid_tag), false));
+        insert_proj(&mut w, mid_tag, &make_proj_raw(0x8000_0000, None, true));
+
+        sim.set_engine_world(w);
+
+        let desc = crate::projectiles::LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 100],
+            velocity: [0, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut replaced = crate::projectiles::FlightProjectile::launch(
+            99,
+            &old_flight,
+            0,
+            None,
+            &desc,
+            0,
+            &mut |_| 0,
+        )
+        .unwrap();
+        replaced.index = 0;
+        replaced.engine = true;
+        let mut shape = crate::engine_rng::EngineObject::new(300, coll);
+        shape.identifier = 42;
+        shape.kind = crate::projectiles::kind::PROJECTILE;
+        shape.flags = 0x110;
+        replaced.shape = Some(shape);
+
+        sim.replace_record(&replaced, 1).unwrap();
+
+        assert!(sim.combat.flight.detonating_records.is_empty());
+        assert_eq!(sim.combat.explosions.len(), 1);
+        assert!(
+            sim.combat.explosions[0]
+                .victims
+                .iter()
+                .any(|v| v.index == 300 && v.identifier == 42),
+            "replaced projectile object must remain visible to explosions created during replacement"
+        );
     }
 
     #[test]
