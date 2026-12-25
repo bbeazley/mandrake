@@ -1486,7 +1486,7 @@ fn resolve_combat_special_action(
     }
 
     for atk in &def.ai.attacks {
-        if atk.flags & ATTACK_FLAG_SPECIAL == 0 {
+        if atk.flags & ATTACK_FLAG_SPECIAL == 0 || atk.flags & ATTACK_FLAG_USES_CARRIED != 0 {
             continue;
         }
         let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];

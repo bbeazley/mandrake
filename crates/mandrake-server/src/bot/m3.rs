@@ -595,14 +595,15 @@ impl BotWorldView for M3WorldView<'_> {
             M3SpecialAbilityKind::None => None,
         };
         for atk in &def.attacks {
-            if !atk.is_valid() || !atk.is_special() {
+            if !atk.is_valid()
+                || !atk.is_special()
+                || (atk.flags & M3_ATTACK_FLAG_USES_CARRIED) != 0
+            {
                 continue;
             }
-            let carried_ok =
-                (atk.flags & M3_ATTACK_FLAG_USES_CARRIED) == 0 || m.carried_object.is_some();
             let ammo_ok = (atk.flags & ATTACK_FLAG_USES_AMMO) == 0 || m.ammo_remaining >= 1;
             let mana_ok = atk.mana_cost <= 0 || m.mana >= atk.mana_cost;
-            if !carried_ok || !ammo_ok || !mana_ok {
+            if !ammo_ok || !mana_ok {
                 continue;
             }
             let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];

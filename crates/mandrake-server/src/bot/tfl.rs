@@ -548,13 +548,12 @@ impl BotWorldView for TflWorldView<'_> {
         let count = mons.i16(0x94).max(0) as usize;
         for k in 0..count {
             let atk = Attack::read(&mons, k);
-            if atk.flags & TFL_ATTACK_FLAG_SPECIAL == 0 {
+            if atk.flags & TFL_ATTACK_FLAG_SPECIAL == 0
+                || atk.flags & TFL_ATTACK_FLAG_USES_CARRIED != 0
+            {
                 continue;
             }
             if atk.flags & TFL_ATTACK_FLAG_USES_AMMO != 0 && m.ammunition < 1 {
-                continue;
-            }
-            if atk.flags & TFL_ATTACK_FLAG_USES_CARRIED != 0 && m.carried == -1 {
                 continue;
             }
             let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];

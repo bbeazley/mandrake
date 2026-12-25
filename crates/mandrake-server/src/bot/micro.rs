@@ -20,7 +20,7 @@ use crate::bot::roles::{
 };
 use crate::bot::strategy::{
     GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE, GAME_TYPE_CAPTURES, GAME_TYPE_HUNTING,
-    GAME_TYPE_STEAL_THE_BACON, WorldSnapshot,
+    GAME_TYPE_STEAL_THE_BACON, KOTH_CAPTURE_RADIUS, StrategicPlan, StrategicPosture, WorldSnapshot,
 };
 use crate::bot::terrain::{MediaDepth, TerrainGrid};
 use crate::bot::world::{
@@ -50,6 +50,7 @@ const RANGED_FOCUS_STICKINESS_BONUS: i32 = 180;
 const KITE_MOVE_PROTECT_TICKS: u32 = 14;
 const SINGLE_UNIT_KITE_COOLDOWN_TICKS: i32 = 35;
 const SPECIAL_COOLDOWN_TICKS: u32 = 25;
+const SPECIAL_ORDER_PROTECT_TICKS: u32 = 15;
 const HEALER_SPECIAL_COOLDOWN_TICKS: u32 = 60;
 const SCAVENGED_EQUIP_COOLDOWN_TICKS: u32 = 12;
 const SCAVENGED_USE_COOLDOWN_TICKS: u32 = 45;
@@ -73,6 +74,9 @@ const PICKUP_ITEM_RETRY_RESERVATION_TICKS: u32 = 360;
 const PICKUP_MOVE_PROTECT_TICKS: u32 = 90;
 const PICKUP_EXPLOSIVE_MOVE_PROTECT_TICKS: u32 = 150;
 const PICKUP_UNIT_COOLDOWN_TICKS: u32 = 180;
+const PICKUP_SPATIAL_COOLDOWN_TICKS: u32 = 900;
+const PICKUP_SPATIAL_COOLDOWN_RADIUS_WU: i32 = 4 * WORLD_UNITS_PER_CELL;
+const MAX_RECENT_PICKUP_SPOTS_PER_UNIT: usize = 8;
 const MAX_PICKUP_ATTEMPTS_PER_ITEM: u8 = 2;
 const SCAVENGED_CLOSE_IN_MAX_DIST_WU: i32 = 16 * WORLD_UNITS_PER_CELL;
 const SCAVENGED_CLOSE_IN_COOLDOWN_TICKS: u32 = 45;
@@ -110,6 +114,12 @@ struct PickupReservation {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct PickupSpotCooldown {
+    position: (i32, i32),
+    until: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct SatchelRetreat {
     execute_at: u32,
     drop_pos: (i32, i32),
@@ -123,6 +133,7 @@ pub struct MicroMemoryState {
     kite_until: BTreeMap<u16, u32>,
     kite_move_until: BTreeMap<u16, u32>,
     special_until: BTreeMap<u16, u32>,
+    special_order_protect_until: BTreeMap<u16, u32>,
     detonator_safety_until: BTreeMap<u16, u32>,
     detonator_safety_move_until: BTreeMap<u16, u32>,
     satchel_cooldown_until: BTreeMap<u16, u32>,
@@ -139,6 +150,7 @@ pub struct MicroMemoryState {
     pickup_attempts: BTreeMap<(i16, i16), u8>,
     pickup_unit_tried: BTreeSet<(u16, (i16, i16))>,
     pickup_unit_cooldown_until: BTreeMap<u16, u32>,
+    pickup_unit_recent_spots: BTreeMap<u16, Vec<PickupSpotCooldown>>,
     last_ranged_target: Option<(u16, u32)>,
     last_melee_target: Option<(u16, u32)>,
     first_seen_flight_tick: BTreeMap<i32, u32>,
@@ -213,6 +225,12 @@ impl MicroMemoryState {
                     .copied()
                     .unwrap_or(0)
             || tick < self.kite_move_until.get(&unit_id).copied().unwrap_or(0)
+            || tick
+                < self
+                    .special_order_protect_until
+                    .get(&unit_id)
+                    .copied()
+                    .unwrap_or(0)
             || tick
                 < self
                     .scavenged_move_until
@@ -580,6 +598,7 @@ pub fn issue_micro_orders_with_policy(
         terrain,
         roles,
         snapshot,
+        None,
         rng,
         memory,
         budget_left,
@@ -598,6 +617,7 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
     terrain: &TerrainGrid,
     roles: &mut RoleCache,
     snapshot: &WorldSnapshot,
+    strategic_plan: Option<&StrategicPlan>,
     rng: &mut BotRng,
     memory: &mut MicroMemoryState,
     budget_left: usize,
@@ -801,6 +821,7 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
             focus_pos,
             roles,
             snapshot,
+            strategic_plan,
             memory,
             budget_left - out.len(),
         ));
@@ -1169,14 +1190,21 @@ fn has_friendly_in_firing_corridor_view<W: BotWorldView + ?Sized>(
 ) -> bool {
     let corridor_radius = blast_radius.clamp(WORLD_UNITS_PER_CELL, 2 * WORLD_UNITS_PER_CELL);
     let min_shooter_dist = WORLD_UNITS_PER_CELL;
+    let close_corridor_radius = WORLD_UNITS_PER_CELL / 2;
     let abx = i64::from(impact.0 - art_pos.0);
     let aby = i64::from(impact.1 - art_pos.1);
     let blocks_point = |p: (i32, i32)| -> bool {
-        if distance2d(p.0 - art_pos.0, p.1 - art_pos.1) <= min_shooter_dist {
+        let dot = i64::from(p.0 - art_pos.0) * abx + i64::from(p.1 - art_pos.1) * aby;
+        if dot <= 0 {
             return false;
         }
-        let dot = i64::from(p.0 - art_pos.0) * abx + i64::from(p.1 - art_pos.1) * aby;
-        dot > 0 && point_to_segment_distance(p, art_pos, impact) <= corridor_radius
+        let d_shooter = distance2d(p.0 - art_pos.0, p.1 - art_pos.1);
+        let seg_dist = point_to_segment_distance(p, art_pos, impact);
+        if d_shooter <= min_shooter_dist {
+            seg_dist <= close_corridor_radius
+        } else {
+            seg_dist <= corridor_radius
+        }
     };
 
     for idx in 0..world.unit_count() {
@@ -1848,6 +1876,90 @@ fn is_urgent_explosive_threat<W: BotWorldView + ?Sized>(
         })
 }
 
+fn objective_advance_goal(plan: Option<&StrategicPlan>) -> Option<((i32, i32), i32)> {
+    match plan?.posture {
+        StrategicPosture::ControlHill {
+            hill_pos,
+            capture_radius,
+            ..
+        }
+        | StrategicPosture::CommitHill {
+            hill_pos,
+            capture_radius,
+            ..
+        } => Some((hill_pos, capture_radius)),
+        StrategicPosture::StageOutsideHill {
+            stage_pos,
+            capture_radius,
+            ..
+        } => Some((stage_pos, capture_radius)),
+        StrategicPosture::ControlTerritories {
+            primary_flag,
+            capture_radius,
+            ..
+        } => Some((primary_flag, capture_radius)),
+        StrategicPosture::RallyFlags { primary_flag, .. } => {
+            Some((primary_flag, KOTH_CAPTURE_RADIUS))
+        }
+        StrategicPosture::EscortStampede {
+            goal_flag,
+            capture_radius,
+            ..
+        } => Some((goal_flag, capture_radius)),
+        _ => None,
+    }
+}
+
+fn has_friendly_blocking_ranged_shot_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    shooter_idx: usize,
+    shooter_pos: (i32, i32),
+    target_pos: (i32, i32),
+) -> bool {
+    let abx = i64::from(target_pos.0 - shooter_pos.0);
+    let aby = i64::from(target_pos.1 - shooter_pos.1);
+    let ab_len = i64::from(distance2d(
+        target_pos.0 - shooter_pos.0,
+        target_pos.1 - shooter_pos.1,
+    ));
+    if ab_len <= WORLD_UNITS_PER_CELL as i64 {
+        return false;
+    }
+    let max_ally_dist = (WORLD_UNITS_PER_CELL * 7) / 8;
+    let corridor_half_width = 192;
+
+    for idx in 0..world.unit_count() {
+        if idx == shooter_idx {
+            continue;
+        }
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        if !u.is_friendly_or_allied_present(world, bot_team) {
+            continue;
+        }
+        let apx = u.position.0 - shooter_pos.0;
+        let apy = u.position.1 - shooter_pos.1;
+        let d_ally = distance2d(apx, apy);
+        if d_ally <= 0 || d_ally > max_ally_dist {
+            continue;
+        }
+        let dot = i64::from(apx) * abx + i64::from(apy) * aby;
+        if dot <= 0 {
+            continue;
+        }
+        let fwd = dot / ab_len;
+        if fwd > 48
+            && fwd < ab_len
+            && point_to_segment_distance(u.position, shooter_pos, target_pos) <= corridor_half_width
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
     world: &W,
@@ -1860,6 +1972,7 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
     focus_pos: (i32, i32),
     roles: &mut RoleCache,
     snapshot: &WorldSnapshot,
+    strategic_plan: Option<&StrategicPlan>,
     memory: &mut MicroMemoryState,
     budget_left: usize,
 ) -> Vec<CommandPacket> {
@@ -2033,6 +2146,7 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
     }
 
     let target_mods = world.unit_damage_modifiers(target_idx);
+    let obj_goal = objective_advance_goal(strategic_plan);
     let attackers: Vec<u16> = focused_ranged
         .into_iter()
         .filter_map(|idx| {
@@ -2043,6 +2157,32 @@ fn handle_ranged_focus_fire<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
             let profile = roles.unit_profile(world, idx);
             let mask = profile.primary_damage_mod_mask;
             if effective_damage_modifier(mask, &target_mods) <= 0 {
+                return None;
+            }
+            let unit_dist = distance2d(target_pos.0 - u.position.0, target_pos.1 - u.position.1);
+            let allowed_range = if target_is_urgent {
+                profile.max_range + WORLD_UNITS_PER_CELL
+            } else {
+                profile.max_range
+            };
+            if unit_dist > allowed_range {
+                return None;
+            }
+            if !target_is_urgent && let Some((obj_pos, obj_radius)) = obj_goal {
+                let unit_obj_dist = distance2d(u.position.0 - obj_pos.0, u.position.1 - obj_pos.1);
+                let target_obj_dist =
+                    distance2d(target_pos.0 - obj_pos.0, target_pos.1 - obj_pos.1);
+                let comfortable_range =
+                    ((profile.max_range * 2) / 3).min(12 * WORLD_UNITS_PER_CELL);
+                if unit_obj_dist > obj_radius + 8 * WORLD_UNITS_PER_CELL
+                    && target_obj_dist > obj_radius + 6 * WORLD_UNITS_PER_CELL
+                    && unit_dist > comfortable_range
+                {
+                    return None;
+                }
+            }
+            if has_friendly_blocking_ranged_shot_view(world, bot_team, idx, u.position, target_pos)
+            {
                 return None;
             }
             if u.has_target_order {
@@ -2588,16 +2728,19 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             }
         } else if fh.velocity.0 != 0 || fh.velocity.1 != 0 {
             let group_center = unit_centerpoint(world, &threatened_by_flight);
-            let juke_dest = choose_perpendicular_juke_point(
+            let Some(juke_dest) = choose_perpendicular_juke_point(
                 terrain,
                 group_center,
                 fh.velocity,
                 fh.impact,
+                fh.is_explosive,
                 params.juke_step_wu,
                 &threatened_by_flight,
                 world,
                 snapshot,
-            );
+            ) else {
+                return Vec::new();
+            };
             let form = (ids.len() >= 2).then_some(FORMATION_LOOSE_LINE);
             if let Some(pkt) = encoder.encode_movement(bot_net_id, &ids, &[juke_dest], form, None) {
                 for &id in &ids {
@@ -2698,11 +2841,12 @@ fn choose_perpendicular_juke_point<W: BotWorldView + ?Sized>(
     origin: (i32, i32),
     velocity: (i32, i32),
     impact: (i32, i32),
+    is_explosive: bool,
     step_wu: i32,
     threatened_indices: &[usize],
     world: &W,
     snapshot: &WorldSnapshot,
-) -> (i32, i32) {
+) -> Option<(i32, i32)> {
     let step = step_wu.max(2 * WORLD_UNITS_PER_CELL);
     let vlen = distance2d(velocity.0, velocity.1).max(1);
     let perp_x = ((-i64::from(velocity.1) * i64::from(step)) / i64::from(vlen)) as i32;
@@ -2710,38 +2854,77 @@ fn choose_perpendicular_juke_point<W: BotWorldView + ?Sized>(
 
     let left = (origin.0 + perp_x, origin.1 + perp_y);
     let right = (origin.0 - perp_x, origin.1 - perp_y);
+    let away = radial_step_away(origin, impact, step);
+    let away_dx = away.0 - origin.0;
+    let away_dy = away.1 - origin.1;
+    let diag_left = (
+        origin.0 + ((away_dx + perp_x) * 7) / 10,
+        origin.1 + ((away_dy + perp_y) * 7) / 10,
+    );
+    let diag_right = (
+        origin.0 + ((away_dx - perp_x) * 7) / 10,
+        origin.1 + ((away_dy - perp_y) * 7) / 10,
+    );
+
+    let cur_dist_impact = distance2d(origin.0 - impact.0, origin.1 - impact.1);
     let threatened_positions: Vec<(i32, i32)> = threatened_indices
         .iter()
         .filter_map(|&idx| world.unit(idx).map(|u| u.position))
         .collect();
 
-    let score_side = |cand: (i32, i32)| -> i64 {
-        let tile = terrain.tile_at_world(cand.0, cand.1);
-        let walk_score = if tile.is_walkable() { 0i64 } else { -20_000 };
-        let media_score = match tile.media {
-            MediaDepth::Dry => 600i64,
-            MediaDepth::Shallow => -600,
-            MediaDepth::Deep => -10_000,
-        };
-        let dist_impact = i64::from(distance2d(cand.0 - impact.0, cand.1 - impact.1));
-        let mut ally_crowd_penalty = 0i64;
-        for &(fpos, fval) in &snapshot.friendly_points {
-            if threatened_positions.contains(&fpos) {
+    let pick_best = |candidates: &[(i32, i32)]| -> Option<(i32, i32)> {
+        let mut best: Option<(i64, (i32, i32))> = None;
+        for &cand in candidates {
+            let cand_dist_impact = distance2d(cand.0 - impact.0, cand.1 - impact.1);
+            if is_explosive && cand_dist_impact <= cur_dist_impact {
                 continue;
             }
-            let d = distance2d(cand.0 - fpos.0, cand.1 - fpos.1);
-            if d < 3 * WORLD_UNITS_PER_CELL {
-                ally_crowd_penalty += i64::from(fval) / 2;
+            let tile = terrain.tile_at_world(cand.0, cand.1);
+            if is_explosive && (!tile.is_walkable() || tile.media == MediaDepth::Deep) {
+                continue;
+            }
+            let walk_score = if tile.is_walkable() { 0i64 } else { -20_000 };
+            let media_score = match tile.media {
+                MediaDepth::Dry => 600i64,
+                MediaDepth::Shallow => -600,
+                MediaDepth::Deep => -10_000,
+            };
+            let path_clip_penalty = if is_explosive
+                && cur_dist_impact > 0
+                && point_to_segment_distance(impact, origin, cand)
+                    < cur_dist_impact.saturating_sub(WORLD_UNITS_PER_CELL / 4)
+            {
+                10_000i64
+            } else {
+                0
+            };
+            let mut ally_crowd_penalty = 0i64;
+            for &(fpos, fval) in &snapshot.friendly_points {
+                if threatened_positions.contains(&fpos) {
+                    continue;
+                }
+                let d = distance2d(cand.0 - fpos.0, cand.1 - fpos.1);
+                if d < 3 * WORLD_UNITS_PER_CELL {
+                    ally_crowd_penalty += i64::from(fval) / 2;
+                }
+            }
+            let score = walk_score + media_score + i64::from(cand_dist_impact)
+                - path_clip_penalty
+                - ally_crowd_penalty;
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, cand));
             }
         }
-        walk_score + media_score + dist_impact - ally_crowd_penalty
+        best.map(|(_, pos)| pos)
     };
 
-    if score_side(left) >= score_side(right) {
-        left
-    } else {
-        right
+    if let Some(pos) = pick_best(&[left, right]) {
+        return Some(pos);
     }
+    if is_explosive {
+        return pick_best(&[away, diag_left, diag_right]);
+    }
+    None
 }
 
 fn radial_step_away(pos: (i32, i32), hazard: (i32, i32), step_wu: i32) -> (i32, i32) {
@@ -3114,6 +3297,9 @@ fn handle_wight_pop_opening<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Si
                         memory
                             .special_until
                             .insert(healer.id, tick + SPECIAL_COOLDOWN_TICKS);
+                        memory
+                            .special_order_protect_until
+                            .insert(healer.id, tick + SPECIAL_ORDER_PROTECT_TICKS);
                         out.push(pkt);
                     }
                 }
@@ -3318,6 +3504,9 @@ fn handle_healer_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                     memory
                         .special_until
                         .insert(healer_id, tick + HEALER_SPECIAL_COOLDOWN_TICKS);
+                    memory
+                        .special_order_protect_until
+                        .insert(healer_id, tick + SPECIAL_ORDER_PROTECT_TICKS);
                     if !untargeted {
                         memory
                             .healed_target_until
@@ -3866,6 +4055,12 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 memory
                     .scavenged_cooldown_until
                     .insert(uid, tick + SCAVENGED_USE_COOLDOWN_TICKS);
+                memory
+                    .special_until
+                    .insert(uid, tick + SPECIAL_COOLDOWN_TICKS);
+                memory
+                    .special_order_protect_until
+                    .insert(uid, tick + SPECIAL_ORDER_PROTECT_TICKS);
             }
             out.push(pkt);
         }
@@ -3892,6 +4087,12 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 memory
                     .scavenged_cooldown_until
                     .insert(uid, tick + SCAVENGED_USE_COOLDOWN_TICKS);
+                memory
+                    .special_until
+                    .insert(uid, tick + SPECIAL_COOLDOWN_TICKS);
+                memory
+                    .special_order_protect_until
+                    .insert(uid, tick + SPECIAL_ORDER_PROTECT_TICKS);
             }
             out.push(pkt);
         }
@@ -3905,6 +4106,12 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
             memory
                 .scavenged_cooldown_until
                 .insert(uid, tick + SCAVENGED_USE_COOLDOWN_TICKS);
+            memory
+                .special_until
+                .insert(uid, tick + SPECIAL_COOLDOWN_TICKS);
+            memory
+                .special_order_protect_until
+                .insert(uid, tick + SPECIAL_ORDER_PROTECT_TICKS);
         }
         out.push(pkt);
     }
@@ -3921,6 +4128,9 @@ fn handle_scavenged_items<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
             for uid in unit_ids {
                 memory
                     .scavenged_cooldown_until
+                    .insert(uid, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
+                memory
+                    .special_order_protect_until
                     .insert(uid, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
             }
             out.push(pkt);
@@ -3977,6 +4187,7 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
         };
         if u.in_melee_swing
             || memory.is_unit_micro_moving(u.id, tick)
+            || tick < memory.special_until.get(&u.id).copied().unwrap_or(0)
             || tick
                 < memory
                     .combat_special_cooldown_until
@@ -4181,6 +4392,12 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 memory
                     .combat_special_cooldown_until
                     .insert(uid, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
+                memory
+                    .special_until
+                    .insert(uid, tick + SPECIAL_COOLDOWN_TICKS);
+                memory
+                    .special_order_protect_until
+                    .insert(uid, tick + SPECIAL_ORDER_PROTECT_TICKS);
             }
             out.push(pkt);
         }
@@ -4207,6 +4424,12 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
                 memory
                     .combat_special_cooldown_until
                     .insert(uid, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
+                memory
+                    .special_until
+                    .insert(uid, tick + SPECIAL_COOLDOWN_TICKS);
+                memory
+                    .special_order_protect_until
+                    .insert(uid, tick + SPECIAL_ORDER_PROTECT_TICKS);
             }
             out.push(pkt);
         }
@@ -4220,6 +4443,12 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
             memory
                 .combat_special_cooldown_until
                 .insert(uid, tick + COMBAT_SPECIAL_COOLDOWN_TICKS);
+            memory
+                .special_until
+                .insert(uid, tick + SPECIAL_COOLDOWN_TICKS);
+            memory
+                .special_order_protect_until
+                .insert(uid, tick + SPECIAL_ORDER_PROTECT_TICKS);
         }
         out.push(pkt);
     }
@@ -4236,6 +4465,9 @@ fn handle_combat_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Size
             for uid in unit_ids {
                 memory
                     .combat_special_cooldown_until
+                    .insert(uid, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
+                memory
+                    .special_order_protect_until
                     .insert(uid, tick + SCAVENGED_EQUIP_COOLDOWN_TICKS);
             }
             out.push(pkt);
@@ -4375,6 +4607,23 @@ fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
         }
 
         let ff = if blast_radius_wu > 0 {
+            let self_clearance =
+                blast_radius_wu + params.ff_margin_wu.max(WORLD_UNITS_PER_CELL / 2);
+            if distance2d(shooter_pos.0 - impact.0, shooter_pos.1 - impact.1) <= self_clearance {
+                continue;
+            }
+            if !high_arc
+                && has_friendly_in_firing_corridor_view(
+                    world,
+                    bot_team,
+                    shooter_idx,
+                    shooter_pos,
+                    impact,
+                    blast_radius_wu,
+                )
+            {
+                continue;
+            }
             let score = friendly_fire_score_with_weights_view(
                 world,
                 roles,
@@ -4542,6 +4791,10 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
     memory
         .pickup_unit_cooldown_until
         .retain(|_, until| tick < *until);
+    memory.pickup_unit_recent_spots.retain(|_, spots| {
+        spots.retain(|spot| tick < spot.until);
+        !spots.is_empty()
+    });
 
     if budget_left == 0 || items.is_empty() {
         return Vec::new();
@@ -4597,7 +4850,7 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 })
             });
 
-    let mut candidate_units: Vec<(usize, bool)> = Vec::new();
+    let mut candidate_units: Vec<(usize, bool, bool)> = Vec::new();
     for &f_idx in snapshot
         .friendly_vanguard
         .iter()
@@ -4635,7 +4888,8 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
         {
             continue;
         }
-        candidate_units.push((f_idx, under_combat_threat));
+        let carries_scavenged_special = world.scavenged_item_action(f_idx).is_some();
+        candidate_units.push((f_idx, under_combat_threat, carries_scavenged_special));
     }
 
     if candidate_units.is_empty() {
@@ -4696,7 +4950,7 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             SCAVENGE_MAX_DIST_WU
         };
         let mut best_unit: Option<(i32, usize, u16)> = None;
-        for &(u_idx, under_combat_threat) in &candidate_units {
+        for &(u_idx, under_combat_threat, carries_scavenged_special) in &candidate_units {
             if assigned_units.contains(&u_idx) {
                 continue;
             }
@@ -4710,13 +4964,29 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 u.position.0 - item.position.0,
                 u.position.1 - item.position.1,
             );
-            if under_combat_threat {
-                let urgent_heal = item.is_healing
-                    && u.hp_percent() < SCAVENGE_URGENT_HEAL_HP_PCT
-                    && dist <= SCAVENGE_URGENT_HEAL_MAX_DIST_WU;
-                if !urgent_heal {
+            let urgent_heal = item.is_healing && u.hp_percent() < SCAVENGE_URGENT_HEAL_HP_PCT;
+            if !urgent_heal {
+                if carries_scavenged_special {
                     continue;
                 }
+                if memory
+                    .pickup_unit_recent_spots
+                    .get(&u.id)
+                    .is_some_and(|spots| {
+                        spots.iter().any(|spot| {
+                            tick < spot.until
+                                && distance2d(
+                                    spot.position.0 - item.position.0,
+                                    spot.position.1 - item.position.1,
+                                ) <= PICKUP_SPATIAL_COOLDOWN_RADIUS_WU
+                        })
+                    })
+                {
+                    continue;
+                }
+            }
+            if under_combat_threat && !(urgent_heal && dist <= SCAVENGE_URGENT_HEAL_MAX_DIST_WU) {
+                continue;
             }
             if dist > max_dist {
                 continue;
@@ -4755,6 +5025,16 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             memory
                 .pickup_unit_cooldown_until
                 .insert(u_id, tick + PICKUP_UNIT_COOLDOWN_TICKS);
+            if !item.is_healing {
+                let spots = memory.pickup_unit_recent_spots.entry(u_id).or_default();
+                spots.push(PickupSpotCooldown {
+                    position: item.position,
+                    until: tick + PICKUP_SPATIAL_COOLDOWN_TICKS,
+                });
+                if spots.len() > MAX_RECENT_PICKUP_SPOTS_PER_UNIT {
+                    spots.remove(0);
+                }
+            }
             let protect_ticks = if is_high_prio_explosive {
                 PICKUP_EXPLOSIVE_MOVE_PROTECT_TICKS
             } else {
@@ -4956,6 +5236,9 @@ fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?S
                     memory
                         .special_until
                         .insert(det_id, tick + SPECIAL_COOLDOWN_TICKS);
+                    memory
+                        .special_order_protect_until
+                        .insert(det_id, tick + SPECIAL_ORDER_PROTECT_TICKS);
                     out.push(pkt);
                     continue;
                 }
@@ -5152,6 +5435,8 @@ mod tests {
         items: Vec<PickableItemView>,
         flights: Vec<ProjectileFlightView>,
         profiles: Vec<UnitProfile>,
+        scavenged_actions: BTreeMap<usize, UnitSpecialAction>,
+        combat_special_actions: BTreeMap<usize, UnitSpecialAction>,
     }
 
     impl PickupTestWorld {
@@ -5161,6 +5446,28 @@ mod tests {
                 items,
                 flights: Vec::new(),
                 profiles: vec![default_melee_profile()],
+                scavenged_actions: BTreeMap::new(),
+                combat_special_actions: BTreeMap::new(),
+            }
+        }
+
+        fn ranged_profile(max_range_cells: i32) -> UnitProfile {
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                min_range: 0,
+                max_range: max_range_cells * WORLD_UNITS_PER_CELL,
+                blast_radius: 0,
+                projectile_speed: 512,
+                unit_weight: 300,
+                base_speed: 10,
+                attack_recovery_ticks: 20,
+                duds_in_water: false,
+                flat_trajectory_explosive: false,
+                self_detonation_untargeted: false,
+                heal_untargeted: false,
+                is_undead: false,
+                can_throw_carried: false,
+                primary_damage_mod_mask: 0,
             }
         }
 
@@ -5310,6 +5617,12 @@ mod tests {
         }
         fn can_unit_pick_up(&self, _unit_slot: usize, _item: &PickableItemView) -> bool {
             true
+        }
+        fn scavenged_item_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+            self.scavenged_actions.get(&unit_slot).copied()
+        }
+        fn combat_special_action(&self, unit_slot: usize) -> Option<UnitSpecialAction> {
+            self.combat_special_actions.get(&unit_slot).copied()
         }
     }
 
@@ -5642,6 +5955,8 @@ mod tests {
             items: Vec::new(),
             flights: vec![incoming_explosive_flight()],
             profiles: vec![default_melee_profile()],
+            scavenged_actions: BTreeMap::new(),
+            combat_special_actions: BTreeMap::new(),
         };
         let terrain = TerrainGrid::from_world_view(&world);
         let mut roles = RoleCache::default();
@@ -5692,6 +6007,8 @@ mod tests {
             items: Vec::new(),
             flights: vec![incoming_explosive_flight()],
             profiles: vec![default_melee_profile()],
+            scavenged_actions: BTreeMap::new(),
+            combat_special_actions: BTreeMap::new(),
         };
         let terrain = TerrainGrid::from_world_view(&world);
         let mut roles = RoleCache::default();
@@ -5755,6 +6072,8 @@ mod tests {
                 default_melee_profile(),
                 PickupTestWorld::artillery_profile(),
             ],
+            scavenged_actions: BTreeMap::new(),
+            combat_special_actions: BTreeMap::new(),
         };
         let mut roles = RoleCache::default();
         let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
@@ -5824,6 +6143,8 @@ mod tests {
                 default_melee_profile(),
                 PickupTestWorld::artillery_profile(),
             ],
+            scavenged_actions: BTreeMap::new(),
+            combat_special_actions: BTreeMap::new(),
         };
         let mut roles = RoleCache::default();
         let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
@@ -5864,6 +6185,434 @@ mod tests {
                     if a.unit_ids == vec![101] && a.target_x > enemy.position.0
             ),
             "artillery must edge-blast behind melee clash via AttackLocation instead of stopping: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn unit_carrying_scavenged_special_skips_non_healing_pickups_and_spatial_cooldown_blocks_loop()
+    {
+        let mut world = PickupTestWorld::new(
+            vec![
+                PickupTestWorld::unit(0, 101, 0, (18, 20)),
+                PickupTestWorld::unit(1, 201, 1, (44, 20)),
+            ],
+            vec![PickupTestWorld::item(55, 321, (20, 20))],
+        );
+        world.scavenged_actions.insert(
+            0,
+            UnitSpecialAction::ReadyTargeted {
+                min_range_wu: 0,
+                range_wu: 8 * WORLD_UNITS_PER_CELL,
+                blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+                projectile_speed: 256,
+                media_extinguished: false,
+                high_arc: true,
+                attack_location_only: false,
+                use_special_flag: true,
+            },
+        );
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut memory = MicroMemoryState::default();
+        let focus = world.units[0].position;
+
+        let skipped = handle_scavenge_pickups(
+            &world,
+            &world,
+            0,
+            1,
+            0,
+            &BotParams::HARD,
+            focus,
+            &mut roles,
+            &snapshot,
+            &mut memory,
+            4,
+        );
+        assert!(
+            skipped.is_empty(),
+            "unit already carrying a usable scavenged combat special must skip non-healing pickups"
+        );
+
+        world.units[0].health = 100;
+        world.items = vec![PickableItemView {
+            object_index: 56,
+            object_identifier: 322,
+            position: (
+                20 * WORLD_UNITS_PER_CELL + 256,
+                20 * WORLD_UNITS_PER_CELL + 256,
+            ),
+            priority: 950,
+            is_explosive: false,
+            is_healing: true,
+        }];
+        let heal_cmds = handle_scavenge_pickups(
+            &world,
+            &world,
+            10,
+            1,
+            0,
+            &BotParams::HARD,
+            focus,
+            &mut roles,
+            &snapshot,
+            &mut memory,
+            4,
+        );
+        assert_eq!(
+            heal_cmds.len(),
+            1,
+            "wounded unit carrying a combat special must still pick up urgent healing items"
+        );
+
+        world.scavenged_actions.clear();
+        world.units[0].health = 220;
+        world.items = vec![PickupTestWorld::item(60, 400, (20, 20))];
+        let mut memory2 = MicroMemoryState::default();
+        let first = handle_scavenge_pickups(
+            &world,
+            &world,
+            0,
+            1,
+            0,
+            &BotParams::HARD,
+            focus,
+            &mut roles,
+            &snapshot,
+            &mut memory2,
+            4,
+        );
+        assert_eq!(first.len(), 1);
+
+        world.items = vec![PickupTestWorld::item(61, 401, (21, 20))];
+        let dropped_swap = handle_scavenge_pickups(
+            &world,
+            &world,
+            PICKUP_UNIT_COOLDOWN_TICKS,
+            1,
+            0,
+            &BotParams::HARD,
+            focus,
+            &mut roles,
+            &snapshot,
+            &mut memory2,
+            4,
+        );
+        assert!(
+            dropped_swap.is_empty(),
+            "spatial cooldown must prevent weapon-swap pickup loop within 4 cells: {dropped_swap:?}"
+        );
+    }
+
+    #[test]
+    fn scavenged_and_combat_specials_never_emit_duplicate_target_spec_on_same_tick() {
+        let mut u0 = PickupTestWorld::unit(0, 101, 0, (18, 20));
+        u0.definition = 1;
+        let e0 = PickupTestWorld::unit(1, 201, 1, (24, 20));
+        let e1 = PickupTestWorld::unit(2, 202, 1, (24, 21));
+        let mut world = PickupTestWorld::new(vec![u0, e0, e1], Vec::new());
+        world.profiles = vec![default_melee_profile(), PickupTestWorld::ranged_profile(12)];
+        let action = UnitSpecialAction::ReadyTargeted {
+            min_range_wu: 2 * WORLD_UNITS_PER_CELL,
+            range_wu: 10 * WORLD_UNITS_PER_CELL,
+            blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+            projectile_speed: 256,
+            media_extinguished: false,
+            high_arc: true,
+            attack_location_only: false,
+            use_special_flag: true,
+        };
+        world.scavenged_actions.insert(0, action);
+        world.combat_special_actions.insert(0, action);
+
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let terrain = TerrainGrid::from_world_view(&world);
+        let mut rng = BotRng::new(1, 1);
+        let mut memory = MicroMemoryState::default();
+
+        let cmds = issue_micro_orders_view(
+            &world,
+            &world,
+            100,
+            1,
+            0,
+            &BotParams::HARD,
+            &TacticalPolicyNet::TRAINED_V3,
+            &terrain,
+            &mut roles,
+            &snapshot,
+            None,
+            &mut rng,
+            &mut memory,
+            4,
+        );
+        let target_spec_count = cmds
+            .iter()
+            .filter(|pkt| {
+                matches!(
+                    pkt.payload,
+                    CommandPayload::Target(ref t) if (t.flags & TARGET_FLAG_SPECIAL) != 0
+                )
+            })
+            .count();
+        assert_eq!(
+            target_spec_count, 1,
+            "must emit exactly one TargetSpec on the same tick, got: {cmds:?}"
+        );
+        assert!(
+            memory.is_unit_micro_moving(101, 100),
+            "unit given TargetSpec on tick 100 must be protected from conflicting same-tick Move"
+        );
+    }
+
+    #[test]
+    fn special_target_guards_self_blast_and_flat_trajectory_corridor() {
+        let shooter = PickupTestWorld::unit(0, 101, 0, (20, 20));
+        let close_enemy = PickupTestWorld::unit(1, 201, 1, (21, 20));
+        let world_self = PickupTestWorld::new(vec![shooter, close_enemy], Vec::new());
+        let mut roles = RoleCache::default();
+        let self_hit = find_best_safe_special_target(
+            &world_self,
+            &mut roles,
+            0,
+            0,
+            0,
+            10 * WORLD_UNITS_PER_CELL,
+            2 * WORLD_UNITS_PER_CELL,
+            256,
+            false,
+            true,
+            &BotParams::HARD,
+            false,
+            0,
+            false,
+            None,
+        );
+        assert!(
+            self_hit.is_none(),
+            "explosive special must not target within self-blast clearance"
+        );
+
+        let ally_in_front = PickupTestWorld::unit(1, 102, 0, (21, 20));
+        let far_enemy = PickupTestWorld::unit(2, 201, 1, (28, 20));
+        let world_corridor =
+            PickupTestWorld::new(vec![shooter, ally_in_front, far_enemy], Vec::new());
+        let flat_hit = find_best_safe_special_target(
+            &world_corridor,
+            &mut roles,
+            0,
+            0,
+            0,
+            10 * WORLD_UNITS_PER_CELL,
+            2 * WORLD_UNITS_PER_CELL,
+            256,
+            false,
+            false,
+            &BotParams::HARD,
+            false,
+            0,
+            false,
+            None,
+        );
+        assert!(
+            flat_hit.is_none(),
+            "flat-trajectory explosive special must not fire through a friendly in front"
+        );
+    }
+
+    #[test]
+    fn ranged_focus_fire_blocks_back_rank_shooting_through_front_teammate() {
+        let mut back = PickupTestWorld::unit(0, 101, 0, (20, 20));
+        back.definition = 1;
+        let mut front = PickupTestWorld::unit(1, 102, 0, (20, 20));
+        front.definition = 1;
+        front.position.0 += 200;
+        let enemy = PickupTestWorld::unit(2, 201, 1, (28, 20));
+
+        let mut world = PickupTestWorld::new(vec![back, front, enemy], Vec::new());
+        world.profiles = vec![default_melee_profile(), PickupTestWorld::ranged_profile(12)];
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut memory = MicroMemoryState::default();
+
+        let cmds = handle_ranged_focus_fire(
+            &world,
+            &world,
+            60,
+            1,
+            0,
+            &BotParams::HARD,
+            &TacticalPolicyNet::TRAINED_V3,
+            front.position,
+            &mut roles,
+            &snapshot,
+            None,
+            &mut memory,
+            4,
+        );
+        assert_eq!(cmds.len(), 1);
+        assert!(
+            matches!(
+                cmds[0].payload,
+                CommandPayload::Target(ref t) if t.unit_ids == vec![102]
+            ),
+            "only front-rank unit 102 should fire when back-rank unit 101 is blocked: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn explosive_evasion_never_walks_closer_to_bouncing_grenade() {
+        let unit = PickupTestWorld::unit(0, 101, 0, (20, 20));
+        let enemy = PickupTestWorld::unit(1, 201, 1, (30, 30));
+        let mut world = PickupTestWorld::new(vec![unit, enemy], Vec::new());
+        let impact_pos = (unit.position.0 - 544, unit.position.1 + 2017);
+        world.flights.push(ProjectileFlightView {
+            tracking_key: 77,
+            position: impact_pos,
+            z: 100,
+            velocity: (8, -4, 10),
+            gravity: -2,
+            countdown: 0,
+            at_rest: false,
+            explosive_blast_radius: Some(1639),
+            is_high_damage_linear: false,
+            media_extinguished: false,
+            owner_team: Some(0),
+            target_slot: None,
+        });
+
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let terrain = TerrainGrid::from_world_view(&world);
+        let mut rng = BotRng::new(7, 1);
+        let mut memory = MicroMemoryState::default();
+        memory.sync_active_flights_view(&world, 0);
+
+        let cmds = handle_hazard_evasion(
+            &world,
+            &world,
+            20,
+            1,
+            0,
+            &BotParams::HARD,
+            unit.position,
+            &terrain,
+            &mut roles,
+            &snapshot,
+            &mut rng,
+            &mut memory,
+            4,
+        );
+        assert_eq!(cmds.len(), 1);
+        let CommandPayload::Movement(ref mv) = cmds[0].payload else {
+            panic!("expected Movement packet, got {cmds:?}");
+        };
+        let dest = mv.waypoints[0];
+        let cur_dist = distance2d(
+            unit.position.0 - impact_pos.0,
+            unit.position.1 - impact_pos.1,
+        );
+        let dest_dist = distance2d(dest.x - impact_pos.0, dest.y - impact_pos.1);
+        assert!(
+            dest_dist > cur_dist,
+            "evasion must move farther from explosive ({dest_dist} <= {cur_dist}): dest={dest:?}"
+        );
+    }
+
+    #[test]
+    fn ranged_focus_fire_respects_max_range_and_control_hill_advance() {
+        let mut shooter = PickupTestWorld::unit(0, 101, 0, (10, 10));
+        shooter.definition = 1;
+        let enemy_far = PickupTestWorld::unit(1, 201, 1, (34, 10));
+        let mut world = PickupTestWorld::new(vec![shooter, enemy_far], Vec::new());
+        world.profiles = vec![default_melee_profile(), PickupTestWorld::ranged_profile(25)];
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut memory = MicroMemoryState::default();
+
+        let hill_plan = StrategicPlan {
+            mode: crate::bot::strategy::GameModeKind::KingOfTheHill,
+            posture: StrategicPosture::ControlHill {
+                hill_pos: (25 * WORLD_UNITS_PER_CELL, 40 * WORLD_UNITS_PER_CELL),
+                capture_radius: KOTH_CAPTURE_RADIUS,
+                threat_pos: enemy_far.position,
+            },
+            our_value: 300,
+            total_enemy_value: 300,
+            active_enemy_teams: 1,
+            learned_macro: None,
+            recommended_formation: None,
+            doctrine: None,
+            phase: None,
+            updated_tick: 0,
+        };
+
+        let suppressed = handle_ranged_focus_fire(
+            &world,
+            &world,
+            60,
+            1,
+            0,
+            &BotParams::HARD,
+            &TacticalPolicyNet::TRAINED_V3,
+            shooter.position,
+            &mut roles,
+            &snapshot,
+            Some(&hill_plan),
+            &mut memory,
+            4,
+        );
+        assert!(
+            suppressed.is_empty(),
+            "distant target must not override ControlHill advance: {suppressed:?}"
+        );
+
+        world.units[1] = PickupTestWorld::unit(1, 201, 1, (20, 10));
+        let snapshot_close = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let engaged = handle_ranged_focus_fire(
+            &world,
+            &world,
+            120,
+            1,
+            0,
+            &BotParams::HARD,
+            &TacticalPolicyNet::TRAINED_V3,
+            shooter.position,
+            &mut roles,
+            &snapshot_close,
+            Some(&hill_plan),
+            &mut memory,
+            4,
+        );
+        assert_eq!(
+            engaged.len(),
+            1,
+            "enemy within comfortable weapon range must still be engaged during ControlHill"
+        );
+
+        world.profiles[1] = PickupTestWorld::ranged_profile(8);
+        let mut roles_short = RoleCache::default();
+        let snapshot_short = build_world_snapshot_view(&world, &mut roles_short, 0, 0);
+        let mut memory_short = MicroMemoryState::default();
+        let out_of_range = handle_ranged_focus_fire(
+            &world,
+            &world,
+            180,
+            1,
+            0,
+            &BotParams::HARD,
+            &TacticalPolicyNet::TRAINED_V3,
+            shooter.position,
+            &mut roles_short,
+            &snapshot_short,
+            None,
+            &mut memory_short,
+            4,
+        );
+        assert!(
+            out_of_range.is_empty(),
+            "target beyond unit max_range must not trigger ranged focus fire: {out_of_range:?}"
         );
     }
 }

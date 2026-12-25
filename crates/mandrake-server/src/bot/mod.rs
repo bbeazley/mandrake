@@ -505,6 +505,7 @@ impl BotBrain {
                 terrain,
                 &mut self.roles,
                 &snapshot,
+                self.strategic_plan.as_ref(),
                 &mut self.rng,
                 &mut self.micro_memory,
                 budget,
