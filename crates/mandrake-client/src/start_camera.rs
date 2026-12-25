@@ -40,6 +40,14 @@ pub(crate) fn load_observer_physics_constants_with_addons(
     allow_local: bool,
     archive: &TagArchive,
 ) -> ObserverPhysicsConstants {
+    if matches!(choice, mandrake_conf::AddonChoice::Stock) {
+        if let Ok(base_archive) =
+            TagArchive::open(mandrake_common::game_vfs(), &archive_path.to_string_lossy())
+        {
+            return load_observer_physics_constants(&base_archive);
+        }
+        return load_observer_physics_constants(archive);
+    }
     let obpc = FourCC::new(*b"obpc");
     if allow_local
         && matches!(choice, mandrake_conf::AddonChoice::Auto)
@@ -770,6 +778,76 @@ mod tests {
                 &archive,
             ),
             ObserverPhysicsConstants::SHIPPED_TAG
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stock_camera_choice_bypasses_local_merged_archive_obpc() {
+        let root = std::env::temp_dir().join(format!(
+            "m2-camera-stock-bypass-local-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let local_obpc_dir = root.join("local/observer constants");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&local_obpc_dir).unwrap();
+
+        let stock_constants = ObserverPhysicsConstants::BUILT_IN;
+        let base_archive_path = tags_dir.join("small install");
+        write_monolith_with_single_tag(
+            &base_archive_path,
+            0,
+            1,
+            "small install",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&stock_constants),
+        );
+
+        let mut local_constants = modern_camera_constants();
+        local_constants.forward.positive_max = 512;
+        local_constants.forward.negative_max = 512;
+        write_loose_tag(
+            &local_obpc_dir.join("observer constants"),
+            "observer constants",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&local_constants),
+        );
+
+        let merged_archive_path = tags_dir.join("local merged");
+        write_monolith_with_single_tag(
+            &merged_archive_path,
+            0,
+            1,
+            "local merged",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&local_constants),
+        );
+        let merged_archive = TagArchive::open(
+            mandrake_common::game_vfs(),
+            &merged_archive_path.to_string_lossy(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_observer_physics_constants(&merged_archive),
+            local_constants
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                true,
+                &merged_archive,
+            ),
+            stock_constants,
+            "stock camera choice reads stock obpc from archive_path instead of local/-merged archive"
         );
 
         let _ = std::fs::remove_dir_all(&root);
