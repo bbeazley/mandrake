@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       version_label:
-        description: "Version label for archive names and bundle metadata (e.g. v0.8.1, dev-1234abcd, nightly)"
+        description: "Version label for archive names and bundle metadata (e.g. v0.8.2, dev-1234abcd, nightly)"
         type: string
         required: true
       readme_version:
