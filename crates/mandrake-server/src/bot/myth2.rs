@@ -993,6 +993,24 @@ fn engine_unit_view(world: &EngineWorld, slot: usize) -> Option<UnitView> {
         i32::from(d.ai.engage_distance).max(i32::from(d.ai.alert_radius))
     });
 
+    let active_special_order = (m.flags & 0x0080_0000 != 0)
+        && match target_slot {
+            Some(ts) => {
+                ts != slot
+                    && world
+                        .monsters
+                        .get(ts)
+                        .and_then(|tm| {
+                            world
+                                .monster_definitions
+                                .get(tm.definition)
+                                .map(|td| is_monster_alive_and_present(tm, td))
+                        })
+                        .unwrap_or(false)
+            }
+            None => matches!(m.mode, 2..=5 | 7 | 8),
+        };
+
     Some(UnitView {
         slot,
         id: m.identifier as u16,
@@ -1015,7 +1033,7 @@ fn engine_unit_view(world: &EngineWorld, slot: usize) -> Option<UnitView> {
         target_slot,
         has_attack_location_order: m.flags & 0x10 != 0,
         attack_location: c.location,
-        skip_ranged_squad_move: m.flags & 0x0080_0000 != 0,
+        skip_ranged_squad_move: active_special_order,
         auto_engage_range,
         is_vip: m.flags_8 & MONSTER_FLAG8_NETGAME_TARGET != 0,
         is_prey: m.flags_8 & MONSTER_FLAG8_HUNTING_PREY != 0,
@@ -1509,6 +1527,14 @@ pub fn is_monster_alive_and_present(m: &EngineMonster, def: &MonsterDefinition) 
     {
         return false;
     }
+    if def.speed <= 0
+        && m.speed <= 0
+        && def.ai.attacks.is_empty()
+        && def.inventory.is_none()
+        && m.flags_8 & (MONSTER_FLAG8_NETGAME_TARGET | MONSTER_FLAG8_HUNTING_PREY) == 0
+    {
+        return false;
+    }
     true
 }
 
@@ -1781,27 +1807,30 @@ fn classify_from_attacks(
     let mut heal_untargeted = false;
     let mut can_throw_carried = false;
 
-    let mut has_explosive = false;
+    let mut has_primary_explosive = false;
+    let mut has_special_explosive = false;
     let mut explosive_duds_in_water = false;
     let mut explosive_flat_trajectory = false;
     let mut max_blast = 0i32;
 
     let mut best_combat_max_range = 0i32;
     let mut best_combat_min_range = 0i32;
+    let mut best_primary_max_range = 0i32;
     let mut best_proj_speed = 0i32;
     let mut best_recovery_ticks = 0i32;
     let mut has_non_suicide_ranged = false;
+    let mut has_primary_ranged = false;
     let mut primary_damage_mod_mask = 0u16;
     let mut fallback_damage_mod_mask = 0u16;
 
     for atk in attacks {
+        if atk.flags & ATTACK_FLAG_USES_CARRIED != 0 {
+            can_throw_carried = true;
+            continue;
+        }
         if attack_is_healing(catalog, atk) {
             has_healer = true;
             heal_untargeted |= atk.flags & ATTACK_FLAG_SELF_UNTARGETED != 0;
-            continue;
-        }
-        if atk.flags & ATTACK_FLAG_USES_CARRIED != 0 {
-            can_throw_carried = true;
             continue;
         }
 
@@ -1837,6 +1866,12 @@ fn classify_from_attacks(
         let is_special_atk = atk.flags & ATTACK_FLAG_SPECIAL != 0;
         if atk_max > MELEE_RANGE_THRESHOLD_WU {
             has_non_suicide_ranged = true;
+            if !is_special_atk {
+                has_primary_ranged = true;
+            }
+        }
+        if !is_special_atk {
+            best_primary_max_range = best_primary_max_range.max(atk_max);
         }
         if atk_max > best_combat_max_range {
             best_combat_max_range = atk_max;
@@ -1861,7 +1896,11 @@ fn classify_from_attacks(
         best_proj_speed = best_proj_speed.max(speed);
 
         if traits.is_explosive() && atk_max > MELEE_RANGE_THRESHOLD_WU {
-            has_explosive = true;
+            if is_special_atk {
+                has_special_explosive = true;
+            } else {
+                has_primary_explosive = true;
+            }
             explosive_duds_in_water |= media_extinguished;
             explosive_flat_trajectory |= atk
                 .projectile
@@ -1872,9 +1911,11 @@ fn classify_from_attacks(
 
     let role = if has_detonator && !has_non_suicide_ranged {
         UnitRole::Detonator
-    } else if has_healer {
+    } else if has_healer && !has_primary_ranged {
         UnitRole::HealerSupport
-    } else if has_explosive {
+    } else if has_primary_explosive
+        || (has_special_explosive && !has_primary_ranged && best_primary_max_range == 0)
+    {
         UnitRole::ExplosiveArtillery
     } else if best_combat_max_range > MELEE_RANGE_THRESHOLD_WU {
         UnitRole::RangedDirect
@@ -1944,15 +1985,22 @@ fn compute_unit_weight(def: &MonsterDefinition, role: UnitRole) -> i32 {
 }
 
 fn attack_is_healing(catalog: &ProjectileCatalog, atk: &AttackDefinition) -> bool {
-    if atk.flags & ATTACK_FLAG_SPECIAL != 0 && atk.flags_3c & ATTACK_FLAG3C_FRIENDLY_SPECIAL != 0 {
-        return true;
+    if atk.flags & ATTACK_FLAG_USES_CARRIED != 0 {
+        return false;
     }
     if let Some(proj_tag) = atk.projectile
         && let Some(proj) = catalog.projectiles.get(&proj_tag)
     {
-        return proj.damage.deals_damage() && proj.damage.damage_lower_bound < 0;
+        if proj.damage.deals_damage() && proj.damage.damage_lower_bound < 0 {
+            return true;
+        }
+        let mut visited = [FourCC([0; 4]); MAX_PROJ_TREE_DEPTH + 1];
+        let traits = inspect_projectile_tree(catalog, proj_tag, 0, &mut visited);
+        if traits.deals_positive_damage || traits.is_explosive() {
+            return false;
+        }
     }
-    false
+    atk.flags & ATTACK_FLAG_SPECIAL != 0 && atk.flags_3c & ATTACK_FLAG3C_FRIENDLY_SPECIAL != 0
 }
 
 fn artifact_attack_for_projectile(
@@ -2164,7 +2212,8 @@ fn build_myth2_pickable_item(
         return None;
     }
     let object_index = i16::try_from(obj.index).ok().filter(|&i| i >= 0)?;
-    let (priority, is_explosive) = score_myth2_pickable_projectile(&world.catalog, def_tag)?;
+    let (priority, is_explosive, is_healing) =
+        score_myth2_pickable_projectile(&world.catalog, def_tag)?;
     if is_explosive && active_countdown > 0 {
         return None;
     }
@@ -2174,13 +2223,14 @@ fn build_myth2_pickable_item(
         position,
         priority,
         is_explosive,
+        is_healing,
     })
 }
 
 fn score_myth2_pickable_projectile(
     catalog: &ProjectileCatalog,
     proj_tag: FourCC,
-) -> Option<(i32, bool)> {
+) -> Option<(i32, bool, bool)> {
     let proj = catalog.projectiles.get(&proj_tag)?;
     let explosive_blast = is_explosive_projectile(catalog, proj_tag);
     let mut has_artifact = false;
@@ -2220,5 +2270,5 @@ fn score_myth2_pickable_projectile(
         250
     };
 
-    Some((priority, explosive_blast.is_some()))
+    Some((priority, explosive_blast.is_some(), has_healing_artifact))
 }

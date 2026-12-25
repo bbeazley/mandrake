@@ -160,6 +160,7 @@ pub struct PickableItemView {
     pub position: (i32, i32),
     pub priority: i32,
     pub is_explosive: bool,
+    pub is_healing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

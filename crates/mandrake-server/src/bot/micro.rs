@@ -40,6 +40,9 @@ const URGENT_EXPLOSIVE_THREAT_BONUS: i32 = 350;
 const EVASION_COOLDOWN_TICKS: u32 = 24;
 const SCATTER_EVASION_COOLDOWN_TICKS: u32 = 75;
 const EVASION_MOVE_PROTECT_TICKS: u32 = 16;
+const FAST_UNDODGEABLE_LINEAR_SPEED_WU: i32 = WORLD_UNITS_PER_CELL;
+const SCAVENGE_URGENT_HEAL_MAX_DIST_WU: i32 = 3 * WORLD_UNITS_PER_CELL;
+const SCAVENGE_URGENT_HEAL_HP_PCT: i32 = 70;
 const ENGAGED_MELEE_RANGE_WU: i32 = 2 * WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
 const RANGED_FOCUS_SAME_TARGET_COOLDOWN_TICKS: u32 = 30;
 const RANGED_FOCUS_SWITCH_COOLDOWN_TICKS: u32 = 75;
@@ -2504,7 +2507,7 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
 
         let mut hit_flight = None;
         for fh in &flight_hazards {
-            if locked_in_swordfight && !fh.is_explosive {
+            if (u.in_melee_swing || locked_in_swordfight) && !fh.is_explosive {
                 continue;
             }
             if engaged_melee && fh.is_explosive {
@@ -2791,6 +2794,9 @@ fn inspect_flight_hazard<W: BotWorldView + ?Sized>(
 
     let (vx, vy, mut vz) = proj.velocity;
     let stationary = vx == 0 && vy == 0 && vz == 0;
+    if !is_explosive && distance2d(vx, vy) >= FAST_UNDODGEABLE_LINEAR_SPEED_WU {
+        return None;
+    }
     if proj.at_rest || stationary {
         if !is_explosive && proj.countdown <= 0 {
             return None;
@@ -4559,13 +4565,17 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
 
     let mut enemy_detonators: Vec<(i32, i32)> = Vec::new();
     let mut enemy_positions: Vec<(i32, i32)> = Vec::new();
+    let mut enemy_threats: Vec<((i32, i32), i32)> = Vec::new();
     for idx in 0..world.unit_count() {
         let Some(u) = world.unit(idx) else {
             continue;
         };
         if u.is_enemy_perceivable(world, bot_team) {
             enemy_positions.push(u.position);
-            if roles.unit_profile(world, idx).role == UnitRole::Detonator {
+            let prof = roles.unit_profile(world, idx);
+            let threat_range = prof.max_range.max(SCAVENGE_ENEMY_CLOSE_RANGE_WU);
+            enemy_threats.push((u.position, threat_range));
+            if prof.role == UnitRole::Detonator {
                 enemy_detonators.push(u.position);
             }
         }
@@ -4577,6 +4587,7 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             .iter()
             .chain(snapshot.friendly_ranged.iter())
             .chain(snapshot.friendly_artillery.iter())
+            .chain(snapshot.friendly_healers.iter())
             .any(|&f_idx| {
                 world.unit(f_idx).is_some_and(|u| {
                     enemy_positions.iter().any(|&epos| {
@@ -4586,7 +4597,7 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 })
             });
 
-    let mut candidate_units: Vec<usize> = Vec::new();
+    let mut candidate_units: Vec<(usize, bool)> = Vec::new();
     for &f_idx in snapshot
         .friendly_vanguard
         .iter()
@@ -4597,9 +4608,6 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
         let Some(u) = world.unit(f_idx) else {
             continue;
         };
-        if army_in_close_combat && !memory.is_unit_held_for_wight_pop(u.id) {
-            continue;
-        }
         if u.in_melee_swing
             || u.has_target_order
             || u.has_attack_location_order
@@ -4614,19 +4622,20 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
         {
             continue;
         }
-        if enemy_positions.iter().any(|&epos| {
-            distance2d(u.position.0 - epos.0, u.position.1 - epos.1)
-                <= SCAVENGE_ENEMY_CLOSE_RANGE_WU
-        }) {
-            continue;
-        }
+        let under_ranged_or_close_threat = enemy_threats.iter().any(|&(epos, erange)| {
+            distance2d(u.position.0 - epos.0, u.position.1 - epos.1) <= erange
+        });
+        let under_combat_threat = !memory.is_unit_held_for_wight_pop(u.id)
+            && (army_in_close_combat
+                || under_ranged_or_close_threat
+                || point_in_any_hazard(u.position, &active_hazards));
         if !memory.is_unit_held_for_wight_pop(u.id)
             && distance2d(u.position.0 - focus_pos.0, u.position.1 - focus_pos.1)
                 > params.attention_radius_wu
         {
             continue;
         }
-        candidate_units.push(f_idx);
+        candidate_units.push((f_idx, under_combat_threat));
     }
 
     if candidate_units.is_empty() {
@@ -4687,7 +4696,7 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             SCAVENGE_MAX_DIST_WU
         };
         let mut best_unit: Option<(i32, usize, u16)> = None;
-        for &u_idx in &candidate_units {
+        for &(u_idx, under_combat_threat) in &candidate_units {
             if assigned_units.contains(&u_idx) {
                 continue;
             }
@@ -4701,6 +4710,14 @@ fn handle_scavenge_pickups<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 u.position.0 - item.position.0,
                 u.position.1 - item.position.1,
             );
+            if under_combat_threat {
+                let urgent_heal = item.is_healing
+                    && u.hp_percent() < SCAVENGE_URGENT_HEAL_HP_PCT
+                    && dist <= SCAVENGE_URGENT_HEAL_MAX_DIST_WU;
+                if !urgent_heal {
+                    continue;
+                }
+            }
             if dist > max_dist {
                 continue;
             }
@@ -5210,6 +5227,7 @@ mod tests {
                 ),
                 priority: 800,
                 is_explosive: true,
+                is_healing: false,
             }
         }
     }

@@ -2582,6 +2582,16 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
         vanguard_goal
     } else if let Some(perch) = explicit_perch {
         perch
+    } else if tight_ring
+        || matches!(
+            plan.posture,
+            StrategicPosture::StageOutsideHill { .. }
+                | StrategicPosture::HoldHighGround { .. }
+                | StrategicPosture::HuntPrey { .. }
+                | StrategicPosture::AssassinHunt { .. }
+        )
+    {
+        vanguard_goal
     } else {
         terrain.choose_high_ground_staging(
             snapshot.army_center,
@@ -2591,6 +2601,7 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             influence,
         )
     };
+    let urgent_hill_commit = matches!(plan.posture, StrategicPosture::CommitHill { .. });
 
     let has_ranged_and_artillery =
         !snapshot.friendly_ranged.is_empty() && !snapshot.friendly_artillery.is_empty();
@@ -2653,8 +2664,9 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             .copied()
             .filter_map(|idx| {
                 let u = world.unit(idx)?;
-                (!u.skip_ranged_squad_move && !micro_memory.is_unit_micro_moving(u.id, tick))
-                    .then_some(u.id)
+                ((urgent_hill_commit || !u.skip_ranged_squad_move)
+                    && !micro_memory.is_unit_micro_moving(u.id, tick))
+                .then_some(u.id)
             })
             .collect();
         let ranged_form = if aoe_nearby {
@@ -2849,8 +2861,7 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             .copied()
             .filter_map(|idx| {
                 let u = world.unit(idx)?;
-                (!u.skip_ranged_squad_move
-                    && !u.has_target_order
+                ((urgent_hill_commit || (!u.skip_ranged_squad_move && !u.has_target_order))
                     && !micro_memory.is_unit_micro_moving(u.id, tick)
                     && !micro_memory.is_unit_held_for_wight_pop(u.id))
                 .then_some(u.id)

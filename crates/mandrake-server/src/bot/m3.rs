@@ -756,6 +756,7 @@ impl BotWorldView for M3WorldView<'_> {
                 position: (obj.x, obj.y),
                 priority,
                 is_explosive,
+                is_healing: false,
             });
         }
         out

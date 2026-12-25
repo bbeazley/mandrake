@@ -709,6 +709,7 @@ impl BotWorldView for TflWorldView<'_> {
                 position: (ob.x, ob.y),
                 priority,
                 is_explosive,
+                is_healing: false,
             });
         }
         out

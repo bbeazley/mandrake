@@ -32,6 +32,7 @@ struct MockWorld {
     healers: BTreeMap<usize, HealerAction>,
     pickable: Vec<PickableItemView>,
     pickup_capable: BTreeSet<usize>,
+    flights: Vec<ProjectileFlightView>,
 }
 
 impl MockWorld {
@@ -70,6 +71,7 @@ impl MockWorld {
             healers: BTreeMap::new(),
             pickable: Vec::new(),
             pickup_capable: BTreeSet::new(),
+            flights: Vec::new(),
         }
     }
 
@@ -233,11 +235,11 @@ impl BotWorldView for MockWorld {
     }
 
     fn flight_count(&self) -> usize {
-        0
+        self.flights.len()
     }
 
-    fn flight(&self, _index: usize) -> Option<ProjectileFlightView> {
-        None
+    fn flight(&self, index: usize) -> Option<ProjectileFlightView> {
+        self.flights.get(index).copied()
     }
 
     fn objective_flag_count(&self) -> usize {
@@ -1135,6 +1137,7 @@ fn pus_carrying_ghol_closes_in_and_widens_explosive_pickup_range() {
         position: (20 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL),
         priority: 800,
         is_explosive: true,
+        is_healing: false,
     });
 
     let mut pickup_brain = BotBrain::with_difficulty(42, 1, 0, BotDifficulty::Hard);
@@ -1238,6 +1241,7 @@ fn mid_combat_suppresses_non_essential_scavenge_pickups() {
         position: (11 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
         priority: 800,
         is_explosive: true,
+        is_healing: false,
     });
 
     let mut brain = BotBrain::with_difficulty(44, 1, 0, BotDifficulty::Hard);
@@ -1975,5 +1979,417 @@ fn vanguard_far_ahead_of_friendly_ranged_paces_to_stage_together() {
         rally_wp.x < 16 * WORLD_UNITS_PER_CELL,
         "vanguard 13 cells ahead of ranged must pull back to stage closer to archers (x < 16 cells), got x={}",
         rally_wp.x / WORLD_UNITS_PER_CELL
+    );
+}
+
+#[test]
+fn ranged_soldier_with_carried_and_special_attacks_classifies_as_ranged_direct() {
+    use mandrake_sim::attack_ai::AttackDefinition;
+
+    let mut world = EngineWorld::default();
+    let bullet_tag = FourCC::new(*b"rbul");
+    let grenade_tag = FourCC::new(*b"rgrn");
+
+    let mut bullet = make_myth2_damage_proj(bullet_tag, 80, 0, 0, None);
+    bullet.speed = 768;
+    world.catalog.projectiles.insert(bullet_tag, bullet);
+
+    let mut grenade =
+        make_myth2_damage_proj(grenade_tag, 180, 2 * WORLD_UNITS_PER_CELL as i16, 0, None);
+    grenade.speed = 123;
+    world.catalog.projectiles.insert(grenade_tag, grenade);
+
+    let mut def = make_myth2_monster_def(FourCC::new(*b"sono"), 0, bullet_tag, 640, 0);
+    def.speed = 25;
+    def.object_vitality = 614;
+    def.ai.attacks = vec![
+        AttackDefinition {
+            flags: 0,
+            miss_fraction: 0,
+            projectile: None,
+            minimum_range: 0,
+            maximum_range: 640,
+            sequences: [(0, -1); 4],
+            repetitions: 1,
+            velocity: 0,
+            velocity_delta: 0,
+            error: 0,
+            error_experience: 0,
+            recovery: 15,
+            recovery_experience: 0,
+            flags_3c: 0,
+            mana: 0,
+        },
+        AttackDefinition {
+            flags: 0x00a0,
+            miss_fraction: 0,
+            projectile: None,
+            minimum_range: 0,
+            maximum_range: 8192,
+            sequences: [(0, -1); 4],
+            repetitions: 1,
+            velocity: 123,
+            velocity_delta: 0,
+            error: 0,
+            error_experience: 0,
+            recovery: 90,
+            recovery_experience: 0,
+            flags_3c: 1,
+            mana: 0,
+        },
+        AttackDefinition {
+            flags: 0x0608,
+            miss_fraction: 0,
+            projectile: Some(bullet_tag),
+            minimum_range: 1536,
+            maximum_range: 12800,
+            sequences: [(0, -1); 4],
+            repetitions: 1,
+            velocity: 768,
+            velocity_delta: 0,
+            error: 0,
+            error_experience: 0,
+            recovery: 26,
+            recovery_experience: 0,
+            flags_3c: 1,
+            mana: 0,
+        },
+        AttackDefinition {
+            flags: 0x0090,
+            miss_fraction: 0,
+            projectile: Some(grenade_tag),
+            minimum_range: 1024,
+            maximum_range: 7168,
+            sequences: [(0, -1); 4],
+            repetitions: 1,
+            velocity: 123,
+            velocity_delta: 0,
+            error: 0,
+            error_experience: 0,
+            recovery: 90,
+            recovery_experience: 0,
+            flags_3c: 1,
+            mana: 0,
+        },
+    ];
+    world.monster_definitions.push(def);
+
+    let profile = mandrake_server::bot::myth2::classify_definition(&world, 0);
+    assert_eq!(profile.role, UnitRole::RangedDirect);
+    assert!(profile.can_throw_carried);
+    assert_eq!(profile.max_range, 12800);
+}
+
+#[test]
+fn bullet_dodge_preserves_attack_windup_and_skips_supersonic_linear_shots_but_dodges_explosives() {
+    let mut windup_world = MockWorld::new(56);
+    let shooter = windup_world.add_unit(10, 2, 0, 0, (12, 20), 200);
+    windup_world.units[shooter].in_melee_swing = true;
+    windup_world.add_unit(20, 2, 1, 1, (22, 20), 200);
+    windup_world.flights.push(ProjectileFlightView {
+        tracking_key: 1,
+        position: (15 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+        z: 128,
+        velocity: (-240, 0, 0),
+        gravity: 0,
+        countdown: 0,
+        at_rest: false,
+        explosive_blast_radius: None,
+        is_high_damage_linear: true,
+        media_extinguished: false,
+        owner_team: Some(1),
+        target_slot: Some(shooter),
+    });
+
+    let is_perp_juke = |pkts: &[CommandPacket]| {
+        pkts.iter().any(|p| {
+            matches!(
+                &p.payload,
+                CommandPayload::Movement(m)
+                    if m.unit_ids.contains(&10)
+                        && m.waypoints.last().is_some_and(|wp| {
+                            (wp.x - 12 * WORLD_UNITS_PER_CELL).abs() <= WORLD_UNITS_PER_CELL
+                                && (wp.y - 20 * WORLD_UNITS_PER_CELL).abs()
+                                    >= 2 * WORLD_UNITS_PER_CELL
+                        })
+            )
+        })
+    };
+
+    let mut brain = BotBrain::with_difficulty(701, 1, 0, BotDifficulty::Hard);
+    let mut pkts = Vec::new();
+    for t in 50..=70 {
+        windup_world.tick = t;
+        pkts.extend(brain.tick_view(&windup_world, &MockEncoder));
+    }
+    assert!(
+        !is_perp_juke(&pkts),
+        "linear projectile must not cancel an active attack windup: {pkts:?}"
+    );
+
+    let mut bullet_world = MockWorld::new(56);
+    let idle_ranged = bullet_world.add_unit(10, 2, 0, 0, (12, 20), 200);
+    bullet_world.add_unit(20, 2, 1, 1, (24, 20), 200);
+    bullet_world.flights.push(ProjectileFlightView {
+        tracking_key: 2,
+        position: (15 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+        z: 128,
+        velocity: (-768, 0, 0),
+        gravity: 0,
+        countdown: 0,
+        at_rest: false,
+        explosive_blast_radius: None,
+        is_high_damage_linear: true,
+        media_extinguished: false,
+        owner_team: Some(1),
+        target_slot: Some(idle_ranged),
+    });
+    let mut bullet_brain = BotBrain::with_difficulty(702, 1, 0, BotDifficulty::Hard);
+    let mut bullet_pkts = Vec::new();
+    for t in 50..=70 {
+        bullet_world.tick = t;
+        bullet_pkts.extend(bullet_brain.tick_view(&bullet_world, &MockEncoder));
+    }
+    assert!(
+        !is_perp_juke(&bullet_pkts),
+        "supersonic linear bullet must not trigger juke movement: {bullet_pkts:?}"
+    );
+
+    let mut grenade_world = MockWorld::new(56);
+    let ranged_slot = grenade_world.add_unit(10, 2, 0, 0, (12, 20), 200);
+    grenade_world.units[ranged_slot].in_melee_swing = true;
+    grenade_world.add_unit(20, 2, 1, 1, (20, 20), 200);
+    grenade_world.flights.push(ProjectileFlightView {
+        tracking_key: 3,
+        position: (13 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+        z: 128,
+        velocity: (-64, 0, 0),
+        gravity: -4,
+        countdown: 20,
+        at_rest: false,
+        explosive_blast_radius: Some(2 * WORLD_UNITS_PER_CELL),
+        is_high_damage_linear: false,
+        media_extinguished: false,
+        owner_team: Some(1),
+        target_slot: Some(ranged_slot),
+    });
+    let mut grenade_brain = BotBrain::with_difficulty(42, 1, 0, BotDifficulty::Hard);
+    let mut grenade_pkts = Vec::new();
+    for t in 50..=70 {
+        grenade_world.tick = t;
+        grenade_pkts.extend(grenade_brain.tick_view(&grenade_world, &MockEncoder));
+    }
+    assert!(
+        is_perp_juke(&grenade_pkts),
+        "incoming explosive grenade must still trigger perpendicular evasion during windup: {grenade_pkts:?}"
+    );
+}
+
+#[test]
+fn stale_idle_special_flag_does_not_freeze_unit_and_all_ranged_commits_hill() {
+    let mut eng = EngineWorld::default();
+    let mut def = make_myth2_monster_def(FourCC::new(*b"idle"), 0, FourCC::new(*b"proj"), 512, 0);
+    def.speed = 20;
+    def.object_vitality = 400;
+    eng.monster_definitions.push(def);
+
+    let mut obj = EngineObject::new(101, FourCC(*b"coll"));
+    obj.vitality = 200;
+    obj.max_vitality = 400;
+    eng.monsters.push(EngineMonster {
+        index: 0,
+        identifier: 101,
+        first_draw: 0,
+        definition: 0,
+        object: obj,
+        mode: 6,
+        anim_state: 0,
+        speed: 20,
+        position: (0, 0),
+        flags: 0x0080_0000 | 0x08,
+        flags_8: 0,
+        neighbours: 0,
+        impassable: 0,
+        ambient: None,
+        unmodelled: None,
+        mirrored: false,
+        team: 0,
+        owner: 0,
+        facing: 0,
+        formation: MonsterFormation::default(),
+        cell_link: 1,
+        flying_height: 0,
+    });
+
+    let view = Myth2EngineWorldView::new(&eng);
+    let u = view.unit(0).expect("unit 0");
+    assert!(
+        !u.skip_ranged_squad_move,
+        "idle monster (mode=6) with stale special-order flag must not block squad movement"
+    );
+
+    let mut hill_world = MockWorld::new(60);
+    hill_world.game_type = 9;
+    hill_world.add_unit(10, 2, 0, 0, (4, 20), 200);
+    hill_world.add_unit(20, 2, 1, 1, (36, 20), 200);
+    hill_world.flags.push(ObjectiveFlagView {
+        position: (20 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+        holder_team: -1,
+        original_team: -1,
+        is_movable_ball: false,
+        object_index: -1,
+        object_identifier: 0,
+        touched_mask: 0,
+    });
+
+    let mut brain = BotBrain::with_difficulty(704, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&hill_world, &MockEncoder);
+    let moved_toward_hill = pkts.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::Movement(m)
+                if m.unit_ids.contains(&10)
+                    && m.waypoints
+                        .last()
+                        .is_some_and(|wp| wp.x >= 16 * WORLD_UNITS_PER_CELL)
+        )
+    });
+    assert!(
+        moved_toward_hill,
+        "all-ranged army with no vanguard must march toward the KOTH hill objective: {pkts:?}"
+    );
+}
+
+#[test]
+fn ranged_combat_threat_blocks_normal_pickups_but_allows_urgent_close_healing() {
+    let mut world = MockWorld::new(60);
+    let soldier = world.add_unit(10, 2, 0, 0, (10, 20), 200);
+    world.units[soldier].health = 100;
+    world.add_unit(20, 2, 1, 1, (22, 20), 200);
+    world.pickup_capable.insert(soldier);
+    world.pickable.push(PickableItemView {
+        object_index: 5,
+        object_identifier: 77,
+        position: (11 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+        priority: 800,
+        is_explosive: true,
+        is_healing: false,
+    });
+
+    let mut brain = BotBrain::with_difficulty(705, 1, 0, BotDifficulty::Hard);
+    let pkts = brain.tick_view(&world, &MockEncoder);
+    assert!(
+        !pkts
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::PickUp(_))),
+        "unit under enemy ranged threat must not scavenge non-healing ground items: {pkts:?}"
+    );
+
+    let mut heal_world = MockWorld::new(60);
+    let wounded = heal_world.add_unit(10, 2, 0, 0, (10, 20), 200);
+    heal_world.units[wounded].health = 100;
+    heal_world.add_unit(20, 2, 1, 1, (22, 20), 200);
+    heal_world.pickup_capable.insert(wounded);
+    heal_world.pickable.push(PickableItemView {
+        object_index: 6,
+        object_identifier: 88,
+        position: (11 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+        priority: 950,
+        is_explosive: false,
+        is_healing: true,
+    });
+
+    let mut heal_brain = BotBrain::with_difficulty(706, 1, 0, BotDifficulty::Hard);
+    let heal_pkts = heal_brain.tick_view(&heal_world, &MockEncoder);
+    assert!(
+        heal_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::PickUp(pu) if pu.object_index == 6 && pu.unit_ids == vec![10]
+        )),
+        "wounded unit under ranged threat should still grab an urgent close healing item: {heal_pkts:?}"
+    );
+}
+
+#[test]
+fn immovable_zero_attack_script_markers_are_excluded_from_enemy_perception() {
+    let mut eng = EngineWorld::default();
+
+    let mut marker_def =
+        make_myth2_monster_def(FourCC::new(*b"mrkr"), 0, FourCC::new(*b"none"), 0, 0);
+    marker_def.speed = 0;
+    marker_def.object_vitality = 64;
+    marker_def.ai.attacks.clear();
+    marker_def.inventory = None;
+    eng.monster_definitions.push(marker_def);
+
+    let mut soldier_def =
+        make_myth2_monster_def(FourCC::new(*b"sldr"), 0, FourCC::new(*b"shot"), 512, 0);
+    soldier_def.speed = 25;
+    soldier_def.object_vitality = 400;
+    eng.monster_definitions.push(soldier_def);
+
+    let mut marker_obj = EngineObject::new(201, FourCC(*b"coll"));
+    marker_obj.vitality = 64;
+    marker_obj.max_vitality = 64;
+    eng.monsters.push(EngineMonster {
+        index: 0,
+        identifier: 201,
+        first_draw: 0,
+        definition: 0,
+        object: marker_obj,
+        mode: 6,
+        anim_state: 0,
+        speed: 0,
+        position: (50 * WORLD_UNITS_PER_CELL, 50 * WORLD_UNITS_PER_CELL),
+        flags: 0x9002,
+        flags_8: 0,
+        neighbours: 0,
+        impassable: 0,
+        ambient: None,
+        unmodelled: None,
+        mirrored: false,
+        team: 1,
+        owner: 1,
+        facing: 0,
+        formation: MonsterFormation::default(),
+        cell_link: 1,
+        flying_height: 0,
+    });
+
+    let mut soldier_obj = EngineObject::new(202, FourCC(*b"coll"));
+    soldier_obj.vitality = 400;
+    soldier_obj.max_vitality = 400;
+    eng.monsters.push(EngineMonster {
+        index: 1,
+        identifier: 202,
+        first_draw: 0,
+        definition: 1,
+        object: soldier_obj,
+        mode: 6,
+        anim_state: 0,
+        speed: 25,
+        position: (10 * WORLD_UNITS_PER_CELL, 10 * WORLD_UNITS_PER_CELL),
+        flags: 0x9002,
+        flags_8: 0,
+        neighbours: 0,
+        impassable: 0,
+        ambient: None,
+        unmodelled: None,
+        mirrored: false,
+        team: 1,
+        owner: 1,
+        facing: 0,
+        formation: MonsterFormation::default(),
+        cell_link: 2,
+        flying_height: 0,
+    });
+
+    assert!(
+        !mandrake_server::bot::myth2::is_enemy_perceivable(&eng, 0, 0),
+        "immovable zero-attack script marker must not be perceivable as an enemy"
+    );
+    assert!(
+        mandrake_server::bot::myth2::is_enemy_perceivable(&eng, 1, 0),
+        "normal combat soldier must remain perceivable as an enemy"
     );
 }
