@@ -21,7 +21,7 @@ use mandrake_net::metaserver::declaration::{ClientDeclaration, ClientKind};
 use mandrake_net::metaserver::wire::{
     DEFAULT_LOGIN_PORT, MetaserverPlayerData, verb as metaserver_verb,
 };
-use mandrake_net::ours::{CLIENT_MARK, SERVER_MARK, is_bot_record};
+use mandrake_net::ours::{REMOTE_BOT_MARK, SERVER_MARK, is_any_bot_record};
 use mandrake_net::player_data::{
     JoinRequest, M3_BUILD_NUMBER, M3_PLAYER_VERSION, NONE, PlayerData, TFL_BUILD_NUMBER,
     TFL_PLAYER_VERSION, until_nul,
@@ -964,8 +964,10 @@ fn build_join_request(
     let team_bytes = mandrake_rec::mac_roman::encode(&config.team_name);
     let colors = BOT_COLORS[seat_index % BOT_COLORS.len()];
     // Never set BOT_MARK: external mandrake-bot peers join as ordinary network players so
-    // mandrake-server hosts do not confuse them with host-managed in-process bots.
+    // mandrake-server hosts do not confuse them with host-managed in-process bots. They mark
+    // their records REMOTE_BOT_MARK instead, which a host reads as "a bot, but a joined player".
     let mut player = PlayerData::new(&name_bytes, &team_bytes, colors);
+    player.field_22 = REMOTE_BOT_MARK;
     match config.game_kind {
         GameKind::Myth2 => {}
         GameKind::Tfl => {
@@ -975,8 +977,9 @@ fn build_join_request(
                     player.build = TFL_BUILD_NUMBER;
                 }
                 TflWireMode::Mandrake => {
+                    // REMOTE_BOT_MARK stays: a Mandrake host takes it, as it takes CLIENT_MARK,
+                    // for a Mandrake joiner (`ours::is_mandrake_joiner_record`).
                     player.build = 0;
-                    player.field_22 = CLIENT_MARK;
                 }
             }
         }
@@ -1224,7 +1227,7 @@ fn count_lobby_humans(kind: GameKind, seats: &[BotSeat]) -> usize {
         .players()
         .into_iter()
         .filter(|p| {
-            if my_ids.contains(&p.id) || is_bot_record(&p.data) {
+            if my_ids.contains(&p.id) || is_any_bot_record(&p.data) {
                 return false;
             }
             if p.id == u16::from(HOST_NET_ID) && is_host_observer(kind, desc, &p.data) {
@@ -2994,6 +2997,7 @@ pub fn run(config: BotClientConfig) -> BotOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mandrake_net::ours::CLIENT_MARK;
     use std::net::TcpListener;
 
     struct DummyNetSim {
@@ -3097,7 +3101,7 @@ mod tests {
         let mandrake_req = build_join_request(&cfg, 0, 0);
         assert_eq!(mandrake_req.player.version, TFL_PLAYER_VERSION);
         assert_eq!(mandrake_req.player.build, 0);
-        assert_eq!(mandrake_req.player.field_22, CLIENT_MARK);
+        assert_eq!(mandrake_req.player.field_22, REMOTE_BOT_MARK);
 
         let mut stock_desc = mandrake_session::net::tfl_host_description(
             &mandrake_session::Text(b"TFL".to_vec()),
