@@ -3456,6 +3456,9 @@ fn collect_unit_archetypes_and_morphs(
     let mut morph_mons_targets: Vec<MorphMonsTarget> = Vec::new();
     let mut artifact_attack_sequences: Vec<ArtifactAttackSequences> = Vec::new();
     if let Some(eg) = engine_groups {
+        for &unit_tag in eg.monster_unit_tags() {
+            push_unit_arch(unit_tag);
+        }
         let catalog = eg.catalog();
         for proj in catalog.projectiles.values() {
             if let Some(unit_id) = raw_tag_ref(&proj.raw, 0x90) {
@@ -4410,5 +4413,92 @@ mod tests {
         assert!(sprites.contains(&10));
         assert!(sprites.contains(&42));
         assert!(!sprites.contains(&99));
+    }
+
+    #[test]
+    fn collect_unit_archetypes_includes_spawned_monster_unit_tags_from_engine_groups() {
+        let palette_unit = FourCC::new(*b"wamo");
+        let veteran_unit = FourCC::new(*b"wam1");
+        let mesh = MeshTag {
+            mesh_id: FourCC::new(*b"test"),
+            landscape_tag: FourCC::new(*b"test"),
+            media_tag: FourCC::new(*b"test"),
+            submesh_w: 1,
+            submesh_h: 1,
+            cell_width: 1,
+            cell_height: 1,
+            total_cells: 0,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: 1,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: vec![mandrake_tag::mesh::MarkerPaletteEntry {
+                marker_type: 3,
+                flags: 0,
+                tag_id: palette_unit,
+                user_data: [0; 24],
+            }],
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: Default::default(),
+            reverb: None,
+        };
+
+        let mut world = mandrake_sim::engine_rng::EngineWorld::default();
+        let push_monster = |w: &mut mandrake_sim::engine_rng::EngineWorld, unit: u32| {
+            let index = w.monsters.len();
+            w.monsters.push(mandrake_sim::engine_rng::EngineMonster {
+                index,
+                identifier: index as i16 + 1,
+                first_draw: 0,
+                definition: 0,
+                object: mandrake_sim::engine_rng::EngineObject::new(
+                    index as i32,
+                    FourCC::new(*b"test"),
+                ),
+                mode: 0,
+                anim_state: 0,
+                speed: 0,
+                position: (0, 0),
+                flags: 0,
+                flags_8: 0,
+                neighbours: 0,
+                impassable: 0,
+                ambient: None,
+                unmodelled: None,
+                mirrored: false,
+                team: 0,
+                owner: 0,
+                facing: 0,
+                formation: Default::default(),
+                cell_link: 0,
+                flying_height: 0,
+            });
+            w.combat.push(mandrake_sim::attack_ai::MonsterCombat {
+                unit: (unit, 0),
+                ..Default::default()
+            });
+        };
+        push_monster(&mut world, u32::from_be_bytes(palette_unit.0));
+        push_monster(&mut world, u32::from_be_bytes(veteran_unit.0));
+        push_monster(&mut world, u32::from_be_bytes(veteran_unit.0));
+        push_monster(&mut world, 0);
+        push_monster(&mut world, u32::MAX);
+
+        let eg = corpse::EngineDeathGroups::of(&world);
+        assert_eq!(eg.monster_unit_tags(), &[veteran_unit, palette_unit]);
+
+        let (without_eg, _, _) = collect_unit_archetypes_and_morphs(&mesh, None);
+        assert_eq!(without_eg, vec![palette_unit]);
+
+        let (with_eg, _, _) = collect_unit_archetypes_and_morphs(&mesh, Some(&eg));
+        assert_eq!(with_eg, vec![palette_unit, veteran_unit]);
     }
 }
