@@ -1585,8 +1585,8 @@ fn five_player_equal_army_body_count_ffa_advances_instead_of_camping() {
     assert_eq!(plan.active_enemy_teams, 4);
     assert_eq!(plan.total_enemy_value, plan.our_value * 4);
     assert!(
-        matches!(plan.posture, StrategicPosture::Advance { .. }),
-        "equal-strength army in 5-player Body Count FFA must Advance rather than camp, got {:?}",
+        matches!(plan.posture, StrategicPosture::HoldHighGround { .. }),
+        "non-aggressor equal-strength army in 5-player Body Count FFA should hold patiently while 4 full-strength rivals remain, got {:?}",
         plan.posture
     );
 
@@ -5123,5 +5123,267 @@ fn engaged_melee_skip_explosive_flight_scatter_and_unengaged_scatter_respects_co
     assert!(
         scattered_after_cooldown,
         "unengaged melee clump may scatter again once the 75-tick scatter cooldown expires: {step110:?}"
+    );
+}
+
+#[test]
+fn melee_remnant_under_ranged_fire_does_not_stall_in_lmoth_or_hold_high_ground() {
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = LMOTH_ENDGAME_TICKS * 2 + 1_500;
+    sim.engine
+        .flag_data
+        .new_flag(9101, None, 0, -1, 0, 0, hill_pos);
+
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (24, 26), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (25, 26), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (24, 27), 400, 400);
+
+    let archer_pos = (16 * WORLD_UNITS_PER_CELL, 16 * WORLD_UNITS_PER_CELL);
+    for dx in 0..6 {
+        spawn_unit(&mut sim, defs.archer, 2, 1, (15 + dx, 16), 300, 300);
+    }
+    spawn_unit(&mut sim, defs.warrior, 3, 2, (42, 42), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 3, 2, (43, 42), 400, 400);
+
+    let mut bot = BotBrain::new(101, 1, 0);
+    let orders = bot.tick_at(&sim, 60);
+    let posture = bot.strategic_plan().unwrap().posture;
+    match posture {
+        StrategicPosture::StageOutsideHill { stage_pos, .. } => {
+            let d = distance2d(stage_pos.0 - archer_pos.0, stage_pos.1 - archer_pos.1);
+            assert!(
+                d >= 14 * WORLD_UNITS_PER_CELL,
+                "melee remnant pulling off hill under ranged fire must stage outside enemy bow range (dist={d}, stage_pos={stage_pos:?})"
+            );
+        }
+        StrategicPosture::Advance { .. } => {}
+        other => panic!(
+            "melee remnant holding hill early under ranged fire must pull out or commit instead of stalling in {other:?}"
+        ),
+    }
+    assert!(
+        !orders.is_empty(),
+        "melee remnant under ranged fire must emit movement orders instead of sitting stationary"
+    );
+
+    let (mut bc_sim, bc_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    bc_sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    spawn_unit(&mut bc_sim, bc_defs.warrior, 1, 0, (24, 24), 400, 400);
+    spawn_unit(&mut bc_sim, bc_defs.warrior, 1, 0, (25, 24), 400, 400);
+    for dx in 0..5 {
+        spawn_unit(&mut bc_sim, bc_defs.archer, 2, 1, (14 + dx, 16), 300, 300);
+    }
+    for dx in 0..5 {
+        spawn_unit(&mut bc_sim, bc_defs.archer, 3, 2, (32 + dx, 32), 300, 300);
+    }
+    let mut bc_bot = BotBrain::new(102, 1, 0);
+    let bc_orders = bc_bot.tick_at(&bc_sim, 60);
+    let bc_posture = bc_bot.strategic_plan().unwrap().posture;
+    match bc_posture {
+        StrategicPosture::HoldHighGround { anchor_pos, .. } => {
+            let d1 = distance2d(
+                anchor_pos.0 - 16 * WORLD_UNITS_PER_CELL,
+                anchor_pos.1 - 16 * WORLD_UNITS_PER_CELL,
+            );
+            assert!(
+                d1 >= 14 * WORLD_UNITS_PER_CELL,
+                "HoldHighGround anchor for melee-only remnant must be outside enemy bow range (dist={d1}, anchor={anchor_pos:?})"
+            );
+        }
+        StrategicPosture::Advance { .. } => {}
+        other => panic!("unexpected posture for melee remnant under crossfire: {other:?}"),
+    }
+    assert!(
+        !bc_orders.is_empty(),
+        "melee remnant under ranged threat in Body Count must emit movement orders"
+    );
+}
+
+#[test]
+fn four_plus_team_ffa_patience_holds_even_early_brawl_and_third_parties_weakened_foe() {
+    use mandrake_server::bot::strategy::{
+        build_world_snapshot, evaluate_strategic_plan_view_with_plan,
+    };
+    use mandrake_server::bot::{
+        BotRng, DEFAULT_MIN_COMMIT_TICKS, GameDoctrine, GamePhase, GamePlan, RoleCache,
+        TacticalPolicyNet, update_game_plan,
+    };
+
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2), (4, 3)]);
+    sim.engine.game_type = GAME_TYPE_BODY_COUNT;
+    for dy in 0..4 {
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (6, 8 + dy), 400, 400);
+    }
+    let mut team1_units = Vec::new();
+    for dy in 0..4 {
+        let (idx, _) = spawn_unit(&mut sim, defs.warrior, 2, 1, (26, 24 + dy), 400, 400);
+        team1_units.push(idx);
+    }
+    for dy in 0..4 {
+        spawn_unit(&mut sim, defs.warrior, 3, 2, (30, 24 + dy), 400, 400);
+    }
+    for dy in 0..4 {
+        spawn_unit(&mut sim, defs.warrior, 4, 3, (40, 8 + dy), 400, 400);
+    }
+
+    let mut roles = RoleCache::default();
+    let params = BotParams::NORMAL;
+    let policy = TacticalPolicyNet::TRAINED_V3;
+    let terrain = TerrainGrid::from_world(&sim.engine);
+
+    for doctrine in [
+        GameDoctrine::PatientThirdParty,
+        GameDoctrine::HighGroundAnchor,
+        GameDoctrine::WideFlankPincer,
+    ] {
+        let mut gp = GamePlan::new(doctrine, 0, DEFAULT_MIN_COMMIT_TICKS);
+        gp.active_play_start_tick = Some(0);
+        gp.phase = GamePhase::SkirmishAndTrade;
+        gp.phase_entered_tick = 0;
+
+        let view = Myth2WorldView::new(&sim);
+        let snap = build_world_snapshot(&sim, &mut roles, 1, 0);
+        let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+        let _ = update_game_plan(
+            &mut gp,
+            &view,
+            DEFAULT_MIN_COMMIT_TICKS + 60,
+            0,
+            &snap,
+            &terrain,
+            &inf,
+        );
+        assert_eq!(
+            gp.phase,
+            GamePhase::SkirmishAndTrade,
+            "{doctrine:?} must stay patient in 4-team FFA while 3 full-strength rivals remain"
+        );
+        let mut rng = BotRng::new(55, 1);
+        let sp = evaluate_strategic_plan_view_with_plan(
+            &view,
+            DEFAULT_MIN_COMMIT_TICKS + 60,
+            0,
+            &params,
+            &snap,
+            &terrain,
+            &inf,
+            &mut roles,
+            &policy,
+            Some(&gp),
+            &mut rng,
+        );
+        assert!(
+            matches!(sp.posture, StrategicPosture::HoldHighGround { .. }),
+            "{doctrine:?} must hold instead of diving into even 4-team FFA brawl, got {:?}",
+            sp.posture
+        );
+    }
+
+    let mut tempo_gp = GamePlan::new(GameDoctrine::TempoPush, 0, DEFAULT_MIN_COMMIT_TICKS);
+    tempo_gp.active_play_start_tick = Some(0);
+    tempo_gp.phase = GamePhase::DecisiveCommit { target_team: None };
+    let view = Myth2WorldView::new(&sim);
+    let snap = build_world_snapshot(&sim, &mut roles, 1, 0);
+    let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+    let mut rng = BotRng::new(55, 2);
+    let tempo_sp = evaluate_strategic_plan_view_with_plan(
+        &view,
+        300,
+        0,
+        &params,
+        &snap,
+        &terrain,
+        &inf,
+        &mut roles,
+        &policy,
+        Some(&tempo_gp),
+        &mut rng,
+    );
+    assert!(
+        matches!(
+            tempo_sp.posture,
+            StrategicPosture::Advance { .. } | StrategicPosture::FlankAttack { .. }
+        ),
+        "TempoPush aggressor must still advance in 4-team FFA, got {:?}",
+        tempo_sp.posture
+    );
+
+    let mut tp_gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, DEFAULT_MIN_COMMIT_TICKS);
+    tp_gp.active_play_start_tick = Some(0);
+    tp_gp.phase = GamePhase::SkirmishAndTrade;
+    let _ = update_game_plan(&mut tp_gp, &view, 60, 0, &snap, &terrain, &inf);
+
+    sim.engine.monsters[team1_units[0]].object.vitality = 200;
+    let view_scratch = Myth2WorldView::new(&sim);
+    let snap_scratch = build_world_snapshot(&sim, &mut roles, 1, 0);
+    let inf_scratch =
+        terrain.build_influence(&snap_scratch.friendly_points, &snap_scratch.enemy_points);
+    let _ = update_game_plan(
+        &mut tp_gp,
+        &view_scratch,
+        120,
+        0,
+        &snap_scratch,
+        &terrain,
+        &inf_scratch,
+    );
+    assert_eq!(
+        tp_gp.phase,
+        GamePhase::SkirmishAndTrade,
+        "a small 150-value scratch in 4-team FFA must not trigger premature DecisiveCommit"
+    );
+
+    for &idx in &team1_units {
+        sim.engine.monsters[idx].object.vitality = 80;
+    }
+    let view_weak = Myth2WorldView::new(&sim);
+    let snap_weak = build_world_snapshot(&sim, &mut roles, 1, 0);
+    let inf_weak = terrain.build_influence(&snap_weak.friendly_points, &snap_weak.enemy_points);
+    let _ = update_game_plan(
+        &mut tp_gp, &view_weak, 180, 0, &snap_weak, &terrain, &inf_weak,
+    );
+    assert_eq!(
+        tp_gp.phase,
+        GamePhase::DecisiveCommit {
+            target_team: Some(1)
+        },
+        "a heavily weakened brawling rival in 4-team FFA must trigger third-party DecisiveCommit"
+    );
+}
+
+#[test]
+fn four_plus_team_lmoth_early_game_stages_instead_of_piling_onto_weak_holder() {
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2), (4, 3)]);
+    sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = LMOTH_ENDGAME_TICKS * 2 + 3_000;
+    sim.engine
+        .flag_data
+        .new_flag(9102, None, 1, -1, 0, 0, hill_pos);
+
+    for dy in 0..4 {
+        spawn_unit(&mut sim, defs.warrior, 1, 0, (6, 22 + dy), 400, 400);
+    }
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (24, 24), 400, 400);
+    for dy in 0..3 {
+        spawn_unit(&mut sim, defs.warrior, 2, 1, (40, 22 + dy), 400, 400);
+    }
+    for dy in 0..4 {
+        spawn_unit(&mut sim, defs.warrior, 3, 2, (22 + dy, 6), 400, 400);
+    }
+    for dy in 0..4 {
+        spawn_unit(&mut sim, defs.warrior, 4, 3, (22 + dy, 40), 400, 400);
+    }
+
+    let mut bot = BotBrain::new(105, 1, 0);
+    let _ = bot.tick_at(&sim, 60);
+    let posture = bot.strategic_plan().unwrap().posture;
+    assert!(
+        matches!(posture, StrategicPosture::StageOutsideHill { .. }),
+        "early 4-team LMOTH must stage outside hill rather than piling onto a lone scout holder, got {posture:?}"
     );
 }

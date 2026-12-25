@@ -227,6 +227,7 @@ pub struct WorldSnapshot {
     pub our_max_range_wu: i32,
     pub enemy_ranged_value: i32,
     pub enemy_max_range_wu: i32,
+    pub enemy_ranged_units: Vec<((i32, i32), i32)>,
     pub enemy_aoe_positions: Vec<(i32, i32)>,
     pub friendly_vanguard: Vec<usize>,
     pub friendly_ranged: Vec<usize>,
@@ -268,6 +269,7 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
     let mut friendly_points = Vec::new();
     let mut enemy_points = Vec::new();
     let mut prey_points = Vec::new();
+    let mut enemy_ranged_units = Vec::new();
     let mut enemy_aoe_positions = Vec::new();
     let mut enemy_by_team: BTreeMap<i16, i32> = BTreeMap::new();
     let mut raw_enemies: Vec<(usize, i16, (i32, i32), i32)> = Vec::new();
@@ -344,6 +346,7 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
             ) {
                 enemy_ranged_value = enemy_ranged_value.saturating_add(val);
                 enemy_max_range_wu = enemy_max_range_wu.max(profile.max_range);
+                enemy_ranged_units.push((u.position, profile.max_range));
             }
             if matches!(
                 profile.role,
@@ -382,6 +385,7 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
         our_max_range_wu,
         enemy_ranged_value,
         enemy_max_range_wu,
+        enemy_ranged_units,
         enemy_aoe_positions,
         friendly_vanguard,
         friendly_ranged,
@@ -3061,7 +3065,24 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
             < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct)
         && rivals_closer_to_each_other_than_us(snapshot);
     let sandwiched_ffa = active_enemy_teams >= 2 && is_sandwiched_in_ffa(snapshot);
-    let hold_ffa = outnumbered_ffa || sandwiched_ffa;
+    let healthy_enemy_teams = crate::bot::plan::healthy_enemy_team_count(snapshot);
+    let non_aggressor = game_plan.is_none_or(|gp| gp.doctrine != GameDoctrine::TempoPush);
+    let third_party_commit = game_plan.is_some_and(|gp| {
+        matches!(
+            gp.phase,
+            GamePhase::DecisiveCommit {
+                target_team: Some(_)
+            }
+        )
+    });
+    let multi_ffa_hold_ratio_pct = (params.ffa_hold_value_ratio_pct + 25).clamp(105, 120);
+    let multi_ffa_patient_hold = active_enemy_teams >= 3
+        && healthy_enemy_teams >= 3
+        && non_aggressor
+        && !third_party_commit
+        && i64::from(snapshot.our_value) * 100
+            < i64::from(strongest_enemy) * i64::from(multi_ffa_hold_ratio_pct);
+    let hold_ffa = outnumbered_ffa || sandwiched_ffa || multi_ffa_patient_hold;
 
     let preferred_team = game_plan.and_then(|gp| match gp.phase {
         GamePhase::DecisiveCommit { target_team } => target_team,
@@ -3134,6 +3155,37 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
         }
     };
     let make_hold = || {
+        if let Some((ranged_pos, ranged_dist, ranged_range)) =
+            melee_under_ranged_threat(snapshot, snapshot.army_center)
+        {
+            let (local_enemy_val, _) =
+                enemy_strength_near(snapshot, ranged_pos, 10 * WORLD_UNITS_PER_CELL);
+            if snapshot.our_value >= local_enemy_val || ranged_dist <= 9 * WORLD_UNITS_PER_CELL {
+                return StrategicPosture::Advance {
+                    target_pos: ranged_pos,
+                };
+            }
+            let min_safe =
+                safe_ranged_standoff_wu(ranged_range).max(ranged_dist + 3 * WORLD_UNITS_PER_CELL);
+            if let Some(safe_anchor) = terrain.choose_safe_high_ground_staging(
+                snapshot.army_center,
+                ranged_pos,
+                min_safe,
+                min_safe + 8 * WORLD_UNITS_PER_CELL,
+                ranged_pos,
+                min_safe,
+                influence,
+            ) && melee_under_ranged_threat(snapshot, safe_anchor).is_none()
+            {
+                return StrategicPosture::HoldHighGround {
+                    anchor_pos: safe_anchor,
+                    threat_pos: ranged_pos,
+                };
+            }
+            return StrategicPosture::Advance {
+                target_pos: ranged_pos,
+            };
+        }
         let anchor_pos = terrain.choose_high_ground_staging(
             snapshot.army_center,
             primary_threat,
@@ -3157,6 +3209,9 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
         if nearest_enemy_dist > EMERGENCY_CONTACT_DIST_WU {
             match gp.phase {
                 GamePhase::OpeningFormUp => {
+                    if melee_under_ranged_threat(snapshot, snapshot.army_center).is_some() {
+                        return make_hold();
+                    }
                     return StrategicPosture::HoldHighGround {
                         anchor_pos: snapshot.army_center,
                         threat_pos: primary_threat,
@@ -3173,6 +3228,11 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
                             screen_pos,
                             threat_pos: target_pos,
                         };
+                    }
+                    if melee_under_ranged_threat(snapshot, snapshot.army_center).is_some()
+                        || melee_under_ranged_threat(snapshot, anchor).is_some()
+                    {
+                        return make_hold();
                     }
                     return StrategicPosture::HoldHighGround {
                         anchor_pos: anchor,
@@ -3242,37 +3302,6 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
             }
         }
 
-        let make_poke = || {
-            let desired_standoff = (snapshot.our_max_range_wu - WORLD_UNITS_PER_CELL)
-                .clamp(6 * WORLD_UNITS_PER_CELL, 13 * WORLD_UNITS_PER_CELL);
-            let perch_pos = terrain.choose_high_ground_staging(
-                snapshot.army_center,
-                target_pos,
-                (desired_standoff - 2 * WORLD_UNITS_PER_CELL).max(5 * WORLD_UNITS_PER_CELL),
-                desired_standoff + params.poke_standoff_margin_wu,
-                influence,
-            );
-            let screen_pos = compute_screen_position(perch_pos, target_pos, terrain);
-            StrategicPosture::PokeAndScreen {
-                perch_pos,
-                screen_pos,
-                threat_pos: target_pos,
-            }
-        };
-        let make_hold = || {
-            let anchor_pos = terrain.choose_high_ground_staging(
-                snapshot.army_center,
-                primary_threat,
-                7 * WORLD_UNITS_PER_CELL,
-                16 * WORLD_UNITS_PER_CELL,
-                influence,
-            );
-            StrategicPosture::HoldHighGround {
-                anchor_pos,
-                threat_pos: primary_threat,
-            }
-        };
-
         return match best_action {
             MacroAction::DirectAdvance => StrategicPosture::Advance { target_pos },
             MacroAction::FlankMove => {
@@ -3327,17 +3356,7 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
     }
 
     if hold_ffa && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
-        let anchor_pos = terrain.choose_high_ground_staging(
-            snapshot.army_center,
-            primary_threat,
-            7 * WORLD_UNITS_PER_CELL,
-            16 * WORLD_UNITS_PER_CELL,
-            influence,
-        );
-        return StrategicPosture::HoldHighGround {
-            anchor_pos,
-            threat_pos: primary_threat,
-        };
+        return make_hold();
     }
 
     if params.enable_poke_and_screen && snapshot.our_ranged_value > 0 && unfavorable_approach {
@@ -3582,6 +3601,19 @@ fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
             }
         }
         if !we_hold_hill && rival_teams_on_hill.len() >= 2 {
+            if active_enemy_teams >= 3
+                && crate::bot::plan::healthy_enemy_team_count(snapshot) >= 3
+                && game_plan.is_none_or(|gp| gp.doctrine != GameDoctrine::TempoPush)
+            {
+                return resolve_stage_outside_hill_posture(
+                    hill_pos,
+                    KOTH_CAPTURE_RADIUS,
+                    params,
+                    snapshot,
+                    terrain,
+                    influence,
+                );
+            }
             if let Some(gp) = game_plan
                 && gp.doctrine == GameDoctrine::PatientThirdParty
                 && matches!(
@@ -3672,8 +3704,13 @@ fn resolve_stage_outside_hill_posture(
     let enemy_closing_on_occupied_stage = d_army_stage <= 6 * WORLD_UNITS_PER_CELL
         && d_enemy_stage <= 10 * WORLD_UNITS_PER_CELL
         && d_enemy_army <= 12 * WORLD_UNITS_PER_CELL;
+    let ranged_threat = melee_under_ranged_threat(snapshot, snapshot.army_center).or_else(|| {
+        (d_army_stage <= 6 * WORLD_UNITS_PER_CELL)
+            .then(|| melee_under_ranged_threat(snapshot, stage_pos))
+            .flatten()
+    });
 
-    if !enemy_closing_on_army && !enemy_closing_on_occupied_stage {
+    if !enemy_closing_on_army && !enemy_closing_on_occupied_stage && ranged_threat.is_none() {
         return StrategicPosture::StageOutsideHill {
             hill_pos,
             stage_pos,
@@ -3683,19 +3720,17 @@ fn resolve_stage_outside_hill_posture(
 
     let threat_pos = if enemy_closing_on_army {
         nearest_enemy_pos
-    } else {
+    } else if enemy_closing_on_occupied_stage {
         nearest_to_stage
+    } else {
+        ranged_threat.map_or(nearest_enemy_pos, |(pos, _, _)| pos)
     };
     let d_threat_army = distance2d(
         threat_pos.0 - snapshot.army_center.0,
         threat_pos.1 - snapshot.army_center.1,
     );
     let (local_enemy_val, _) = enemy_strength_near(snapshot, threat_pos, 10 * WORLD_UNITS_PER_CELL);
-    let friendly_units = snapshot.friendly_vanguard.len()
-        + snapshot.friendly_ranged.len()
-        + snapshot.friendly_artillery.len()
-        + snapshot.friendly_healers.len()
-        + snapshot.friendly_detonators.len();
+    let friendly_units = friendly_unit_count(snapshot);
 
     let fight_back = || {
         if params.enable_poke_and_screen
@@ -3725,6 +3760,33 @@ fn resolve_stage_outside_hill_posture(
     };
 
     let has_local_advantage = snapshot.our_value >= local_enemy_val;
+
+    if let Some((_, _, ranged_range)) = ranged_threat {
+        if has_local_advantage || d_threat_army <= 9 * WORLD_UNITS_PER_CELL {
+            return fight_back();
+        }
+        let min_safe_dist =
+            safe_ranged_standoff_wu(ranged_range).max(d_threat_army + 3 * WORLD_UNITS_PER_CELL);
+        let safe_max_standoff = max_standoff.max(capture_radius + 12 * WORLD_UNITS_PER_CELL);
+        if let Some(safe_stage_pos) = terrain.choose_safe_high_ground_staging(
+            snapshot.army_center,
+            hill_pos,
+            min_standoff,
+            safe_max_standoff,
+            threat_pos,
+            min_safe_dist,
+            influence,
+        ) && melee_under_ranged_threat(snapshot, safe_stage_pos).is_none()
+        {
+            return StrategicPosture::StageOutsideHill {
+                hill_pos,
+                stage_pos: safe_stage_pos,
+                capture_radius,
+            };
+        }
+        return fight_back();
+    }
+
     let cornered_or_remnant = d_threat_army <= 7 * WORLD_UNITS_PER_CELL || friendly_units <= 6;
 
     if has_local_advantage || cornered_or_remnant {
@@ -3799,6 +3861,20 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         .filter_map(|i| world.objective_flag(i))
         .any(|f| f.position == hill_pos && f.holder_team == bot_team);
     if we_hold_hill {
+        let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
+        let vulnerable_melee_under_fire = !is_endgame
+            && melee_under_ranged_threat(snapshot, snapshot.army_center).is_some()
+            && (snapshot.our_value < strongest_enemy || friendly_unit_count(snapshot) <= 6);
+        if vulnerable_melee_under_fire {
+            return resolve_stage_outside_hill_posture(
+                hill_pos,
+                LMOTH_CAPTURE_RADIUS,
+                params,
+                snapshot,
+                terrain,
+                influence,
+            );
+        }
         return StrategicPosture::ControlHill {
             hill_pos,
             capture_radius: LMOTH_CAPTURE_RADIUS,
@@ -3831,6 +3907,15 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
     };
 
     if active_enemy_teams >= 2 && rival_teams_on_hill.len() >= 2 {
+        return make_stage_outside_hill();
+    }
+
+    let multi_ffa_early_stage = active_enemy_teams >= 3
+        && crate::bot::plan::healthy_enemy_team_count(snapshot) >= 3
+        && world.game_state() == 2
+        && world.game_timer() > LMOTH_ENDGAME_TICKS * 2
+        && game_plan.is_none_or(|gp| gp.doctrine != GameDoctrine::TempoPush);
+    if multi_ffa_early_stage {
         return make_stage_outside_hill();
     }
 
@@ -5157,6 +5242,46 @@ fn nearest_enemy_position(snapshot: &WorldSnapshot, from: (i32, i32)) -> Option<
         .iter()
         .min_by_key(|&&(pos, _)| distance2d(pos.0 - from.0, pos.1 - from.1))
         .map(|&(pos, _)| pos)
+}
+
+fn friendly_unit_count(snapshot: &WorldSnapshot) -> usize {
+    snapshot.friendly_vanguard.len()
+        + snapshot.friendly_ranged.len()
+        + snapshot.friendly_artillery.len()
+        + snapshot.friendly_healers.len()
+        + snapshot.friendly_detonators.len()
+}
+
+fn safe_ranged_standoff_wu(ranged_max_range: i32) -> i32 {
+    (ranged_max_range + 3 * WORLD_UNITS_PER_CELL)
+        .clamp(14 * WORLD_UNITS_PER_CELL, 22 * WORLD_UNITS_PER_CELL)
+}
+
+fn nearest_enemy_ranged_threat(
+    snapshot: &WorldSnapshot,
+    from: (i32, i32),
+) -> Option<((i32, i32), i32, i32)> {
+    let mut best: Option<((i32, i32), i32, i32)> = None;
+    for &(pos, max_range) in &snapshot.enemy_ranged_units {
+        let effective_range = max_range.max(10 * WORLD_UNITS_PER_CELL);
+        let dist = distance2d(pos.0 - from.0, pos.1 - from.1);
+        if dist <= effective_range + 2 * WORLD_UNITS_PER_CELL
+            && best.is_none_or(|(_, bd, _)| dist < bd)
+        {
+            best = Some((pos, dist, effective_range));
+        }
+    }
+    best
+}
+
+fn melee_under_ranged_threat(
+    snapshot: &WorldSnapshot,
+    pos: (i32, i32),
+) -> Option<((i32, i32), i32, i32)> {
+    if snapshot.our_ranged_value > 0 || snapshot.friendly_vanguard.is_empty() {
+        return None;
+    }
+    nearest_enemy_ranged_threat(snapshot, pos)
 }
 
 fn should_send_squad_move(

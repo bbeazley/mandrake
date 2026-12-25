@@ -19,6 +19,7 @@ pub const EMERGENCY_CONTACT_DIST_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
 pub const CLAIM_ARRIVAL_DIST_WU: i32 = 6 * WORLD_UNITS_PER_CELL;
 pub const FFA_CLASH_PAIR_DIST_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
 pub const FFA_CLASH_VALUE_LOSS_MIN: i32 = 150;
+pub const FFA_MULTI_CLASH_VALUE_LOSS_MIN: i32 = 300;
 const MAJOR_ARMY_LOSS_PCT: i32 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,7 +106,17 @@ impl GamePlan {
 
 pub fn select_doctrine(rng: &mut BotRng, game_type: i16, enemy_teams: usize) -> GameDoctrine {
     let roll = rng.next_range(0, 100);
-    if enemy_teams >= 2 {
+    if enemy_teams >= 3 {
+        if roll < 55 {
+            GameDoctrine::PatientThirdParty
+        } else if roll < 82 {
+            GameDoctrine::HighGroundAnchor
+        } else if roll < 93 {
+            GameDoctrine::WideFlankPincer
+        } else {
+            GameDoctrine::TempoPush
+        }
+    } else if enemy_teams >= 2 {
         if roll < 50 {
             GameDoctrine::PatientThirdParty
         } else if roll < 75 {
@@ -278,6 +289,15 @@ fn is_protect_lead_eligible<W: BotWorldView + ?Sized>(
     late_clock && clear_lead
 }
 
+pub(crate) fn healthy_enemy_team_count(snapshot: &WorldSnapshot) -> usize {
+    let threshold = (i64::from(snapshot.our_value.max(1)) * 80) / 100;
+    snapshot
+        .enemy_by_team
+        .values()
+        .filter(|&&val| i64::from(val) >= threshold)
+        .count()
+}
+
 fn should_play_defensive_hold(
     doctrine: GameDoctrine,
     snapshot: &WorldSnapshot,
@@ -286,15 +306,25 @@ fn should_play_defensive_hold(
 ) -> bool {
     let outnumbered = strongest_enemy > 0
         && i64::from(snapshot.our_value) * 100 < i64::from(strongest_enemy) * 90;
+    let multi_ffa_crowded = active_enemy_teams >= 3 && healthy_enemy_team_count(snapshot) >= 3;
     let ranged_leverage =
         snapshot.our_ranged_value > 0 && snapshot.our_ranged_value >= snapshot.enemy_ranged_value;
     match doctrine {
-        GameDoctrine::HighGroundAnchor => snapshot.our_ranged_value > 0 || outnumbered,
+        GameDoctrine::HighGroundAnchor => {
+            snapshot.our_ranged_value > 0 || outnumbered || multi_ffa_crowded
+        }
         GameDoctrine::PatientThirdParty => {
             (active_enemy_teams >= 2 && (snapshot.our_ranged_value > 0 || outnumbered))
+                || multi_ffa_crowded
                 || ranged_leverage
         }
-        GameDoctrine::WideFlankPincer | GameDoctrine::TempoPush => outnumbered,
+        GameDoctrine::WideFlankPincer => {
+            outnumbered
+                || (multi_ffa_crowded
+                    && strongest_enemy > 0
+                    && i64::from(snapshot.our_value) * 100 < i64::from(strongest_enemy) * 115)
+        }
+        GameDoctrine::TempoPush => outnumbered,
     }
 }
 
@@ -363,7 +393,14 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
             .get(&opp.target_team)
             .copied()
             .unwrap_or(0);
-        if i64::from(snapshot.our_value) * 100 >= i64::from(target_val) * 75 {
+        let commit_third_party =
+            if active_enemy_teams >= 3 && healthy_enemy_team_count(snapshot) >= 3 {
+                opp.value_lost >= FFA_MULTI_CLASH_VALUE_LOSS_MIN
+                    && i64::from(snapshot.our_value) * 100 >= i64::from(target_val) * 115
+            } else {
+                i64::from(snapshot.our_value) * 100 >= i64::from(target_val) * 75
+            };
+        if commit_third_party {
             plan.transition(
                 GamePhase::DecisiveCommit {
                     target_team: Some(opp.target_team),
@@ -486,10 +523,16 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
                 } else {
                     let strong_advantage = strongest_enemy > 0
                         && i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 115;
-                    let push_doctrine = matches!(
-                        plan.doctrine,
-                        GameDoctrine::TempoPush | GameDoctrine::WideFlankPincer
-                    );
+                    let multi_ffa_crowded =
+                        active_enemy_teams >= 3 && healthy_enemy_team_count(snapshot) >= 3;
+                    let push_doctrine = if multi_ffa_crowded {
+                        plan.doctrine == GameDoctrine::TempoPush
+                    } else {
+                        matches!(
+                            plan.doctrine,
+                            GameDoctrine::TempoPush | GameDoctrine::WideFlankPincer
+                        )
+                    };
                     if !enemy_uphill_hold
                         && ((strong_advantage && active_enemy_teams <= 1) || push_doctrine)
                     {
