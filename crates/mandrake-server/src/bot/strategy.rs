@@ -39,6 +39,7 @@ pub const KOTH_CAPTURE_RADIUS: i32 = 0x0800;
 pub const LMOTH_CAPTURE_RADIUS: i32 = 0x0a00;
 pub const STAMPEDE_CAPTURE_RADIUS: i32 = 0x0800;
 pub const LMOTH_ENDGAME_TICKS: i32 = 2_250;
+const LMOTH_OPENING_STAGE_TICKS: u32 = 1_200;
 pub const MOVE_HYSTERESIS_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
 
 const CLUSTER_MERGE_RADIUS_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
@@ -616,6 +617,7 @@ pub fn evaluate_strategic_plan_view_with_plan<W: BotWorldView + ?Sized>(
         ),
         GameModeKind::LastManOnTheHill => evaluate_lmoth_posture(
             world,
+            tick,
             bot_team,
             params,
             snapshot,
@@ -3816,6 +3818,7 @@ fn resolve_stage_outside_hill_posture(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
     world: &W,
+    tick: u32,
     bot_team: i16,
     params: &BotParams,
     snapshot: &WorldSnapshot,
@@ -3910,11 +3913,15 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         return make_stage_outside_hill();
     }
 
-    let multi_ffa_early_stage = active_enemy_teams >= 3
+    let multi_ffa_early_stage = !rival_teams_on_hill.is_empty()
+        && active_enemy_teams >= 3
         && crate::bot::plan::healthy_enemy_team_count(snapshot) >= 3
         && world.game_state() == 2
         && world.game_timer() > LMOTH_ENDGAME_TICKS * 2
-        && game_plan.is_none_or(|gp| gp.doctrine != GameDoctrine::TempoPush);
+        && game_plan.is_none_or(|gp| {
+            gp.doctrine != GameDoctrine::TempoPush
+                && !matches!(gp.phase, GamePhase::DecisiveCommit { .. })
+        });
     if multi_ffa_early_stage {
         return make_stage_outside_hill();
     }
@@ -3931,24 +3938,36 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         };
     }
 
-    if active_enemy_teams >= 2
-        && world.game_state() == 2
-        && world.game_timer() > LMOTH_ENDGAME_TICKS * 2
-    {
-        return make_stage_outside_hill();
-    }
-
     if rival_teams_on_hill.is_empty() {
+        let opening_stage_active = active_enemy_teams >= 2
+            && world.game_state() == 2
+            && world.game_timer() > LMOTH_ENDGAME_TICKS * 2
+            && game_plan.is_some_and(|gp| {
+                let start = gp.active_play_start_tick.unwrap_or(tick);
+                tick.saturating_sub(start) < LMOTH_OPENING_STAGE_TICKS
+            });
+        if opening_stage_active {
+            return make_stage_outside_hill();
+        }
         let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
+        let strong_or_equal = snapshot.our_value >= strongest_enemy;
         let outnumbered = i64::from(snapshot.our_value) * 100
             < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct);
+        let decisive_commit =
+            game_plan.is_some_and(|gp| matches!(gp.phase, GamePhase::DecisiveCommit { .. }));
+        let patient_doctrine =
+            game_plan.is_none_or(|gp| gp.doctrine == GameDoctrine::PatientThirdParty);
         let policy_prefers_stage = policy_eval.is_some_and(|eval| {
             let w = params.policy_weight_pct.clamp(0, 100);
             let stage_s = (eval.macro_logits[MacroAction::StageNearObjective.index()] * w) / 100;
             let contest_s = (eval.macro_logits[MacroAction::ContestObjective.index()] * w) / 100;
             stage_s > contest_s + 150
         });
-        if outnumbered || policy_prefers_stage {
+        if !decisive_commit
+            && !strong_or_equal
+            && patient_doctrine
+            && (outnumbered || policy_prefers_stage)
+        {
             return make_stage_outside_hill();
         }
         return StrategicPosture::ControlHill {
@@ -6287,6 +6306,108 @@ mod tests {
                 }
             ),
             "expected CommitHill in LMOTH endgame, got {posture:?}"
+        );
+    }
+
+    #[test]
+    fn lmoth_multi_team_empty_hill_early_game_does_not_deadlock() {
+        let mut equal_world =
+            LmothTestWorld::new(LMOTH_ENDGAME_TICKS * 2 + 6_000, hill_center(), -1);
+        equal_world.add_unit(0, (8, 24), 400);
+        equal_world.add_unit(0, (9, 24), 400);
+        equal_world.add_unit(1, (40, 8), 400);
+        equal_world.add_unit(1, (41, 8), 400);
+        equal_world.add_unit(2, (40, 40), 400);
+        equal_world.add_unit(2, (41, 40), 400);
+        equal_world.add_unit(3, (24, 42), 400);
+        equal_world.add_unit(3, (25, 42), 400);
+
+        let eval_with_plan = |world: &LmothTestWorld, doctrine: GameDoctrine, phase: GamePhase| {
+            let mut roles = RoleCache::default();
+            let terrain = TerrainGrid::from_world_view(world);
+            let snapshot = build_world_snapshot_view(world, &mut roles, 0, 0);
+            let influence =
+                terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+            let mut rng = BotRng::new(11, 1);
+            let mut game_plan = GamePlan::new(doctrine, 0, 480);
+            game_plan.active_play_start_tick = Some(0);
+            game_plan.phase = phase;
+            evaluate_strategic_plan_view_with_plan(
+                world,
+                LMOTH_OPENING_STAGE_TICKS,
+                0,
+                &BotParams::HARD,
+                &snapshot,
+                &terrain,
+                &influence,
+                &mut roles,
+                &TacticalPolicyNet::TRAINED_V3,
+                Some(&game_plan),
+                &mut rng,
+            )
+            .posture
+        };
+
+        for doctrine in [
+            GameDoctrine::HighGroundAnchor,
+            GameDoctrine::WideFlankPincer,
+            GameDoctrine::TempoPush,
+            GameDoctrine::PatientThirdParty,
+        ] {
+            let posture = eval_with_plan(&equal_world, doctrine, GamePhase::SkirmishAndTrade);
+            assert!(
+                matches!(
+                    posture,
+                    StrategicPosture::ControlHill {
+                        capture_radius: LMOTH_CAPTURE_RADIUS,
+                        ..
+                    }
+                ),
+                "equal-value {doctrine:?} should contest empty hill early, got {posture:?}"
+            );
+        }
+
+        let mut outnumbered_world =
+            LmothTestWorld::new(LMOTH_ENDGAME_TICKS * 2 + 6_000, hill_center(), -1);
+        outnumbered_world.add_unit(0, (8, 24), 400);
+        outnumbered_world.add_unit(1, (40, 8), 400);
+        outnumbered_world.add_unit(1, (41, 8), 400);
+        outnumbered_world.add_unit(1, (42, 8), 400);
+        outnumbered_world.add_unit(2, (40, 40), 400);
+        outnumbered_world.add_unit(2, (41, 40), 400);
+        outnumbered_world.add_unit(3, (24, 42), 400);
+        outnumbered_world.add_unit(3, (25, 42), 400);
+
+        let decisive_posture = eval_with_plan(
+            &outnumbered_world,
+            GameDoctrine::WideFlankPincer,
+            GamePhase::DecisiveCommit { target_team: None },
+        );
+        assert!(
+            matches!(
+                decisive_posture,
+                StrategicPosture::ControlHill {
+                    capture_radius: LMOTH_CAPTURE_RADIUS,
+                    ..
+                }
+            ),
+            "DecisiveCommit should contest empty hill even when outnumbered, got {decisive_posture:?}"
+        );
+
+        let patient_posture = eval_with_plan(
+            &outnumbered_world,
+            GameDoctrine::PatientThirdParty,
+            GamePhase::SkirmishAndTrade,
+        );
+        assert!(
+            matches!(
+                patient_posture,
+                StrategicPosture::StageOutsideHill {
+                    capture_radius: LMOTH_CAPTURE_RADIUS,
+                    ..
+                }
+            ),
+            "outnumbered PatientThirdParty should still stage carefully, got {patient_posture:?}"
         );
     }
 }

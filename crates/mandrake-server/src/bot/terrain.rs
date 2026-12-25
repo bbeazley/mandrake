@@ -539,11 +539,19 @@ impl TerrainGrid {
         max_standoff_wu: i32,
         influence: &InfluenceGrid,
     ) -> (i32, i32) {
+        let ax = i64::from(army_center.0 - reference_pos.0);
+        let ay = i64::from(army_center.1 - reference_pos.1);
+        let army_ref_dist = i64::from(distance2d(
+            army_center.0 - reference_pos.0,
+            army_center.1 - reference_pos.1,
+        ));
         let mut best: Option<(i64, (i32, i32))> = None;
         for (idx, tile) in self.tiles.iter().enumerate() {
             if !tile.is_walkable() || tile.media == MediaDepth::Deep {
                 continue;
             }
+            let tx = i64::from(tile.center.0 - reference_pos.0);
+            let ty = i64::from(tile.center.1 - reference_pos.1);
             let d_ref = distance2d(
                 tile.center.0 - reference_pos.0,
                 tile.center.1 - reference_pos.1,
@@ -552,13 +560,19 @@ impl TerrainGrid {
                 continue;
             }
             let d_army = distance2d(tile.center.0 - army_center.0, tile.center.1 - army_center.1);
+            let approach_bonus = if army_ref_dist > 0 && d_ref > 0 {
+                let cos_mille = (ax * tx + ay * ty) * 1_000 / (army_ref_dist * i64::from(d_ref));
+                cos_mille * 4
+            } else {
+                0
+            };
             let dry_bonus = if tile.media == MediaDepth::Dry {
                 800i64
             } else {
                 0
             };
-            let score = dry_bonus + i64::from(tile.mean_z) * 5
-                - i64::from(d_army) / 2
+            let score = dry_bonus + i64::from(tile.mean_z) * 3 + approach_bonus
+                - i64::from(d_army)
                 - i64::from(influence.enemy_threat[idx]) * 2;
             if best.is_none_or(|(b, _)| score > b) {
                 best = Some((score, tile.center));
@@ -578,11 +592,19 @@ impl TerrainGrid {
         min_avoid_dist_wu: i32,
         influence: &InfluenceGrid,
     ) -> Option<(i32, i32)> {
+        let ax = i64::from(army_center.0 - reference_pos.0);
+        let ay = i64::from(army_center.1 - reference_pos.1);
+        let army_ref_dist = i64::from(distance2d(
+            army_center.0 - reference_pos.0,
+            army_center.1 - reference_pos.1,
+        ));
         let mut best: Option<(i64, (i32, i32))> = None;
         for (idx, tile) in self.tiles.iter().enumerate() {
             if !tile.is_walkable() || tile.media == MediaDepth::Deep {
                 continue;
             }
+            let tx = i64::from(tile.center.0 - reference_pos.0);
+            let ty = i64::from(tile.center.1 - reference_pos.1);
             let d_ref = distance2d(
                 tile.center.0 - reference_pos.0,
                 tile.center.1 - reference_pos.1,
@@ -595,14 +617,21 @@ impl TerrainGrid {
                 continue;
             }
             let d_army = distance2d(tile.center.0 - army_center.0, tile.center.1 - army_center.1);
+            let approach_bonus = if army_ref_dist > 0 && d_ref > 0 {
+                let cos_mille = (ax * tx + ay * ty) * 1_000 / (army_ref_dist * i64::from(d_ref));
+                cos_mille * 4
+            } else {
+                0
+            };
             let dry_bonus = if tile.media == MediaDepth::Dry {
                 800i64
             } else {
                 0
             };
-            let score = dry_bonus + i64::from(tile.mean_z) * 5 + i64::from(d_avoid)
-                - i64::from(d_army) / 2
-                - i64::from(influence.enemy_threat[idx]) * 6;
+            let score =
+                dry_bonus + i64::from(tile.mean_z) * 3 + approach_bonus + i64::from(d_avoid)
+                    - i64::from(d_army)
+                    - i64::from(influence.enemy_threat[idx]) * 6;
             if best.is_none_or(|(b, _)| score > b) {
                 best = Some((score, tile.center));
             }
@@ -1273,5 +1302,55 @@ mod tests {
         for pair in waypoints.windows(2) {
             assert_ne!(pair[0], pair[1], "duplicate consecutive waypoints");
         }
+    }
+
+    #[test]
+    fn choose_high_ground_staging_diversifies_by_approach_side() {
+        let mut grid = synthetic_grid(20, 20);
+        let hill = grid.tile(10, 10).unwrap().center;
+        for ty in 8..=12 {
+            grid.tiles[ty * grid.grid_width + 8].mean_z = 2_000;
+        }
+        grid.tiles[9 * grid.grid_width + 12].mean_z = 900;
+
+        let influence = grid.build_influence(&[], &[]);
+        let min_standoff = 7 * WORLD_UNITS_PER_CELL;
+        let max_standoff = 12 * WORLD_UNITS_PER_CELL;
+
+        let west_army = grid.tile(2, 10).unwrap().center;
+        let east_army = grid.tile(18, 10).unwrap().center;
+
+        let west_stage = grid.choose_high_ground_staging(
+            west_army,
+            hill,
+            min_standoff,
+            max_standoff,
+            &influence,
+        );
+        let east_stage = grid.choose_high_ground_staging(
+            east_army,
+            hill,
+            min_standoff,
+            max_standoff,
+            &influence,
+        );
+
+        assert_ne!(
+            west_stage, east_stage,
+            "opposite approaches must not collapse to one staging cell"
+        );
+        assert!(
+            west_stage.0 < hill.0,
+            "west approach should stage west of hill ({hill:?}), got {west_stage:?}"
+        );
+        assert!(
+            east_stage.0 > hill.0,
+            "east approach should stage east of hill ({hill:?}), got {east_stage:?}"
+        );
+        assert_eq!(
+            east_stage,
+            grid.tile(12, 9).unwrap().center,
+            "east approach should still prefer the elevated ridge on its own side"
+        );
     }
 }
