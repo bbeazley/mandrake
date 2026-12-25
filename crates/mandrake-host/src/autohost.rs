@@ -3,7 +3,7 @@ use std::time::Duration;
 use mandrake_common::game_options::COOPERATIVE;
 use mandrake_net::endpoint::Host;
 use mandrake_net::game_kind::GameKind;
-use mandrake_net::ours::is_bot_record;
+use mandrake_net::ours::is_any_bot_record;
 
 pub const NAME: &[u8] = b"Autohost";
 pub const AUTOHOST_RESTART: Duration = Duration::from_secs(30);
@@ -33,7 +33,7 @@ pub fn seats_from_host(host: &Host) -> Vec<Seat> {
             id: i32::from(p.id),
             team: p.data.team,
             ready: counts_ready(kind, p.data.ready),
-            bot: is_bot_record(&p.data),
+            bot: is_any_bot_record(&p.data),
         })
         .collect()
 }
