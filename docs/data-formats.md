@@ -667,7 +667,9 @@ file**; duplicates in a set of files are dropped; a plugin's entries need their 
 Everything is opened read-only. `CampaignTags` menu scanning does not read loose tags under
 `local/`, whereas gameplay tag lookup (`tag_files::m2_local_archive` / `find_local_loose_tag`)
 mounts loose tags under `<game>/local/` on top of the archive stack in Myth II single-player by
-default unless `--no-local` is passed, and disables them in multiplayer and replays.
+default unless `--no-local` is passed, and disables general `local/` overrides in multiplayer and
+replays (only `local/formations/` and client-side `local/observer constants/` remain active unless
+`--no-local` or an explicit add-on override is set).
 
 ### 4.4 Tag-set identity (`mandrake_tag::tagset`)
 

@@ -130,6 +130,7 @@ impl ClientApp {
             &args.archive,
             &explicit_addons,
             &args.camera_addon,
+            args.include_local(),
             &archive,
         );
         info!("Starting interactive desktop window with tactical camera & unit orders...");

@@ -59,7 +59,9 @@ the client finds:
 (Myth II and Myth III); pass `--no-local` to disable `local/` overrides in single-player. General
 `local/` overrides are always disabled in multiplayer games and film replays to preserve
 determinism (in Myth II, `local/formations/` is still read in live multiplayer unless `--no-local`
-or `--formation-addon stock` is passed, since formation definitions are broadcast on tick 1). Type-6
+or `--formation-addon stock` is passed, since formation definitions are broadcast on tick 1;
+client-side `local/observer constants/` is likewise read unless `--no-local` or an explicit
+`--camera-addon` choice is passed). Type-6
 enhancement packs (detail textures, HD sprites) are
 auto-discovered and ranked against active plugins (`map_load::enhancement_packs_for_plugins`) so
 conflicting detail texture packs resolve cleanly, or pinned explicitly with `--enhancement-packs` /
