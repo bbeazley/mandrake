@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use mandrake_net::metaserver::wire::{
     GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer, NO_METASERVER_ID,
-    TeamResult,
+    TEAM_ENTRY_BOT, TeamResult,
 };
+use mandrake_net::ours::is_bot_record;
 use mandrake_net::player_data::{
     GAMEPLAY_VERSION, M3_PLAYER_VERSION, PLAYER_DATA_SIZE, PlayerData,
 };
@@ -75,6 +76,14 @@ pub fn player_records_from_new_game(game: &NewGameData) -> Vec<PlayerData> {
     out
 }
 
+/// The player's record in the game's player list: by sim index when it matches the net id, else by net id.
+fn player_record(sim_index: usize, net_id: i32, records: &[PlayerData]) -> Option<&PlayerData> {
+    records
+        .get(sim_index)
+        .filter(|p| p.net_id == net_id)
+        .or_else(|| records.iter().find(|p| p.net_id == net_id))
+}
+
 pub fn resolve_player_metaserver_id(sim_index: usize, net_id: i32, records: &[PlayerData]) -> i32 {
     if let Some(pd) = records
         .get(sim_index)
@@ -109,18 +118,19 @@ pub fn build_game_player_teams(
         if pl.is_observer {
             continue;
         }
+        // A seat with no account is reported as such, never under its net id: the metaserver would read
+        // that as the user with that id (bots showed up as bagrada's accounts 6 to 11). Bots are flagged.
+        let is_bot = player_record(pl.sim_index, pl.net_id, &records).is_some_and(is_bot_record);
         let meta_id = resolve_player_metaserver_id(pl.sim_index, pl.net_id, &records);
-        let player_id = if meta_id > 0 {
+        let player_id = if meta_id > 0 && !is_bot {
             meta_id as u32
-        } else if pl.net_id >= 0 {
-            pl.net_id as u32
         } else {
-            continue;
+            NO_METASERVER_ID as u32
         };
         teams.push(GamePlayerTeamEntry {
             player_id,
             team_index: pl.team_index,
-            unused: 0,
+            unused: if is_bot { TEAM_ENTRY_BOT } else { 0 },
         });
     }
     GamePlayerTeams {
@@ -448,13 +458,12 @@ pub fn build_m3_game_player_teams(
         if pl.is_observer || pl.is_computer {
             continue;
         }
+        // As for Myth II: no account means no id, never the net id.
         let meta_id = resolve_player_metaserver_id(pl.slot, pl.net_id, lobby_players);
         let player_id = if meta_id > 0 {
             meta_id as u32
-        } else if pl.net_id >= 0 {
-            pl.net_id as u32
         } else {
-            continue;
+            NO_METASERVER_ID as u32
         };
         teams.push(GamePlayerTeamEntry {
             player_id,
@@ -680,6 +689,46 @@ mod tests {
     }
 
     #[test]
+    fn bots_are_reported_without_an_account_and_flagged() {
+        let mut human = PlayerData::new(b"Alice", b"Red", [0; 8]);
+        human.net_id = 1;
+        human.metaserver = 1;
+        human.metaserver_id = 1001;
+        let mut bot = PlayerData::new(b"Mauriac", b"Bots", [0; 8]);
+        bot.net_id = 7;
+        bot.field_22 = mandrake_net::ours::BOT_MARK;
+        let game = new_game_with_players(18_000, &[human, bot]);
+        let seat = |sim_index, net_id, team_index| ScorePlayerSnapshot {
+            sim_index,
+            net_id,
+            team_index,
+            is_observer: false,
+            dropped: false,
+            units_killed: 0,
+            units_lost: 0,
+            damage_given: 0,
+            damage_taken: 0,
+        };
+
+        let teams = build_game_player_teams(5, &[seat(0, 1, 0), seat(1, 7, 1)], Some(&game));
+        assert_eq!(
+            teams.teams,
+            vec![
+                GamePlayerTeamEntry {
+                    player_id: 1001,
+                    team_index: 0,
+                    unused: 0,
+                },
+                GamePlayerTeamEntry {
+                    player_id: NO_METASERVER_ID as u32,
+                    team_index: 1,
+                    unused: TEAM_ENTRY_BOT,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn resolves_metaserver_ids_and_builds_teams_and_score_packets() {
         let mut p0 = PlayerData::new(b"Alice", b"Red", [0; 8]);
         p0.net_id = 1;
@@ -750,7 +799,7 @@ mod tests {
                     unused: 0,
                 },
                 GamePlayerTeamEntry {
-                    player_id: 2,
+                    player_id: NO_METASERVER_ID as u32,
                     team_index: 1,
                     unused: 0,
                 },
