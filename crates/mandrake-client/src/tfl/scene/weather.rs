@@ -8,8 +8,6 @@ use crate::tfl_game::TflReplay;
 use crate::tfl_map::TflMap;
 use crate::tfl_objects::TflSprites;
 
-#[cfg(all(test, feature = "slow-tests"))]
-use super::cull::tfl_region_parts;
 use super::world_frame;
 
 pub(super) const WEATHER_WARM_UP_TICKS: u32 = 300;
@@ -102,19 +100,6 @@ impl TflWeather {
             std::mem::swap(self.field.random_mut(), random);
         }
         self.tick = now;
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(in crate::tfl) fn billboards(
-        &self,
-        camera: &Camera,
-        size: (u32, u32),
-        cells_across: (u32, u32),
-        cells: &[mandrake_tag::tfl::TflCell],
-        atlas: &mandrake_render::TextureAtlas,
-    ) -> Vec<BillboardInstance> {
-        let (view, region) = tfl_region_parts(camera, size, (0, 0), cells_across, cells);
-        self.billboards_in(camera, &view, &region, cells_across, atlas)
     }
 
     pub(super) fn billboards_in(

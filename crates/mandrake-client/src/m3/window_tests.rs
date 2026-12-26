@@ -1,22 +1,9 @@
-#[cfg(feature = "slow-tests")]
-use std::path::PathBuf;
 use std::time::Duration;
 
-#[cfg(feature = "slow-tests")]
-use mandrake_common::FourCC;
-#[cfg(feature = "slow-tests")]
-use mandrake_m3_render::M3SelectionTeamKind;
-#[cfg(feature = "slow-tests")]
-use mandrake_m3_sim::{M3GameOutcome, M3GameOutcomeKind, M3Sim};
-#[cfg(feature = "slow-tests")]
-use mandrake_rec::m3::{M3Recording, M3Thumbnail};
-#[cfg(feature = "slow-tests")]
-use mandrake_view::camera::Camera;
+use clap::Parser;
 use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::KeyCode;
 
-#[cfg(feature = "slow-tests")]
-use crate::app::game_scene::SceneFrame;
 use crate::app::game_scene::{FrameScene, GameScene};
 use crate::args::Args;
 use crate::clock::Instant;
@@ -24,31 +11,11 @@ use crate::command_bar::{
     SELECTION_MODE_ATTACK_GROUND, SELECTION_MODE_NORMAL, SELECTION_MODE_SPECIAL,
 };
 use crate::controls::{self, ControlAction, Controls};
-#[cfg(feature = "slow-tests")]
-use crate::headless_render::{Offscreen, headless_device};
-#[cfg(feature = "slow-tests")]
-use crate::m3_hud::M3ScreenFade;
 use crate::m3_hud::{M3_POPUP_ACTION_HOLD_TICKS, M3_POPUP_SPEED_HOLD_TICKS, M3HudAction};
-#[cfg(feature = "slow-tests")]
-use crate::ui_scale::{UiScale, UiScaleMode};
-
-#[cfg(feature = "slow-tests")]
-use super::map::load_m3_map;
-#[cfg(feature = "slow-tests")]
-use super::recording::M3LiveRecorder;
-#[cfg(feature = "slow-tests")]
-use super::scene::M3GpuScene;
-
-use clap::Parser;
-#[cfg(feature = "slow-tests")]
-use mandrake_rec::m3::M3RecordingHeader;
-
-#[cfg(feature = "slow-tests")]
-use super::skmd::*;
-use super::test_support::*;
 
 use super::game_scene::*;
 use super::shell::*;
+use super::test_support::*;
 
 #[test]
 fn m3_window_app_steps_camera_and_handles_focus_and_wheel() {

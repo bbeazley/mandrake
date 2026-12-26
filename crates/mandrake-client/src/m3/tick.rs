@@ -563,7 +563,7 @@ impl M3WindowApp {
     #[cfg(all(test, feature = "slow-tests"))]
     pub(super) fn effective_fade(&self, now: Instant) -> Option<M3ScreenFade> {
         let entry_alpha = self.entry_fade.map_or(0.0, |f| f.alpha(now));
-        compose_entry_fade(self.hud_state.fade, entry_alpha)
+        super::hud_sync::compose_entry_fade(self.hud_state.fade, entry_alpha)
     }
 
     pub(super) fn trigger_end_game_with_delay(&mut self, outcome: M3GameOutcome, delay_ticks: u32) {

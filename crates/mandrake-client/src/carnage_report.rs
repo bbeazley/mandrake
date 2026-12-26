@@ -1854,26 +1854,6 @@ No Casualties!
         );
     }
 
-    #[cfg(feature = "slow-tests")]
-    fn lookup(plugins: &[&str]) -> Option<TagLookup> {
-        let game = crate::test_data::game_dir_string();
-        let files = mandrake_tag::engine_interface_tag_files(std::path::Path::new(&game), plugins);
-        files.complete().then(|| TagLookup::open(&files))
-    }
-
-    #[cfg(feature = "slow-tests")]
-    fn sections(report: &str) -> Vec<(&str, Vec<&str>)> {
-        let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
-        for line in report.lines().filter(|l| !l.is_empty()) {
-            if let Some(title) = line.strip_prefix("== ").and_then(|l| l.strip_suffix(" ==")) {
-                out.push((title, Vec::new()));
-            } else if let Some((_, lines)) = out.last_mut() {
-                lines.push(line);
-            }
-        }
-        out
-    }
-
     #[test]
     fn format_tag_string_clamps_width_and_precision() {
         let padded = format_tag_string(b"%999999999d", &[Arg::Int(7)]);

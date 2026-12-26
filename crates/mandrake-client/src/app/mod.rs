@@ -333,11 +333,6 @@ impl Drop for GpuWindowState {
 }
 
 impl ClientApp {
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn sim_mut(&mut self) -> &mut Simulation {
-        &mut self.sim
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn new(
         mesh_tag: MeshTag,

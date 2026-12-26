@@ -36,8 +36,6 @@ use ground::{TflGround, tfl_deferred_tiles};
 use weather::TflWeather;
 
 pub(crate) use cull::tfl_region;
-#[cfg(all(test, feature = "slow-tests"))]
-pub(super) use ground::TFL_FOOTPRINT_SHADE;
 pub(crate) use ground::{TflStains, tag_blend_table, tfl_landscape_texels};
 pub(crate) use look::TflLook;
 
@@ -677,16 +675,6 @@ impl TflScene {
     ) {
         self.look.fog_seconds_override = Some(fog_seconds);
         self.water_clock_override = Some((water_seconds, water_dt, flush_water));
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn has_water(&self) -> bool {
-        self.water.is_some()
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn framed_objects(&self) -> Vec<(usize, bool)> {
-        self.framed.iter().map(|f| (f.object, f.frame)).collect()
     }
 
     pub(crate) fn set_markers(

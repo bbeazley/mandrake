@@ -124,18 +124,6 @@ impl MapFog {
         Self::new_with_presets(game, args, mesh, clock, false, presets)
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn at_map_load_headless(args: &Args, mesh: &MeshTag) -> Self {
-        let game = crate::tfl_game::chosen_game(args).0;
-        let plugins_dir = plugins_dir_for_game(args, game);
-        let active = resolve_active_plugins(&args.plugin, plugins_dir.as_deref());
-        let conf_path = crate::conf::to_read(args.conf.as_deref(), true);
-        let config_dir = sidecar_config_dir(args.conf.as_deref(), conf_path.as_deref(), true);
-        let presets =
-            discover_presets(game, plugins_dir.as_deref(), config_dir.as_deref(), &active);
-        Self::at_map_load_headless_with_presets(game, args, mesh, &presets)
-    }
-
     pub(crate) fn at_map_load_headless_with_presets(
         game: Game,
         args: &Args,

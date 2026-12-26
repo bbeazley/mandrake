@@ -3,8 +3,6 @@ use std::time::Duration;
 
 use mandrake_common::FourCC;
 use mandrake_rec::m3::M3MonsterInitializer;
-#[cfg(all(test, feature = "slow-tests"))]
-use mandrake_rec::m3::M3Thumbnail;
 use mandrake_rec::saved_game::Snapshot;
 use tracing::{info, warn};
 use winit::event::WindowEvent;

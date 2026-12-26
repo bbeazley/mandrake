@@ -1,8 +1,6 @@
 use mandrake_common::FourCC;
 #[cfg(test)]
 pub(super) use mandrake_m3_render::apply_m3_team_colors_modulate;
-#[cfg(all(test, feature = "slow-tests"))]
-pub(super) use mandrake_m3_render::decode_txst_part_rgba;
 use mandrake_m3_render::{M3GroundMarkerRenderer, M3SelectionRenderer, SpriDef};
 pub(super) use mandrake_m3_render::{decode_txst_m3_spri_rgba_at, decode_txst_sprite_rgba_at};
 use mandrake_render::RenderPipelineConfig;
@@ -134,12 +132,6 @@ pub(super) fn load_m3_selection_renderer(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "slow-tests")]
-    use mandrake_tag::m3::open_m3_tags;
-
-    #[cfg(feature = "slow-tests")]
-    use super::super::map::*;
-
     use super::super::textures::*;
 
     #[test]

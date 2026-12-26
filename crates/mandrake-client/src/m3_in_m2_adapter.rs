@@ -366,12 +366,6 @@ mod net_tests;
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "slow-tests")]
-    use super::*;
-
-    #[cfg(feature = "slow-tests")]
-    use mandrake_common::FourCC;
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn import_m3_mp_assets_cli_writes_only_to_mandrake_dir_not_myth2_dir() {

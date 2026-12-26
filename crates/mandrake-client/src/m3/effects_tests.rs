@@ -1,14 +1,5 @@
-#[cfg(feature = "slow-tests")]
-use mandrake_m3_render::LpgrGroupState;
-#[cfg(feature = "slow-tests")]
-use mandrake_m3_render::lpgr::LPGR_FLAG_HAS_FADE_OUT;
-#[cfg(feature = "slow-tests")]
-use mandrake_tag::m3::{GrspTag, SpriTag, open_m3_tags};
-
 use super::super::effects::*;
 use super::super::skmd::m3_fixed_to_world;
-#[cfg(feature = "slow-tests")]
-use super::dynamic::*;
 use super::grsp::*;
 use super::projectiles::*;
 use super::weather::*;

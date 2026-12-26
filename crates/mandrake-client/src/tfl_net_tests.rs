@@ -1,5 +1,4 @@
 use super::*;
-use mandrake_rec::tfl::{TflFilmPlayer, TflGameParameters};
 
 #[test]
 fn the_stream_is_grouped_by_tick() {

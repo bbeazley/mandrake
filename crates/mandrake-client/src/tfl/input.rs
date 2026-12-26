@@ -73,11 +73,6 @@ impl Default for ObmoCamera {
 }
 
 impl ObmoCamera {
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(super) fn moving(&self) -> bool {
-        self.movement.is_some_and(|b| !b.done())
-    }
-
     pub(super) fn consume(
         &mut self,
         sim: &mut mandrake_tfl_sim::TflSim,

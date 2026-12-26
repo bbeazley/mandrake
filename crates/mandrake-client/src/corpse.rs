@@ -14,8 +14,6 @@ use mandrake_view::landscape::StainBitmap;
 use mandrake_view::projectile::{fade_ratio, transfer_transparency};
 
 use crate::object_sprites::ObjectFrame;
-#[cfg(all(test, feature = "slow-tests"))]
-use crate::object_sprites::{DrawnObject, object_instances};
 use crate::sprite_manager::{ClientSpriteManager, SpriteAtlasBuilder, sequence_frame_visuals_into};
 use crate::unit_anim::SequenceVisual;
 use mandrake_tag::MarkerEntry;
@@ -433,8 +431,6 @@ pub enum LandscapeEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "slow-tests")]
-    use mandrake_sim::{CombatEvent, Simulation};
     use mandrake_tag::CollectionSequence;
 
     fn visual(flags: u32, views: u16) -> SequenceVisual {

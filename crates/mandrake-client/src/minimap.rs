@@ -1353,20 +1353,6 @@ pub struct Minimap {
 }
 
 impl Minimap {
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub fn load(
-        game_dir: &std::path::Path,
-        plugins: &[&str],
-        mesh_tag: &mandrake_tag::MeshTag,
-        mesh_flags: u32,
-        start: &MinimapStart,
-        screen: (i32, i32),
-    ) -> Option<Self> {
-        Self::load_with_options(
-            game_dir, plugins, None, None, mesh_tag, mesh_flags, start, screen,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn load_with_options(
         game_dir: &std::path::Path,
@@ -1747,10 +1733,6 @@ impl MinimapImages {
 pub(crate) mod tests {
     use super::*;
     use crate::world_view::myth2::game_blip_rules;
-    #[cfg(feature = "slow-tests")]
-    use crate::world_view::myth2::{blip_monsters, visibility_monsters};
-    #[cfg(feature = "slow-tests")]
-    use std::collections::{BTreeMap, BTreeSet};
 
     fn pre_myth_951_isqrt(v: i32) -> i32 {
         if v <= 0 {

@@ -503,16 +503,6 @@ impl GameView {
         self.quit.as_ref().and_then(TflQuitDialog::modeless_rect)
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(super) fn new(
-        args: &Args,
-        view: &ViewSettings,
-        map: TflMap,
-        replay: Option<TflReplay>,
-    ) -> Self {
-        Self::new_with_tags(args, view, map, replay, None)
-    }
-
     pub(super) fn new_with_tags(
         args: &Args,
         view: &ViewSettings,

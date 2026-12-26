@@ -1071,10 +1071,6 @@ impl M3GpuScene {
             self.uploaded_point_shadow_uniforms.clear();
             self.uploaded_point_shadow_uniforms
                 .extend_from_slice(&ps_uniforms);
-            #[cfg(all(test, feature = "slow-tests"))]
-            {
-                self.point_shadow_upload_count = self.point_shadow_upload_count.wrapping_add(1);
-            }
         }
         self.scratch_point_shadow_uniforms = ps_uniforms;
         self.scratch_point_shadow_entries = slot_entries;
@@ -1439,49 +1435,6 @@ impl M3GpuScene {
                 );
             }
         }
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::m3) fn render(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        color: &wgpu::TextureView,
-        interface: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        ui: UiScale,
-        ui_filter: Option<UiFilter>,
-        camera: &Camera,
-        map: &M3Map,
-        snapshot: Option<&M3SimSnapshot>,
-        prev_snapshot: Option<&M3SimSnapshot>,
-        alpha: f32,
-        hud_state: &M3HudState,
-        ground_markers: &[M3GroundMarkerDraw],
-        sim_tick: u32,
-    ) -> usize {
-        self.render_scaled(
-            device,
-            queue,
-            encoder,
-            color,
-            interface,
-            depth,
-            None,
-            ui,
-            ui_filter,
-            camera,
-            map,
-            snapshot,
-            prev_snapshot,
-            alpha,
-            hud_state,
-            ground_markers,
-            sim_tick,
-            None,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]

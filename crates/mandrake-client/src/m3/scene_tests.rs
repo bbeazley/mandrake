@@ -1,22 +1,13 @@
-use clap::Parser;
 use mandrake_m3_render::{M3GroundMarkerDraw, M3SelectionTeamKind, M3ShadowMapUniforms};
-use mandrake_m3_sim::{M3ProjectileSnapshot, M3Sim, M3SimSnapshot};
+use mandrake_m3_sim::M3ProjectileSnapshot;
 use mandrake_render::SceneUniforms;
 use mandrake_view::camera::Camera;
 use mandrake_view::m3::{m3_bone_matrix_yup, m3_mat4_mul};
 
-use crate::args::Args;
-use crate::clock::Instant;
 use crate::headless_render::{Offscreen, headless_device};
-use crate::m3_hud::M3HudState;
-use crate::ui_scale::{UiScale, UiScaleMode};
 
-use super::super::effects::*;
-use super::super::hud_sync::*;
-use super::super::map::*;
-use super::super::ragdoll::M3RagdollManager;
 use super::super::scene::*;
-use super::super::skmd::{SkmdPoseKey, m3_fixed_to_world};
+use super::super::skmd::SkmdPoseKey;
 use super::types::*;
 
 #[test]

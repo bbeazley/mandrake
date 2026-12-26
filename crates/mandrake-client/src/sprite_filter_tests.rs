@@ -89,9 +89,9 @@ fn sampling_bicubic_and_sharp_select_their_slots() {
     assert!(Args::try_parse_from(["mandrake", "--sampling", "cubic"]).is_err());
 }
 
-fn draw(
+fn draw<K>(
     (device, queue): &(wgpu::Device, wgpu::Queue),
-    texture: impl FnOnce(&wgpu::BindGroupLayout) -> (wgpu::BindGroup, [f32; 2], [f32; 2]),
+    texture: impl FnOnce(&wgpu::BindGroupLayout) -> (K, wgpu::BindGroup, [f32; 2], [f32; 2]),
     size: u32,
     filter: InterfaceFilter,
 ) -> Vec<u8> {
@@ -110,7 +110,7 @@ fn draw(
             .with_sprite_filter(filter),
     );
     let renderer = BillboardRenderer::new(device, queue, &config);
-    let (bind_group, uv_min, uv_max) = texture(&renderer.texture_bind_group_layout);
+    let (keep, bind_group, uv_min, uv_max) = texture(&renderer.texture_bind_group_layout);
     let instance = BillboardInstance {
         position: [-1.0, -1.0, 0.5],
         flags: BILLBOARD_FLAG_CONNECTOR,
@@ -120,7 +120,7 @@ fn draw(
         uv_max,
         ..BillboardInstance::default()
     };
-    draw_with(
+    let px = draw_with(
         device,
         queue,
         &terrain,
@@ -128,7 +128,9 @@ fn draw(
         &bind_group,
         instance,
         size,
-    )
+    );
+    drop(keep);
+    px
 }
 
 fn draw_with(
@@ -359,9 +361,9 @@ fn magnified_modes_stay_inside_the_frame() {
         draw(
             &gpu,
             |layout| {
-                let (_, _, bg) =
+                let (tex, _, bg) =
                     mandrake_render::create_texture_from_rgba(&gpu.0, &gpu.1, layout, &image, None);
-                (bg, [2.0 / 16.0, 2.0 / 16.0], [6.0 / 16.0, 6.0 / 16.0])
+                (tex, bg, [2.0 / 16.0, 2.0 / 16.0], [6.0 / 16.0, 6.0 / 16.0])
             },
             SIZE,
             filter,
@@ -416,7 +418,8 @@ fn minified_modes_keep_the_mip_blend_and_meet_it_smoothly() {
                     std::slice::from_ref(&stripes),
                 );
                 let (uv_min, uv_max) = (atlas.frames[0].uv_min, atlas.frames[0].uv_max);
-                (atlas.bind_group, uv_min, uv_max)
+                let bg = atlas.bind_group.clone();
+                (atlas, bg, uv_min, uv_max)
             },
             size,
             filter,

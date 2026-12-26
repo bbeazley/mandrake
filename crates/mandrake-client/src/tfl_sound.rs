@@ -194,31 +194,6 @@ pub(crate) fn level_ambient(map: &TflMap) -> Option<(FourCC, mandrake_tag::Ambie
 }
 
 impl TflLevelSound {
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn open(
-        map: &TflMap,
-        sources: &[SoundSource],
-        link: Option<AudioLink>,
-        flags: u16,
-        rules: TflSoundRules,
-    ) -> Self {
-        let s = Self::open_with_preferences(map, sources, link, flags, rules);
-        info!(
-            "TFL level sound: {rules:?}'s rules, sound preference flags {flags}, 3D sound {}, ambient sound {}",
-            if s.sound.manager.sound_3d {
-                "on"
-            } else {
-                "off"
-            },
-            if s.sound.manager.ambient_sound {
-                "on"
-            } else {
-                "off"
-            }
-        );
-        s
-    }
-
     pub(crate) fn open_with_config(
         map: &TflMap,
         sources: &[SoundSource],
@@ -696,10 +671,6 @@ fn nearest_seen(
 mod tests {
     use super::*;
     use mandrake_audio::sound_manager::DEFAULT_SOUND_PREFERENCE_FLAGS;
-    #[cfg(feature = "slow-tests")]
-    use mandrake_audio::sound_manager::DISTANCE_FALLOFF;
-    #[cfg(feature = "slow-tests")]
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     fn link() -> AudioLink {

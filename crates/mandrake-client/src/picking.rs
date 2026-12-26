@@ -959,9 +959,6 @@ pub(crate) fn drawn_units_in_rect(
     hits.into_iter().map(|(_, id)| id).collect()
 }
 
-#[cfg(all(test, feature = "slow-tests"))]
-impl PickWorld<'_> {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

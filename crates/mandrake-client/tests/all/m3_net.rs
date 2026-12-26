@@ -9,54 +9,6 @@ use mandrake_rec::CommandPacket;
 use mandrake_rec::m3::{M3Command, decode_m3_command};
 use mandrake_session::Text;
 
-#[cfg(feature = "slow-tests")]
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-#[cfg(feature = "slow-tests")]
-use std::path::Path;
-#[cfg(feature = "slow-tests")]
-use std::time::{Duration, Instant};
-
-#[cfg(feature = "slow-tests")]
-use clap::Parser;
-#[cfg(feature = "slow-tests")]
-use mandrake_client::args::Args;
-#[cfg(feature = "slow-tests")]
-use mandrake_client::m3::net::{M3NetWindow, encode_player_command, run_peer_with};
-#[cfg(feature = "slow-tests")]
-use mandrake_client::m3_menu::{M3Launch, M3Menus, film_pages_from_sim};
-#[cfg(feature = "slow-tests")]
-use mandrake_common::{FourCC, game_options};
-#[cfg(feature = "slow-tests")]
-use mandrake_m3_sim::{M3GameOutcomeKind, M3PlayerCommand, M3Sim};
-#[cfg(feature = "slow-tests")]
-use mandrake_net::endpoint::{Endpoint, Event, HostOptions};
-#[cfg(feature = "slow-tests")]
-use mandrake_net::game_description::PluginList;
-#[cfg(feature = "slow-tests")]
-use mandrake_net::lobby::code;
-#[cfg(feature = "slow-tests")]
-use mandrake_net::m3::M3_HOST_OBSERVER;
-#[cfg(feature = "slow-tests")]
-use mandrake_net::player_data::{JoinRequest, PlayerData};
-#[cfg(feature = "slow-tests")]
-use mandrake_rec::m3::{
-    M3_WIRE_CHAT, M3_WIRE_DROP_PLAYER, M3_WIRE_UNIT_ADJUSTMENT, M3Recording, M3RecordingHeader,
-};
-#[cfg(feature = "slow-tests")]
-use mandrake_session::m3::m3_dir_foundation_checksum;
-#[cfg(feature = "slow-tests")]
-use mandrake_session::net::{NetScreen, m3_host_description};
-#[cfg(feature = "slow-tests")]
-use mandrake_session::net_game::{NetLoop, NetSim, PollClock};
-#[cfg(feature = "slow-tests")]
-use mandrake_session::{Action, Overlay, PostgameReport, Screen, UiEvent};
-#[cfg(feature = "slow-tests")]
-use mandrake_tag::m3::open_m3_tags;
-
-#[cfg(feature = "slow-tests")]
-#[path = "../../../mandrake-common/tests/support/require_data.rs"]
-mod test_data;
-
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -1,38 +1,22 @@
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::TcpListener;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use clap::Parser;
 use mandrake_common::FourCC;
 use mandrake_m3_in_m2::{
     M3_MAPS_SUBDIR, M3M2_MANIFEST_TAG_GROUP, M3M2_MANIFEST_TAG_ID, M3M2Manifest, M3MapsetCatalog,
     M3PatchOptions, discover_m3_assets_strict, patch_m3_mesh_for_m2,
 };
-use mandrake_net::endpoint::{Endpoint, Event, HostOptions};
-use mandrake_net::game_description::{GameDescription, Plugin};
-use mandrake_net::lobby::code;
-use mandrake_net::player_data::{JoinRequest, PlayerData};
-use mandrake_rec::{CommandPayload, Recording};
-use mandrake_session::catalog::{Catalog, ENTRY_NET_MASK};
-use mandrake_session::m3_in_m2::{
-    M3PluginMatch, M3VirtualRefusal, check_m3_net_plugins, virtual_plugin_for_mapset,
-};
-use mandrake_session::net::{choose_map, host_description, missing_plugins, net_mapsets};
-use mandrake_session::net_game::{PollClock, machine_ticks};
-use mandrake_sim::Simulation;
-use mandrake_sim::game_speed::{GameMode, GameSpeed, NORMAL_INDEX};
+use mandrake_net::game_description::Plugin;
+use mandrake_session::m3_in_m2::virtual_plugin_for_mapset;
 use mandrake_sim::passability::MeshCells;
 use mandrake_sim::pathfinding::{NewPath, NoFire, PathRequest, new_path, search};
 use mandrake_tag::m3::M3TextTag;
-use mandrake_tag::mesh_links::CampaignTags;
 use mandrake_tag::{
     MeshTag, MonolithTag, SBMonoHeader, SBTagHeader, TagArchive, encode_c_string, write_monolith,
 };
 
-use crate::args::Args;
-use crate::net_game::NetPlay;
 use crate::net_game::download::{Download, M3DownloadContext};
 
 #[test]

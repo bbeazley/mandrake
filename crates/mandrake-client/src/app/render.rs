@@ -1018,18 +1018,31 @@ mod inventory_cache_tests {
 #[cfg(all(test, feature = "slow-tests"))]
 mod tests {
     use super::*;
-    use mandrake_render::{OverlayDraw, OverlayLayer, OverlayRenderer, ScreenFade};
+    use mandrake_render::{OverlayDraw, OverlayImage, OverlayLayer, OverlayRenderer, ScreenFade};
 
     struct SolidDialog {
+        overlay: OverlayRenderer,
+        img: OverlayImage,
         rect: [i32; 4],
-        rgba: [u8; 4],
+    }
+
+    impl SolidDialog {
+        fn new(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            format: wgpu::TextureFormat,
+            rect: [i32; 4],
+            rgba: [u8; 4],
+        ) -> Self {
+            let overlay = OverlayRenderer::new(device, format);
+            let img = overlay.create_image(device, queue, 1, 1, &rgba);
+            Self { overlay, img, rect }
+        }
     }
 
     impl DrawInterface for SolidDialog {
         fn draw(&mut self, frame: &mut InterfaceFrame<'_>) {
-            let mut overlay = OverlayRenderer::new(frame.device, frame.format);
-            let img = overlay.create_image(frame.device, frame.queue, 1, 1, &self.rgba);
-            overlay.encode(
+            self.overlay.encode(
                 frame.device,
                 frame.queue,
                 frame.encoder,
@@ -1037,7 +1050,7 @@ mod tests {
                 frame.size,
                 &[OverlayDraw::fill(
                     OverlayLayer::Dialog,
-                    &img,
+                    &self.img,
                     self.rect,
                     [255, 255, 255],
                     255,
@@ -1096,10 +1109,8 @@ mod tests {
         )];
         let ui = ui_scale::UiScale::new(ui_scale::UiScaleMode::Native, size.0, size.1);
         let filter = mandrake_view::interface_picture::InterfaceFilter::Nearest;
-        let mut dialog = SolidDialog {
-            rect: [6, 0, 2, 2],
-            rgba: [240, 220, 180, 255],
-        };
+        let mut dialog =
+            SolidDialog::new(&device, &queue, format, [6, 0, 2, 2], [240, 220, 180, 255]);
 
         let mut encoder = device.create_command_encoder(&Default::default());
         clear_target(

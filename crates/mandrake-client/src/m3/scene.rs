@@ -61,8 +61,6 @@ pub(super) struct M3GpuScene {
     pub(super) point_shadow_renderer: M3PointShadowRenderer,
     pub(super) point_shadow_instance_buffer: M3InstanceBuffer,
     pub(super) uploaded_point_shadow_uniforms: Vec<M3ModelUniforms>,
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(super) point_shadow_upload_count: u64,
     pub(super) point_light_shadows_enabled: bool,
     pub(super) last_selected_point_shadows: SelectedPointShadows,
     pub(super) scratch_point_shadow_uniforms: Vec<M3ModelUniforms>,
@@ -511,8 +509,6 @@ impl M3GpuScene {
                 "M3 Point Shadow Model Instance Buffer",
             ),
             uploaded_point_shadow_uniforms: Vec::new(),
-            #[cfg(all(test, feature = "slow-tests"))]
-            point_shadow_upload_count: 0,
             point_light_shadows_enabled: false,
             last_selected_point_shadows: SelectedPointShadows::empty(),
             scratch_point_shadow_uniforms: Vec::new(),
@@ -821,11 +817,6 @@ impl M3GpuScene {
         {
             gtao.release_targets();
         }
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(in crate::m3) fn point_light_shadows_enabled(&self) -> bool {
-        self.point_light_shadows_enabled
     }
 
     pub(super) fn grsp_count(&self) -> u32 {

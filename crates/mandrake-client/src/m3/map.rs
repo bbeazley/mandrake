@@ -147,15 +147,6 @@ pub(super) fn load_m3_map_by_id_with_options(
     })
 }
 
-#[cfg(all(test, feature = "slow-tests"))]
-pub(super) fn load_m3_map(
-    game_dir: &Path,
-    film: Option<&Path>,
-    mesh_arg: Option<&str>,
-) -> anyhow::Result<M3Map> {
-    load_m3_map_with_options(game_dir, film, mesh_arg, &[], false, false)
-}
-
 pub(super) fn load_m3_map_with_options(
     game_dir: &Path,
     film: Option<&Path>,

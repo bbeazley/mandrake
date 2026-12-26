@@ -282,15 +282,6 @@ pub struct ObjectDraw {
     pub whole: bool,
 }
 
-#[cfg(all(test, feature = "slow-tests"))]
-pub fn object_instances<S: ObjectSprites + ?Sized>(
-    objects: &[DrawnObject],
-    frame: &ObjectFrame<'_, S>,
-    out: &mut Vec<BillboardInstance>,
-) {
-    object_instances_with(objects, frame, |_, _, _, _| {}, out);
-}
-
 pub fn push_object_instances_with_rows<S: ObjectSprites + ?Sized>(
     v: &DrawnObject,
     frame: &ObjectFrame<'_, S>,
@@ -316,38 +307,6 @@ pub fn push_object_instances_with_rows<S: ObjectSprites + ?Sized>(
     out.extend(draw.copy);
     out.extend(draw.own);
     out.extend(draw.reflection);
-}
-
-#[cfg(all(test, feature = "slow-tests"))]
-pub fn object_instances_with<S: ObjectSprites + ?Sized>(
-    objects: &[DrawnObject],
-    frame: &ObjectFrame<'_, S>,
-    mut between: impl FnMut(usize, &DrawnObject, bool, &mut Vec<BillboardInstance>),
-    out: &mut Vec<BillboardInstance>,
-) {
-    let rows = EngineViewRows::from_camera_axes(frame.axes.0, frame.axes.1, frame.axes.2);
-    for (index, v) in objects.iter().enumerate() {
-        let Some(mut draw) = object_draw(v, frame, &rows) else {
-            continue;
-        };
-        if let Some(m) = &v.monster {
-            let Some(own) = draw.own.as_mut() else {
-                continue;
-            };
-            if m.outer_ring {
-                if !draw.whole {
-                    own.tint[3] *= OUTER_RING_OPACITY;
-                }
-                if let Some(r) = draw.reflection.as_mut() {
-                    r.tint[3] *= OUTER_RING_OPACITY;
-                }
-            }
-        }
-        out.extend(draw.copy);
-        out.extend(draw.own);
-        between(index, v, draw.whole, out);
-        out.extend(draw.reflection);
-    }
 }
 
 struct SpriteChoice<'s> {

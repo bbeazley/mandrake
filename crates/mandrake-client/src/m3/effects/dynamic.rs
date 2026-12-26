@@ -347,38 +347,6 @@ impl M3DynamicEffects {
         from_groups.chain(standalone)
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::m3) fn update(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        billboard_renderer: &mut BillboardRenderer,
-        archive: &TagArchive,
-        mesh: &mandrake_tag::mesh::MeshTag,
-        emitters: &[DynamicLpgrInput],
-        extinguished: &mut std::collections::HashSet<DynamicLpgrKey>,
-        camera_eye: [f32; 3],
-        camera_target: [f32; 3],
-        sim_tick: u32,
-        render_alpha: f32,
-    ) {
-        self.update_with_fire(
-            device,
-            queue,
-            billboard_renderer,
-            archive,
-            mesh,
-            emitters,
-            extinguished,
-            camera_eye,
-            camera_target,
-            sim_tick,
-            render_alpha,
-            None,
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(in crate::m3) fn update_with_fire(
         &mut self,

@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
-#[cfg(all(test, feature = "slow-tests"))]
-use mandrake_m3_render::LPGR_FLAG_USE_OWNER_COLOR;
 use mandrake_m3_render::lpgr::{LPGR_FLAG_HAS_DURATION, LPGR_FLAG_HAS_LIFESPAN};
 use mandrake_m3_render::{
     LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LocalRng, LpgrDef, LpgrGroup,
@@ -48,12 +46,6 @@ pub(super) struct LpgrEmitterDesc {
     pub(super) sprite_tag: FourCC,
     pub(super) def: LpgrDef,
     pub(super) phys: Option<PhysDef>,
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(super) initial_radius: f32,
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(super) use_owner_color: bool,
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(super) is_gas: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -424,25 +416,11 @@ pub(super) fn walk_lpgr_chain(archive: &TagArchive, start: FourCC) -> LpgrChainI
                 .physics_tag
                 .and_then(|p| tag_data(archive, b"phys", FourCC::new(p)))
                 .and_then(|p_raw| PhysDef::from_bytes(&p_raw));
-            #[cfg(all(test, feature = "slow-tests"))]
-            let initial_radius = (def.initial_radius_base.max(0) as f32
-                + def.initial_radius_delta.max(0) as f32 * 0.5)
-                / 512.0;
-            #[cfg(all(test, feature = "slow-tests"))]
-            let use_owner_color = (def.flags & LPGR_FLAG_USE_OWNER_COLOR) != 0;
-            #[cfg(all(test, feature = "slow-tests"))]
-            let is_gas = matches!(phys, Some(PhysDef::ExplosiveGas { .. }));
             sprite_idx = Some(sprites.len());
             sprites.push(LpgrEmitterDesc {
                 sprite_tag: FourCC::new(spri_bytes),
                 def,
                 phys,
-                #[cfg(all(test, feature = "slow-tests"))]
-                initial_radius,
-                #[cfg(all(test, feature = "slow-tests"))]
-                use_owner_color,
-                #[cfg(all(test, feature = "slow-tests"))]
-                is_gas,
             });
         }
         if let Some(loli_bytes) = def.local_light_tag {

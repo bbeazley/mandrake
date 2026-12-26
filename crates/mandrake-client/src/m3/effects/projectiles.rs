@@ -350,43 +350,6 @@ impl M3ProjectileSprites {
         self.spri_entries.get(&spri_id).and_then(Option::as_ref)
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::m3) fn update(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        billboard_renderer: &mut BillboardRenderer,
-        map: &M3Map,
-        snapshot: &M3SimSnapshot,
-        prev_snapshot: Option<&M3SimSnapshot>,
-        prev_proj_lookup: &HashMap<usize, usize>,
-        alpha: f32,
-        camera_eye: [f32; 3],
-        camera_target: [f32; 3],
-        cull_radius_sq: f32,
-        camera_frustum: Option<&super::super::scene::Frustum>,
-        enhanced_fire: Option<EnhancedFireSink<'_>>,
-    ) {
-        let mut scratch = ContrailScratch::default();
-        self.update_with_contrail_scratch(
-            device,
-            queue,
-            billboard_renderer,
-            map,
-            snapshot,
-            prev_snapshot,
-            prev_proj_lookup,
-            alpha,
-            camera_eye,
-            camera_target,
-            cull_radius_sq,
-            camera_frustum,
-            enhanced_fire,
-            &mut scratch,
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(in crate::m3) fn update_with_contrail_scratch(
         &mut self,

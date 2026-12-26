@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(all(test, feature = "slow-tests"))]
-use std::time::Duration;
 
 use mandrake_common::FourCC;
 use mandrake_m3_sim::{M3DeathVisualEvent, M3Sim, M3SimCheckpoint, M3SimSnapshot};
@@ -392,11 +390,6 @@ impl M3WindowApp {
 
     pub(super) fn maybe_capture_m3_checkpoint(&mut self) {
         host::maybe_capture_checkpoint(self);
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(super) fn step_replay_seek(&mut self, budget: Duration) -> bool {
-        host::step_seek(self, budget)
     }
 
     pub(super) fn step_replay_seek_budgeted(&mut self) -> bool {

@@ -630,11 +630,6 @@ impl TflLook {
         }
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn view(&self) -> &ViewSettings {
-        &self.view
-    }
-
     pub(crate) fn detail_shadows(&self) -> bool {
         self.view.extras.detail_shadows
     }

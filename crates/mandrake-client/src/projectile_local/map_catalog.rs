@@ -38,15 +38,6 @@ pub struct LocalSpriteSource {
 }
 
 impl LocalProjectiles {
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub fn for_catalog(
-        catalog: &ProjectileCatalog,
-        tag: &TagPayload<'_>,
-        seed: u32,
-    ) -> (Self, Vec<LocalSpriteSource>) {
-        Self::for_map(catalog, &[], tag, seed)
-    }
-
     pub fn for_map(
         catalog: &ProjectileCatalog,
         ambient: &[FourCC],

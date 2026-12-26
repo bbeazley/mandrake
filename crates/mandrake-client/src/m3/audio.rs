@@ -708,8 +708,6 @@ impl M3AudioPlayer {
 mod tests {
     use super::*;
     use mandrake_audio::{EngineChannelStatus, SharedAudio};
-    #[cfg(feature = "slow-tests")]
-    use mandrake_tag::m3::{is_m3_data_dir, open_m3_tags};
 
     fn dummy_m3_mesh() -> M3MeshTag {
         let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + 1024 * 32];

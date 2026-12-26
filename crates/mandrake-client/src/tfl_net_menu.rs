@@ -104,27 +104,9 @@ pub(crate) struct TflMenuNet {
     tfl_wire: TflWireMode,
     base_archive: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
     archive: std::sync::Arc<mandrake_tag::TagArchive>,
-    #[cfg(all(test, feature = "slow-tests"))]
-    join_answer_timeout_ms: Option<u64>,
 }
 
 impl TflMenuNet {
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn new(
-        archive: impl Into<std::sync::Arc<mandrake_tag::TagArchive>>,
-        offered: bool,
-        settings_path: Option<PathBuf>,
-    ) -> Self {
-        Self::new_with_options(
-            archive,
-            offered,
-            settings_path,
-            None,
-            TflWireMode::Mandrake,
-            None,
-        )
-    }
-
     pub(crate) fn new_with_options(
         archive: impl Into<std::sync::Arc<mandrake_tag::TagArchive>>,
         offered: bool,
@@ -165,8 +147,6 @@ impl TflMenuNet {
             tfl_wire,
             base_archive: None,
             archive,
-            #[cfg(all(test, feature = "slow-tests"))]
-            join_answer_timeout_ms: None,
         }
     }
 
@@ -339,10 +319,6 @@ impl TflMenuNet {
                     );
                     endpoint.set_waker(self.waker.clone());
                     endpoint.set_internal_messages(self.internal.clone());
-                    #[cfg(all(test, feature = "slow-tests"))]
-                    if let Some(ms) = self.join_answer_timeout_ms {
-                        endpoint.joiner_mut().set_join_answer_timeout_ms(ms);
-                    }
                     self.held = HeldEndpoint::Lobby(Box::new(self.new_loop(endpoint)));
                 }
                 Err(ConnectError::Unresolved(e)) => {
@@ -656,19 +632,6 @@ impl TflMenuNet {
         self.sync_counter = window.play.net.sync_counter();
         self.survivors = window.play.survivors().to_vec();
         self.held = HeldEndpoint::Game(window);
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn has_endpoint(&self) -> bool {
-        self.held.has_endpoint()
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn set_join_answer_timeout_ms(&mut self, ms: u64) {
-        self.join_answer_timeout_ms = Some(ms);
-        if let Some(core) = self.held.core_mut() {
-            core.endpoint.joiner_mut().set_join_answer_timeout_ms(ms);
-        }
     }
 
     pub(crate) fn leave(&mut self) {

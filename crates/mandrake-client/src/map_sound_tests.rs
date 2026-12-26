@@ -1,10 +1,6 @@
 use super::*;
 #[cfg(feature = "slow-tests")]
 use mandrake_audio::SoundVolumes;
-#[cfg(feature = "slow-tests")]
-use mandrake_audio::sound_manager::AMBIENT_CHANNELS;
-#[cfg(feature = "slow-tests")]
-use mandrake_audio::sound_manager::ObjectPlace;
 
 #[cfg(feature = "slow-tests")]
 #[test]

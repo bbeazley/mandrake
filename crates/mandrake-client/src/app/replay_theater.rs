@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-#[cfg(all(test, feature = "slow-tests"))]
-use std::time::Duration;
 
 use mandrake_common::FourCC;
 use mandrake_rec::Recording;
@@ -431,11 +429,6 @@ impl ClientApp {
 
     pub(crate) fn maybe_capture_replay_checkpoint(&mut self) {
         host::maybe_capture_checkpoint(self);
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn step_replay_seek(&mut self, budget: Duration) -> bool {
-        host::step_seek(self, budget)
     }
 
     pub(crate) fn step_replay_seek_budgeted(&mut self) -> bool {

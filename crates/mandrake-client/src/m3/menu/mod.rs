@@ -615,11 +615,6 @@ impl M3Menus {
         self.overlay_layer_dsts(ui_scale_for(size, zoom_percent))
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn hud_defs(&self) -> &super::hud::M3HudDialogDefs {
-        &self.hud_defs
-    }
-
     pub(crate) fn has_cursor(&self) -> bool {
         self.cursor.is_some()
     }
@@ -669,11 +664,6 @@ impl M3Menus {
             .duration_since(crate::clock::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         autosave_name(now, &LocalZone::system())
-    }
-
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(crate) fn is_playing(&self) -> bool {
-        matches!(self.session.screen(), Screen::Playing { .. })
     }
 
     pub(crate) fn clear_input(&mut self) {

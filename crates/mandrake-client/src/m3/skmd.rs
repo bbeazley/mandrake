@@ -2,8 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
-#[cfg(all(test, feature = "slow-tests"))]
-pub(super) use mandrake_m3_render::decode_txst_material_mask;
 use mandrake_m3_render::tree_sway::SkmdSwayMesh;
 use mandrake_m3_render::{M3GpuStaticPart, M3ModelRenderer};
 pub(super) use mandrake_m3_render::{TxstBindGroupCache, upload_skmd_part_pose};
@@ -608,15 +606,6 @@ pub(super) fn interpolate_skan_pose(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "slow-tests")]
-    use mandrake_render::{RenderPipelineConfig, TerrainRenderer};
-
-    #[cfg(feature = "slow-tests")]
-    use crate::headless_render::headless_device;
-
-    #[cfg(feature = "slow-tests")]
-    use super::super::map::*;
-
     use super::super::skmd::*;
     use super::super::test_support::*;
 

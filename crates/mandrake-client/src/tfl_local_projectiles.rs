@@ -468,19 +468,6 @@ impl TflLocal {
         );
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
-    pub(super) fn surfaces(
-        &self,
-        replay: &TflReplay,
-        cells: &[mandrake_tag::tfl::TflCell],
-        cols: i32,
-        fraction: i32,
-    ) -> Vec<LocalSurface> {
-        let mut out = Vec::new();
-        self.surfaces_into(replay, cells, cols, fraction, &mut out);
-        out
-    }
-
     pub(super) fn surfaces_into(
         &self,
         replay: &TflReplay,
