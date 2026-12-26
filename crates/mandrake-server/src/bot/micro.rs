@@ -33,8 +33,12 @@ const DETONATOR_EVADE_RADIUS_WU: i32 = 5 * WORLD_UNITS_PER_CELL;
 const DETONATOR_SAFETY_MIN_CLEARANCE_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
 const DETONATOR_SAFETY_THREAT_RANGE_WU: i32 = 18 * WORLD_UNITS_PER_CELL;
 const DETONATOR_SAFETY_FRIENDLY_VALUE_MIN: i32 = 300;
-const DETONATOR_SAFETY_COOLDOWN_TICKS: u32 = 36;
-const DETONATOR_SAFETY_MOVE_PROTECT_TICKS: u32 = 30;
+const DETONATOR_SAFETY_COOLDOWN_TICKS: u32 = 45;
+const DETONATOR_SAFETY_WOUNDED_COOLDOWN_TICKS: u32 = 18;
+const DETONATOR_SAFETY_MOVE_PROTECT_TICKS: u32 = 60;
+const DETONATOR_SAFETY_STUCK_MIN_PROGRESS_WU: i32 = WORLD_UNITS_PER_CELL / 2;
+const DETONATOR_SAFETY_STEEP_Z_STEP_WU: i32 = 384;
+const FRIENDLY_DETONATOR_FF_MIN_VALUE: i32 = 800;
 const URGENT_EXPLOSIVE_THREAT_RANGE_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
 const URGENT_EXPLOSIVE_THREAT_BONUS: i32 = 350;
 const EVASION_COOLDOWN_TICKS: u32 = 24;
@@ -126,6 +130,15 @@ struct SatchelRetreat {
     blast_radius: i32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DetonatorSafetyMove {
+    origin: (i32, i32),
+    dest: (i32, i32),
+    last_check_pos: (i32, i32),
+    last_check_tick: u32,
+    stuck_count: u8,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MicroMemoryState {
     evasion_until: BTreeMap<u16, u32>,
@@ -136,6 +149,7 @@ pub struct MicroMemoryState {
     special_order_protect_until: BTreeMap<u16, u32>,
     detonator_safety_until: BTreeMap<u16, u32>,
     detonator_safety_move_until: BTreeMap<u16, u32>,
+    detonator_last_safety_move: BTreeMap<u16, DetonatorSafetyMove>,
     satchel_cooldown_until: BTreeMap<u16, u32>,
     scavenged_cooldown_until: BTreeMap<u16, u32>,
     scavenged_move_until: BTreeMap<u16, u32>,
@@ -529,7 +543,14 @@ pub fn friendly_fire_score_with_weights_view<W: BotWorldView + ?Sized>(
             enemy_value = enemy_value.saturating_add(u.combat_value(&profile));
         } else if u.is_friendly_or_allied_present(world, bot_team) {
             let profile = roles.unit_profile(world, idx);
-            friendly_value = friendly_value.saturating_add(u.combat_value(&profile));
+            let unit_val = if profile.role == UnitRole::Detonator {
+                u.combat_value(&profile)
+                    .saturating_mul(4)
+                    .max(FRIENDLY_DETONATOR_FF_MIN_VALUE)
+            } else {
+                u.combat_value(&profile)
+            };
+            friendly_value = friendly_value.saturating_add(unit_val);
         }
     }
 
@@ -2553,18 +2574,30 @@ fn handle_hazard_evasion<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized
             let Some(u) = world.unit(idx) else {
                 continue;
             };
-            if !u.is_enemy_perceivable(world, bot_team) {
-                continue;
-            }
-            let profile = roles.unit_profile(world, idx);
-            if profile.role == UnitRole::Detonator {
-                point_hazards.push((u.position, DETONATOR_EVADE_RADIUS_WU));
-            } else if let Some(action) = world.scavenged_item_action(idx) {
-                let blast_radius_wu = explosive_carrier_blast_radius(action);
-                if blast_radius_wu > 0 {
+            if u.is_enemy_perceivable(world, bot_team) {
+                let profile = roles.unit_profile(world, idx);
+                if profile.role == UnitRole::Detonator {
+                    point_hazards.push((u.position, DETONATOR_EVADE_RADIUS_WU));
+                } else if let Some(action) = world.scavenged_item_action(idx) {
+                    let blast_radius_wu = explosive_carrier_blast_radius(action);
+                    if blast_radius_wu > 0 {
+                        point_hazards.push((
+                            u.position,
+                            (blast_radius_wu + 2 * WORLD_UNITS_PER_CELL)
+                                .max(DETONATOR_EVADE_RADIUS_WU),
+                        ));
+                    }
+                }
+            } else if u.is_friendly_or_allied_present(world, bot_team)
+                && u.health < u.max_health
+                && !memory.is_unit_held_for_wight_pop(u.id)
+            {
+                let profile = roles.unit_profile(world, idx);
+                if profile.role == UnitRole::Detonator {
                     point_hazards.push((
                         u.position,
-                        (blast_radius_wu + 2 * WORLD_UNITS_PER_CELL).max(DETONATOR_EVADE_RADIUS_WU),
+                        (profile.blast_radius + 2 * WORLD_UNITS_PER_CELL)
+                            .max(DETONATOR_EVADE_RADIUS_WU),
                     ));
                 }
             }
@@ -5152,6 +5185,7 @@ fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?S
     }
     let mut out = Vec::new();
     let worth_ratio = i64::from(params.detonator_worth_ratio_pct.max(80));
+    let mut proactive_safety_issued = 0usize;
 
     for &det_idx in &snapshot.friendly_detonators {
         if out.len() >= budget_left {
@@ -5198,7 +5232,7 @@ fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?S
             } else if u.is_friendly_or_allied_present(world, bot_team) {
                 let p = roles.unit_profile(world, idx);
                 let val = u.combat_value(&p);
-                if d <= blast + WORLD_UNITS_PER_CELL {
+                if d <= blast + 2 * WORLD_UNITS_PER_CELL {
                     adj_friendly_value = adj_friendly_value.saturating_add(val);
                 }
                 if p.role != UnitRole::Detonator {
@@ -5245,60 +5279,125 @@ fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?S
             }
         }
 
-        if memory.is_unit_held_for_wight_pop(det_id)
-            || tick
-                < memory
-                    .detonator_safety_until
-                    .get(&det_id)
-                    .copied()
-                    .unwrap_or(0)
-        {
+        if memory.is_unit_held_for_wight_pop(det_id) {
             continue;
         }
 
-        if nearby_friendly_value >= DETONATOR_SAFETY_FRIENDLY_VALUE_MIN
-            && friendly_weight_sum > 0
-            && let Some((enemy_dist, enemy_pos)) = nearest_enemy
-            && enemy_dist <= DETONATOR_SAFETY_THREAT_RANGE_WU
-        {
-            let friendly_center = (
-                (friendly_sum_x / friendly_weight_sum) as i32,
-                (friendly_sum_y / friendly_weight_sum) as i32,
-            );
-            let escape_pos = choose_detonator_escape_point(
-                world,
-                terrain,
-                det.position,
-                friendly_center,
-                enemy_pos,
-                &nearby_friendly_positions,
-                safe_clearance,
-            );
-            if let Some(pkt) =
-                encoder.encode_movement(bot_net_id, &[det_id], &[escape_pos], None, None)
-            {
-                memory
-                    .detonator_safety_until
-                    .insert(det_id, tick + DETONATOR_SAFETY_COOLDOWN_TICKS);
-                memory
-                    .detonator_safety_move_until
-                    .insert(det_id, tick + DETONATOR_SAFETY_MOVE_PROTECT_TICKS);
-                out.push(pkt);
+        if nearby_friendly_value < DETONATOR_SAFETY_FRIENDLY_VALUE_MIN || friendly_weight_sum <= 0 {
+            memory.detonator_last_safety_move.remove(&det_id);
+            continue;
+        }
+
+        let enemy_in_threat_range =
+            nearest_enemy.is_some_and(|(d, _)| d <= DETONATOR_SAFETY_THREAT_RANGE_WU);
+        let waiting_for_wight_pop_roll = !enemy_in_threat_range
+            && !memory.wight_pop.completed
+            && memory.wight_pop.rolled.is_none()
+            && !snapshot.friendly_healers.is_empty();
+        if world.is_pre_game() || waiting_for_wight_pop_roll {
+            continue;
+        }
+
+        memory
+            .detonator_safety_move_until
+            .insert(det_id, tick + DETONATOR_SAFETY_MOVE_PROTECT_TICKS);
+
+        let is_wounded = det.health < det.max_health;
+        if !enemy_in_threat_range && !is_wounded && proactive_safety_issued >= 1 {
+            continue;
+        }
+
+        let check_interval = if is_wounded {
+            DETONATOR_SAFETY_WOUNDED_COOLDOWN_TICKS
+        } else {
+            DETONATOR_SAFETY_COOLDOWN_TICKS
+        };
+
+        let mut blocked_dir = None;
+        let mut stuck_count = 0u8;
+        if let Some(prev) = memory.detonator_last_safety_move.get_mut(&det_id) {
+            let dest_clear = nearby_friendly_positions.iter().all(|&fp| {
+                distance2d(prev.dest.0 - fp.0, prev.dest.1 - fp.1)
+                    >= safe_clearance.saturating_sub(WORLD_UNITS_PER_CELL)
+            });
+            let dist_to_dest =
+                distance2d(det.position.0 - prev.dest.0, det.position.1 - prev.dest.1);
+            let elapsed = tick.saturating_sub(prev.last_check_tick);
+            if dest_clear && dist_to_dest > 2 * WORLD_UNITS_PER_CELL {
+                if elapsed < check_interval {
+                    continue;
+                }
+                let moved = distance2d(
+                    det.position.0 - prev.last_check_pos.0,
+                    det.position.1 - prev.last_check_pos.1,
+                );
+                if moved >= DETONATOR_SAFETY_STUCK_MIN_PROGRESS_WU {
+                    prev.last_check_pos = det.position;
+                    prev.last_check_tick = tick;
+                    prev.stuck_count = 0;
+                    continue;
+                }
+                blocked_dir = Some((prev.dest.0 - prev.origin.0, prev.dest.1 - prev.origin.1));
+                stuck_count = prev.stuck_count.saturating_add(1);
+            } else if elapsed < check_interval && !is_wounded {
+                continue;
             }
+        }
+
+        let friendly_center = (
+            (friendly_sum_x / friendly_weight_sum) as i32,
+            (friendly_sum_y / friendly_weight_sum) as i32,
+        );
+        let escape_pos = choose_detonator_escape_point(
+            world,
+            terrain,
+            det.position,
+            friendly_center,
+            nearest_enemy.map(|(_, pos)| pos),
+            &nearby_friendly_positions,
+            safe_clearance,
+            blocked_dir,
+            stuck_count,
+        );
+        if let Some(pkt) = encoder.encode_movement(bot_net_id, &[det_id], &[escape_pos], None, None)
+        {
+            memory
+                .detonator_safety_until
+                .insert(det_id, tick + check_interval);
+            memory
+                .detonator_safety_move_until
+                .insert(det_id, tick + DETONATOR_SAFETY_MOVE_PROTECT_TICKS);
+            memory.detonator_last_safety_move.insert(
+                det_id,
+                DetonatorSafetyMove {
+                    origin: det.position,
+                    dest: escape_pos,
+                    last_check_pos: det.position,
+                    last_check_tick: tick,
+                    stuck_count,
+                },
+            );
+            if !enemy_in_threat_range && !is_wounded {
+                proactive_safety_issued += 1;
+            }
+            out.push(pkt);
         }
     }
 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_detonator_escape_point<W: BotWorldView + ?Sized>(
     world: &W,
     terrain: &TerrainGrid,
     det_pos: (i32, i32),
     friendly_center: (i32, i32),
-    enemy_pos: (i32, i32),
+    enemy_pos: Option<(i32, i32)>,
     friendly_positions: &[(i32, i32)],
     safe_clearance: i32,
+    blocked_dir: Option<(i32, i32)>,
+    stuck_count: u8,
 ) -> (i32, i32) {
     let (map_w, map_h) = world.map_cells();
     let min_bound = WORLD_UNITS_PER_CELL;
@@ -5309,7 +5408,7 @@ fn choose_detonator_escape_point<W: BotWorldView + ?Sized>(
     };
 
     let step = safe_clearance.max(6 * WORLD_UNITS_PER_CELL);
-    let mut candidates: Vec<(i32, i32)> = Vec::with_capacity(14);
+    let mut candidates: Vec<(i32, i32)> = Vec::with_capacity(if stuck_count > 0 { 22 } else { 14 });
 
     let ax = det_pos.0 - friendly_center.0;
     let ay = det_pos.1 - friendly_center.1;
@@ -5319,9 +5418,9 @@ fn choose_detonator_escape_point<W: BotWorldView + ?Sized>(
             ((i64::from(ax) * i64::from(step)) / i64::from(len)) as i32,
             ((i64::from(ay) * i64::from(step)) / i64::from(len)) as i32,
         )
-    } else {
-        let ex = enemy_pos.0 - det_pos.0;
-        let ey = enemy_pos.1 - det_pos.1;
+    } else if let Some(ep) = enemy_pos {
+        let ex = ep.0 - det_pos.0;
+        let ey = ep.1 - det_pos.1;
         let len = distance2d(ex, ey).max(1);
         if ex != 0 || ey != 0 {
             (
@@ -5331,6 +5430,8 @@ fn choose_detonator_escape_point<W: BotWorldView + ?Sized>(
         } else {
             (step, 0)
         }
+    } else {
+        (step, 0)
     };
     let px = -uy;
     let py = ux;
@@ -5355,30 +5456,77 @@ fn choose_detonator_escape_point<W: BotWorldView + ?Sized>(
             det_pos.1.saturating_add(dy),
         )));
     }
+    if stuck_count > 0 {
+        let half = (step / 2).max(3 * WORLD_UNITS_PER_CELL);
+        for &(dx, dy) in &[
+            (half, 0),
+            (-half, 0),
+            (0, half),
+            (0, -half),
+            ((half * 7) / 10, (half * 7) / 10),
+            ((half * 7) / 10, -(half * 7) / 10),
+            (-(half * 7) / 10, (half * 7) / 10),
+            (-(half * 7) / 10, -(half * 7) / 10),
+        ] {
+            candidates.push(clamp_to_map((
+                det_pos.0.saturating_add(dx),
+                det_pos.1.saturating_add(dy),
+            )));
+        }
+    }
 
     let mut best: Option<(i64, (i32, i32))> = None;
-    let cur_enemy_dist = distance2d(enemy_pos.0 - det_pos.0, enemy_pos.1 - det_pos.1);
+    let cur_enemy_dist = enemy_pos.map(|ep| distance2d(ep.0 - det_pos.0, ep.1 - det_pos.1));
+    let has_cells = world.has_terrain_cells();
+    let blocked_len = blocked_dir
+        .map(|(bx, by)| distance2d(bx, by).max(1))
+        .unwrap_or(1);
 
     for cand in candidates {
-        let tile = terrain.tile_at_world(cand.0, cand.1);
-        let mid = ((det_pos.0 + cand.0) / 2, (det_pos.1 + cand.1) / 2);
-        let mid_tile = terrain.tile_at_world(mid.0, mid.1);
-        let walk_score = if tile.is_walkable() && mid_tile.is_walkable() {
-            0i64
-        } else if tile.is_walkable() {
-            -12_000
-        } else {
-            -50_000
-        };
-        let media_score = match tile.media {
-            MediaDepth::Dry => 800i64,
-            MediaDepth::Shallow => -500,
-            MediaDepth::Deep => -20_000,
-        } + if mid_tile.media == MediaDepth::Deep {
-            -12_000
-        } else {
-            0
-        };
+        let seg_dx = cand.0 - det_pos.0;
+        let seg_dy = cand.1 - det_pos.1;
+        let seg_len = distance2d(seg_dx, seg_dy);
+        if seg_len < WORLD_UNITS_PER_CELL {
+            continue;
+        }
+
+        let mut walk_score = 0i64;
+        let mut media_score = 0i64;
+        let mut prev_z = terrain.tile_at_world(det_pos.0, det_pos.1).mean_z;
+        for sample in 1..=4 {
+            let sx = det_pos.0 + (seg_dx * sample) / 4;
+            let sy = det_pos.1 + (seg_dy * sample) / 4;
+            let tile = terrain.tile_at_world(sx, sy);
+            let cell_passable = if has_cells {
+                let cell =
+                    world.sample_cell_terrain(sx / WORLD_UNITS_PER_CELL, sy / WORLD_UNITS_PER_CELL);
+                cell.walkable_halves > 0 && !cell.killed
+            } else {
+                true
+            };
+            if !tile.is_walkable() || !cell_passable {
+                walk_score -= if sample == 4 { 50_000 } else { 18_000 };
+            }
+            match tile.media {
+                MediaDepth::Dry => {
+                    if sample == 4 {
+                        media_score += 800;
+                    }
+                }
+                MediaDepth::Shallow => {
+                    if sample == 4 {
+                        media_score -= 500;
+                    }
+                }
+                MediaDepth::Deep => {
+                    media_score -= if sample == 4 { 20_000 } else { 12_000 };
+                }
+            }
+            if (tile.mean_z - prev_z).abs() > DETONATOR_SAFETY_STEEP_Z_STEP_WU {
+                walk_score -= 10_000;
+            }
+            prev_z = tile.mean_z;
+        }
 
         let min_friendly_dist = friendly_positions
             .iter()
@@ -5393,24 +5541,59 @@ fn choose_detonator_escape_point<W: BotWorldView + ?Sized>(
         };
 
         let mut closer_penalty = 0i64;
+        let mut corridor_block_penalty = 0i64;
+        let seg_len_sq =
+            i64::from(seg_dx) * i64::from(seg_dx) + i64::from(seg_dy) * i64::from(seg_dy);
         for &fp in friendly_positions {
-            let d_now = distance2d(det_pos.0 - fp.0, det_pos.1 - fp.1);
+            let fx = fp.0 - det_pos.0;
+            let fy = fp.1 - det_pos.1;
+            let d_now = distance2d(fx, fy);
             let d_cand = distance2d(cand.0 - fp.0, cand.1 - fp.1);
             if d_cand < d_now && d_cand < safe_clearance {
                 closer_penalty += i64::from(safe_clearance - d_cand) * 2;
             }
+            let dot = i64::from(fx) * i64::from(seg_dx) + i64::from(fy) * i64::from(seg_dy);
+            if dot > 0 && dot < seg_len_sq {
+                let perp = point_to_segment_distance(fp, det_pos, cand);
+                if d_now <= (WORLD_UNITS_PER_CELL * 3) / 2 && perp <= (WORLD_UNITS_PER_CELL * 3) / 4
+                {
+                    corridor_block_penalty += 12_000;
+                } else if perp <= WORLD_UNITS_PER_CELL {
+                    corridor_block_penalty += 2_500;
+                }
+            }
         }
 
+        let stuck_dir_penalty = if let Some((bx, by)) = blocked_dir {
+            let dot = i64::from(seg_dx) * i64::from(bx) + i64::from(seg_dy) * i64::from(by);
+            if dot > 0 {
+                let denom = (i64::from(seg_len) * i64::from(blocked_len)).max(1);
+                let align_pct = (dot * 100) / denom;
+                let weight = 180i64 * i64::from(stuck_count.min(3));
+                align_pct * weight
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
         let center_dist = distance2d(cand.0 - friendly_center.0, cand.1 - friendly_center.1);
-        let cand_enemy_dist = distance2d(enemy_pos.0 - cand.0, enemy_pos.1 - cand.1);
-        let flank_bias = if cand_enemy_dist <= cur_enemy_dist + 2 * WORLD_UNITS_PER_CELL {
-            600i64
+        let flank_bias = if let (Some(ep), Some(cur_ed)) = (enemy_pos, cur_enemy_dist) {
+            let cand_enemy_dist = distance2d(ep.0 - cand.0, ep.1 - cand.1);
+            if cand_enemy_dist <= cur_ed + 2 * WORLD_UNITS_PER_CELL {
+                600i64
+            } else {
+                0
+            }
         } else {
             0
         };
 
         let score = walk_score + media_score + clear_bonus + i64::from(center_dist) + flank_bias
-            - closer_penalty;
+            - closer_penalty
+            - corridor_block_penalty
+            - stuck_dir_penalty;
         if best.is_none_or(|(b, _)| score > b) {
             best = Some((score, cand));
         }
@@ -5466,6 +5649,26 @@ mod tests {
                 self_detonation_untargeted: false,
                 heal_untargeted: false,
                 is_undead: false,
+                can_throw_carried: false,
+                primary_damage_mod_mask: 0,
+            }
+        }
+
+        fn detonator_profile() -> UnitProfile {
+            UnitProfile {
+                role: UnitRole::Detonator,
+                min_range: 0,
+                max_range: WORLD_UNITS_PER_CELL,
+                blast_radius: 3 * WORLD_UNITS_PER_CELL,
+                projectile_speed: 256,
+                unit_weight: 150,
+                base_speed: 10,
+                attack_recovery_ticks: 20,
+                duds_in_water: false,
+                flat_trajectory_explosive: false,
+                self_detonation_untargeted: true,
+                heal_untargeted: false,
+                is_undead: true,
                 can_throw_carried: false,
                 primary_damage_mod_mask: 0,
             }
@@ -6613,6 +6816,228 @@ mod tests {
         assert!(
             out_of_range.is_empty(),
             "target beyond unit max_range must not trigger ranged focus fire: {out_of_range:?}"
+        );
+    }
+
+    #[test]
+    fn detonator_proactively_separates_and_avoids_command_spam_while_moving() {
+        let mut det = PickupTestWorld::unit(0, 10, 0, (16, 16));
+        det.definition = 1;
+        let f1 = PickupTestWorld::unit(1, 11, 0, (15, 16));
+        let f2 = PickupTestWorld::unit(2, 12, 0, (16, 15));
+        let f3 = PickupTestWorld::unit(3, 13, 0, (15, 15));
+        let far_enemy = PickupTestWorld::unit(4, 20, 1, (48, 48));
+
+        let mut world = PickupTestWorld::new(vec![det, f1, f2, f3, far_enemy], Vec::new());
+        world.profiles = vec![
+            default_melee_profile(),
+            PickupTestWorld::detonator_profile(),
+        ];
+
+        let terrain = TerrainGrid::from_world_view(&world);
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut memory = MicroMemoryState::default();
+
+        let cmds = handle_detonator_specials(
+            &world,
+            &world,
+            100,
+            1,
+            0,
+            &BotParams::NORMAL,
+            &terrain,
+            &mut roles,
+            &snapshot,
+            &mut memory,
+            4,
+        );
+        assert_eq!(
+            cmds.len(),
+            1,
+            "detonator inside friendly stack must proactively separate even when enemies are far"
+        );
+        assert!(
+            memory.is_unit_micro_moving(10, 100 + DETONATOR_SAFETY_COOLDOWN_TICKS + 5),
+            "safety move protection must outlast cooldown so strategy cannot drag detonator back"
+        );
+
+        let CommandPayload::Movement(first_move) = &cmds[0].payload else {
+            panic!("expected movement command, got {:?}", cmds[0].payload);
+        };
+        let dest = (first_move.waypoints[0].x, first_move.waypoints[0].y);
+        let dx = dest.0 - world.units[0].position.0;
+        let dy = dest.1 - world.units[0].position.1;
+        let step_dist = distance2d(dx, dy).max(1);
+        world.units[0].position = (
+            world.units[0].position.0 + (dx * WORLD_UNITS_PER_CELL) / step_dist,
+            world.units[0].position.1 + (dy * WORLD_UNITS_PER_CELL) / step_dist,
+        );
+
+        let snapshot_moving = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let follow_up = handle_detonator_specials(
+            &world,
+            &world,
+            100 + DETONATOR_SAFETY_COOLDOWN_TICKS + 2,
+            1,
+            0,
+            &BotParams::NORMAL,
+            &terrain,
+            &mut roles,
+            &snapshot_moving,
+            &mut memory,
+            4,
+        );
+        assert!(
+            follow_up.is_empty(),
+            "detonator actively walking toward a clear escape point must not spam redundant move orders: {follow_up:?}"
+        );
+    }
+
+    #[test]
+    fn stuck_detonator_rotates_away_from_blocked_escape_direction() {
+        let mut det = PickupTestWorld::unit(0, 10, 0, (16, 16));
+        det.definition = 1;
+        let f1 = PickupTestWorld::unit(1, 11, 0, (15, 16));
+        let f2 = PickupTestWorld::unit(2, 12, 0, (15, 15));
+        let f3 = PickupTestWorld::unit(3, 13, 0, (16, 15));
+        let enemy = PickupTestWorld::unit(4, 20, 1, (26, 26));
+
+        let mut world = PickupTestWorld::new(vec![det, f1, f2, f3, enemy], Vec::new());
+        world.profiles = vec![
+            default_melee_profile(),
+            PickupTestWorld::detonator_profile(),
+        ];
+
+        let terrain = TerrainGrid::from_world_view(&world);
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut memory = MicroMemoryState::default();
+
+        let first = handle_detonator_specials(
+            &world,
+            &world,
+            200,
+            1,
+            0,
+            &BotParams::NORMAL,
+            &terrain,
+            &mut roles,
+            &snapshot,
+            &mut memory,
+            4,
+        );
+        assert_eq!(first.len(), 1);
+        let CommandPayload::Movement(first_move) = &first[0].payload else {
+            panic!("expected movement command");
+        };
+        let first_dest = (first_move.waypoints[0].x, first_move.waypoints[0].y);
+
+        // Detonator fails to move (body-blocked/pinned) after cooldown expires.
+        let second = handle_detonator_specials(
+            &world,
+            &world,
+            200 + DETONATOR_SAFETY_COOLDOWN_TICKS + 2,
+            1,
+            0,
+            &BotParams::NORMAL,
+            &terrain,
+            &mut roles,
+            &snapshot,
+            &mut memory,
+            4,
+        );
+        assert_eq!(
+            second.len(),
+            1,
+            "stuck detonator must re-issue escape order"
+        );
+        let CommandPayload::Movement(second_move) = &second[0].payload else {
+            panic!("expected movement command");
+        };
+        let second_dest = (second_move.waypoints[0].x, second_move.waypoints[0].y);
+
+        assert_ne!(
+            first_dest, second_dest,
+            "stuck detonator must rotate away from the previously blocked destination"
+        );
+    }
+
+    #[test]
+    fn wounded_friendly_detonator_causes_nearby_friendlies_to_evade() {
+        let mut wounded_wight = PickupTestWorld::unit(0, 10, 0, (16, 16));
+        wounded_wight.definition = 1;
+        wounded_wight.health = 180;
+        wounded_wight.max_health = 384;
+        let f1 = PickupTestWorld::unit(1, 11, 0, (17, 16));
+        let f2 = PickupTestWorld::unit(2, 12, 0, (16, 17));
+        let enemy = PickupTestWorld::unit(3, 20, 1, (32, 32));
+
+        let mut world = PickupTestWorld::new(vec![wounded_wight, f1, f2, enemy], Vec::new());
+        world.profiles = vec![
+            default_melee_profile(),
+            PickupTestWorld::detonator_profile(),
+        ];
+
+        let terrain = TerrainGrid::from_world_view(&world);
+        let mut roles = RoleCache::default();
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let mut rng = BotRng::new(7, 1);
+        let mut memory = MicroMemoryState::default();
+
+        let cmds = handle_hazard_evasion(
+            &world,
+            &world,
+            300,
+            1,
+            0,
+            &BotParams::NORMAL,
+            world.units[0].position,
+            &terrain,
+            &mut roles,
+            &snapshot,
+            &mut rng,
+            &mut memory,
+            4,
+        );
+        assert!(
+            !cmds.is_empty(),
+            "friendly units beside a wounded friendly detonator must evade its blast zone"
+        );
+        let unit_ids = match &cmds[0].payload {
+            CommandPayload::Movement(mv) => &mv.unit_ids,
+            CommandPayload::General(cmd) => &cmd.unit_ids,
+            other => panic!("expected movement or scatter evasion command, got {other:?}"),
+        };
+        assert!(unit_ids.contains(&11) && unit_ids.contains(&12));
+        assert!(!unit_ids.contains(&10));
+    }
+
+    #[test]
+    fn friendly_fire_score_penalizes_friendly_detonator_in_blast_radius() {
+        let mut friendly_wight = PickupTestWorld::unit(0, 10, 0, (16, 16));
+        friendly_wight.definition = 1;
+        let enemy_warrior = PickupTestWorld::unit(1, 20, 1, (17, 16));
+
+        let mut world = PickupTestWorld::new(vec![friendly_wight, enemy_warrior], Vec::new());
+        world.profiles = vec![
+            default_melee_profile(),
+            PickupTestWorld::detonator_profile(),
+        ];
+        let mut roles = RoleCache::default();
+
+        let score = friendly_fire_score_with_weights_view(
+            &world,
+            &mut roles,
+            0,
+            world.units[1].position,
+            2 * WORLD_UNITS_PER_CELL,
+            WORLD_UNITS_PER_CELL,
+            150,
+        );
+        assert!(
+            score < 0,
+            "artillery blast splashing a friendly detonator must score negative to prevent chain wipes, got {score}"
         );
     }
 }
