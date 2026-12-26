@@ -89,8 +89,13 @@ fn find_ci_in_vfs(
     if name.is_empty() {
         return None;
     }
+    let parent_s = parent.to_string_lossy();
+    let mut entries = vfs.list_dir(&parent_s);
+    if entries.is_empty() && parent_s.contains('\\') {
+        entries = vfs.list_dir(&parent_s.replace('\\', "/"));
+    }
     let mut matches = Vec::new();
-    for entry in vfs.list_dir(&parent.to_string_lossy()) {
+    for entry in entries {
         let path = PathBuf::from(&entry);
         let Some(entry_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -109,7 +114,16 @@ fn find_ci_in_vfs(
     }
     let direct = parent.join(name);
     let direct_s = direct.to_string_lossy();
-    filter.matches_vfs(vfs, &direct_s).then_some(direct)
+    if filter.matches_vfs(vfs, &direct_s) {
+        return Some(direct);
+    }
+    if direct_s.contains('\\') {
+        let slash_s = direct_s.replace('\\', "/");
+        if filter.matches_vfs(vfs, &slash_s) {
+            return Some(PathBuf::from(slash_s));
+        }
+    }
+    None
 }
 
 pub fn vfs_find_ci_child(
@@ -242,6 +256,40 @@ mod tests {
         }
     }
 
+    struct ListingSlashVfs;
+
+    impl VirtualFileSystem for ListingSlashVfs {
+        fn read_file(&self, path: &str) -> Result<Vec<u8>, M2Error> {
+            Err(M2Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                path,
+            )))
+        }
+
+        fn open_reader(&self, path: &str) -> Result<Box<dyn SeekableRead + Send>, M2Error> {
+            Err(M2Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                path,
+            )))
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            matches!(path, "game/Tags" | "game/Tags/Small Install")
+        }
+
+        fn is_file(&self, path: &str) -> bool {
+            path == "game/Tags/Small Install"
+        }
+
+        fn list_dir(&self, dir: &str) -> Vec<String> {
+            if dir == "game/Tags" {
+                vec!["game/Tags/Small Install".into()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
     #[test]
     fn vfs_ci_resolvers_handle_memory_vfs_and_non_listing_fallback() {
         let vfs = MemoryVfs::new();
@@ -273,17 +321,34 @@ mod tests {
             Path::new("game/enhancements")
         );
 
+        assert_eq!(
+            vfs_find_ci_child_file(&ListingSlashVfs, Path::new("game\\Tags"), "small install"),
+            Some(PathBuf::from("game/Tags/Small Install"))
+        );
+
         let no_list = NonListingVfs {
-            dirs: vec!["tfl/tags".into()],
+            dirs: vec!["tfl/tags".into(), "tfl/tags/plugins".into()],
             files: vec!["tfl/tags/PRIVATE.GOR".into()],
         };
         assert_eq!(
             vfs_find_ci_child_dir(&no_list, Path::new("tfl"), "tags"),
-            Some(Path::new("tfl/tags").to_path_buf())
+            Some(PathBuf::from("tfl/tags"))
         );
         assert_eq!(
             vfs_find_ci_child_file(&no_list, Path::new("tfl/tags"), "PRIVATE.GOR"),
-            Some(Path::new("tfl/tags/PRIVATE.GOR").to_path_buf())
+            Some(PathBuf::from("tfl/tags/PRIVATE.GOR"))
+        );
+        assert_eq!(
+            vfs_find_ci_child_file(&no_list, Path::new("tfl\\tags"), "PRIVATE.GOR"),
+            Some(PathBuf::from("tfl/tags/PRIVATE.GOR"))
+        );
+        assert_eq!(
+            vfs_find_ci_child_dir(&no_list, Path::new("tfl\\tags"), "plugins"),
+            Some(PathBuf::from("tfl/tags/plugins"))
+        );
+        assert_eq!(
+            vfs_find_ci_child_file(&no_list, Path::new("tfl\\tags"), "missing.gor"),
+            None
         );
     }
 }

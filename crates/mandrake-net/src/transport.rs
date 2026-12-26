@@ -20,6 +20,36 @@ const INBOX_LIMIT: usize = 64 * MAX_QUEUE_SIZE;
 
 const ACCEPTS_PER_POLL: usize = 16;
 const DATAGRAMS_PER_POLL: usize = 32;
+const EPHEMERAL_BIND_ATTEMPTS: usize = 64;
+
+fn is_ephemeral_bind_conflict(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+    )
+}
+
+fn retry_ephemeral_bind<T>(
+    addr: SocketAddr,
+    mut bind_fn: impl FnMut(SocketAddr) -> io::Result<T>,
+) -> io::Result<T> {
+    let attempts = if addr.port() == 0 {
+        EPHEMERAL_BIND_ATTEMPTS
+    } else {
+        1
+    };
+    let mut last_err = None;
+    for _ in 0..attempts {
+        match bind_fn(addr) {
+            Ok(bound) => return Ok(bound),
+            Err(e) if addr.port() == 0 && is_ephemeral_bind_conflict(&e) => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.expect("at least one bind attempt"))
+}
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -286,7 +316,7 @@ impl Connection {
                 SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
                 SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
             };
-            let udp = UdpSocket::bind(local)?;
+            let udp = retry_ephemeral_bind(local, UdpSocket::bind)?;
             udp.set_nonblocking(true)?;
             let port = udp.local_addr()?.port();
             (Some(udp), port)
@@ -586,31 +616,15 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind(addr: SocketAddr) -> io::Result<Listener> {
-        let attempts = if addr.port() == 0 { 32 } else { 1 };
-        let mut last_err = None;
-        for _ in 0..attempts {
+        retry_ephemeral_bind(addr, |addr| {
             let tcp = TcpListener::bind(addr)?;
             tcp.set_nonblocking(true)?;
             let mut at = addr;
             at.set_port(tcp.local_addr()?.port());
-            match UdpSocket::bind(at) {
-                Ok(udp) => {
-                    udp.set_nonblocking(true)?;
-                    return Ok(Listener { tcp, udp });
-                }
-                Err(e)
-                    if addr.port() == 0
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                        ) =>
-                {
-                    last_err = Some(e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last_err.unwrap())
+            let udp = UdpSocket::bind(at)?;
+            udp.set_nonblocking(true)?;
+            Ok(Listener { tcp, udp })
+        })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -665,9 +679,62 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    fn bind_test_tcp() -> TcpListener {
+        retry_ephemeral_bind("127.0.0.1:0".parse().unwrap(), TcpListener::bind).unwrap()
+    }
+
+    fn bind_test_udp() -> UdpSocket {
+        retry_ephemeral_bind("127.0.0.1:0".parse().unwrap(), UdpSocket::bind).unwrap()
+    }
+
+    #[test]
+    fn ephemeral_bind_helper_retries_conflicts_only_for_port_zero() {
+        let ephemeral: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut calls = 0usize;
+        let ok = retry_ephemeral_bind(ephemeral, |_| {
+            calls += 1;
+            match calls {
+                1 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                2 => Err(io::Error::from(io::ErrorKind::AddrInUse)),
+                _ => Ok(42u16),
+            }
+        })
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(calls, 3);
+
+        let mut exhausted = 0usize;
+        let err = retry_ephemeral_bind::<()>(ephemeral, |_| {
+            exhausted += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(exhausted, EPHEMERAL_BIND_ATTEMPTS);
+
+        let mut non_conflict = 0usize;
+        let err = retry_ephemeral_bind::<()>(ephemeral, |_| {
+            non_conflict += 1;
+            Err(io::Error::from(io::ErrorKind::AddrNotAvailable))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        assert_eq!(non_conflict, 1);
+
+        let fixed: SocketAddr = "127.0.0.1:3453".parse().unwrap();
+        let mut fixed_calls = 0usize;
+        let err = retry_ephemeral_bind::<()>(fixed, |_| {
+            fixed_calls += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fixed_calls, 1);
+    }
+
     #[test]
     fn a_connection_sends_reads_and_sees_eof() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_tcp();
         let addr = listener.local_addr().unwrap();
         let mut c = Connection::connect(addr, Duration::from_secs(2)).unwrap();
         let (mut host, _) = listener.accept().unwrap();
@@ -707,7 +774,7 @@ mod tests {
 
     #[test]
     fn a_joiners_socket_answers_pings_itself() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_tcp();
         let addr = listener.local_addr().unwrap();
         let mut c = Connection::connect(addr, Duration::from_secs(2)).unwrap();
         let notify = Arc::new(Notify::default());
@@ -780,7 +847,7 @@ mod tests {
 
     #[test]
     fn a_dropped_connection_sends_what_is_queued_and_closes() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_tcp();
         let addr = listener.local_addr().unwrap();
         let mut c = Connection::connect(addr, Duration::from_secs(2)).unwrap();
         let (mut host, _) = listener.accept().unwrap();
@@ -856,7 +923,7 @@ mod tests {
 
     #[test]
     fn an_overflowing_queue_loses_the_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_tcp();
         let mut c =
             Connection::connect(listener.local_addr().unwrap(), Duration::from_secs(2)).unwrap();
         c.queue(&vec![0; MAX_QUEUE_SIZE]);
@@ -938,7 +1005,7 @@ mod tests {
 
     #[test]
     fn the_reader_stops_at_its_limit_until_the_caller_reads() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_tcp();
         let addr = listener.local_addr().unwrap();
         let mut c = Connection::connect(addr, Duration::from_secs(2)).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
@@ -964,7 +1031,7 @@ mod tests {
 
     #[test]
     fn closing_does_not_wait_for_a_peer_that_stopped_reading() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_test_tcp();
         let addr = listener.local_addr().unwrap();
         let mut c = Connection::connect(addr, Duration::from_secs(2)).unwrap();
         let (_peer, _) = listener.accept().unwrap();
@@ -1012,7 +1079,7 @@ mod tests {
         let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let udp_addr = listener.udp_addr().unwrap();
         let answer = crate::lan::Answer::new(*udp_addr.ip(), udp_addr.port(), b"Bounded");
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = bind_test_udp();
         let q = crate::lan::query();
         for _ in 0..DATAGRAMS_PER_POLL + 5 {
             sender.send_to(&q, udp_addr).unwrap();

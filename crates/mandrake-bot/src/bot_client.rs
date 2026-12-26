@@ -64,6 +64,7 @@ pub const DEFAULT_TEAM_NAME: &str = "Bots";
 
 const FRAME: Duration = Duration::from_micros(4167);
 const LOBBY_POLL: Duration = Duration::from_millis(5);
+const LOBBY_ACTION_RETRY: Duration = Duration::from_millis(200);
 const METASERVER_POLL: Duration = Duration::from_millis(10);
 const SECONDARY_START_WAIT: Duration = Duration::from_millis(250);
 const MAX_SECONDARY_COMMAND_RING: usize = 2048;
@@ -771,9 +772,9 @@ struct BotSeat {
     endpoint: Endpoint,
     joined: bool,
     net_id: Option<u8>,
-    ready_sent: bool,
-    team_requested_for: Option<i32>,
-    team_locked_sent: bool,
+    ready_sent_at: Option<Instant>,
+    team_requested: Option<(i32, Instant)>,
+    team_lock_sent_at: Option<Instant>,
     pregame_loaded_sent: bool,
     end_loaded_sent: bool,
     started: bool,
@@ -806,9 +807,9 @@ impl BotSeat {
             endpoint,
             joined: false,
             net_id: None,
-            ready_sent: false,
-            team_requested_for: None,
-            team_locked_sent: false,
+            ready_sent_at: None,
+            team_requested: None,
+            team_lock_sent_at: None,
             pregame_loaded_sent: false,
             end_loaded_sent: false,
             started: false,
@@ -818,6 +819,12 @@ impl BotSeat {
             buffered_command_count: 0,
             last_horizon: 0,
         })
+    }
+
+    fn reset_lobby_actions(&mut self) {
+        self.ready_sent_at = None;
+        self.team_requested = None;
+        self.team_lock_sent_at = None;
     }
 
     fn clear_command_ring(&mut self) {
@@ -853,9 +860,7 @@ impl BotSeat {
     }
 
     fn reset_for_lobby(&mut self) {
-        self.ready_sent = false;
-        self.team_requested_for = None;
-        self.team_locked_sent = false;
+        self.reset_lobby_actions();
         self.pregame_loaded_sent = false;
         self.end_loaded_sent = false;
         self.started = false;
@@ -962,66 +967,160 @@ fn leave_all(seats: &mut Vec<BotSeat>) {
     }
 }
 
-fn ensure_teams_and_ready(config: &BotClientConfig, seats: &mut [BotSeat], desc: &GameDescription) {
-    let teams_enabled = (desc.parameters.options & TEAMS) != 0;
-    let captain_id = seats.first().and_then(|s| s.net_id);
-    let players = seats
-        .first()
-        .map(|s| s.endpoint.joiner().players())
-        .unwrap_or_default();
+fn retry_elapsed(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= LOBBY_ACTION_RETRY)
+}
 
-    let mut all_teamed = true;
-    if config.team_mode
-        && teams_enabled
-        && seats.len() > 1
-        && let Some(cap_id) = captain_id
-    {
-        let cap_target = i32::from(cap_id);
-        for seat in seats.iter_mut().skip(1) {
-            let Some(my_id) = seat.net_id else {
-                all_teamed = false;
-                continue;
-            };
-            let my_team = players
-                .iter()
-                .find(|p| p.id == u16::from(my_id))
-                .map_or(NONE, |p| p.data.team);
-            if my_team == cap_target {
-                continue;
-            }
-            all_teamed = false;
-            if my_team == NONE
-                && seat.team_requested_for != Some(cap_target)
-                && seat.endpoint.joiner_mut().team_button(Some(cap_target))
-            {
-                seat.team_requested_for = Some(cap_target);
-                seat.endpoint.flush();
-            }
+fn team_request_due(last: Option<(i32, Instant)>, target: i32, now: Instant) -> bool {
+    match last {
+        Some((prev_target, at)) if prev_target == target => {
+            now.saturating_duration_since(at) >= LOBBY_ACTION_RETRY
         }
-        if all_teamed
-            && let Some(captain) = seats.first_mut()
-            && !captain.team_locked_sent
-        {
-            let cap_record = players.iter().find(|p| p.id == u16::from(cap_id));
-            if cap_record.is_some_and(|p| p.data.team == cap_target && p.data.team_locked == 0)
-                && captain.endpoint.joiner_mut().team_lock()
-            {
-                captain.team_locked_sent = true;
-                captain.endpoint.flush();
-            }
+        _ => true,
+    }
+}
+
+fn ensure_teams_and_ready(config: &BotClientConfig, seats: &mut [BotSeat], desc: &GameDescription) {
+    if seats.is_empty() {
+        return;
+    }
+
+    let mut seat_ids = Vec::with_capacity(seats.len());
+    for seat in seats.iter() {
+        let Some(id) = seat.net_id else {
+            return;
+        };
+        if !seat.joined || seat.endpoint.joiner().description().is_none() {
+            return;
+        }
+        seat_ids.push(u16::from(id));
+    }
+
+    for seat in seats.iter() {
+        let known = seat.endpoint.joiner().players();
+        if !seat_ids.iter().all(|id| known.iter().any(|p| p.id == *id)) {
+            return;
         }
     }
 
-    let multi_seat = seats.len() > 1;
+    let now = Instant::now();
+    let teams_enabled = (desc.parameters.options & TEAMS) != 0;
+    let multi_seat_teams = config.team_mode && teams_enabled && seats.len() > 1;
+    let players = seats[0].endpoint.joiner().players();
+
+    if multi_seat_teams {
+        let cap_id = seats[0].net_id.expect("checked above");
+        let cap_target = i32::from(cap_id);
+        let Some(cap_record) = players.iter().find(|p| p.id == u16::from(cap_id)) else {
+            return;
+        };
+        let cap_team = cap_record.data.team;
+        let cap_locked = cap_record.data.team_locked != 0;
+
+        if cap_team != NONE && cap_team != cap_target {
+            if team_request_due(seats[0].team_requested, NONE, now)
+                && seats[0].endpoint.joiner_mut().team_button(None)
+            {
+                seats[0].team_requested = Some((NONE, now));
+                seats[0].endpoint.flush();
+            }
+            return;
+        }
+
+        let secondaries_teamed = seats[1..].iter().all(|seat| {
+            let Some(my_id) = seat.net_id else {
+                return false;
+            };
+            let primary_agrees = players
+                .iter()
+                .find(|p| p.id == u16::from(my_id))
+                .is_some_and(|p| p.data.team == cap_target);
+            let local_agrees = seat
+                .endpoint
+                .joiner()
+                .players()
+                .into_iter()
+                .find(|p| p.id == u16::from(my_id))
+                .is_some_and(|p| p.data.team == cap_target);
+            primary_agrees && local_agrees
+        });
+
+        if !secondaries_teamed {
+            if cap_team == cap_target && cap_locked {
+                if retry_elapsed(seats[0].team_lock_sent_at, now)
+                    && seats[0].endpoint.joiner_mut().team_lock()
+                {
+                    seats[0].team_lock_sent_at = Some(now);
+                    seats[0].endpoint.flush();
+                }
+                return;
+            }
+
+            for seat in seats.iter_mut().skip(1) {
+                let Some(my_id) = seat.net_id else {
+                    continue;
+                };
+                let Some(my_record) = seat
+                    .endpoint
+                    .joiner()
+                    .players()
+                    .into_iter()
+                    .find(|p| p.id == u16::from(my_id))
+                else {
+                    continue;
+                };
+                let my_team = my_record.data.team;
+                if my_team == cap_target {
+                    continue;
+                }
+                let desired = if my_team == NONE { cap_target } else { NONE };
+                let chosen = (desired != NONE).then_some(desired);
+                if team_request_due(seat.team_requested, desired, now)
+                    && seat.endpoint.joiner_mut().team_button(chosen)
+                {
+                    seat.team_requested = Some((desired, now));
+                    seat.endpoint.flush();
+                }
+            }
+            return;
+        }
+
+        if cap_team != cap_target {
+            return;
+        }
+        if !cap_locked {
+            if retry_elapsed(seats[0].team_lock_sent_at, now)
+                && seats[0].endpoint.joiner_mut().team_lock()
+            {
+                seats[0].team_lock_sent_at = Some(now);
+                seats[0].endpoint.flush();
+            }
+            return;
+        }
+    }
+
     for seat in seats.iter_mut() {
-        if !seat.joined || seat.ready_sent {
+        let Some(my_id) = seat.net_id else {
+            continue;
+        };
+        let Some(my_record) = seat
+            .endpoint
+            .joiner()
+            .players()
+            .into_iter()
+            .find(|p| p.id == u16::from(my_id))
+        else {
+            continue;
+        };
+        let primary_ready = players
+            .iter()
+            .find(|p| p.id == u16::from(my_id))
+            .is_some_and(|p| p.data.ready != 0);
+        if my_record.data.ready != 0 && primary_ready {
             continue;
         }
-        if config.team_mode && teams_enabled && multi_seat && !all_teamed {
-            continue;
-        }
-        if seat.endpoint.joiner_mut().set_ready(true) {
-            seat.ready_sent = true;
+        if retry_elapsed(seat.ready_sent_at, now) && seat.endpoint.joiner_mut().set_ready(true) {
+            seat.ready_sent_at = Some(now);
             seat.endpoint.flush();
         }
     }
@@ -1138,9 +1237,7 @@ fn run_lobby(
                         removed_indices.push(idx);
                     }
                     Event::Description(_) => {
-                        seats[idx].ready_sent = false;
-                        seats[idx].team_requested_for = None;
-                        seats[idx].team_locked_sent = false;
+                        seats[idx].reset_lobby_actions();
                         if idx == 0 {
                             desc_changed = true;
                             description_validated = false;
@@ -1183,9 +1280,7 @@ fn run_lobby(
                             desc_changed = true;
                             description_validated = false;
                             for seat in seats.iter_mut() {
-                                seat.ready_sent = false;
-                                seat.team_requested_for = None;
-                                seat.team_locked_sent = false;
+                                seat.reset_lobby_actions();
                             }
                             info!("bot-client: host returned from postgame to lobby");
                         } else {
@@ -1220,8 +1315,7 @@ fn run_lobby(
                     seats[0].seat_index, seats[0].net_id
                 );
                 for seat in seats.iter_mut() {
-                    seat.team_requested_for = None;
-                    seat.team_locked_sent = false;
+                    seat.reset_lobby_actions();
                 }
                 desc_changed = true;
                 description_validated = false;
@@ -2770,5 +2864,117 @@ mod tests {
         let err = crate::read_bounded_toml_file(&huge).expect_err("must reject > 1 MiB TOML");
         assert!(err.contains("exceeds"), "unexpected error: {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_seat_team_locks_before_ready_and_recovers_after_ready_cleared() {
+        use mandrake_net::endpoint::{HostMode, HostOptions};
+
+        let mut desc = mandrake_session::net::host_description(
+            &mandrake_session::Text(b"Team Retry".to_vec()),
+            &mandrake_session::Text::default(),
+            0,
+        );
+        desc.parameters.mesh = *b"85gi";
+        desc.parameters.max_players = 16;
+        desc.parameters.options = TEAMS;
+
+        let host_opts = HostOptions {
+            player: JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: PlayerData::new(b"Host", b"Host", [0; 8]),
+            },
+            password: Vec::new(),
+            description: desc,
+        };
+        let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let mut host =
+            Endpoint::host_at_with_mode(bind_addr, host_opts, HostMode::LAN, 0).expect("bind host");
+        let addr = host.listen_addr().expect("listen addr");
+        let clock = Instant::now();
+
+        let cfg = BotClientConfig {
+            target: Some(addr.to_string()),
+            count: 3,
+            team_mode: true,
+            validate_assets: false,
+            lobby_timeout: Duration::from_secs(10),
+            idle_leave: Duration::from_secs(10),
+            ..BotClientConfig::default()
+        };
+        let bot_thread = std::thread::spawn(move || run(cfg));
+
+        let settled = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut ok = false;
+            while Instant::now() < deadline {
+                let _ = host.poll(clock.elapsed().as_millis() as u64);
+                let h = host.as_host().unwrap();
+                let bots: Vec<_> = h.topology().joined().filter(|p| p.id != 0).collect();
+                if bots.len() == 3 {
+                    let cap_id = i32::from(bots[0].id);
+                    if bots[0].data.team_locked == 1
+                        && bots
+                            .iter()
+                            .all(|p| p.data.team == cap_id && p.data.ready == 1)
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+                host.wait(Duration::from_millis(5));
+            }
+            ok
+        };
+        assert!(settled, "captain must lock team and all 3 seats must ready");
+
+        host.as_host_mut().unwrap().clear_ready();
+        let re_readied = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut ok = false;
+            while Instant::now() < deadline {
+                let _ = host.poll(clock.elapsed().as_millis() as u64);
+                let h = host.as_host().unwrap();
+                let bots: Vec<_> = h.topology().joined().filter(|p| p.id != 0).collect();
+                if bots.len() == 3 {
+                    let cap_id = i32::from(bots[0].id);
+                    if bots[0].data.team_locked == 1
+                        && bots
+                            .iter()
+                            .all(|p| p.data.team == cap_id && p.data.ready == 1)
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+                host.wait(Duration::from_millis(5));
+            }
+            ok
+        };
+        assert!(
+            re_readied,
+            "all 3 seats must re-send ready after clear_ready without losing team_locked"
+        );
+
+        let ids: Vec<u8> = host
+            .as_host()
+            .unwrap()
+            .topology()
+            .joined()
+            .filter(|p| p.id != 0)
+            .map(|p| p.id as u8)
+            .collect();
+        for id in ids {
+            host.as_host_mut().unwrap().boot(id);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !bot_thread.is_finished() && Instant::now() < deadline {
+            let _ = host.poll(clock.elapsed().as_millis() as u64);
+            host.wait(Duration::from_millis(5));
+        }
+        let outcome = bot_thread.join().expect("bot thread");
+        assert_eq!(outcome.exit_code, BotExitCode::Ok);
+        host.leave();
     }
 }
