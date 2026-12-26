@@ -1901,8 +1901,7 @@ impl MetaserverPacket {
                 out.extend_from_slice(&m.host.to_be_bytes());
                 out.extend_from_slice(&m.in_seconds.to_be_bytes());
                 out.extend_from_slice(&m.reserved.to_be_bytes());
-                out.extend_from_slice(&m.reason);
-                out.push(0);
+                put_cstr(&mut out, &m.reason);
             }
             MetaserverPacket::HostProxyConnect(p) => {
                 out.extend_from_slice(&p.port.to_be_bytes());

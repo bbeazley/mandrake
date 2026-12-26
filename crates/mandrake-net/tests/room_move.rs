@@ -195,3 +195,83 @@ fn an_undeclared_client_sends_plain_player_data_and_ignores_room_moves() {
             .any(|e| matches!(e, MetaserverEvent::MoveRoom(_)))
     );
 }
+
+#[test]
+fn moving_to_an_unlisted_room_preserves_current_room_type_and_flags() {
+    let decl = ClientDeclaration::new(ClientKind::Host, FEATURE_ROOM_MOVE);
+    let mut client = MetaserverClient::with_keypair(
+        config(Some(decl)),
+        DhKeyPair::from_private_lanes([1, 2, 3, 4]),
+        0,
+    );
+    let _ = enter_room_1(&mut client);
+
+    // Enter listed room 29 (room_type=2, room_flags=3) so both fields are non-zero.
+    let target_29 = RoomTarget {
+        room_id: 29,
+        host: "10.0.0.5".to_owned(),
+        port: 6602,
+        room_type: 2,
+        room_flags: 3,
+    };
+    assert!(client.connect_room_target(target_29, 60).is_some());
+    let room_dh = DhKeyPair::from_private_lanes([91, 92, 93, 94]);
+    let mut split = FrameSplitter::new();
+    split.push(&client.take_outgoing());
+    let MetaserverPacket::SessionKey(cpub) =
+        MetaserverPacket::decode_raw(&split.next_frame().unwrap().unwrap()).unwrap()
+    else {
+        panic!("expected room 29 session key");
+    };
+    let room_key = room_dh.derive_session_key(&cpub);
+    client.receive(
+        &MetaserverPacket::SessionKey(room_dh.public_key)
+            .encode(None)
+            .unwrap(),
+    );
+    client.poll(70);
+    let _ = client.take_outgoing();
+    client.receive(
+        &MetaserverPacket::RoomLoginSuccessful {
+            user_id: 9001,
+            unused: 0,
+            max_players_per_room: 64,
+            extra: Vec::new(),
+        }
+        .encode(Some(&room_key))
+        .unwrap(),
+    );
+    client.poll(80);
+
+    // Move to room 99, which is not in the initial room list.
+    client.receive(
+        &MetaserverPacket::RoomMove(RoomMove {
+            room_id: 99,
+            port: 6699,
+            host: u32::from_be_bytes([10, 0, 0, 9]),
+            in_seconds: 15,
+            reserved: 0,
+            reason: b"rolling restart".to_vec(),
+        })
+        .encode(Some(&room_key))
+        .unwrap(),
+    );
+    let events = client.poll(90);
+    let request = events
+        .iter()
+        .find_map(|e| match e {
+            MetaserverEvent::MoveRoom(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("a MoveRoom event for unlisted room 99");
+    assert_eq!(
+        request.target,
+        RoomTarget {
+            room_id: 99,
+            host: "10.0.0.9".to_owned(),
+            port: 6699,
+            room_type: 2,
+            room_flags: 3,
+        }
+    );
+}

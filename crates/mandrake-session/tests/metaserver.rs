@@ -2626,3 +2626,76 @@ fn a_client_in_a_game_stays_put_and_reconnects_to_the_new_room() {
             .any(|r| matches!(r, MetaserverRequest::SaveSettings(s) if s.last_room == Some(2)))
     );
 }
+
+#[test]
+fn same_room_id_move_to_new_host_port_moves_client() {
+    let mut session = new_myth2_session(0xabcd, Vec::new());
+    login_to_room(&mut session, 101, 0, 1, 5);
+    session.metaserver_wire_event(MetaserverEvent::MoveRoom(
+        mandrake_session::metaserver::RoomMoveRequest {
+            target: mandrake_session::metaserver::RoomTarget {
+                room_id: 1,
+                host: "10.0.0.12".to_owned(),
+                port: 7322,
+                room_type: 0,
+                room_flags: 0,
+            },
+            in_seconds: 10,
+            reason: b"restart".to_vec(),
+        },
+    ));
+    let reqs = session.drain_metaserver_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        MetaserverRequest::ConnectRoom(t)
+            if t.room_id == 1 && t.host == "10.0.0.12" && t.port == 7322
+    )));
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, MetaserverRequest::SaveSettings(s) if s.last_room == Some(1)))
+    );
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("expected room screen");
+    };
+    assert_eq!(room.pending_room_id, Some(1));
+    assert!(room.chat.iter().any(|l| {
+        l.kind == RoomChatKind::ServerNotice
+            && l.text.0 == b"This room is restarting (restart); moved you to another room."
+    }));
+}
+
+#[test]
+fn disconnected_room_move_without_active_game_does_not_emit_after_game_notice() {
+    let mut session = new_myth2_session(0xabcd, Vec::new());
+    login_to_room(&mut session, 101, 0, 1, 5);
+    session.metaserver_wire_event(MetaserverEvent::Disconnected);
+    let _ = session.drain_metaserver_requests();
+
+    session.metaserver_wire_event(room_move_to_2([10, 0, 0, 9]));
+    let reqs = session.drain_metaserver_requests();
+    assert!(
+        !reqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::ConnectRoom(_)))
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, MetaserverRequest::SaveSettings(s) if s.last_room == Some(2)))
+    );
+    // Re-entering a room preserves room.chat, so any spurious notice pushed while disconnected
+    // would be visible here.
+    session.metaserver_wire_event(MetaserverEvent::RoomEntered {
+        room_id: 2,
+        user_id: 101,
+        max_players_per_room: 50,
+    });
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("expected room screen");
+    };
+    assert!(!room.chat.iter().any(|l| {
+        l.text
+            .0
+            .windows(b"after the game".len())
+            .any(|w| w == b"after the game")
+    }));
+}

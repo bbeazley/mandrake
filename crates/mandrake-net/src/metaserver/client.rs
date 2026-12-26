@@ -189,6 +189,8 @@ pub struct MetaserverClient {
     motd: Option<Vec<u8>>,
     hosting_game: bool,
     recording_stream_enabled: bool,
+    current_room_type: i16,
+    current_room_flags: u16,
     last_tx_ms: u64,
 }
 
@@ -221,6 +223,8 @@ impl MetaserverClient {
             motd: None,
             hosting_game: false,
             recording_stream_enabled: false,
+            current_room_type: 0,
+            current_room_flags: 0,
             last_tx_ms: now_ms,
         };
         client.queue_packet(&MetaserverPacket::SessionKey(dh.public_key), now_ms);
@@ -376,6 +380,8 @@ impl MetaserverClient {
         self.motd = None;
         self.hosting_game = false;
         self.recording_stream_enabled = false;
+        self.current_room_type = target.room_type;
+        self.current_room_flags = target.room_flags;
         self.phase = ClientPhase::RoomDhWait { room_id };
         self.queue_packet(&MetaserverPacket::SessionKey(dh.public_key), now_ms);
         Some(target)
@@ -467,7 +473,7 @@ impl MetaserverClient {
     }
 
     /// Where a room move goes: the packet's address (or the login server's, if it names none), with the
-    /// room's type and flags from the room list when the room is in it.
+    /// room's type and flags from the room list when the room is in it, or the current room's otherwise.
     fn room_move_request(&self, mv: RoomMove) -> RoomMoveRequest {
         let host = if mv.host != 0 && mv.host != u32::MAX {
             let [a, b, c, d] = mv.host.to_be_bytes();
@@ -481,8 +487,8 @@ impl MetaserverClient {
                 room_id: mv.room_id,
                 host,
                 port: mv.port,
-                room_type: listed.map_or(0, |r| r.room_type),
-                room_flags: listed.map_or(0, |r| r.room_flags),
+                room_type: listed.map_or(self.current_room_type, |r| r.room_type),
+                room_flags: listed.map_or(self.current_room_flags, |r| r.room_flags),
             },
             in_seconds: mv.in_seconds,
             reason: mv.reason,

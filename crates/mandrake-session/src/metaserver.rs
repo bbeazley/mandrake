@@ -2252,12 +2252,12 @@ impl MetaserverSession {
         self.requests.push(MetaserverRequest::SaveSettings(
             self.config.settings.clone(),
         ));
-        if self.active_game.is_some() || !self.room.connected {
+        if self.active_game.is_some() {
             notice.extend_from_slice(b"; after the game you'll be in its new room.");
             self.push_room_notice(notice);
             return;
         }
-        if self.room.display_room_id() == Some(room_id) {
+        if !self.room.connected {
             return;
         }
         notice.extend_from_slice(b"; moved you to another room.");

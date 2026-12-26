@@ -163,10 +163,8 @@ pub fn tfl_game_player_teams_from_parts(
         let meta_id = pl.metaserver_id as i32;
         let player_id = if meta_id > 0 {
             meta_id as u32
-        } else if pl.net_id >= 0 {
-            pl.net_id as u32
         } else {
-            continue;
+            NO_METASERVER_ID as u32
         };
         let team_index = player_teams
             .get(idx)
@@ -331,4 +329,50 @@ pub fn tfl_game_score_from_sim(
         &sim_teams,
         &dropped,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn film_player(slot: usize, net_id: i16, metaserver_id: u32, team: i16) -> TflFilmPlayer {
+        TflFilmPlayer {
+            slot,
+            name: format!("P{slot}"),
+            team_name: "Team".to_owned(),
+            primary: [0; 4],
+            secondary: [0; 4],
+            team,
+            field_02: 0,
+            flags: 0,
+            captain: -1,
+            net_id,
+            field_0a: 0,
+            metaserver_id,
+            field_10: [0; 8],
+            appearance_00: 0,
+            appearance_02: 0,
+        }
+    }
+
+    #[test]
+    fn tfl_game_player_teams_reports_no_metaserver_id_without_account() {
+        let mut observer = film_player(2, 2, 0, 0);
+        observer.field_02 = 1;
+        let players = vec![
+            film_player(0, 0, 101, 0),
+            film_player(1, 7, 0, 1),
+            observer,
+            film_player(3, -1, u32::MAX, 1),
+        ];
+        let teams = tfl_game_player_teams_from_parts(42, &players, &[0, 1, 0, 1]);
+        assert_eq!(teams.game_id, 42);
+        assert_eq!(teams.teams.len(), 3);
+        assert_eq!(teams.teams[0].player_id, 101);
+        assert_eq!(teams.teams[0].team_index, 0);
+        assert_eq!(teams.teams[1].player_id, NO_METASERVER_ID as u32);
+        assert_eq!(teams.teams[1].team_index, 1);
+        assert_eq!(teams.teams[2].player_id, NO_METASERVER_ID as u32);
+        assert_eq!(teams.teams[2].team_index, 1);
+    }
 }

@@ -1505,7 +1505,7 @@ mod native {
                 let prepared = st
                     .client
                     .as_mut()
-                    .and_then(|c| c.connect_room(target.room_id, now_ms));
+                    .and_then(|c| c.connect_room_target(target.clone(), now_ms));
                 if prepared.is_none() {
                     st.client = None;
                     emit(
@@ -2293,7 +2293,7 @@ mod wasm {
                     let prepared = self
                         .client
                         .as_mut()
-                        .and_then(|c| c.connect_room(target.room_id, now_ms));
+                        .and_then(|c| c.connect_room_target(target.clone(), now_ms));
                     if prepared.is_none() {
                         self.client = None;
                         self.active = false;

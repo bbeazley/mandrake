@@ -1859,3 +1859,77 @@ fn myth2_host_midgame_quit_sends_tied_game_score_before_sync_game_remove_and_gua
 
     server.shutdown();
 }
+
+#[test]
+fn connect_room_target_succeeds_for_unlisted_room_id() {
+    let server = LoopbackMetaserver::start("Connacht", "balor123", false);
+    let mut conn = MetaserverConnection::new();
+
+    let mut pd =
+        MetaserverPlayerData::from_appearance(&Appearance::read(&[0u8; APPEARANCE_SIZE]), false);
+    pd.name = b"Connacht".to_vec();
+    let login_cfg = LoginConfig {
+        declaration: None,
+        login_host: "127.0.0.1".to_owned(),
+        login_port: server.login_addr.port(),
+        login: b"Connacht".to_vec(),
+        password: b"balor123".to_vec(),
+        guest: false,
+        update_appearance: false,
+        player_data: pd,
+        language: 0,
+        game_kind: mandrake_net::game_kind::GameKind::Myth2,
+    };
+
+    assert!(
+        conn.send_request(MetaserverRequest::ConnectLogin {
+            host: "127.0.0.1".to_owned(),
+            port: server.login_addr.port(),
+            config: login_cfg,
+        })
+        .is_none()
+    );
+
+    let login_events = wait_for_event(&mut conn, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            MetaserverSessionEvent::Wire(MetaserverEvent::RoomList(_))
+        )
+    });
+    assert!(login_events.iter().any(|ev| matches!(
+        ev,
+        MetaserverSessionEvent::Wire(MetaserverEvent::RoomList(rooms))
+            if rooms.iter().all(|r| r.room_id != 42)
+    )));
+
+    let target = RoomTarget {
+        room_id: 42,
+        host: "127.0.0.1".to_owned(),
+        port: server.room_addr.port(),
+        room_type: 1,
+        room_flags: 3,
+    };
+    conn.send_request(MetaserverRequest::ConnectRoom(target));
+
+    let room_events = wait_for_event(&mut conn, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            MetaserverSessionEvent::Wire(MetaserverEvent::RoomEntered { .. })
+        )
+    });
+    assert!(room_events.iter().any(|ev| matches!(
+        ev,
+        MetaserverSessionEvent::Wire(MetaserverEvent::RoomEntered {
+            room_id: 42,
+            user_id: 101,
+            ..
+        })
+    )));
+    assert!(
+        !room_events
+            .iter()
+            .any(|ev| matches!(ev, MetaserverSessionEvent::TransportError { .. }))
+    );
+
+    server.shutdown();
+}
