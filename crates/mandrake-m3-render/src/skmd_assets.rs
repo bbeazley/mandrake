@@ -68,12 +68,6 @@ pub struct M3StaticSkmdPart {
     pub attach_bones: Vec<[[f32; 4]; 4]>,
 }
 
-impl Drop for M3StaticSkmdPart {
-    fn drop(&mut self) {
-        self.vertex_buffer.destroy();
-    }
-}
-
 pub struct M3StaticSkmd {
     pub parts: Vec<M3StaticSkmdPart>,
     pub attachments: Vec<M3BoneAttachment>,

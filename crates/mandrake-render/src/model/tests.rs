@@ -555,3 +555,145 @@ fn decode_model_bitmap_prefers_d256_and_falls_back_to_collection() {
     let fallback = decode_model_bitmap(&coll, Some(&bound), 1).unwrap();
     assert_eq!(fallback.dimensions(), (1, 1));
 }
+
+#[test]
+fn cached_model_bundle_keeps_buffers_and_textures_alive_after_mesh_drop_before_submit() {
+    fn block_on<F: core::future::Future>(f: F) -> F::Output {
+        let mut f = core::pin::pin!(f);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        loop {
+            if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .ok()
+    .or_else(|| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .ok()
+    }) else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    })) else {
+        return;
+    };
+
+    let config = RenderPipelineConfig {
+        width: 32,
+        height: 32,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+    };
+    let terrain = crate::pipeline::TerrainRenderer::new(&device, &queue, &config);
+    let renderer = ModelRenderer::new(&device, &queue, &config);
+    let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 120, 60, 255]));
+    let tex_bg = renderer.create_texture_bind_group(&device, &queue, &img, Some("Test Model Tex"));
+    let verts = [
+        ModelVertex::new([-1.0, -1.0, 0.5], [0.0, 0.0, 1.0], [0.0, 0.0]),
+        ModelVertex::new([1.0, -1.0, 0.5], [0.0, 0.0, 1.0], [1.0, 0.0]),
+        ModelVertex::new([0.0, 1.0, 0.5], [0.0, 0.0, 1.0], [0.5, 1.0]),
+    ];
+    let mesh = ModelMesh::from_submeshes(
+        &device,
+        "Test Bundle Lifetime",
+        &verts,
+        &[0, 1, 2],
+        vec![ModelSubMesh {
+            index_offset: 0,
+            index_count: 3,
+            bitmap_index: Some(0),
+            texture_bind_group: Some(tex_bg),
+            two_sided: true,
+            translucent: false,
+            category2: false,
+            material: Some(0),
+        }],
+    );
+
+    let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Model Bundle Test Color"),
+        size: wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Model Bundle Test Depth"),
+        size: wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Model Bundle Test Encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Model Bundle Test Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        renderer.render_opaque_batch(
+            Some(&device),
+            &mut pass,
+            &terrain.uniform_bind_group,
+            &[(&renderer.default_model_bind_group, &mesh)],
+        );
+    }
+    drop(mesh);
+    queue.submit([encoder.finish()]);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let err = block_on(scope.pop());
+    assert!(
+        err.is_none(),
+        "expected zero validation errors after dropping ModelMesh before queue.submit, got {err:?}"
+    );
+}

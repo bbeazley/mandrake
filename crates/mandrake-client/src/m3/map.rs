@@ -20,7 +20,10 @@ use crate::args::Args;
 use crate::clock::{SystemTime, UNIX_EPOCH};
 
 use super::effects::{LpgrChainInfo, RawLpgrEmitter, mons_ambient_lpgr_tag, walk_lpgr_chain};
-use super::skmd::{BoneEffectTag, CachedSkmd, PlacedModel, load_skmd_gpu, transform_point};
+use super::skmd::{
+    BoneEffectTag, CachedSkmd, PlacedModel, TxstBindGroupCache, load_skmd_gpu_cached,
+    transform_point,
+};
 
 pub(super) const MARKER_TYPE_SCENERY: i16 = 1;
 pub(super) const MARKER_TYPE_UNIT: i16 = 3;
@@ -393,6 +396,7 @@ pub(super) fn collect_placed_models_and_lights(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &M3ModelRenderer,
+    txst_cache: &mut TxstBindGroupCache,
     include_marker_units: bool,
 ) -> (
     Vec<CachedSkmd>,
@@ -539,19 +543,22 @@ pub(super) fn collect_placed_models_and_lights(
             continue;
         };
 
+        let (canonical_primary, canonical_secondary) =
+            txst_cache.canonical_colors(&map.archive, skmd_id, primary_color, secondary_color);
         let skmd_idx = *skmd_indices
-            .entry((skmd_id, primary_color, secondary_color))
+            .entry((skmd_id, canonical_primary, canonical_secondary))
             .or_insert_with(|| {
                 let state = if is_unit { "idle" } else { "" };
-                let gpu = load_skmd_gpu(
+                let gpu = load_skmd_gpu_cached(
                     &map.archive,
                     skmd_id,
                     state,
-                    primary_color,
-                    secondary_color,
+                    canonical_primary,
+                    canonical_secondary,
                     device,
                     queue,
                     renderer,
+                    txst_cache,
                 )?;
                 let idx = cache.len();
                 cache.push(gpu);

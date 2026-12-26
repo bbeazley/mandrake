@@ -177,22 +177,6 @@ pub struct AnimatedSubmeshFrames {
     pub frames: Vec<(usize, Option<wgpu::BindGroup>)>,
 }
 
-pub(super) struct OwnedBuffer(pub(super) wgpu::Buffer);
-
-impl Drop for OwnedBuffer {
-    fn drop(&mut self) {
-        self.0.destroy();
-    }
-}
-
-pub(super) struct OwnedTexture(pub(super) wgpu::Texture);
-
-impl Drop for OwnedTexture {
-    fn drop(&mut self) {
-        self.0.destroy();
-    }
-}
-
 pub struct ModelMesh {
     pub id: u64,
     pub vertex_buffer: wgpu::Buffer,
@@ -207,9 +191,6 @@ pub struct ModelMesh {
     pub depth_keys: Option<wgpu::Buffer>,
     pub animated_submeshes: Option<std::sync::Arc<Vec<AnimatedSubmeshFrames>>>,
     pub local_bounds: ([f32; 3], f32),
-    _vertex_guard: std::sync::Arc<OwnedBuffer>,
-    _index_guard: std::sync::Arc<OwnedBuffer>,
-    _depth_keys_guard: Option<std::sync::Arc<OwnedBuffer>>,
 }
 
 fn compute_local_bounds(vertices: &[ModelVertex]) -> ([f32; 3], f32) {
@@ -288,10 +269,6 @@ impl ModelMesh {
 
         let translucent_triangles = TranslucentTriangle::collect(vertices, indices, &submeshes);
         let local_bounds = compute_local_bounds(vertices);
-        #[allow(clippy::arc_with_non_send_sync)]
-        let _vertex_guard = std::sync::Arc::new(OwnedBuffer(vertex_buffer.clone()));
-        #[allow(clippy::arc_with_non_send_sync)]
-        let _index_guard = std::sync::Arc::new(OwnedBuffer(index_buffer.clone()));
 
         Self {
             id: next_model_mesh_id(),
@@ -307,9 +284,6 @@ impl ModelMesh {
             depth_keys: None,
             animated_submeshes: None,
             local_bounds,
-            _vertex_guard,
-            _index_guard,
-            _depth_keys_guard: None,
         }
     }
 
@@ -348,9 +322,6 @@ impl ModelMesh {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        #[allow(clippy::arc_with_non_send_sync)]
-        let guard = std::sync::Arc::new(OwnedBuffer(buf.clone()));
-        self._depth_keys_guard = Some(guard);
         self.depth_keys = Some(buf);
         self
     }
@@ -402,9 +373,6 @@ impl ModelMesh {
             depth_keys: self.depth_keys.clone(),
             animated_submeshes: self.animated_submeshes.clone(),
             local_bounds: self.local_bounds,
-            _vertex_guard: self._vertex_guard.clone(),
-            _index_guard: self._index_guard.clone(),
-            _depth_keys_guard: self._depth_keys_guard.clone(),
         }
     }
 
@@ -475,22 +443,9 @@ pub struct ModelRenderer {
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub model_bind_group_layout: wgpu::BindGroupLayout,
     pub default_texture_bind_group: wgpu::BindGroup,
-    pub(super) _default_texture: std::sync::Arc<OwnedTexture>,
     pub(super) surface_sampler: wgpu::Sampler,
     pub default_model_bind_group: wgpu::BindGroup,
     pub default_model_buffer: wgpu::Buffer,
     pub(super) opaque_bundle: Mutex<Option<CachedModelBundle>>,
     pub(super) depth_only_bundle: Mutex<Option<CachedModelBundle>>,
-    pub(super) owned_textures: Mutex<Vec<wgpu::Texture>>,
-}
-
-impl Drop for ModelRenderer {
-    fn drop(&mut self) {
-        self.default_model_buffer.destroy();
-        if let Ok(mut textures) = self.owned_textures.lock() {
-            for tex in textures.drain(..) {
-                tex.destroy();
-            }
-        }
-    }
 }

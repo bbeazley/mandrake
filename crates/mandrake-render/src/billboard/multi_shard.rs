@@ -18,20 +18,6 @@ pub(super) struct MultiShardCacheKey {
 
 pub(super) const MULTI_SHARD_BG_CACHE_CAP: usize = 128;
 
-pub(super) struct OwnedBufferGuard(pub(super) wgpu::Buffer);
-
-impl Drop for OwnedBufferGuard {
-    fn drop(&mut self) {
-        self.0.destroy();
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct CachedMultiShardBindGroup {
-    pub bind_group: wgpu::BindGroup,
-    pub _uniform_guard: std::sync::Arc<OwnedBufferGuard>,
-}
-
 pub(super) struct MultiShardLruCache<K, V> {
     cap: usize,
     entries: Vec<(K, V)>,

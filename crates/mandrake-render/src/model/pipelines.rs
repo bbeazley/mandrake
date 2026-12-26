@@ -1,6 +1,5 @@
 use super::{
     DEPTH_KEY_LAYOUT, MODEL_TEXTURE_ANISOTROPY, ModelRenderer, ModelUniforms, ModelVertex,
-    OwnedTexture,
 };
 use crate::pipeline::RenderPipelineConfig;
 use crate::vertex::VertexLayout;
@@ -26,7 +25,6 @@ pub(super) struct ModelPipelines {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     model_bind_group_layout: wgpu::BindGroupLayout,
     default_texture_bind_group: wgpu::BindGroup,
-    default_texture: std::sync::Arc<OwnedTexture>,
     surface_sampler: wgpu::Sampler,
 }
 
@@ -417,8 +415,6 @@ impl ModelRenderer {
             },
         );
         let default_view = default_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        #[allow(clippy::arc_with_non_send_sync)]
-        let default_texture = std::sync::Arc::new(OwnedTexture(default_texture));
         let default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Model Default Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -473,7 +469,6 @@ impl ModelRenderer {
                 texture_bind_group_layout,
                 model_bind_group_layout,
                 default_texture_bind_group,
-                default_texture,
                 surface_sampler,
             },
         )
@@ -503,7 +498,6 @@ impl ModelRenderer {
                 texture_bind_group_layout: self.texture_bind_group_layout.clone(),
                 model_bind_group_layout: self.model_bind_group_layout.clone(),
                 default_texture_bind_group: self.default_texture_bind_group.clone(),
-                default_texture: self._default_texture.clone(),
                 surface_sampler: self.surface_sampler.clone(),
             },
         )
@@ -529,7 +523,6 @@ impl ModelRenderer {
             texture_bind_group_layout,
             model_bind_group_layout,
             default_texture_bind_group,
-            default_texture,
             surface_sampler,
         } = pipelines;
 
@@ -568,13 +561,11 @@ impl ModelRenderer {
             texture_bind_group_layout,
             model_bind_group_layout,
             default_texture_bind_group,
-            _default_texture: default_texture,
             surface_sampler,
             default_model_bind_group,
             default_model_buffer,
             opaque_bundle: Mutex::new(None),
             depth_only_bundle: Mutex::new(None),
-            owned_textures: Mutex::new(Vec::new()),
         }
     }
 
@@ -645,9 +636,6 @@ impl ModelRenderer {
         }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        if let Ok(mut textures) = self.owned_textures.lock() {
-            textures.push(texture);
-        }
 
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Model Surface Texture Bind Group"),

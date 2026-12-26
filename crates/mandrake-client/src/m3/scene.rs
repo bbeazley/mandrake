@@ -425,6 +425,7 @@ impl M3GpuScene {
             m3_model_renderer.set_envmap(device, queue, ew, eh, &ergba);
         }
 
+        let mut txst_bind_group_cache = TxstBindGroupCache::default();
         let (
             skmd_cache,
             skmd_indices,
@@ -433,7 +434,14 @@ impl M3GpuScene {
             raw_emitters,
             scen_count,
             unit_count,
-        ) = collect_placed_models_and_lights(map, device, queue, &m3_model_renderer, !live_sim);
+        ) = collect_placed_models_and_lights(
+            map,
+            device,
+            queue,
+            &m3_model_renderer,
+            &mut txst_bind_group_cache,
+            !live_sim,
+        );
 
         let shadow_map = M3ShadowMapRenderer::new(
             device,
@@ -533,7 +541,7 @@ impl M3GpuScene {
             scratch_stain_dirty: Vec::new(),
             stain_coalescer: M3StainDirtyCoalescer::default(),
             render_frame_id: 0,
-            txst_bind_group_cache: TxstBindGroupCache::default(),
+            txst_bind_group_cache,
             skmd_cache,
             skmd_part_bounds: Vec::new(),
             skmd_indices,

@@ -156,16 +156,6 @@ pub struct M3DetailTextures {
     mask_sampler: wgpu::Sampler,
 }
 
-impl Drop for M3DetailTextures {
-    fn drop(&mut self) {
-        self.detail_texture.destroy();
-        self.mask_texture.destroy();
-        self.lightmap_texture.destroy();
-        self.uniform_buffer.destroy();
-        self.local_lights_buffer.destroy();
-    }
-}
-
 fn pack_detail_mask_slices(
     masks: &[Vec<u8>],
     count: usize,
@@ -555,8 +545,6 @@ impl M3DetailTextures {
             0,
             bytemuck::bytes_of(&staged_uniforms),
         );
-        self.detail_texture.destroy();
-        self.mask_texture.destroy();
         self.detail_texture = detail_texture;
         self.detail_view = detail_view;
         self.mask_texture = mask_texture;
@@ -666,7 +654,6 @@ impl M3DetailTextures {
         };
         let resized = self.lightmap_texture.size() != target_size;
         if resized {
-            self.lightmap_texture.destroy();
             self.lightmap_texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("M3 Terrain Global Lightmap"),
                 size: target_size,

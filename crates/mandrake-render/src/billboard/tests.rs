@@ -2064,3 +2064,155 @@ fn multi_shard_bg_cache_lru_promotes_hot_entries_past_cap() {
     assert_eq!(cache.get_promote(&50), None);
     assert_eq!(cache.get_promote(&249), Some(2490));
 }
+
+#[test]
+fn multi_shard_lru_eviction_and_dropped_atlas_within_one_encoder_submit_cleanly() {
+    fn block_on<F: core::future::Future>(f: F) -> F::Output {
+        let mut f = core::pin::pin!(f);
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        loop {
+            if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    let instance = wgpu::Instance::default();
+    let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .ok()
+    .or_else(|| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .ok()
+    }) else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    })) else {
+        return;
+    };
+
+    let config = crate::pipeline::RenderPipelineConfig {
+        width: 32,
+        height: 32,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: None,
+    };
+    let terrain = crate::pipeline::TerrainRenderer::new(&device, &queue, &config);
+    let mut billboards = BillboardRenderer::new(&device, &queue, &config);
+
+    let images = vec![
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 40, 40, 255])),
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 200, 80, 255])),
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 120, 220, 255])),
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 180, 40, 255])),
+    ];
+    let offsets = vec![(8i16, 8i16); images.len()];
+    let atlas = create_atlas_from_images_with_offsets_with_budget(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &images,
+        &offsets,
+        32,
+        32 * 32 * 4,
+    );
+    assert!(
+        atlas.shard_count() >= 2,
+        "expected multi-shard test atlas, got {} shard(s)",
+        atlas.shard_count()
+    );
+
+    let temp_atlas = create_atlas_from_images_with_offsets(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &images[..1],
+        &offsets[..1],
+    );
+
+    let sprite =
+        BillboardInstance::from_atlas_frame(&atlas.frames[0], [0.0, 0.0, -3.0], [1.0, 1.0], false);
+    let inst_buf = billboards.upload_instances(&device, &queue, &[sprite]);
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Multi-Shard LRU Eviction Test Target"),
+        size: wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let draw_count = MULTI_SHARD_BG_CACHE_CAP + 8;
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Multi-Shard LRU Eviction Test Encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Multi-Shard LRU Eviction Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        billboards.render_range(
+            &mut pass,
+            Some(&terrain.uniform_bind_group),
+            Some(&temp_atlas.bind_group),
+            &inst_buf,
+            0..1,
+        );
+        for combo in 0..draw_count {
+            let keys: [u32; MULTI_ATLAS_SLOTS] =
+                core::array::from_fn(|bit| ((combo >> bit) & 1) as u32);
+            billboards.draw_multi_range(
+                &device,
+                &mut pass,
+                &MultiBillboardDraw {
+                    uniform_bind_group: (combo == 0).then_some(&terrain.uniform_bind_group),
+                    atlas: &atlas,
+                    team: None,
+                    keys,
+                    instance_buffer: &inst_buf,
+                    instances: 0..1,
+                    skip_fire: false,
+                    bind_pipeline_and_vb: combo == 0,
+                },
+            );
+        }
+    }
+    drop(temp_atlas);
+    queue.submit([encoder.finish()]);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let err = block_on(scope.pop());
+    assert!(
+        err.is_none(),
+        "expected zero validation errors across {draw_count} distinct multi-shard draws (> cap {MULTI_SHARD_BG_CACHE_CAP}) and dropped atlas in one encoder, got {err:?}"
+    );
+}

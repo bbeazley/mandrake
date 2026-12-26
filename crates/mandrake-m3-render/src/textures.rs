@@ -288,26 +288,13 @@ pub fn decode_txst_part_with_mask(
     decode_txst_part_with_mask_from_bytes(&data, primary_color, secondary_color)
 }
 
-struct CachedTxstEntry {
-    pair: (wgpu::BindGroup, bool),
-    textures: Vec<wgpu::Texture>,
-}
-
-impl Drop for CachedTxstEntry {
-    fn drop(&mut self) {
-        for tex in &self.textures {
-            tex.destroy();
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct TxstBindGroupCache {
     txst_color_flags: HashMap<FourCC, (bool, bool)>,
     skmd_color_flags: HashMap<FourCC, (bool, bool)>,
-    entries: HashMap<TxstBindGroupKey, Option<CachedTxstEntry>>,
+    entries: HashMap<TxstBindGroupKey, Option<(wgpu::BindGroup, bool)>>,
     in_flight: std::collections::HashSet<TxstBindGroupKey>,
-    in_flight_cutout: Option<CachedTxstEntry>,
+    in_flight_cutout: Option<(wgpu::BindGroup, bool)>,
     warned_missing_txst: std::collections::HashSet<FourCC>,
     warned_none_txst: bool,
 }
@@ -407,10 +394,7 @@ impl TxstBindGroupCache {
     }
 
     pub fn get(&self, key: &TxstBindGroupKey) -> Option<&(wgpu::BindGroup, bool)> {
-        self.entries
-            .get(key)
-            .and_then(Option::as_ref)
-            .map(|entry| &entry.pair)
+        self.entries.get(key).and_then(Option::as_ref)
     }
 
     pub fn remove(&mut self, key: &TxstBindGroupKey) -> bool {
@@ -453,18 +437,14 @@ impl TxstBindGroupCache {
                 .material_mask
                 .as_ref()
                 .map(|(mw, mh, mrgba)| (*mw, *mh, mrgba.as_slice()));
-            let (bg, alpha_tested, textures) = renderer.create_texture_bind_group_owned(
+            renderer.create_texture_bind_group_with_mask_and_alpha(
                 device,
                 queue,
                 part.width,
                 part.height,
                 &part.rgba,
                 mask_ref,
-            );
-            CachedTxstEntry {
-                pair: (bg, alpha_tested),
-                textures,
-            }
+            )
         });
         self.entries.insert(key, loaded);
         uploaded_bytes
@@ -492,36 +472,27 @@ impl TxstBindGroupCache {
         };
         let key = self.canonical_txst_key(archive, id, primary_color, secondary_color);
         if let Some(cached) = self.entries.get(&key) {
-            return cached.as_ref().map(|entry| entry.pair.clone());
+            return cached.clone();
         }
         if self.in_flight.contains(&key) {
             return Some(
                 self.in_flight_cutout
                     .get_or_insert_with(|| {
-                        let (bg, alpha_tested, textures) = renderer
-                            .create_texture_bind_group_owned(
-                                device,
-                                queue,
-                                1,
-                                1,
-                                &[0, 0, 0, 0],
-                                None,
-                            );
-                        CachedTxstEntry {
-                            pair: (bg, alpha_tested),
-                            textures,
-                        }
+                        renderer.create_texture_bind_group_with_mask_and_alpha(
+                            device,
+                            queue,
+                            1,
+                            1,
+                            &[0, 0, 0, 0],
+                            None,
+                        )
                     })
-                    .pair
                     .clone(),
             );
         }
         let decoded = decode_txst_part_with_mask(archive, id, key.1, key.2);
         self.insert_decoded(key, decoded, device, queue, renderer);
-        self.entries
-            .get(&key)
-            .and_then(Option::as_ref)
-            .map(|entry| entry.pair.clone())
+        self.entries.get(&key).and_then(Option::as_ref).cloned()
     }
 }
 
@@ -762,5 +733,260 @@ mod tests {
         assert!(!cache.contains_key(&(valid_id, None, None)));
         cache.clear();
         assert!(!cache.contains_key(&(missing_id, None, None)));
+    }
+
+    #[test]
+    fn cleared_and_dropped_txst_cache_keeps_bound_model_textures_alive_through_submit() {
+        use crate::model::{M3InstanceBuffer, M3InstancedBatch, M3ModelUniforms};
+        use mandrake_view::model::ModelVertex;
+
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        }) else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let config = mandrake_render::RenderPipelineConfig {
+            width: 32,
+            height: 32,
+            target_format: wgpu::TextureFormat::Rgba8Unorm,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let terrain = mandrake_render::TerrainRenderer::new(&device, &queue, &config);
+        let mut renderer =
+            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
+
+        let txst_id = FourCC::new(*b"txmd");
+        let txst_bytes = TxstTag {
+            stacks: vec![mandrake_tag::m3::TxstStack {
+                flags: 0,
+                textures: vec![
+                    mandrake_tag::m3::TxstTexture {
+                        format: TxstFormat::RawRgba32,
+                        flags: 0,
+                        width: 2,
+                        height: 2,
+                        metadata: [0; 3],
+                        data: vec![
+                            220, 40, 40, 255, 220, 40, 40, 255, 220, 40, 40, 255, 220, 40, 40, 255,
+                        ],
+                    },
+                    mandrake_tag::m3::TxstTexture {
+                        format: TxstFormat::RawRgba32,
+                        flags: TXST_LAYER_SELF_ILLUM,
+                        width: 2,
+                        height: 2,
+                        metadata: [0; 3],
+                        data: vec![
+                            64, 64, 64, 255, 64, 64, 64, 255, 64, 64, 64, 255, 64, 64, 64, 255,
+                        ],
+                    },
+                ],
+            }],
+        }
+        .to_bytes()
+        .expect("serialize txst with self-illum mask");
+        let archive = TagArchive::from_tfl_tags(
+            "test",
+            vec![(
+                GorTagHeader {
+                    name: "txmd".into(),
+                    name_bytes: [0; 32],
+                    group: FourCC::new(*b"txst"),
+                    id: txst_id,
+                    reserved: 0,
+                    version: 1,
+                    unknown_2c: 0,
+                    flags: 0,
+                    offset: 0,
+                    size: txst_bytes.len() as u32,
+                    user_data: 0,
+                },
+                txst_bytes,
+            )],
+        );
+
+        let (part, vb) = {
+            let mut cache = TxstBindGroupCache::default();
+            let (tex_bg, alpha_tested) = cache
+                .get_or_load(
+                    &archive,
+                    Some(txst_id),
+                    None,
+                    None,
+                    &device,
+                    &queue,
+                    &renderer,
+                )
+                .expect("load txst bind group");
+            let part =
+                renderer.upload_static_part_with_alpha(&device, &[0, 1, 2], tex_bg, alpha_tested);
+            let verts = [
+                ModelVertex::new([-1.0, -1.0, 0.5], [0.0, 0.0, 1.0], [0.0, 0.0]),
+                ModelVertex::new([1.0, -1.0, 0.5], [0.0, 0.0, 1.0], [1.0, 0.0]),
+                ModelVertex::new([0.0, 1.0, 0.5], [0.0, 0.0, 1.0], [0.5, 1.0]),
+            ];
+            let vb = renderer.upload_vertices(&device, &verts);
+            cache.clear();
+            (part, vb)
+        };
+
+        let mut inst_buf = M3InstanceBuffer::new(&device, 2, "Test Txst Drop Instances");
+        let ident = M3ModelUniforms::from_matrix([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        inst_buf.upload(&device, &queue, &[ident]);
+
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Test Txst Drop Color"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Test Txst Drop Depth"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Test Txst Drop Encoder"),
+        });
+        {
+            let batches = [M3InstancedBatch {
+                part: &part,
+                vertex_buffer: &vb,
+                vertex_offset: 0,
+                instances: 0..1,
+            }];
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Test Txst Drop Pass 1"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.draw_instanced(
+                &mut pass,
+                &terrain.uniform_bind_group,
+                inst_buf.buffer(),
+                &batches,
+            );
+            renderer.draw_instanced_cached_bundle(
+                &device,
+                &mut pass,
+                &terrain.uniform_bind_group,
+                inst_buf.buffer(),
+                1,
+                Some(&batches),
+            );
+        }
+        drop(part);
+        drop(vb);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Test Txst Drop Cached Bundle Replay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.draw_instanced_cached_bundle(
+                &device,
+                &mut pass,
+                &terrain.uniform_bind_group,
+                inst_buf.buffer(),
+                1,
+                None,
+            );
+        }
+        renderer.set_envmap(&device, &queue, 1, 1, &[96, 128, 160, 255]);
+        queue.submit([encoder.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let err = block_on(scope.pop());
+        assert!(
+            err.is_none(),
+            "expected zero wgpu validation errors after dropping TxstBindGroupCache, M3GpuStaticPart, and replacing envmap before submit, got {err:?}"
+        );
     }
 }

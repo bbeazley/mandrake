@@ -228,6 +228,7 @@ pub(super) struct PlacedModel {
     pub(super) secondary_color: Option<[u8; 3]>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_skmd_gpu(
     archive: &TagArchive,
@@ -945,5 +946,271 @@ mod tests {
         for axis in 0..3 {
             assert!((s0[axis] - s1[axis]).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn load_skmd_gpu_keeps_textures_valid_after_temporary_cache_drop() {
+        use mandrake_m3_render::{M3InstanceBuffer, M3InstancedBatch, M3ModelUniforms};
+        use mandrake_tag::m3::{SkmdBone, SkmdPart, TxstFormat, TxstStack, TxstTag, TxstTexture};
+        use mandrake_tag::tfl::gor::GorTagHeader;
+
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        }) else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let txst_id = FourCC::new(*b"txsk");
+        let skmd_id = FourCC::new(*b"skok");
+        let txst_bytes = TxstTag {
+            stacks: vec![TxstStack {
+                flags: 0,
+                textures: vec![TxstTexture {
+                    format: TxstFormat::RawRgba32,
+                    flags: 0,
+                    width: 2,
+                    height: 2,
+                    metadata: [0; 3],
+                    data: vec![
+                        180, 120, 60, 255, 180, 120, 60, 255, 180, 120, 60, 255, 180, 120, 60, 255,
+                    ],
+                }],
+            }],
+        }
+        .to_bytes()
+        .expect("serialize txst");
+
+        let bone_count = 1usize;
+        let max_v = 3usize;
+        let tri_cnt = 1usize;
+        let qv_cnt = 4usize;
+        let wref_cnt = max_v * 2;
+        let uv_off = (SkmdPart::HEADER_SIZE + bone_count * SkmdBone::SIZE + 15) & !15;
+        let lod_off = (uv_off + max_v * 8 + 15) & !15;
+        let tris_off = lod_off + 0x24;
+        let wpb_off = tris_off + tri_cnt * 6;
+        let ec_off = wpb_off + bone_count * 2 - max_v * 2;
+        let mvt_off = ec_off + max_v * 2;
+        let wref_off = mvt_off + tri_cnt * 2;
+        let vwc_off = wref_off + wref_cnt * 2;
+        let qv_off = (vwc_off + max_v + 15) & !15;
+        let part_len = qv_off + qv_cnt * 16;
+
+        let mut part_raw = vec![0u8; part_len];
+        part_raw[0..4].copy_from_slice(b"part");
+        part_raw[0x20..0x24].copy_from_slice(&txst_id.0);
+        part_raw[0x24..0x26].copy_from_slice(&(qv_cnt as u16).to_be_bytes());
+        part_raw[0x26..0x28].copy_from_slice(&(max_v as u16).to_be_bytes());
+        part_raw[0x28..0x2a].copy_from_slice(&(max_v as u16).to_be_bytes());
+        part_raw[0x2a..0x2c].copy_from_slice(&1u16.to_be_bytes());
+        part_raw[0x2c..0x2e].copy_from_slice(&(bone_count as u16).to_be_bytes());
+        part_raw[0x34..0x38].copy_from_slice(&1.0f32.to_be_bytes());
+        let bone_base = SkmdPart::HEADER_SIZE;
+        part_raw[bone_base..bone_base + 4].copy_from_slice(b"root");
+        part_raw[bone_base + 68..bone_base + 70].copy_from_slice(&(-1i16).to_be_bytes());
+        part_raw[bone_base + 0x54..bone_base + 0x58].copy_from_slice(&1.0f32.to_be_bytes());
+        part_raw[bone_base + 0x74..bone_base + 0x78].fill(0xff);
+        let desc = SkmdPart::GROUP_TABLE_OFFSET;
+        part_raw[desc..desc + 2].copy_from_slice(&(max_v as u16).to_be_bytes());
+        part_raw[desc + 2..desc + 4].copy_from_slice(&(max_v as u16).to_be_bytes());
+        part_raw[desc + 4..desc + 8].copy_from_slice(&(lod_off as u32).to_le_bytes());
+        part_raw[desc + 8..desc + 12].copy_from_slice(&((part_len - lod_off) as u32).to_be_bytes());
+        part_raw[lod_off..lod_off + 2].copy_from_slice(&(qv_cnt as u16).to_be_bytes());
+        part_raw[lod_off + 4..lod_off + 6].copy_from_slice(&(tri_cnt as u16).to_be_bytes());
+        part_raw[lod_off + 6..lod_off + 8].copy_from_slice(&(wref_cnt as u16).to_be_bytes());
+        part_raw[tris_off..tris_off + 2].copy_from_slice(&0u16.to_be_bytes());
+        part_raw[tris_off + 2..tris_off + 4].copy_from_slice(&1u16.to_be_bytes());
+        part_raw[tris_off + 4..tris_off + 6].copy_from_slice(&2u16.to_be_bytes());
+        part_raw[wpb_off..wpb_off + 2].copy_from_slice(&(qv_cnt as u16).to_be_bytes());
+        for v in 0..max_v {
+            part_raw[vwc_off + v] = 1;
+            let base = wref_off + v * 4;
+            part_raw[base..base + 2].copy_from_slice(&(v as u16).to_be_bytes());
+            part_raw[base + 2..base + 4].copy_from_slice(&3u16.to_be_bytes());
+        }
+        for (i, qv) in [
+            [0.0f32, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 0.0, -1.0, 0.0],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let base = qv_off + i * 16;
+            for (j, &val) in qv.iter().enumerate() {
+                part_raw[base + j * 4..base + j * 4 + 4].copy_from_slice(&val.to_be_bytes());
+            }
+        }
+        let mut skmd_bytes = vec![0u8; SkmdTag::HEADER_SIZE];
+        skmd_bytes[0..4].fill(0xff);
+        skmd_bytes[8..10].copy_from_slice(&1u16.to_be_bytes());
+        let part_off = skmd_bytes.len();
+        skmd_bytes[0x0c..0x10].copy_from_slice(&(part_off as u32).to_be_bytes());
+        skmd_bytes[0x10..0x14].copy_from_slice(&(part_raw.len() as u32).to_be_bytes());
+        skmd_bytes[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+        skmd_bytes.extend_from_slice(&part_raw);
+
+        let make_hdr = |group: [u8; 4], id: FourCC, size: usize| GorTagHeader {
+            name: id.as_str().into(),
+            name_bytes: [0; 32],
+            group: FourCC::new(group),
+            id,
+            reserved: 0,
+            version: 1,
+            unknown_2c: 0,
+            flags: 0,
+            offset: 0,
+            size: size as u32,
+            user_data: 0,
+        };
+        let archive = TagArchive::from_tfl_tags(
+            "test",
+            vec![
+                (make_hdr(*b"txst", txst_id, txst_bytes.len()), txst_bytes),
+                (make_hdr(*b"skmd", skmd_id, skmd_bytes.len()), skmd_bytes),
+            ],
+        );
+
+        let config = mandrake_render::RenderPipelineConfig {
+            width: 32,
+            height: 32,
+            target_format: wgpu::TextureFormat::Rgba8Unorm,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let terrain = mandrake_render::TerrainRenderer::new(&device, &queue, &config);
+        let renderer =
+            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
+        let loaded = load_skmd_gpu(
+            &archive, skmd_id, "idle", None, None, &device, &queue, &renderer,
+        )
+        .expect("load_skmd_gpu loads synthetic skmd");
+        assert_eq!(loaded.parts.len(), 1);
+        let pose = loaded
+            .pose_cache
+            .get(&SkmdPoseKey {
+                part_idx: 0,
+                anim_index: None,
+                q_frame: 0,
+            })
+            .expect("initial pose uploaded");
+
+        let mut inst_buf = M3InstanceBuffer::new(&device, 2, "Test load_skmd_gpu Instances");
+        inst_buf.upload(
+            &device,
+            &queue,
+            &[M3ModelUniforms::from_matrix([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])],
+        );
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Test load_skmd_gpu Color"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Test load_skmd_gpu Depth"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Test load_skmd_gpu Encoder"),
+        });
+        {
+            let batches = [M3InstancedBatch {
+                part: &loaded.parts[0].gpu,
+                vertex_buffer: &pose.buffer,
+                vertex_offset: 0,
+                instances: 0..1,
+            }];
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Test load_skmd_gpu Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.draw_instanced(
+                &mut pass,
+                &terrain.uniform_bind_group,
+                inst_buf.buffer(),
+                &batches,
+            );
+        }
+        queue.submit([encoder.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let err = block_on(scope.pop());
+        assert!(
+            err.is_none(),
+            "load_skmd_gpu must keep bound textures alive after its temporary TxstBindGroupCache drops, got {err:?}"
+        );
     }
 }

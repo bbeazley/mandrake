@@ -194,37 +194,20 @@ const CUBE_INDICES: [u16; 36] = [
 ];
 
 struct BloomLevel {
-    texture: wgpu::Texture,
     view: wgpu::TextureView,
     src_bind_group: wgpu::BindGroup,
     bloom_bind_group: wgpu::BindGroup,
-    down_uniform_buf: wgpu::Buffer,
     down_uniform_bg: wgpu::BindGroup,
-    up_uniform_buf: wgpu::Buffer,
     up_uniform_bg: wgpu::BindGroup,
 }
 
 struct FireTargets {
     size: (u32, u32),
-    hdr_texture: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     hdr_src_bg: wgpu::BindGroup,
     bloom: [BloomLevel; BLOOM_LEVELS],
-    composite_uniform_buf: wgpu::Buffer,
     composite_uniform_bg: wgpu::BindGroup,
     depth_bg: std::sync::Mutex<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
-}
-
-impl Drop for FireTargets {
-    fn drop(&mut self) {
-        self.hdr_texture.destroy();
-        self.composite_uniform_buf.destroy();
-        for level in &self.bloom {
-            level.texture.destroy();
-            level.down_uniform_buf.destroy();
-            level.up_uniform_buf.destroy();
-        }
-    }
 }
 
 pub struct M3EnhancedFireRenderer {
@@ -248,7 +231,6 @@ pub struct M3EnhancedFireRenderer {
     bloom_up_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     targets: FireTargets,
-    ground_tex: wgpu::Texture,
     ground_tex_bg: wgpu::BindGroup,
     ground_tex_layers: u32,
     ground_card_buf: GrowableGpuBuffer<GroundFireCardInstance>,
@@ -256,15 +238,6 @@ pub struct M3EnhancedFireRenderer {
     spark_buf: GrowableGpuBuffer<FireSparkInstance>,
     #[cfg(test)]
     depth_bg_builds: std::sync::atomic::AtomicU64,
-}
-
-impl Drop for M3EnhancedFireRenderer {
-    fn drop(&mut self) {
-        self.frame_uniform_buf.destroy();
-        self.cube_vb.destroy();
-        self.cube_ib.destroy();
-        self.ground_tex.destroy();
-    }
 }
 
 impl M3EnhancedFireRenderer {
@@ -664,8 +637,8 @@ impl M3EnhancedFireRenderer {
             &linear_sampler,
         );
 
-        let (ground_tex, ground_tex_bg) =
-            Self::create_blank_ground_tex(device, &ground_tex_bgl, &linear_sampler);
+        let ground_tex_bg =
+            Self::create_blank_ground_tex_bg(device, &ground_tex_bgl, &linear_sampler);
 
         Self {
             target_format,
@@ -688,7 +661,6 @@ impl M3EnhancedFireRenderer {
             bloom_up_pipeline,
             composite_pipeline,
             targets,
-            ground_tex,
             ground_tex_bg,
             ground_tex_layers: 0,
             ground_card_buf: GrowableGpuBuffer::new(
@@ -711,11 +683,11 @@ impl M3EnhancedFireRenderer {
         }
     }
 
-    fn create_blank_ground_tex(
+    fn create_blank_ground_tex_bg(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
-    ) -> (wgpu::Texture, wgpu::BindGroup) {
+    ) -> wgpu::BindGroup {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("M3 Ground Fire Fallback Texture"),
             size: wgpu::Extent3d {
@@ -730,8 +702,7 @@ impl M3EnhancedFireRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let bg = Self::create_ground_tex_bg(device, layout, &tex, 1, sampler);
-        (tex, bg)
+        Self::create_ground_tex_bg(device, layout, &tex, 1, sampler)
     }
 
     fn create_ground_tex_bg(
@@ -768,7 +739,6 @@ impl M3EnhancedFireRenderer {
         queue: &wgpu::Queue,
         layers: &[(u32, u32, Vec<u8>)],
     ) {
-        self.ground_tex.destroy();
         if let Some((tex, count)) =
             upload_rgba_texture_array(device, queue, "M3 Ground Fire Texture Array", layers)
         {
@@ -779,13 +749,13 @@ impl M3EnhancedFireRenderer {
                 count,
                 &self.linear_sampler,
             );
-            self.ground_tex = tex;
             self.ground_tex_layers = count;
         } else {
-            let (tex, bg) =
-                Self::create_blank_ground_tex(device, &self.ground_tex_bgl, &self.linear_sampler);
-            self.ground_tex = tex;
-            self.ground_tex_bg = bg;
+            self.ground_tex_bg = Self::create_blank_ground_tex_bg(
+                device,
+                &self.ground_tex_bgl,
+                &self.linear_sampler,
+            );
             self.ground_tex_layers = 0;
         }
     }
@@ -803,21 +773,20 @@ impl M3EnhancedFireRenderer {
         layout: &wgpu::BindGroupLayout,
         label: &str,
         u: PostUniforms,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+    ) -> wgpu::BindGroup {
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::bytes_of(&u),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
             layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: buf.as_entire_binding(),
             }],
-        });
-        (buf, bg)
+        })
     }
 
     fn allocate_targets(
@@ -905,7 +874,7 @@ impl M3EnhancedFireRenderer {
                 }],
             });
             // Soft-knee threshold on level 0 restricts bloom to emissive HDR fire.
-            let (down_uniform_buf, down_uniform_bg) = Self::create_post_uniform_bg(
+            let down_uniform_bg = Self::create_post_uniform_bg(
                 device,
                 post_uniform_bgl,
                 "M3 Fire Bloom Down Uniform",
@@ -915,7 +884,7 @@ impl M3EnhancedFireRenderer {
                     param1: if level == 0 { 0.65 } else { 0.0 },
                 },
             );
-            let (up_uniform_buf, up_uniform_bg) = Self::create_post_uniform_bg(
+            let up_uniform_bg = Self::create_post_uniform_bg(
                 device,
                 post_uniform_bgl,
                 "M3 Fire Bloom Up Uniform",
@@ -926,13 +895,10 @@ impl M3EnhancedFireRenderer {
                 },
             );
             levels.push(BloomLevel {
-                texture: tex,
                 view,
                 src_bind_group,
                 bloom_bind_group,
-                down_uniform_buf,
                 down_uniform_bg,
-                up_uniform_buf,
                 up_uniform_bg,
             });
             prev_w = lw;
@@ -943,7 +909,7 @@ impl M3EnhancedFireRenderer {
             .ok()
             .expect("fixed BLOOM_LEVELS array size");
 
-        let (composite_uniform_buf, composite_uniform_bg) = Self::create_post_uniform_bg(
+        let composite_uniform_bg = Self::create_post_uniform_bg(
             device,
             post_uniform_bgl,
             "M3 Fire Composite Uniform",
@@ -956,11 +922,9 @@ impl M3EnhancedFireRenderer {
 
         FireTargets {
             size: (w, h),
-            hdr_texture: hdr_tex,
             hdr_view,
             hdr_src_bg,
             bloom,
-            composite_uniform_buf,
             composite_uniform_bg,
             depth_bg: std::sync::Mutex::new(None),
         }

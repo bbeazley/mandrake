@@ -1,13 +1,13 @@
 use super::BillboardInstance;
-use super::atlas::{OwnedTextureGuard, TextureAtlas, create_texture_from_rgba};
+use super::atlas::{TextureAtlas, create_texture_from_rgba};
 use super::multi_shard::{
-    AtlasShardSlotsUniform, CachedMultiShardBindGroup, MULTI_ATLAS_SLOTS, MULTI_SHARD_BG_CACHE_CAP,
-    MultiShardCacheKey, MultiShardLruCache, OwnedBufferGuard, UNUSED_ATLAS_SLOT_KEY,
+    AtlasShardSlotsUniform, MULTI_ATLAS_SLOTS, MULTI_SHARD_BG_CACHE_CAP, MultiShardCacheKey,
+    MultiShardLruCache, UNUSED_ATLAS_SLOT_KEY,
 };
 use crate::gpu_buf::GrowableGpuBuffer;
 use crate::pipeline::RenderPipelineConfig;
 use crate::vertex::VertexLayout;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use wgpu::util::DeviceExt;
 
 pub struct MultiBillboardDraw<'a> {
@@ -46,7 +46,6 @@ struct BillboardPipelines {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     multi_texture_bind_group_layout: wgpu::BindGroupLayout,
     default_texture_bind_group: wgpu::BindGroup,
-    default_texture_guard: Arc<OwnedTextureGuard>,
 }
 
 pub struct BillboardRenderer {
@@ -64,10 +63,9 @@ pub struct BillboardRenderer {
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub multi_texture_bind_group_layout: wgpu::BindGroupLayout,
     pub default_texture_bind_group: wgpu::BindGroup,
-    default_texture_guard: Arc<OwnedTextureGuard>,
     instance_buffer: GrowableGpuBuffer<BillboardInstance>,
     uploaded_instances: Vec<u8>,
-    multi_bg_cache: Mutex<MultiShardLruCache<MultiShardCacheKey, CachedMultiShardBindGroup>>,
+    multi_bg_cache: Mutex<MultiShardLruCache<MultiShardCacheKey, wgpu::BindGroup>>,
 }
 
 impl BillboardRenderer {
@@ -418,15 +416,13 @@ impl BillboardRenderer {
         });
 
         let default_img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 255]));
-        let (default_tex, _view, default_texture_bind_group) = create_texture_from_rgba(
+        let (_default_tex, _view, default_texture_bind_group) = create_texture_from_rgba(
             device,
             queue,
             &texture_bind_group_layout,
             &default_img,
             Some("Default Billboard Texture"),
         );
-        #[allow(clippy::arc_with_non_send_sync)]
-        let default_texture_guard = Arc::new(OwnedTextureGuard(default_tex));
 
         Self::with_pipelines(BillboardPipelines {
             pipeline,
@@ -443,7 +439,6 @@ impl BillboardRenderer {
             texture_bind_group_layout,
             multi_texture_bind_group_layout,
             default_texture_bind_group,
-            default_texture_guard,
         })
     }
 
@@ -463,7 +458,6 @@ impl BillboardRenderer {
             texture_bind_group_layout: self.texture_bind_group_layout.clone(),
             multi_texture_bind_group_layout: self.multi_texture_bind_group_layout.clone(),
             default_texture_bind_group: self.default_texture_bind_group.clone(),
-            default_texture_guard: Arc::clone(&self.default_texture_guard),
         })
     }
 
@@ -483,7 +477,6 @@ impl BillboardRenderer {
             texture_bind_group_layout,
             multi_texture_bind_group_layout,
             default_texture_bind_group,
-            default_texture_guard,
         } = pipelines;
 
         Self {
@@ -501,7 +494,6 @@ impl BillboardRenderer {
             texture_bind_group_layout,
             multi_texture_bind_group_layout,
             default_texture_bind_group,
-            default_texture_guard,
             instance_buffer: GrowableGpuBuffer::new(
                 wgpu::BufferUsages::VERTEX,
                 256,
@@ -528,8 +520,8 @@ impl BillboardRenderer {
             .multi_bg_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache.get_promote(&cache_key) {
-            return entry.bind_group;
+        if let Some(bg) = cache.get_promote(&cache_key) {
+            return bg;
         }
         let fallback_view = atlas.shard_view(0);
         let view_for_key = |key: u32| -> &wgpu::TextureView {
@@ -571,15 +563,7 @@ impl BillboardRenderer {
             layout: &self.multi_texture_bind_group_layout,
             entries: &entries,
         });
-        #[allow(clippy::arc_with_non_send_sync)]
-        let uniform_guard = Arc::new(OwnedBufferGuard(uniform_buf));
-        cache.insert(
-            cache_key,
-            CachedMultiShardBindGroup {
-                bind_group: bg.clone(),
-                _uniform_guard: uniform_guard,
-            },
-        );
+        cache.insert(cache_key, bg.clone());
         bg
     }
 

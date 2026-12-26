@@ -137,15 +137,6 @@ struct CachedSceneryPart {
     anim_vb: Option<wgpu::Buffer>,
 }
 
-impl Drop for CachedSceneryPart {
-    fn drop(&mut self) {
-        self.static_vb.destroy();
-        if let Some(vb) = &self.anim_vb {
-            vb.destroy();
-        }
-    }
-}
-
 struct CachedScenerySkmd {
     parts: Vec<CachedSceneryPart>,
     skan: Option<SkanTag>,
@@ -185,14 +176,6 @@ struct PlacedSceneryModel {
     sway: Option<(TreeSwayInstance, wgpu::Buffer)>,
     occludes_sprites: bool,
     is_small_prop: bool,
-}
-
-impl Drop for PlacedSceneryModel {
-    fn drop(&mut self) {
-        if let Some((_, vb)) = &self.sway {
-            vb.destroy();
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -365,12 +348,6 @@ struct M3WaterGpu {
     renderer: M3WaterRenderer,
     lowered_terrain_vb: wgpu::Buffer,
     reflection_pipeline: wgpu::RenderPipeline,
-}
-
-impl Drop for M3WaterGpu {
-    fn drop(&mut self) {
-        self.lowered_terrain_vb.destroy();
-    }
 }
 
 struct BatchSpec {
