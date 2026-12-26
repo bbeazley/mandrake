@@ -88,6 +88,7 @@ pub struct BotParams {
     pub enable_poke_and_screen: bool,
     pub use_learned_policy: bool,
     pub policy_weight_pct: i32,
+    pub human_target_bias_pct: i32,
     pub ffa_hold_value_ratio_pct: i32,
     pub trade_ranged_advantage_weight: i32,
     pub trade_uphill_penalty_per_100z: i32,
@@ -393,6 +394,15 @@ pub const TUNABLE_I32_PARAMS: &[ParamSpec] = &[
         get: |p| p.policy_weight_pct,
         set: |p, v| p.policy_weight_pct = v,
     },
+    ParamSpec {
+        name: "human_target_bias_pct",
+        min: 0,
+        max: 50,
+        train_min: 0,
+        train_max: 50,
+        get: |p| p.human_target_bias_pct,
+        set: |p, v| p.human_target_bias_pct = v,
+    },
 ];
 
 impl BotParams {
@@ -411,6 +421,7 @@ impl BotParams {
         enable_poke_and_screen: false,
         use_learned_policy: false,
         policy_weight_pct: 0,
+        human_target_bias_pct: 0,
         ffa_hold_value_ratio_pct: 85,
         trade_ranged_advantage_weight: 60,
         trade_uphill_penalty_per_100z: 60,
@@ -453,6 +464,7 @@ impl BotParams {
         enable_poke_and_screen: false,
         use_learned_policy: true,
         policy_weight_pct: 65,
+        human_target_bias_pct: 20,
         ffa_hold_value_ratio_pct: 85,
         trade_ranged_advantage_weight: 130,
         trade_uphill_penalty_per_100z: 150,
@@ -495,6 +507,7 @@ impl BotParams {
         enable_poke_and_screen: true,
         use_learned_policy: true,
         policy_weight_pct: 85,
+        human_target_bias_pct: 30,
         ffa_hold_value_ratio_pct: 84,
         trade_ranged_advantage_weight: 155,
         trade_uphill_penalty_per_100z: 167,
@@ -539,6 +552,7 @@ impl BotParams {
         enable_poke_and_screen: true,
         use_learned_policy: true,
         policy_weight_pct: 92,
+        human_target_bias_pct: 30,
         ffa_hold_value_ratio_pct: 80,
         trade_ranged_advantage_weight: 247,
         trade_uphill_penalty_per_100z: 50,
@@ -583,6 +597,7 @@ impl BotParams {
         enable_poke_and_screen: true,
         use_learned_policy: true,
         policy_weight_pct: 82,
+        human_target_bias_pct: 30,
         ffa_hold_value_ratio_pct: 104,
         trade_ranged_advantage_weight: 185,
         trade_uphill_penalty_per_100z: 289,
@@ -773,6 +788,7 @@ impl BotParams {
              \x20       enable_poke_and_screen: {},\n\
              \x20       use_learned_policy: {},\n\
              \x20       policy_weight_pct: {},\n\
+             \x20       human_target_bias_pct: {},\n\
              \x20       ffa_hold_value_ratio_pct: {},\n\
              \x20       trade_ranged_advantage_weight: {},\n\
              \x20       trade_uphill_penalty_per_100z: {},\n\
@@ -813,6 +829,7 @@ impl BotParams {
             self.enable_poke_and_screen,
             self.use_learned_policy,
             self.policy_weight_pct,
+            self.human_target_bias_pct,
             self.ffa_hold_value_ratio_pct,
             self.trade_ranged_advantage_weight,
             self.trade_uphill_penalty_per_100z,
@@ -940,5 +957,32 @@ mod tests {
         assert!(clamped.juke_chance_pct <= 90);
 
         assert!(BotParams::from_toml_str("unknown_field = 1\n").is_err());
+    }
+
+    #[test]
+    fn human_target_bias_presets_and_toml_parsing() {
+        assert_eq!(BotParams::EASY.human_target_bias_pct, 0);
+        assert_eq!(BotParams::NORMAL.human_target_bias_pct, 20);
+        assert_eq!(BotParams::HARD.human_target_bias_pct, 30);
+        assert_eq!(BotParams::TFL_EASY.human_target_bias_pct, 0);
+        assert_eq!(BotParams::TFL_NORMAL.human_target_bias_pct, 20);
+        assert_eq!(BotParams::TFL_HARD.human_target_bias_pct, 30);
+        assert_eq!(BotParams::M3_EASY.human_target_bias_pct, 0);
+        assert_eq!(BotParams::M3_NORMAL.human_target_bias_pct, 20);
+        assert_eq!(BotParams::M3_HARD.human_target_bias_pct, 30);
+
+        let zeroed = BotParams::from_toml_str("human_target_bias_pct = 0\n").expect("parse 0");
+        assert_eq!(zeroed.human_target_bias_pct, 0);
+
+        let custom = BotParams::from_toml_str("human_target_bias_pct = 35\n").expect("parse 35");
+        assert_eq!(custom.human_target_bias_pct, 35);
+
+        let clamped_hi =
+            BotParams::from_toml_str("human_target_bias_pct = 90\n").expect("parse 90");
+        assert_eq!(clamped_hi.human_target_bias_pct, 50);
+
+        let clamped_lo =
+            BotParams::from_toml_str("human_target_bias_pct = -10\n").expect("parse -10");
+        assert_eq!(clamped_lo.human_target_bias_pct, 0);
     }
 }

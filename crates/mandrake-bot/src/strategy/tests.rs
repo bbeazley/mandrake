@@ -16,6 +16,7 @@ struct LmothTestWorld {
     flags: Vec<ObjectiveFlagView>,
     profiles: Vec<UnitProfile>,
     elevated_y_min_wu: Option<(i32, i32)>,
+    human_teams: Vec<i16>,
 }
 
 impl LmothTestWorld {
@@ -39,6 +40,7 @@ impl LmothTestWorld {
                 ..default_melee_profile()
             }],
             elevated_y_min_wu: None,
+            human_teams: Vec::new(),
         }
     }
 
@@ -54,6 +56,7 @@ impl LmothTestWorld {
                 ..default_melee_profile()
             }],
             elevated_y_min_wu: None,
+            human_teams: Vec::new(),
         }
     }
 
@@ -95,6 +98,7 @@ impl LmothTestWorld {
                 ..default_melee_profile()
             }],
             elevated_y_min_wu: None,
+            human_teams: Vec::new(),
         }
     }
 
@@ -179,6 +183,10 @@ impl BotWorldView for LmothTestWorld {
             player_index: team,
             team,
         })
+    }
+
+    fn team_has_human_player(&self, team: i16, bot_net_ids: &[u8]) -> bool {
+        !bot_net_ids.is_empty() && self.human_teams.contains(&team)
     }
 
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
@@ -1204,5 +1212,190 @@ fn lone_unit_stalled_far_from_goal_reissues_move_while_unit_at_goal_does_not_spa
     assert!(
         at_goal.is_empty(),
         "lone unit already standing at goal must not be spammed after staleness window: {at_goal:?}"
+    );
+}
+
+#[test]
+fn ffa_human_target_bias_prefers_healthy_unengaged_human_and_respects_anti_dogpile_guards() {
+    use super::snapshot::select_target_enemy_cluster_for_team;
+
+    let build_snap = |world: &LmothTestWorld| {
+        let mut roles = RoleCache::default();
+        let mut snap = build_world_snapshot_view(world, &mut roles, 0, 0);
+        snap.populate_human_enemy_teams(world, &[1]);
+        snap
+    };
+
+    let mut world = LmothTestWorld::body_count(10_000);
+    world.human_teams = vec![2];
+    world.add_unit(0, (10, 24), 400);
+    world.add_unit(0, (11, 24), 400);
+    world.add_unit(1, (25, 24), 400);
+    world.add_unit(1, (26, 24), 400);
+    world.add_unit(2, (10, 42), 400);
+    world.add_unit(2, (11, 42), 400);
+
+    let snap = build_snap(&world);
+    let bot_center = snap
+        .enemy_clusters
+        .iter()
+        .find(|c| c.team == 1)
+        .unwrap()
+        .center;
+    let human_center = snap
+        .enemy_clusters
+        .iter()
+        .find(|c| c.team == 2)
+        .unwrap()
+        .center;
+
+    let (chosen_normal, _) = select_target_enemy_cluster_for_team(&snap, &BotParams::NORMAL, None);
+    assert_eq!(
+        chosen_normal, human_center,
+        "Normal preset (bias=20%) should prefer healthy unengaged human over slightly closer bot"
+    );
+
+    let (chosen_easy, _) = select_target_enemy_cluster_for_team(&snap, &BotParams::EASY, None);
+    assert_eq!(
+        chosen_easy, bot_center,
+        "Easy preset (bias=0%) must stay neutral and pick closer bot"
+    );
+
+    let mut all_bot_world = LmothTestWorld::body_count(10_000);
+    all_bot_world.add_unit(0, (10, 24), 400);
+    all_bot_world.add_unit(0, (11, 24), 400);
+    all_bot_world.add_unit(1, (25, 24), 400);
+    all_bot_world.add_unit(1, (26, 24), 400);
+    all_bot_world.add_unit(2, (10, 42), 400);
+    all_bot_world.add_unit(2, (11, 42), 400);
+    let all_bot_snap = build_snap(&all_bot_world);
+    assert!(all_bot_snap.human_enemy_teams.is_empty());
+    let (chosen_all_bot, _) =
+        select_target_enemy_cluster_for_team(&all_bot_snap, &BotParams::HARD, None);
+    assert_eq!(
+        chosen_all_bot, bot_center,
+        "all-bot arena must stay neutral and pick closer bot"
+    );
+
+    let mut wounded_world = LmothTestWorld::body_count(10_000);
+    wounded_world.human_teams = vec![2];
+    wounded_world.add_unit(0, (10, 24), 400);
+    wounded_world.add_unit(0, (11, 24), 400);
+    wounded_world.add_unit(1, (25, 24), 400);
+    wounded_world.add_unit(1, (26, 24), 400);
+    wounded_world.add_unit(2, (10, 42), 300);
+    wounded_world.add_unit(2, (11, 42), 300);
+    let wounded_snap = build_snap(&wounded_world);
+    let wounded_bot_center = wounded_snap
+        .enemy_clusters
+        .iter()
+        .find(|c| c.team == 1)
+        .unwrap()
+        .center;
+    let (chosen_wounded, _) =
+        select_target_enemy_cluster_for_team(&wounded_snap, &BotParams::HARD, None);
+    assert_eq!(
+        chosen_wounded, wounded_bot_center,
+        "wounded human (<85% of strongest enemy) must not receive human-target bias"
+    );
+
+    let mut brawling_world = LmothTestWorld::body_count(10_000);
+    brawling_world.human_teams = vec![2];
+    brawling_world.add_unit(0, (10, 24), 400);
+    brawling_world.add_unit(0, (11, 24), 400);
+    brawling_world.add_unit(1, (25, 24), 400);
+    brawling_world.add_unit(1, (26, 24), 400);
+    brawling_world.add_unit(2, (10, 42), 400);
+    brawling_world.add_unit(2, (11, 42), 400);
+    brawling_world.add_unit(3, (14, 42), 400);
+    let brawling_snap = build_snap(&brawling_world);
+    let brawling_bot_center = brawling_snap
+        .enemy_clusters
+        .iter()
+        .find(|c| c.team == 1)
+        .unwrap()
+        .center;
+    let (chosen_brawling, _) =
+        select_target_enemy_cluster_for_team(&brawling_snap, &BotParams::HARD, None);
+    assert_eq!(
+        chosen_brawling, brawling_bot_center,
+        "human cluster already engaged by rival (other_enemy_support > 0) must not get bias"
+    );
+
+    let mut close_threat_world = LmothTestWorld::body_count(10_000);
+    close_threat_world.human_teams = vec![2];
+    close_threat_world.add_unit(0, (10, 10), 400);
+    close_threat_world.add_unit(0, (11, 10), 400);
+    close_threat_world.add_unit(1, (16, 10), 400);
+    close_threat_world.add_unit(1, (17, 10), 400);
+    close_threat_world.add_unit(2, (10, 38), 400);
+    close_threat_world.add_unit(2, (11, 38), 400);
+    let close_snap = build_snap(&close_threat_world);
+    let close_bot_center = close_snap
+        .enemy_clusters
+        .iter()
+        .find(|c| c.team == 1)
+        .unwrap()
+        .center;
+    let (chosen_close, _) =
+        select_target_enemy_cluster_for_team(&close_snap, &BotParams::HARD, None);
+    assert_eq!(
+        chosen_close, close_bot_center,
+        "much closer immediate bot threat must still beat distant healthy human"
+    );
+}
+
+#[test]
+fn body_count_multi_ffa_patient_hold_does_not_freeze_when_healthy_unengaged_human_in_reach() {
+    let mut world = LmothTestWorld::body_count(10_000);
+    world.human_teams = vec![3];
+    world.add_unit(0, (6, 6), 400);
+    world.add_unit(0, (7, 6), 400);
+    world.add_unit(1, (30, 30), 400);
+    world.add_unit(1, (31, 30), 400);
+    world.add_unit(2, (34, 30), 400);
+    world.add_unit(2, (35, 30), 400);
+    world.add_unit(3, (22, 6), 400);
+    world.add_unit(3, (23, 6), 400);
+
+    let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+    gp.active_play_start_tick = Some(0);
+    gp.last_combat_tick = Some(0);
+    gp.phase = GamePhase::SkirmishAndTrade;
+
+    let eval_human = |w: &LmothTestWorld, params: &BotParams| {
+        let mut roles = RoleCache::default();
+        let terrain = TerrainGrid::from_world_view(w);
+        let mut snapshot = build_world_snapshot_view(w, &mut roles, 0, 0);
+        snapshot.populate_human_enemy_teams(w, &[1]);
+        let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+        let mut rng = BotRng::new(42, 1);
+        evaluate_strategic_plan_view_with_plan(&mut StrategyEvalCtx {
+            world: w,
+            tick: 600,
+            bot_team: 0,
+            params,
+            snapshot: &snapshot,
+            terrain: &terrain,
+            influence: &influence,
+            roles: &mut roles,
+            policy: &TacticalPolicyNet::TRAINED_V3,
+            game_plan: Some(&gp),
+            rng: &mut rng,
+        })
+        .posture
+    };
+
+    let normal_posture = eval_human(&world, &BotParams::NORMAL);
+    assert!(
+        matches!(normal_posture, StrategicPosture::Advance { .. }),
+        "comparable bot with healthy unengaged human in reach must advance instead of freezing in HoldHighGround, got {normal_posture:?}"
+    );
+
+    world.human_teams.clear();
+    let all_bot_posture = eval_human(&world, &BotParams::NORMAL);
+    assert!(
+        matches!(all_bot_posture, StrategicPosture::HoldHighGround { .. }),
+        "all-bot brawl must still trigger patient HoldHighGround, got {all_bot_posture:?}"
     );
 }

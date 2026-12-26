@@ -122,6 +122,7 @@ impl BotCommand {
 
 pub struct BotBrain {
     bot_net_id: u8,
+    all_bot_net_ids: Vec<u8>,
     bot_slot: usize,
     difficulty: BotDifficulty,
     params: BotParams,
@@ -209,6 +210,7 @@ impl BotBrain {
     ) -> Self {
         Self {
             bot_net_id,
+            all_bot_net_ids: vec![bot_net_id],
             bot_slot,
             difficulty,
             params: params.clamped(),
@@ -462,12 +464,13 @@ impl BotBrain {
             return emitted;
         }
 
-        let snapshot = strategy::build_world_snapshot_view(
+        let mut snapshot = strategy::build_world_snapshot_view(
             world,
             &mut self.roles,
             identity.player_index,
             identity.team,
         );
+        snapshot.populate_human_enemy_teams(world, &self.all_bot_net_ids);
         let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
 
         if due_strategic {
@@ -888,10 +891,14 @@ impl BotMatchRoster {
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
         let bots = sorted_ids
-            .into_iter()
+            .iter()
+            .copied()
             .enumerate()
             .map(|(slot, net_id)| {
-                BotBrain::new_internal(game_seed, net_id, slot, difficulty, params, policy)
+                let mut brain =
+                    BotBrain::new_internal(game_seed, net_id, slot, difficulty, params, policy);
+                brain.all_bot_net_ids = sorted_ids.clone();
+                brain
             })
             .collect();
         Self {
@@ -916,11 +923,15 @@ impl BotMatchRoster {
         let mut sorted = bot_configs.to_vec();
         sorted.sort_by_key(|&(id, _, _)| id);
         sorted.dedup_by_key(|(id, _, _)| *id);
+        let all_ids: Vec<u8> = sorted.iter().map(|&(id, _, _)| id).collect();
         let bots = sorted
             .into_iter()
             .enumerate()
             .map(|(slot, (net_id, params, policy))| {
-                BotBrain::with_params_and_policy(game_seed, net_id, slot, params, policy)
+                let mut brain =
+                    BotBrain::with_params_and_policy(game_seed, net_id, slot, params, policy);
+                brain.all_bot_net_ids = all_ids.clone();
+                brain
             })
             .collect();
         Self {

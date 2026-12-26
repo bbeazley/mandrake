@@ -263,6 +263,34 @@ impl BotWorldView for TflWorldView<'_> {
         teammates.iter().all(|&other| bot_player_index < other)
     }
 
+    fn team_has_human_player(&self, team: i16, bot_net_ids: &[u8]) -> bool {
+        if bot_net_ids.is_empty() || team < 0 {
+            return false;
+        }
+        let dropped = self.sim.dropped_players();
+        self.sim
+            .data
+            .film
+            .header
+            .players
+            .iter()
+            .enumerate()
+            .any(|(idx, p)| {
+                if dropped.contains(&idx) || p.flags & 0x44 != 0 {
+                    return false;
+                }
+                let Ok(net_id) = u8::try_from(p.net_id) else {
+                    return false;
+                };
+                if bot_net_ids.contains(&net_id) {
+                    return false;
+                }
+                self.sim
+                    .player_team_for_net_id(net_id)
+                    .is_some_and(|(_, p_team)| p_team == team)
+            })
+    }
+
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
         team_a >= 0 && team_a == team_b
     }

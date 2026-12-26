@@ -6,7 +6,7 @@ use super::formation_spacing::{
 };
 use super::snapshot::{
     estimate_engagement_trade, is_sandwiched_in_ffa, rivals_actively_brawling,
-    rivals_closer_to_each_other_than_us, select_target_enemy_cluster_for_team,
+    rivals_closer_to_each_other_than_us, select_target_enemy_cluster_detail,
 };
 use super::{MAX_ADVANCE_STEP_WU, ModePostureCtx, StrategicPosture};
 use crate::params::BotParams;
@@ -95,9 +95,26 @@ pub(super) fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
             }
         )
     });
+    let preferred_team = game_plan.and_then(|gp| match gp.phase {
+        GamePhase::DecisiveCommit { target_team } => target_team,
+        _ => None,
+    });
+    let selected_target = select_target_enemy_cluster_detail(snapshot, params, preferred_team);
+    let (target_pos, target_val) =
+        selected_target.map_or((snapshot.army_center, 0), |t| (t.center, t.combat_value));
+    let dist_to_target = distance2d(
+        target_pos.0 - snapshot.army_center.0,
+        target_pos.1 - snapshot.army_center.1,
+    );
+    let engage_uncontested_human = params.human_target_bias_pct > 0
+        && selected_target.is_some_and(|t| t.healthy_unengaged_human)
+        && dist_to_target <= 22 * WORLD_UNITS_PER_CELL
+        && i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 85;
+
     let multi_ffa_hold_ratio_pct = (params.ffa_hold_value_ratio_pct + 25).clamp(105, 120);
     let rivals_brawling = rivals_actively_brawling(snapshot);
     let multi_ffa_patient_hold = !combat_stale
+        && !engage_uncontested_human
         && active_enemy_teams >= 3
         && healthy_enemy_teams >= 3
         && non_aggressor
@@ -111,12 +128,6 @@ pub(super) fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
         };
     let hold_ffa = (!combat_stale && outnumbered_ffa) || sandwiched_ffa || multi_ffa_patient_hold;
 
-    let preferred_team = game_plan.and_then(|gp| match gp.phase {
-        GamePhase::DecisiveCommit { target_team } => target_team,
-        _ => None,
-    });
-    let (target_pos, target_val) =
-        select_target_enemy_cluster_for_team(snapshot, params, preferred_team);
     let trade = estimate_engagement_trade(
         snapshot.army_center,
         target_pos,
@@ -124,10 +135,6 @@ pub(super) fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
         snapshot,
         terrain,
         params,
-    );
-    let dist_to_target = distance2d(
-        target_pos.0 - snapshot.army_center.0,
-        target_pos.1 - snapshot.army_center.1,
     );
     let terrain_pen = trade.uphill_penalty + trade.wet_penalty + trade.choke_penalty;
     let sample_dz = world.sample_ground_z(target_pos) - world.sample_ground_z(snapshot.army_center);

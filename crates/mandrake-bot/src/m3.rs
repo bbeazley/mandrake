@@ -255,6 +255,19 @@ impl BotWorldView for M3WorldView<'_> {
         teammates.iter().all(|&other| bot_player_index < other)
     }
 
+    fn team_has_human_player(&self, team: i16, bot_net_ids: &[u8]) -> bool {
+        if bot_net_ids.is_empty() || team < 0 {
+            return false;
+        }
+        self.sim.mp_state.players.iter().any(|p| {
+            !p.dropped
+                && !p.is_observer
+                && !p.is_computer
+                && p.team == team
+                && u8::try_from(p.net_id).is_ok_and(|net_id| !bot_net_ids.contains(&net_id))
+        })
+    }
+
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
         team_a >= 0 && team_b >= 0 && self.sim.data.teams_are_allied(team_a, team_b)
     }

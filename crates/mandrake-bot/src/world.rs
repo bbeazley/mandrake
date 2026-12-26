@@ -252,6 +252,10 @@ pub trait BotWorldView {
         teammates.iter().all(|&other| bot_player_index < other)
     }
 
+    fn team_has_human_player(&self, _team: i16, _bot_net_ids: &[u8]) -> bool {
+        false
+    }
+
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool;
 
     fn map_cells(&self) -> (i32, i32);

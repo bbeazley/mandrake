@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mandrake_rec::WORLD_UNITS_PER_CELL;
 use mandrake_sim::Simulation;
@@ -34,8 +34,24 @@ pub struct WorldSnapshot {
     pub enemy_points: Vec<((i32, i32), i32)>,
     pub prey_points: Vec<((i32, i32), i32)>,
     pub enemy_by_team: BTreeMap<i16, i32>,
+    pub human_enemy_teams: BTreeSet<i16>,
     pub enemy_clusters: Vec<EnemyCluster>,
     pub prey_clusters: Vec<EnemyCluster>,
+}
+
+impl WorldSnapshot {
+    pub fn populate_human_enemy_teams<W: BotWorldView + ?Sized>(
+        &mut self,
+        world: &W,
+        bot_net_ids: &[u8],
+    ) {
+        self.human_enemy_teams.clear();
+        for &team in self.enemy_by_team.keys() {
+            if world.team_has_human_player(team, bot_net_ids) {
+                self.human_enemy_teams.insert(team);
+            }
+        }
+    }
 }
 
 pub fn build_world_snapshot(
@@ -192,6 +208,7 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
         enemy_points,
         prey_points,
         enemy_by_team,
+        human_enemy_teams: BTreeSet::new(),
         enemy_clusters,
         prey_clusters,
     }
@@ -355,15 +372,50 @@ pub(super) fn rivals_closer_to_each_other_than_us(snapshot: &WorldSnapshot) -> b
     rival_dist <= our_nearest + 4 * WORLD_UNITS_PER_CELL
 }
 
-pub(super) fn select_target_enemy_cluster_for_team(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SelectedEnemyCluster {
+    pub center: (i32, i32),
+    pub combat_value: i32,
+    pub healthy_unengaged_human: bool,
+}
+
+pub(super) fn is_healthy_unengaged_human_cluster(
+    snapshot: &WorldSnapshot,
+    cluster: &EnemyCluster,
+    strongest_enemy: i32,
+    other_enemy_support: i32,
+) -> bool {
+    if strongest_enemy <= 0
+        || other_enemy_support != 0
+        || !snapshot.human_enemy_teams.contains(&cluster.team)
+    {
+        return false;
+    }
+    let team_val = snapshot
+        .enemy_by_team
+        .get(&cluster.team)
+        .copied()
+        .unwrap_or(cluster.combat_value);
+    i64::from(team_val) * 100 >= i64::from(strongest_enemy) * 85
+}
+
+pub(super) fn select_target_enemy_cluster_detail(
     snapshot: &WorldSnapshot,
     params: &BotParams,
     preferred_team: Option<i16>,
-) -> ((i32, i32), i32) {
+) -> Option<SelectedEnemyCluster> {
     let has_preferred =
         preferred_team.is_some_and(|team| snapshot.enemy_clusters.iter().any(|c| c.team == team));
     let dist_w = i64::from(params.cluster_distance_weight.max(1));
-    let mut best: Option<(i64, (i32, i32), i32)> = None;
+    let ffa_multi_enemy = snapshot.enemy_by_team.len() >= 2;
+    let strongest_enemy = if ffa_multi_enemy {
+        snapshot.enemy_by_team.values().copied().max().unwrap_or(0)
+    } else {
+        0
+    };
+    let apply_human_bias = ffa_multi_enemy && params.human_target_bias_pct > 0;
+    let human_bias = i64::from(params.human_target_bias_pct.clamp(0, 50));
+    let mut best: Option<(i64, SelectedEnemyCluster)> = None;
     for c in &snapshot.enemy_clusters {
         if has_preferred && Some(c.team) != preferred_team {
             continue;
@@ -382,15 +434,42 @@ pub(super) fn select_target_enemy_cluster_for_team(
             })
             .map(|other| other.combat_value)
             .sum();
-        let cost = (i64::from(dist) * dist_w) / 2
+        let healthy_unengaged_human = ffa_multi_enemy
+            && is_healthy_unengaged_human_cluster(
+                snapshot,
+                c,
+                strongest_enemy,
+                other_enemy_support,
+            );
+        let mut cost = (i64::from(dist) * dist_w) / 2
             + i64::from(c.combat_value) * 3
             + i64::from(other_enemy_support) * 2;
+        if apply_human_bias && healthy_unengaged_human {
+            cost = (cost * (100 - human_bias)) / 100;
+        }
         let score = -cost;
-        if best.is_none_or(|(b, _, _)| score > b) {
-            best = Some((score, c.center, c.combat_value));
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((
+                score,
+                SelectedEnemyCluster {
+                    center: c.center,
+                    combat_value: c.combat_value,
+                    healthy_unengaged_human,
+                },
+            ));
         }
     }
-    best.map_or((snapshot.army_center, 0), |(_, pos, val)| (pos, val))
+    best.map(|(_, selected)| selected)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn select_target_enemy_cluster_for_team(
+    snapshot: &WorldSnapshot,
+    params: &BotParams,
+    preferred_team: Option<i16>,
+) -> ((i32, i32), i32) {
+    select_target_enemy_cluster_detail(snapshot, params, preferred_team)
+        .map_or((snapshot.army_center, 0), |t| (t.center, t.combat_value))
 }
 
 pub(super) fn nearest_enemy_position(

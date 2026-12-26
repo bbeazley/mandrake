@@ -179,6 +179,10 @@ impl BotWorldView for Myth2WorldView<'_> {
         engine_is_team_captain(&self.sim.engine, bot_player_index, bot_team)
     }
 
+    fn team_has_human_player(&self, team: i16, bot_net_ids: &[u8]) -> bool {
+        engine_team_has_human_player(&self.sim.engine, team, bot_net_ids)
+    }
+
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
         self.sim.engine.teams_are_allied(team_a, team_b)
     }
@@ -468,6 +472,10 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
 
     fn is_team_captain(&self, bot_player_index: i16, bot_team: i16) -> bool {
         engine_is_team_captain(self.world, bot_player_index, bot_team)
+    }
+
+    fn team_has_human_player(&self, team: i16, bot_net_ids: &[u8]) -> bool {
+        engine_team_has_human_player(self.world, team, bot_net_ids)
     }
 
     fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
@@ -819,6 +827,17 @@ fn engine_is_team_captain(world: &EngineWorld, bot_player_index: i16, bot_team: 
     }
     let teammates = engine_team_teammates(world, bot_player_index, bot_team);
     teammates.iter().all(|&other| bot_player_index < other)
+}
+
+fn engine_team_has_human_player(world: &EngineWorld, team: i16, bot_net_ids: &[u8]) -> bool {
+    if bot_net_ids.is_empty() || team < 0 {
+        return false;
+    }
+    world.players.players.iter().any(|pl| {
+        pl.flags & 0x44 == 0
+            && i16::from(pl.team) == team
+            && u8::try_from(pl.id).is_ok_and(|net_id| !bot_net_ids.contains(&net_id))
+    })
 }
 
 fn engine_map_cells(world: &EngineWorld) -> (i32, i32) {
