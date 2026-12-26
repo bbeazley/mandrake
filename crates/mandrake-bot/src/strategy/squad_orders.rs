@@ -1941,62 +1941,7 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             .map(|&idx| roles.unit_profile(world, idx).max_range)
             .max()
             .unwrap_or(8 * WORLD_UNITS_PER_CELL);
-        let ranged_anchor = if has_ranged_and_artillery {
-            offset_relative_to_axis(front_anchor, threat_pos, 0, 3 * WORLD_UNITS_PER_CELL)
-        } else {
-            front_anchor
-        };
         let ranged_standoff = params.support_standoff_wu.max(4 * WORLD_UNITS_PER_CELL);
-        let raw_perch = if let Some(perch) = explicit_perch {
-            if has_ranged_and_artillery {
-                offset_relative_to_axis(perch, threat_pos, 0, 2 * WORLD_UNITS_PER_CELL + 256)
-            } else {
-                perch
-            }
-        } else if !snapshot.friendly_vanguard.is_empty() {
-            terrain.choose_support_perch_with_los_view(
-                los_world,
-                ranged_anchor,
-                threat_pos,
-                false,
-                max_range,
-                false,
-                ranged_standoff,
-                params.perch_elevation_weight,
-                influence,
-            )
-        } else {
-            ranged_anchor
-        };
-        let perch = separate_squad_goal(
-            &GoalSeparationSpec {
-                goal: raw_perch,
-                anchor: front_anchor,
-                threat: threat_pos,
-                avoid: &friendly_anchors,
-                min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
-                preferred_lateral_sign: 1,
-                forbid_deep_media: false,
-            },
-            terrain,
-        );
-        ranged_goal = Some(perch);
-        friendly_anchors.push(perch);
-        let facing = arctangent(
-            threat_pos.0.wrapping_sub(perch.0),
-            threat_pos.1.wrapping_sub(perch.1),
-        );
-        let ids: Vec<u16> = snapshot
-            .friendly_ranged
-            .iter()
-            .copied()
-            .filter_map(|idx| {
-                let u = world.unit(idx)?;
-                ((urgent_hill_commit || !u.skip_ranged_squad_move)
-                    && !micro_memory.is_unit_micro_moving(u.id, tick))
-                .then_some(u.id)
-            })
-            .collect();
         let ranged_form = if aoe_nearby {
             FORMATION_LOOSE_LINE
         } else if let Some(rec) = plan.recommended_formation
@@ -2009,28 +1954,270 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
         } else {
             FORMATION_STAGGERED_LINE
         };
-        if !ids.is_empty()
-            && should_send_squad_move(
-                &memory.ranged,
-                perch,
-                facing,
-                ids.len(),
-                tick,
-                hysteresis_wu,
-            )
+        let free_ranged: Vec<usize> = snapshot
+            .friendly_ranged
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                world.unit(idx).is_some_and(|u| {
+                    (urgent_hill_commit || !u.skip_ranged_squad_move)
+                        && !micro_memory.is_unit_micro_moving(u.id, tick)
+                })
+            })
+            .collect();
+
+        if let StrategicPosture::CaptureTheFlag {
+            home_flag: Some(hf),
+            attack_flag: Some(af),
+            home_under_threat,
+            defense_pos,
+            threat_pos: ctf_threat,
+        } = plan.posture
+            && free_ranged.len() >= 2
         {
-            let start =
-                squad_center_for_ids(world, &snapshot.friendly_ranged, &ids, snapshot.army_center);
-            let waypoints = terrain.plan_waypoints(start, perch, None, PathOptions::default());
-            if let Some(pkt) = encoder.encode_movement(
-                bot_net_id,
-                &ids,
-                &waypoints,
-                Some(ranged_form),
-                Some(facing),
-            ) {
-                record_squad_move(&mut memory.ranged, perch, facing, ids.len(), tick);
-                out.push(pkt);
+            let mut by_home_dist = free_ranged;
+            by_home_dist.sort_by_key(|&idx| {
+                world.unit(idx).map_or(i32::MAX, |u| {
+                    distance2d(u.position.0 - hf.0, u.position.1 - hf.1)
+                })
+            });
+            let defense_count = if home_under_threat {
+                ((by_home_dist.len() * 3 + 2) / 4).max(1)
+            } else {
+                (by_home_dist.len() / 3)
+                    .max(1)
+                    .min(by_home_dist.len().saturating_sub(1))
+            };
+            let defense_slots = &by_home_dist[..defense_count];
+            let attack_slots = &by_home_dist[defense_count..];
+            let defense_ids: Vec<u16> = defense_slots
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+                .collect();
+            let attack_ids: Vec<u16> = attack_slots
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+                .collect();
+
+            if !defense_ids.is_empty() && out.len() < budget_left {
+                let def_threat = nearest_enemy_position(snapshot, hf).unwrap_or(ctf_threat);
+                let raw_def_perch = if !snapshot.friendly_vanguard.is_empty() {
+                    terrain.choose_support_perch_with_los_view(
+                        los_world,
+                        defense_pos,
+                        def_threat,
+                        false,
+                        max_range,
+                        false,
+                        ranged_standoff,
+                        params.perch_elevation_weight,
+                        influence,
+                    )
+                } else {
+                    defense_pos
+                };
+                let def_perch = separate_squad_goal(
+                    &GoalSeparationSpec {
+                        goal: raw_def_perch,
+                        anchor: defense_pos,
+                        threat: def_threat,
+                        avoid: &friendly_anchors,
+                        min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
+                        preferred_lateral_sign: 1,
+                        forbid_deep_media: false,
+                    },
+                    terrain,
+                );
+                ranged_goal = Some(def_perch);
+                friendly_anchors.push(def_perch);
+                let def_facing = arctangent(
+                    def_threat.0.wrapping_sub(def_perch.0),
+                    def_threat.1.wrapping_sub(def_perch.1),
+                );
+                if should_send_squad_move(
+                    &memory.ranged,
+                    def_perch,
+                    def_facing,
+                    defense_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                ) {
+                    let start = squad_center_for_ids(
+                        world,
+                        defense_slots,
+                        &defense_ids,
+                        snapshot.army_center,
+                    );
+                    let waypoints =
+                        terrain.plan_waypoints(start, def_perch, None, PathOptions::default());
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &defense_ids,
+                        &waypoints,
+                        Some(ranged_form),
+                        Some(def_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.ranged,
+                            def_perch,
+                            def_facing,
+                            defense_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
+                }
+            }
+
+            if !attack_ids.is_empty() && out.len() < budget_left {
+                let atk_center = crate::world::unit_centerpoint(world, attack_slots);
+                let atk_anchor =
+                    terrain.choose_vanguard_anchor(atk_center, af, MAX_ADVANCE_STEP_WU, influence);
+                let atk_threat = nearest_enemy_position(snapshot, af).unwrap_or(af);
+                let raw_atk_perch = if !snapshot.friendly_vanguard.is_empty() {
+                    terrain.choose_support_perch_with_los_view(
+                        los_world,
+                        atk_anchor,
+                        atk_threat,
+                        false,
+                        max_range,
+                        false,
+                        ranged_standoff,
+                        params.perch_elevation_weight,
+                        influence,
+                    )
+                } else {
+                    atk_anchor
+                };
+                let atk_perch = separate_squad_goal(
+                    &GoalSeparationSpec {
+                        goal: raw_atk_perch,
+                        anchor: atk_anchor,
+                        threat: atk_threat,
+                        avoid: &friendly_anchors,
+                        min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
+                        preferred_lateral_sign: 1,
+                        forbid_deep_media: false,
+                    },
+                    terrain,
+                );
+                friendly_anchors.push(atk_perch);
+                let atk_facing = arctangent(
+                    atk_threat.0.wrapping_sub(atk_perch.0),
+                    atk_threat.1.wrapping_sub(atk_perch.1),
+                );
+                if should_send_squad_move(
+                    &memory.ranged_attack,
+                    atk_perch,
+                    atk_facing,
+                    attack_ids.len(),
+                    tick,
+                    hysteresis_wu,
+                ) {
+                    let waypoints = terrain.plan_waypoints(
+                        atk_center,
+                        atk_perch,
+                        Some(influence),
+                        PathOptions {
+                            avoid_wet: false,
+                            enemy_threat_weight: FLANK_THREAT_WEIGHT,
+                            max_waypoints: MAX_WAYPOINTS,
+                        },
+                    );
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &attack_ids,
+                        &waypoints,
+                        Some(ranged_form),
+                        Some(atk_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.ranged_attack,
+                            atk_perch,
+                            atk_facing,
+                            attack_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
+                }
+            }
+        } else {
+            let ranged_anchor = if has_ranged_and_artillery {
+                offset_relative_to_axis(front_anchor, threat_pos, 0, 3 * WORLD_UNITS_PER_CELL)
+            } else {
+                front_anchor
+            };
+            let raw_perch = if let Some(perch) = explicit_perch {
+                if has_ranged_and_artillery {
+                    offset_relative_to_axis(perch, threat_pos, 0, 2 * WORLD_UNITS_PER_CELL + 256)
+                } else {
+                    perch
+                }
+            } else if !snapshot.friendly_vanguard.is_empty() {
+                terrain.choose_support_perch_with_los_view(
+                    los_world,
+                    ranged_anchor,
+                    threat_pos,
+                    false,
+                    max_range,
+                    false,
+                    ranged_standoff,
+                    params.perch_elevation_weight,
+                    influence,
+                )
+            } else {
+                ranged_anchor
+            };
+            let perch = separate_squad_goal(
+                &GoalSeparationSpec {
+                    goal: raw_perch,
+                    anchor: front_anchor,
+                    threat: threat_pos,
+                    avoid: &friendly_anchors,
+                    min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
+                    preferred_lateral_sign: 1,
+                    forbid_deep_media: false,
+                },
+                terrain,
+            );
+            ranged_goal = Some(perch);
+            friendly_anchors.push(perch);
+            let facing = arctangent(
+                threat_pos.0.wrapping_sub(perch.0),
+                threat_pos.1.wrapping_sub(perch.1),
+            );
+            let ids: Vec<u16> = free_ranged
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+                .collect();
+            if !ids.is_empty()
+                && should_send_squad_move(
+                    &memory.ranged,
+                    perch,
+                    facing,
+                    ids.len(),
+                    tick,
+                    hysteresis_wu,
+                )
+            {
+                let start = squad_center_for_ids(
+                    world,
+                    &snapshot.friendly_ranged,
+                    &ids,
+                    snapshot.army_center,
+                );
+                let waypoints = terrain.plan_waypoints(start, perch, None, PathOptions::default());
+                if let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &ids,
+                    &waypoints,
+                    Some(ranged_form),
+                    Some(facing),
+                ) {
+                    record_squad_move(&mut memory.ranged, perch, facing, ids.len(), tick);
+                    out.push(pkt);
+                }
             }
         }
     }
@@ -2042,107 +2229,305 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             .map(|&idx| roles.unit_profile(world, idx).max_range)
             .max()
             .unwrap_or(7 * WORLD_UNITS_PER_CELL);
-        let art_anchor = if has_ranged_and_artillery {
-            offset_relative_to_axis(front_anchor, threat_pos, 0, -3 * WORLD_UNITS_PER_CELL)
-        } else {
-            front_anchor
-        };
         let art_standoff = (params.support_standoff_wu + 2 * WORLD_UNITS_PER_CELL)
             .clamp(6 * WORLD_UNITS_PER_CELL, 9 * WORLD_UNITS_PER_CELL);
-        let raw_perch = explicit_perch
-            .map(|p| {
-                if has_ranged_and_artillery {
-                    offset_relative_to_axis(
-                        p,
-                        threat_pos,
-                        WORLD_UNITS_PER_CELL,
-                        -(2 * WORLD_UNITS_PER_CELL + 256),
-                    )
-                } else {
-                    p
-                }
+        let free_artillery: Vec<usize> = snapshot
+            .friendly_artillery
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                world
+                    .unit(idx)
+                    .is_some_and(|u| !micro_memory.is_unit_micro_moving(u.id, tick))
             })
-            .unwrap_or_else(|| {
-                terrain.choose_support_perch_with_los_view(
+            .collect();
+
+        if let StrategicPosture::CaptureTheFlag {
+            home_flag: Some(hf),
+            attack_flag: Some(af),
+            home_under_threat,
+            defense_pos,
+            threat_pos: ctf_threat,
+        } = plan.posture
+            && free_artillery.len() >= 2
+        {
+            let mut by_home_dist = free_artillery;
+            by_home_dist.sort_by_key(|&idx| {
+                world.unit(idx).map_or(i32::MAX, |u| {
+                    distance2d(u.position.0 - hf.0, u.position.1 - hf.1)
+                })
+            });
+            let defense_count = if home_under_threat {
+                ((by_home_dist.len() * 3 + 2) / 4).max(1)
+            } else {
+                (by_home_dist.len() / 3)
+                    .max(1)
+                    .min(by_home_dist.len().saturating_sub(1))
+            };
+            let defense_slots = &by_home_dist[..defense_count];
+            let attack_slots = &by_home_dist[defense_count..];
+            let defense_ids: Vec<u16> = defense_slots
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+                .collect();
+            let attack_ids: Vec<u16> = attack_slots
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+                .collect();
+
+            if !defense_ids.is_empty() && out.len() < budget_left {
+                let def_threat = nearest_enemy_position(snapshot, hf).unwrap_or(ctf_threat);
+                let raw_def_perch = terrain.choose_support_perch_with_los_view(
                     los_world,
-                    art_anchor,
-                    threat_pos,
+                    defense_pos,
+                    def_threat,
                     true,
                     max_range,
                     true,
                     art_standoff,
                     params.perch_elevation_weight,
                     influence,
-                )
-            });
-        let perch = separate_squad_goal(
-            &GoalSeparationSpec {
-                goal: raw_perch,
-                anchor: front_anchor,
-                threat: threat_pos,
-                avoid: &friendly_anchors,
-                min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
-                preferred_lateral_sign: -1,
-                forbid_deep_media: true,
-            },
-            terrain,
-        );
-        artillery_goal = Some(perch);
-        friendly_anchors.push(perch);
-        let facing = arctangent(
-            threat_pos.0.wrapping_sub(perch.0),
-            threat_pos.1.wrapping_sub(perch.1),
-        );
-        let ids: Vec<u16> = snapshot
-            .friendly_artillery
-            .iter()
-            .copied()
-            .filter_map(|idx| {
-                let u = world.unit(idx)?;
-                (!micro_memory.is_unit_micro_moving(u.id, tick)).then_some(u.id)
-            })
-            .collect();
-        let in_deep_water = snapshot.friendly_artillery.iter().any(|&idx| {
-            world.unit(idx).is_some_and(|u| {
-                terrain.tile_at_world(u.position.0, u.position.1).media == MediaDepth::Deep
-            })
-        });
-        if !ids.is_empty()
-            && (in_deep_water
-                || should_send_squad_move(
-                    &memory.artillery,
-                    perch,
-                    facing,
-                    ids.len(),
-                    tick,
-                    hysteresis_wu,
-                ))
-        {
-            let start = squad_center_for_ids(
-                world,
-                &snapshot.friendly_artillery,
-                &ids,
-                snapshot.army_center,
-            );
-            let waypoints = terrain.plan_waypoints(
-                start,
-                perch,
-                None,
-                PathOptions {
-                    avoid_wet: true,
-                    enemy_threat_weight: 0,
-                    max_waypoints: MAX_WAYPOINTS,
+                );
+                let def_perch = separate_squad_goal(
+                    &GoalSeparationSpec {
+                        goal: raw_def_perch,
+                        anchor: defense_pos,
+                        threat: def_threat,
+                        avoid: &friendly_anchors,
+                        min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
+                        preferred_lateral_sign: -1,
+                        forbid_deep_media: true,
+                    },
+                    terrain,
+                );
+                artillery_goal = Some(def_perch);
+                friendly_anchors.push(def_perch);
+                let def_facing = arctangent(
+                    def_threat.0.wrapping_sub(def_perch.0),
+                    def_threat.1.wrapping_sub(def_perch.1),
+                );
+                let in_deep_water = defense_slots.iter().any(|&idx| {
+                    world.unit(idx).is_some_and(|u| {
+                        terrain.tile_at_world(u.position.0, u.position.1).media == MediaDepth::Deep
+                    })
+                });
+                if in_deep_water
+                    || should_send_squad_move(
+                        &memory.artillery,
+                        def_perch,
+                        def_facing,
+                        defense_ids.len(),
+                        tick,
+                        hysteresis_wu,
+                    )
+                {
+                    let start = squad_center_for_ids(
+                        world,
+                        defense_slots,
+                        &defense_ids,
+                        snapshot.army_center,
+                    );
+                    let waypoints = terrain.plan_waypoints(
+                        start,
+                        def_perch,
+                        None,
+                        PathOptions {
+                            avoid_wet: true,
+                            enemy_threat_weight: 0,
+                            max_waypoints: MAX_WAYPOINTS,
+                        },
+                    );
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &defense_ids,
+                        &waypoints,
+                        Some(FORMATION_LOOSE_LINE),
+                        Some(def_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.artillery,
+                            def_perch,
+                            def_facing,
+                            defense_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
+                }
+            }
+
+            if !attack_ids.is_empty() && out.len() < budget_left {
+                let atk_center = crate::world::unit_centerpoint(world, attack_slots);
+                let atk_anchor =
+                    terrain.choose_vanguard_anchor(atk_center, af, MAX_ADVANCE_STEP_WU, influence);
+                let atk_threat = nearest_enemy_position(snapshot, af).unwrap_or(af);
+                let raw_atk_perch = terrain.choose_support_perch_with_los_view(
+                    los_world,
+                    atk_anchor,
+                    atk_threat,
+                    true,
+                    max_range,
+                    true,
+                    art_standoff,
+                    params.perch_elevation_weight,
+                    influence,
+                );
+                let atk_perch = separate_squad_goal(
+                    &GoalSeparationSpec {
+                        goal: raw_atk_perch,
+                        anchor: atk_anchor,
+                        threat: atk_threat,
+                        avoid: &friendly_anchors,
+                        min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
+                        preferred_lateral_sign: -1,
+                        forbid_deep_media: true,
+                    },
+                    terrain,
+                );
+                friendly_anchors.push(atk_perch);
+                let atk_facing = arctangent(
+                    atk_threat.0.wrapping_sub(atk_perch.0),
+                    atk_threat.1.wrapping_sub(atk_perch.1),
+                );
+                let in_deep_water = attack_slots.iter().any(|&idx| {
+                    world.unit(idx).is_some_and(|u| {
+                        terrain.tile_at_world(u.position.0, u.position.1).media == MediaDepth::Deep
+                    })
+                });
+                if in_deep_water
+                    || should_send_squad_move(
+                        &memory.artillery_attack,
+                        atk_perch,
+                        atk_facing,
+                        attack_ids.len(),
+                        tick,
+                        hysteresis_wu,
+                    )
+                {
+                    let waypoints = terrain.plan_waypoints(
+                        atk_center,
+                        atk_perch,
+                        None,
+                        PathOptions {
+                            avoid_wet: true,
+                            enemy_threat_weight: 0,
+                            max_waypoints: MAX_WAYPOINTS,
+                        },
+                    );
+                    if let Some(pkt) = encoder.encode_movement(
+                        bot_net_id,
+                        &attack_ids,
+                        &waypoints,
+                        Some(FORMATION_LOOSE_LINE),
+                        Some(atk_facing),
+                    ) {
+                        record_squad_move(
+                            &mut memory.artillery_attack,
+                            atk_perch,
+                            atk_facing,
+                            attack_ids.len(),
+                            tick,
+                        );
+                        out.push(pkt);
+                    }
+                }
+            }
+        } else {
+            let art_anchor = if has_ranged_and_artillery {
+                offset_relative_to_axis(front_anchor, threat_pos, 0, -3 * WORLD_UNITS_PER_CELL)
+            } else {
+                front_anchor
+            };
+            let raw_perch = explicit_perch
+                .map(|p| {
+                    if has_ranged_and_artillery {
+                        offset_relative_to_axis(
+                            p,
+                            threat_pos,
+                            WORLD_UNITS_PER_CELL,
+                            -(2 * WORLD_UNITS_PER_CELL + 256),
+                        )
+                    } else {
+                        p
+                    }
+                })
+                .unwrap_or_else(|| {
+                    terrain.choose_support_perch_with_los_view(
+                        los_world,
+                        art_anchor,
+                        threat_pos,
+                        true,
+                        max_range,
+                        true,
+                        art_standoff,
+                        params.perch_elevation_weight,
+                        influence,
+                    )
+                });
+            let perch = separate_squad_goal(
+                &GoalSeparationSpec {
+                    goal: raw_perch,
+                    anchor: front_anchor,
+                    threat: threat_pos,
+                    avoid: &friendly_anchors,
+                    min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
+                    preferred_lateral_sign: -1,
+                    forbid_deep_media: true,
                 },
+                terrain,
             );
-            if let Some(pkt) = encoder.encode_movement(
-                bot_net_id,
-                &ids,
-                &waypoints,
-                Some(FORMATION_LOOSE_LINE),
-                Some(facing),
-            ) {
-                record_squad_move(&mut memory.artillery, perch, facing, ids.len(), tick);
-                out.push(pkt);
+            artillery_goal = Some(perch);
+            friendly_anchors.push(perch);
+            let facing = arctangent(
+                threat_pos.0.wrapping_sub(perch.0),
+                threat_pos.1.wrapping_sub(perch.1),
+            );
+            let ids: Vec<u16> = free_artillery
+                .iter()
+                .filter_map(|&idx| world.unit(idx).map(|u| u.id))
+                .collect();
+            let in_deep_water = snapshot.friendly_artillery.iter().any(|&idx| {
+                world.unit(idx).is_some_and(|u| {
+                    terrain.tile_at_world(u.position.0, u.position.1).media == MediaDepth::Deep
+                })
+            });
+            if !ids.is_empty()
+                && (in_deep_water
+                    || should_send_squad_move(
+                        &memory.artillery,
+                        perch,
+                        facing,
+                        ids.len(),
+                        tick,
+                        hysteresis_wu,
+                    ))
+            {
+                let start = squad_center_for_ids(
+                    world,
+                    &snapshot.friendly_artillery,
+                    &ids,
+                    snapshot.army_center,
+                );
+                let waypoints = terrain.plan_waypoints(
+                    start,
+                    perch,
+                    None,
+                    PathOptions {
+                        avoid_wet: true,
+                        enemy_threat_weight: 0,
+                        max_waypoints: MAX_WAYPOINTS,
+                    },
+                );
+                if let Some(pkt) = encoder.encode_movement(
+                    bot_net_id,
+                    &ids,
+                    &waypoints,
+                    Some(FORMATION_LOOSE_LINE),
+                    Some(facing),
+                ) {
+                    record_squad_move(&mut memory.artillery, perch, facing, ids.len(), tick);
+                    out.push(pkt);
+                }
             }
         }
     }

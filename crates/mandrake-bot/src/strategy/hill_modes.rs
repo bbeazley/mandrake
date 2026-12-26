@@ -5,7 +5,8 @@ use super::body_count::{
     compute_screen_position, evaluate_body_count_posture, evaluate_body_count_posture_with_plan,
 };
 use super::formation_spacing::{
-    enemy_strength_near, melee_under_ranged_threat, safe_ranged_standoff_wu,
+    enemy_strength_near, melee_under_ranged_threat, nearest_enemy_ranged_threat,
+    safe_ranged_standoff_wu,
 };
 use super::snapshot::{friendly_unit_count, nearest_enemy_position};
 use super::{
@@ -13,14 +14,12 @@ use super::{
     LMOTH_HILL_WATCH_EXIT_HYSTERESIS_WU, LMOTH_OPENING_STAGE_TICKS, MAX_ADVANCE_STEP_WU,
     ModePostureCtx, STAMPEDE_CAPTURE_RADIUS, StrategicPosture,
 };
-use crate::params::BotParams;
 use crate::plan::{
     EMERGENCY_CONTACT_DIST_WU, GameDoctrine, GamePhase, KOTH_APPROACH_RADIUS_WU,
     KOTH_STALEMATE_TICKS, LMOTH_CONTROL_HOLD_TICKS, LMOTH_STAGE_HOLD_TICKS,
+    LMOTH_STAGE_POKE_HOLD_TICKS,
 };
 use crate::policy::MacroAction;
-use crate::strategy::WorldSnapshot;
-use crate::terrain::{InfluenceGrid, TerrainGrid};
 use crate::world::BotWorldView;
 
 pub(super) fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
@@ -32,8 +31,6 @@ pub(super) fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
         bot_team,
         params,
         snapshot,
-        terrain,
-        influence,
         primary_threat,
         active_enemy_teams,
         policy_eval,
@@ -42,25 +39,24 @@ pub(super) fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
     } = ctx;
     let (tick, bot_team, primary_threat, active_enemy_teams) =
         (*tick, *bot_team, *primary_threat, *active_enemy_teams);
-    let (world, params, snapshot, terrain, influence, policy_eval, game_plan) = (
-        *world,
-        *params,
-        *snapshot,
-        *terrain,
-        *influence,
-        *policy_eval,
-        *game_plan,
-    );
+    let (world, params, snapshot, policy_eval, game_plan) =
+        (*world, *params, *snapshot, *policy_eval, *game_plan);
 
     let Some(hill_pos) = select_hill_flag(world, bot_team, snapshot.army_center) else {
         return evaluate_body_count_posture_with_plan(ctx);
     };
     let threat_pos = nearest_enemy_position(snapshot, hill_pos).unwrap_or(primary_threat);
 
+    let we_hold_hill = (0..world.objective_flag_count())
+        .filter_map(|i| world.objective_flag(i))
+        .any(|f| f.position == hill_pos && f.holder_team == bot_team);
+    let is_endgame = match world.game_state() {
+        2 => world.game_timer() <= LMOTH_ENDGAME_TICKS,
+        1 | 3 | 4 => true,
+        _ => false,
+    };
+
     if active_enemy_teams == 1 {
-        let we_hold_hill = (0..world.objective_flag_count())
-            .filter_map(|i| world.objective_flag(i))
-            .any(|f| f.position == hill_pos && f.holder_team == bot_team);
         let enemy_value: i32 = snapshot.enemy_by_team.values().copied().sum();
         let enemy_far_from_hill = distance2d(threat_pos.0 - hill_pos.0, threat_pos.1 - hill_pos.1)
             > KOTH_APPROACH_RADIUS_WU;
@@ -81,10 +77,15 @@ pub(super) fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
         }
     }
 
+    if we_hold_hill
+        && !is_endgame
+        && let Some(counter) =
+            hill_holder_counter_engage_posture(hill_pos, KOTH_CAPTURE_RADIUS, threat_pos, ctx)
+    {
+        return counter;
+    }
+
     if active_enemy_teams >= 2 {
-        let we_hold_hill = (0..world.objective_flag_count())
-            .filter_map(|i| world.objective_flag(i))
-            .any(|f| f.position == hill_pos && f.holder_team == bot_team);
         let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
         let watch_rad = KOTH_CAPTURE_RADIUS + 4 * WORLD_UNITS_PER_CELL;
         let mut rival_teams_on_hill = Vec::new();
@@ -100,14 +101,7 @@ pub(super) fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
                 && crate::plan::healthy_enemy_team_count(snapshot) >= 3
                 && game_plan.is_none_or(|gp| gp.doctrine != GameDoctrine::TempoPush)
             {
-                return resolve_stage_outside_hill_posture(
-                    hill_pos,
-                    KOTH_CAPTURE_RADIUS,
-                    params,
-                    snapshot,
-                    terrain,
-                    influence,
-                );
+                return resolve_stage_outside_hill_posture(hill_pos, KOTH_CAPTURE_RADIUS, ctx);
             }
             if let Some(gp) = game_plan
                 && gp.doctrine == GameDoctrine::PatientThirdParty
@@ -116,14 +110,7 @@ pub(super) fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
                     GamePhase::ClaimPosition { .. } | GamePhase::SkirmishAndTrade
                 )
             {
-                return resolve_stage_outside_hill_posture(
-                    hill_pos,
-                    KOTH_CAPTURE_RADIUS,
-                    params,
-                    snapshot,
-                    terrain,
-                    influence,
-                );
+                return resolve_stage_outside_hill_posture(hill_pos, KOTH_CAPTURE_RADIUS, ctx);
             }
             let outnumbered = i64::from(snapshot.our_value) * 100
                 < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct);
@@ -134,14 +121,7 @@ pub(super) fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
                 let stage_s =
                     ((eval.macro_logits[MacroAction::StageNearObjective.index()] * w) / 100) + 200;
                 if stage_s > contest_s {
-                    return resolve_stage_outside_hill_posture(
-                        hill_pos,
-                        KOTH_CAPTURE_RADIUS,
-                        params,
-                        snapshot,
-                        terrain,
-                        influence,
-                    );
+                    return resolve_stage_outside_hill_posture(hill_pos, KOTH_CAPTURE_RADIUS, ctx);
                 }
             }
         }
@@ -154,16 +134,126 @@ pub(super) fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
     }
 }
 
-fn resolve_stage_outside_hill_posture(
+fn hill_holder_counter_engage_posture<W: BotWorldView + ?Sized>(
     hill_pos: (i32, i32),
     capture_radius: i32,
-    params: &BotParams,
-    snapshot: &WorldSnapshot,
-    terrain: &TerrainGrid,
-    influence: &InfluenceGrid,
+    threat_pos: (i32, i32),
+    ctx: &ModePostureCtx<'_, W>,
+) -> Option<StrategicPosture> {
+    let (tick, params, snapshot, terrain, influence, game_plan) = (
+        ctx.tick,
+        ctx.params,
+        ctx.snapshot,
+        ctx.terrain,
+        ctx.influence,
+        ctx.game_plan,
+    );
+    if snapshot.enemy_points.is_empty() {
+        return None;
+    }
+
+    let close_hill_rad = capture_radius + 3 * WORLD_UNITS_PER_CELL;
+    if distance2d(threat_pos.0 - hill_pos.0, threat_pos.1 - hill_pos.1) <= close_hill_rad {
+        return None;
+    }
+    let d_threat_army = distance2d(
+        threat_pos.0 - snapshot.army_center.0,
+        threat_pos.1 - snapshot.army_center.1,
+    );
+    if d_threat_army <= 5 * WORLD_UNITS_PER_CELL {
+        return None;
+    }
+
+    let ring_offset = (capture_radius / 3).min(WORLD_UNITS_PER_CELL + 256);
+    let taking_unreturned_fire =
+        game_plan.is_some_and(|gp| gp.took_recent_unreturned_loss(tick, snapshot.our_value));
+    let ranged_threat = nearest_enemy_ranged_threat(snapshot, snapshot.army_center)
+        .or_else(|| nearest_enemy_ranged_threat(snapshot, hill_pos));
+
+    let engage_pos = if let Some((rpos, rdist_army, _)) = ranged_threat {
+        let d_rpos_hill = distance2d(rpos.0 - hill_pos.0, rpos.1 - hill_pos.1);
+        if d_rpos_hill <= close_hill_rad {
+            return None;
+        }
+        let rim_dist = d_rpos_hill.saturating_sub(ring_offset).min(rdist_army);
+        let outside_our_reach = snapshot.our_ranged_value == 0
+            || rim_dist
+                > snapshot
+                    .our_max_range_wu
+                    .saturating_sub(WORLD_UNITS_PER_CELL);
+        if !outside_our_reach && !taking_unreturned_fire {
+            return None;
+        }
+        rpos
+    } else if taking_unreturned_fire
+        && d_threat_army
+            > snapshot
+                .our_max_range_wu
+                .saturating_sub(WORLD_UNITS_PER_CELL)
+    {
+        threat_pos
+    } else {
+        return None;
+    };
+
+    if params.enable_poke_and_screen
+        && snapshot.our_ranged_value > 0
+        && snapshot.our_ranged_value >= snapshot.enemy_ranged_value
+        && snapshot.our_max_range_wu >= snapshot.enemy_max_range_wu
+    {
+        let desired_standoff = (snapshot.our_max_range_wu - WORLD_UNITS_PER_CELL)
+            .clamp(6 * WORLD_UNITS_PER_CELL, 22 * WORLD_UNITS_PER_CELL);
+        let perch_pos = terrain.choose_high_ground_staging(
+            snapshot.army_center,
+            engage_pos,
+            (desired_standoff - 2 * WORLD_UNITS_PER_CELL).max(5 * WORLD_UNITS_PER_CELL),
+            desired_standoff + params.poke_standoff_margin_wu,
+            influence,
+        );
+        let screen_pos = compute_screen_position(perch_pos, engage_pos, terrain);
+        Some(StrategicPosture::PokeAndScreen {
+            perch_pos,
+            screen_pos,
+            threat_pos: engage_pos,
+        })
+    } else {
+        Some(StrategicPosture::Advance {
+            target_pos: engage_pos,
+        })
+    }
+}
+
+fn resolve_stage_outside_hill_posture<W: BotWorldView + ?Sized>(
+    hill_pos: (i32, i32),
+    capture_radius: i32,
+    ctx: &ModePostureCtx<'_, W>,
 ) -> StrategicPosture {
-    let min_standoff = capture_radius + 2 * WORLD_UNITS_PER_CELL;
-    let max_standoff = capture_radius + 7 * WORLD_UNITS_PER_CELL;
+    let (world, tick, params, snapshot, terrain, influence, game_plan) = (
+        ctx.world,
+        ctx.tick,
+        ctx.params,
+        ctx.snapshot,
+        ctx.terrain,
+        ctx.influence,
+        ctx.game_plan,
+    );
+    let max_weapon_range = snapshot.our_max_range_wu.max(snapshot.enemy_max_range_wu);
+    let extra_range = max_weapon_range
+        .saturating_sub(10 * WORLD_UNITS_PER_CELL)
+        .max(0);
+    let base_min = capture_radius + 2 * WORLD_UNITS_PER_CELL;
+    let base_max = capture_radius + 7 * WORLD_UNITS_PER_CELL;
+    let (map_w, map_h) = world.map_cells();
+    let margin = 3 * WORLD_UNITS_PER_CELL;
+    let max_x_dist = hill_pos.0.max(map_w * WORLD_UNITS_PER_CELL - hill_pos.0) - margin;
+    let max_y_dist = hill_pos.1.max(map_h * WORLD_UNITS_PER_CELL - hill_pos.1) - margin;
+    let map_reach = max_x_dist.max(max_y_dist).max(base_max);
+    let min_standoff = (base_min + extra_range)
+        .min(map_reach.saturating_sub(4 * WORLD_UNITS_PER_CELL))
+        .max(base_min);
+    let max_standoff = (min_standoff + 5 * WORLD_UNITS_PER_CELL)
+        .min(map_reach)
+        .max(min_standoff + 2 * WORLD_UNITS_PER_CELL);
     let stage_pos = terrain.choose_high_ground_staging(
         snapshot.army_center,
         hill_pos,
@@ -194,10 +284,37 @@ fn resolve_stage_outside_hill_posture(
         nearest_to_stage.1 - stage_pos.1,
     );
 
-    let enemy_closing_on_army = d_enemy_army <= 10 * WORLD_UNITS_PER_CELL;
+    let stage_poke_entered = game_plan.and_then(|gp| gp.lmoth_stage_poke_entered_tick);
+    let in_stage_poke = stage_poke_entered.is_some();
+    let poke_hold_max_dist = (16 * WORLD_UNITS_PER_CELL).max(
+        snapshot
+            .our_max_range_wu
+            .saturating_add(2 * WORLD_UNITS_PER_CELL),
+    );
+    let stage_poke_held = stage_poke_entered
+        .is_some_and(|entered| tick.saturating_sub(entered) < LMOTH_STAGE_POKE_HOLD_TICKS)
+        && d_enemy_army <= poke_hold_max_dist;
+
+    let close_army_radius = if in_stage_poke {
+        13 * WORLD_UNITS_PER_CELL
+    } else {
+        10 * WORLD_UNITS_PER_CELL
+    };
+    let close_stage_radius = if in_stage_poke {
+        13 * WORLD_UNITS_PER_CELL
+    } else {
+        10 * WORLD_UNITS_PER_CELL
+    };
+    let close_stage_army_radius = if in_stage_poke {
+        15 * WORLD_UNITS_PER_CELL
+    } else {
+        12 * WORLD_UNITS_PER_CELL
+    };
+
+    let enemy_closing_on_army = d_enemy_army <= close_army_radius || stage_poke_held;
     let enemy_closing_on_occupied_stage = d_army_stage <= 6 * WORLD_UNITS_PER_CELL
-        && d_enemy_stage <= 10 * WORLD_UNITS_PER_CELL
-        && d_enemy_army <= 12 * WORLD_UNITS_PER_CELL;
+        && d_enemy_stage <= close_stage_radius
+        && d_enemy_army <= close_stage_army_radius;
     let ranged_threat = melee_under_ranged_threat(snapshot, snapshot.army_center).or_else(|| {
         (d_army_stage <= 6 * WORLD_UNITS_PER_CELL)
             .then(|| melee_under_ranged_threat(snapshot, stage_pos))
@@ -232,7 +349,7 @@ fn resolve_stage_outside_hill_posture(
             && d_threat_army >= 5 * WORLD_UNITS_PER_CELL
         {
             let desired_standoff = (snapshot.our_max_range_wu - WORLD_UNITS_PER_CELL)
-                .clamp(6 * WORLD_UNITS_PER_CELL, 13 * WORLD_UNITS_PER_CELL);
+                .clamp(6 * WORLD_UNITS_PER_CELL, 22 * WORLD_UNITS_PER_CELL);
             let perch_pos = terrain.choose_high_ground_staging(
                 snapshot.army_center,
                 threat_pos,
@@ -252,6 +369,10 @@ fn resolve_stage_outside_hill_posture(
             }
         }
     };
+
+    if stage_poke_held {
+        return fight_back();
+    }
 
     let has_local_advantage = snapshot.our_value >= local_enemy_val;
 
@@ -316,8 +437,6 @@ pub(super) fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         bot_team,
         params,
         snapshot,
-        terrain,
-        influence,
         primary_threat,
         active_enemy_teams,
         policy_eval,
@@ -326,15 +445,8 @@ pub(super) fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
     } = ctx;
     let (tick, bot_team, primary_threat, active_enemy_teams) =
         (*tick, *bot_team, *primary_threat, *active_enemy_teams);
-    let (world, params, snapshot, terrain, influence, policy_eval, game_plan) = (
-        *world,
-        *params,
-        *snapshot,
-        *terrain,
-        *influence,
-        *policy_eval,
-        *game_plan,
-    );
+    let (world, params, snapshot, policy_eval, game_plan) =
+        (*world, *params, *snapshot, *policy_eval, *game_plan);
 
     let Some(hill_pos) = select_hill_flag(world, bot_team, snapshot.army_center) else {
         return evaluate_body_count_posture_with_plan(ctx);
@@ -364,14 +476,12 @@ pub(super) fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
             && melee_under_ranged_threat(snapshot, snapshot.army_center).is_some()
             && (snapshot.our_value < strongest_enemy || friendly_unit_count(snapshot) <= 6);
         if vulnerable_melee_under_fire {
-            return resolve_stage_outside_hill_posture(
-                hill_pos,
-                LMOTH_CAPTURE_RADIUS,
-                params,
-                snapshot,
-                terrain,
-                influence,
-            );
+            return resolve_stage_outside_hill_posture(hill_pos, LMOTH_CAPTURE_RADIUS, ctx);
+        }
+        if let Some(counter) =
+            hill_holder_counter_engage_posture(hill_pos, LMOTH_CAPTURE_RADIUS, threat_pos, ctx)
+        {
+            return counter;
         }
         return StrategicPosture::ControlHill {
             hill_pos,
@@ -410,16 +520,8 @@ pub(super) fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         }
     }
 
-    let make_stage_outside_hill = || {
-        resolve_stage_outside_hill_posture(
-            hill_pos,
-            LMOTH_CAPTURE_RADIUS,
-            params,
-            snapshot,
-            terrain,
-            influence,
-        )
-    };
+    let make_stage_outside_hill =
+        || resolve_stage_outside_hill_posture(hill_pos, LMOTH_CAPTURE_RADIUS, ctx);
 
     if let Some(entered) = stage_entered_tick
         && (emergency_contact || tick.saturating_sub(entered) < LMOTH_STAGE_HOLD_TICKS)

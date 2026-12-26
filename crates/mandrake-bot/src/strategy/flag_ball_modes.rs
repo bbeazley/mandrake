@@ -415,15 +415,29 @@ pub(super) fn evaluate_ctf_posture<W: BotWorldView + ?Sized>(
     });
     let home_flag = home_flag_rec.map(|f| f.position);
 
-    let threat_radius_wu = 12 * WORLD_UNITS_PER_CELL;
+    let max_weapon_range = snapshot.our_max_range_wu.max(snapshot.enemy_max_range_wu);
+    let threat_radius_wu =
+        (18 * WORLD_UNITS_PER_CELL).max(max_weapon_range.saturating_add(4 * WORLD_UNITS_PER_CELL));
+    let contest_bound_wu = (24 * WORLD_UNITS_PER_CELL).max(threat_radius_wu);
     let home_under_threat = home_flag_rec.is_some_and(|hf| {
         let enemy_holds_home = hf.holder_team >= 0
             && hf.holder_team != bot_team
             && !world.teams_are_allied(bot_team, hf.holder_team);
-        let enemy_near_home = snapshot.enemy_points.iter().any(|&(ep, _)| {
-            distance2d(ep.0 - hf.position.0, ep.1 - hf.position.1) <= threat_radius_wu
-        });
-        enemy_holds_home || enemy_near_home
+        let nearest_enemy_home = snapshot
+            .enemy_points
+            .iter()
+            .map(|&(ep, _)| distance2d(ep.0 - hf.position.0, ep.1 - hf.position.1))
+            .min();
+        let nearest_friendly_home = snapshot
+            .friendly_points
+            .iter()
+            .map(|&(fp, _)| distance2d(fp.0 - hf.position.0, fp.1 - hf.position.1))
+            .min()
+            .unwrap_or(i32::MAX);
+        let enemy_near_home = nearest_enemy_home.is_some_and(|d| d <= threat_radius_wu);
+        let enemy_closer_to_home =
+            nearest_enemy_home.is_some_and(|d| d <= contest_bound_wu && d < nearest_friendly_home);
+        enemy_holds_home || enemy_near_home || enemy_closer_to_home
     });
 
     let attack_flag = enemy_flags

@@ -10,7 +10,10 @@ use super::snapshot::{
 };
 use super::{MAX_ADVANCE_STEP_WU, ModePostureCtx, StrategicPosture};
 use crate::params::BotParams;
-use crate::plan::{BODY_COUNT_STALEMATE_TICKS, EMERGENCY_CONTACT_DIST_WU, GameDoctrine, GamePhase};
+use crate::plan::{
+    BODY_COUNT_POSTURE_HOLD_TICKS, BODY_COUNT_STALEMATE_TICKS, BodyCountPostureKind,
+    EMERGENCY_CONTACT_DIST_WU, GameDoctrine, GamePhase,
+};
 use crate::policy::MacroAction;
 use crate::roles::RoleCache;
 use crate::strategy::WorldSnapshot;
@@ -146,13 +149,13 @@ pub(super) fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
     let overwhelming_advantage =
         i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 150;
     let uphill_poke_preferred = enemy_on_high_ground
-        && nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
+        && nearest_enemy_dist > 8 * WORLD_UNITS_PER_CELL
         && i64::from(snapshot.our_value) * 100 < i64::from(target_val.max(1)) * 140;
-    let unfavorable_approach = (nearest_enemy_dist >= 8 * WORLD_UNITS_PER_CELL
-        && dist_to_target >= 8 * WORLD_UNITS_PER_CELL
-        && terrain_pen >= 420
-        && trade.net_score < -150)
-        || uphill_poke_preferred;
+    let unfavorable_approach = nearest_enemy_dist > 8 * WORLD_UNITS_PER_CELL
+        && ((dist_to_target >= 8 * WORLD_UNITS_PER_CELL
+            && terrain_pen >= 420
+            && trade.net_score < -150)
+            || uphill_poke_preferred);
     let big_vanguard_flank = snapshot.friendly_vanguard.len() >= 10
         && (clear_value_advantage || !(enemy_is_compact_ball && enemy_on_high_ground));
     let anti_aoe_overwhelming_flank = !snapshot.enemy_aoe_positions.is_empty()
@@ -224,8 +227,53 @@ pub(super) fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
     };
 
     if let Some(gp) = game_plan {
+        let held_commit = gp
+            .body_count_posture
+            .zip(gp.body_count_posture_entered_tick)
+            .filter(|&(kind, entered)| {
+                matches!(
+                    kind,
+                    BodyCountPostureKind::Advance | BodyCountPostureKind::FlankAttack
+                ) && (tick.saturating_sub(entered) < BODY_COUNT_POSTURE_HOLD_TICKS
+                    || nearest_enemy_dist <= EMERGENCY_CONTACT_DIST_WU)
+            })
+            .map(|(kind, _)| kind);
+        if let Some(kind) = held_commit
+            && (!hold_ffa || nearest_enemy_dist <= EMERGENCY_CONTACT_DIST_WU)
+        {
+            return match kind {
+                BodyCountPostureKind::FlankAttack if can_flank => {
+                    build_flank_posture(snapshot, terrain, influence, target_pos, params)
+                }
+                _ => StrategicPosture::Advance { target_pos },
+            };
+        }
+        if matches!(gp.phase, GamePhase::DecisiveCommit { .. })
+            && nearest_enemy_dist <= EMERGENCY_CONTACT_DIST_WU
+        {
+            if can_flank
+                && (gp.doctrine == GameDoctrine::WideFlankPincer
+                    || !snapshot.enemy_aoe_positions.is_empty())
+            {
+                return build_flank_posture(snapshot, terrain, influence, target_pos, params);
+            }
+            return StrategicPosture::Advance { target_pos };
+        }
         if hold_ffa && nearest_enemy_dist > 7 * WORLD_UNITS_PER_CELL {
             return make_hold();
+        }
+        let held_poke = gp.body_count_posture == Some(BodyCountPostureKind::PokeAndScreen)
+            && gp
+                .body_count_posture_entered_tick
+                .is_some_and(|e| tick.saturating_sub(e) < BODY_COUNT_POSTURE_HOLD_TICKS);
+        if held_poke
+            && !combat_stale
+            && params.enable_poke_and_screen
+            && snapshot.our_ranged_value > 0
+            && nearest_enemy_dist > 8 * WORLD_UNITS_PER_CELL
+            && !matches!(gp.phase, GamePhase::DecisiveCommit { .. })
+        {
+            return make_poke();
         }
         if params.enable_poke_and_screen && snapshot.our_ranged_value > 0 && unfavorable_approach {
             return make_poke();
@@ -355,7 +403,7 @@ pub(super) fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
                 if params.enable_poke_and_screen
                     && snapshot.our_ranged_value > 0
                     && (uphill_poke_preferred
-                        || (nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
+                        || (nearest_enemy_dist > 8 * WORLD_UNITS_PER_CELL
                             && terrain_pen >= 340
                             && trade.net_score < -100))
                 {
@@ -378,7 +426,7 @@ pub(super) fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
                 } else if params.enable_poke_and_screen
                     && snapshot.our_ranged_value > 0
                     && (uphill_poke_preferred
-                        || (nearest_enemy_dist >= 7 * WORLD_UNITS_PER_CELL
+                        || (nearest_enemy_dist > 8 * WORLD_UNITS_PER_CELL
                             && terrain_pen >= 340
                             && trade.net_score < -100))
                 {

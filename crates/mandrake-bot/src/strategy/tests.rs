@@ -1,14 +1,21 @@
 use super::*;
+use crate::micro::MicroMemoryState;
+use crate::plan::{BODY_COUNT_POSTURE_HOLD_TICKS, LMOTH_STAGE_POKE_HOLD_TICKS};
 use crate::roles::{UnitProfile, default_melee_profile};
 use crate::world::{
-    BotPlayerInfo, CellTerrainSample, ObjectiveFlagView, ProjectileFlightView, UnitView,
+    BotCommandEncoder, BotPlayerInfo, CellTerrainSample, ObjectiveFlagView, ProjectileFlightView,
+    UnitView,
 };
+use mandrake_rec::CommandPacket;
 
 struct LmothTestWorld {
     game_type: i16,
     game_timer: i32,
+    map_cells: (i32, i32),
     units: Vec<UnitView>,
     flags: Vec<ObjectiveFlagView>,
+    profiles: Vec<UnitProfile>,
+    elevated_y_min_wu: Option<(i32, i32)>,
 }
 
 impl LmothTestWorld {
@@ -16,6 +23,7 @@ impl LmothTestWorld {
         Self {
             game_type: GAME_TYPE_LAST_MAN_ON_THE_HILL,
             game_timer,
+            map_cells: (48, 48),
             units: Vec::new(),
             flags: vec![ObjectiveFlagView {
                 position: hill_pos,
@@ -26,6 +34,11 @@ impl LmothTestWorld {
                 object_identifier: 0,
                 touched_mask: 0,
             }],
+            profiles: vec![UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                ..default_melee_profile()
+            }],
+            elevated_y_min_wu: None,
         }
     }
 
@@ -33,8 +46,14 @@ impl LmothTestWorld {
         Self {
             game_type: GAME_TYPE_BODY_COUNT,
             game_timer,
+            map_cells: (48, 48),
             units: Vec::new(),
             flags: Vec::new(),
+            profiles: vec![UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                ..default_melee_profile()
+            }],
+            elevated_y_min_wu: None,
         }
     }
 
@@ -45,7 +64,51 @@ impl LmothTestWorld {
         }
     }
 
+    fn ctf(home_flag: (i32, i32), enemy_flag: (i32, i32)) -> Self {
+        Self {
+            game_type: GAME_TYPE_CAPTURE_THE_FLAG,
+            game_timer: 12_000,
+            map_cells: (64, 64),
+            units: Vec::new(),
+            flags: vec![
+                ObjectiveFlagView {
+                    position: home_flag,
+                    holder_team: 0,
+                    original_team: 0,
+                    is_movable_ball: false,
+                    object_index: -1,
+                    object_identifier: 0,
+                    touched_mask: 0,
+                },
+                ObjectiveFlagView {
+                    position: enemy_flag,
+                    holder_team: 1,
+                    original_team: 1,
+                    is_movable_ball: false,
+                    object_index: -1,
+                    object_identifier: 0,
+                    touched_mask: 0,
+                },
+            ],
+            profiles: vec![UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                ..default_melee_profile()
+            }],
+            elevated_y_min_wu: None,
+        }
+    }
+
+    fn add_profile(&mut self, profile: UnitProfile) -> usize {
+        let idx = self.profiles.len();
+        self.profiles.push(profile);
+        idx
+    }
+
     fn add_unit(&mut self, team: i16, cell_pos: (i32, i32), health: i32) {
+        self.add_unit_with_def(team, cell_pos, health, 0);
+    }
+
+    fn add_unit_with_def(&mut self, team: i16, cell_pos: (i32, i32), health: i32, def: usize) {
         let slot = self.units.len();
         let pos = (
             cell_pos.0 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
@@ -54,7 +117,7 @@ impl LmothTestWorld {
         self.units.push(UnitView {
             slot,
             id: (slot + 1) as u16,
-            definition: 0,
+            definition: def,
             player_index: team,
             team,
             position: pos,
@@ -123,7 +186,7 @@ impl BotWorldView for LmothTestWorld {
     }
 
     fn map_cells(&self) -> (i32, i32) {
-        (48, 48)
+        self.map_cells
     }
 
     fn has_terrain_cells(&self) -> bool {
@@ -131,14 +194,19 @@ impl BotWorldView for LmothTestWorld {
     }
 
     fn has_terrain_heights(&self) -> bool {
-        false
+        self.elevated_y_min_wu.is_some()
     }
 
     fn sample_cell_terrain(&self, _cx: i32, _cy: i32) -> CellTerrainSample {
         CellTerrainSample::default()
     }
 
-    fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
+    fn sample_ground_z(&self, pos: (i32, i32)) -> i32 {
+        if let Some((min_y, z)) = self.elevated_y_min_wu
+            && pos.1 >= min_y
+        {
+            return z;
+        }
         0
     }
 
@@ -147,14 +215,14 @@ impl BotWorldView for LmothTestWorld {
     }
 
     fn definition_count(&self) -> usize {
-        1
+        self.profiles.len()
     }
 
-    fn classify_definition(&self, _def_idx: usize) -> UnitProfile {
-        UnitProfile {
-            role: UnitRole::MeleeVanguard,
-            ..default_melee_profile()
-        }
+    fn classify_definition(&self, def_idx: usize) -> UnitProfile {
+        self.profiles
+            .get(def_idx)
+            .copied()
+            .unwrap_or_else(default_melee_profile)
     }
 
     fn unit_count(&self) -> usize {
@@ -665,5 +733,356 @@ fn koth_one_v_one_stalemate_breaker_advances_when_uncontested_and_ahead_or_behin
     assert!(
         matches!(enemy_near, StrategicPosture::ControlHill { .. }),
         "approaching enemy must keep bot defending hill, got {enemy_near:?}"
+    );
+}
+
+fn ranged_profile(range_cells: i32) -> UnitProfile {
+    UnitProfile {
+        role: UnitRole::RangedDirect,
+        max_range: range_cells * WORLD_UNITS_PER_CELL,
+        min_range: 0,
+        ..default_melee_profile()
+    }
+}
+
+struct RecordingEncoder;
+
+impl BotCommandEncoder for RecordingEncoder {
+    fn encode_movement(
+        &self,
+        bot_net_id: u8,
+        _unit_ids: &[u16],
+        _waypoints: &[(i32, i32)],
+        _formation: Option<i16>,
+        _facing: Option<u16>,
+    ) -> Option<CommandPacket> {
+        Some(CommandPacket::parse(
+            0,
+            bot_net_id,
+            mandrake_rec::CommandType::Movement.to_u8(),
+            &[],
+        ))
+    }
+
+    fn encode_target(
+        &self,
+        _bot_net_id: u8,
+        _flags: u16,
+        _attacker_ids: &[u16],
+        _target_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        None
+    }
+
+    fn encode_attack_location(
+        &self,
+        _bot_net_id: u8,
+        _point: (i32, i32),
+        _special: bool,
+        _unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        None
+    }
+
+    fn encode_general(
+        &self,
+        _bot_net_id: u8,
+        _action: u16,
+        _unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        None
+    }
+
+    fn encode_inventory(
+        &self,
+        _bot_net_id: u8,
+        _projectile_definition: i16,
+        _slot: i16,
+        _unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        None
+    }
+}
+
+#[test]
+fn hill_holder_under_outranging_fire_counter_engages_in_lmoth_and_koth_except_endgame_or_close() {
+    for is_koth in [false, true] {
+        let mut world = if is_koth {
+            LmothTestWorld::koth(LMOTH_ENDGAME_TICKS + 4_000, hill_center(), 0)
+        } else {
+            LmothTestWorld::new(LMOTH_ENDGAME_TICKS + 4_000, hill_center(), 0)
+        };
+        let short_ranged = world.add_profile(ranged_profile(10));
+        let long_ranged = world.add_profile(ranged_profile(20));
+        world.add_unit_with_def(0, (24, 24), 400, short_ranged);
+        world.add_unit_with_def(0, (24, 25), 400, short_ranged);
+        world.add_unit_with_def(1, (40, 24), 400, long_ranged);
+        world.add_unit_with_def(1, (40, 25), 400, long_ranged);
+
+        let gp = GamePlan::new(GameDoctrine::HighGroundAnchor, 0, 480);
+        let posture = eval_with_game_plan(&world, 600, &BotParams::NORMAL, &gp);
+        assert!(
+            matches!(posture, StrategicPosture::Advance { .. }),
+            "outranged hill holder (is_koth={is_koth}) must counter-engage, got {posture:?}"
+        );
+
+        world.units[2].position = (28 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+        world.units[3].position = (28 * WORLD_UNITS_PER_CELL, 25 * WORLD_UNITS_PER_CELL);
+        let close_posture = eval_with_game_plan(&world, 600, &BotParams::NORMAL, &gp);
+        assert!(
+            matches!(close_posture, StrategicPosture::ControlHill { .. }),
+            "close enemy on hill (is_koth={is_koth}) must keep ControlHill, got {close_posture:?}"
+        );
+
+        world.units[2].position = (40 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+        world.units[3].position = (40 * WORLD_UNITS_PER_CELL, 25 * WORLD_UNITS_PER_CELL);
+        world.game_timer = LMOTH_ENDGAME_TICKS - 100;
+        let endgame_posture = eval_with_game_plan(&world, 600, &BotParams::NORMAL, &gp);
+        if is_koth {
+            assert!(
+                matches!(endgame_posture, StrategicPosture::ControlHill { .. }),
+                "KotH endgame must stay on hill, got {endgame_posture:?}"
+            );
+        } else {
+            assert!(
+                matches!(endgame_posture, StrategicPosture::CommitHill { .. }),
+                "LMOTH endgame must CommitHill, got {endgame_posture:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ctf_ranged_splits_defense_and_attack_with_separate_memory_and_widened_threat() {
+    let home = (10 * WORLD_UNITS_PER_CELL, 32 * WORLD_UNITS_PER_CELL);
+    let enemy_flag = (54 * WORLD_UNITS_PER_CELL, 32 * WORLD_UNITS_PER_CELL);
+    let mut world = LmothTestWorld::ctf(home, enemy_flag);
+    let rifle = world.add_profile(ranged_profile(20));
+    for i in 0..6 {
+        world.add_unit_with_def(0, (12 + i, 32), 400, rifle);
+    }
+    world.add_unit_with_def(1, (52, 32), 400, rifle);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let mut rng = BotRng::new(7, 1);
+    let plan = evaluate_strategic_plan_view(&mut StrategyEvalCtx {
+        world: &world,
+        tick: 120,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        roles: &mut roles,
+        policy: &TacticalPolicyNet::TRAINED_V3,
+        game_plan: None,
+        rng: &mut rng,
+    });
+    assert!(
+        matches!(
+            plan.posture,
+            StrategicPosture::CaptureTheFlag {
+                home_under_threat: false,
+                ..
+            }
+        ),
+        "far enemy should not trigger home_under_threat, got {:?}",
+        plan.posture
+    );
+
+    let mut memory = SquadMemoryState::default();
+    let micro_memory = MicroMemoryState::default();
+    let orders = issue_squad_tactical_orders_view(
+        &mut SquadOrderCtx {
+            world: &world,
+            encoder: &RecordingEncoder,
+            tick: 120,
+            bot_net_id: 1,
+            params: &BotParams::NORMAL,
+            roles: &mut roles,
+            plan: &plan,
+            snapshot: &snapshot,
+            terrain: &terrain,
+            influence: &influence,
+            micro_memory: &micro_memory,
+            memory: &mut memory,
+        },
+        4,
+    );
+    assert_eq!(
+        orders.len(),
+        2,
+        "expected separate defense and attack ranged orders"
+    );
+    assert_eq!(memory.ranged.unit_count, 2);
+    assert_eq!(memory.ranged_attack.unit_count, 4);
+    assert!(memory.ranged.last_goal.is_some());
+    assert!(memory.ranged_attack.last_goal.is_some());
+
+    world.units[6].position = (32 * WORLD_UNITS_PER_CELL, 32 * WORLD_UNITS_PER_CELL);
+    let snapshot_threat = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence_threat = terrain.build_influence(
+        &snapshot_threat.friendly_points,
+        &snapshot_threat.enemy_points,
+    );
+    let plan_threat = evaluate_strategic_plan_view(&mut StrategyEvalCtx {
+        world: &world,
+        tick: 180,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &snapshot_threat,
+        terrain: &terrain,
+        influence: &influence_threat,
+        roles: &mut roles,
+        policy: &TacticalPolicyNet::TRAINED_V3,
+        game_plan: None,
+        rng: &mut rng,
+    });
+    assert!(
+        matches!(
+            plan_threat.posture,
+            StrategicPosture::CaptureTheFlag {
+                home_under_threat: true,
+                ..
+            }
+        ),
+        "20-cell weapon range should widen CTF home_under_threat to 24 cells, got {:?}",
+        plan_threat.posture
+    );
+}
+
+#[test]
+fn body_count_posture_hold_hysteresis_and_close_combat_guard_stop_thrashing() {
+    let mut world = LmothTestWorld::body_count(12_000);
+    world.elevated_y_min_wu = Some((20 * WORLD_UNITS_PER_CELL, 512));
+    let ranged = world.add_profile(ranged_profile(12));
+    for i in 0..10 {
+        world.add_unit(0, (18 + (i % 5), 10), 400);
+    }
+    world.add_unit_with_def(0, (20, 9), 400, ranged);
+    world.add_unit_with_def(0, (21, 9), 400, ranged);
+    for i in 0..10 {
+        world.add_unit(1, (18 + (i % 5), 22), 400);
+    }
+
+    let mut gp = GamePlan::new(GameDoctrine::WideFlankPincer, 0, 480);
+    gp.active_play_start_tick = Some(0);
+    gp.phase = GamePhase::DecisiveCommit {
+        target_team: Some(1),
+    };
+
+    gp.record_posture(
+        StrategicPosture::FlankAttack {
+            center_goal: (20 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+            flank_goal: (26 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+            scout_goal: None,
+            threat_pos: (20 * WORLD_UNITS_PER_CELL, 22 * WORLD_UNITS_PER_CELL),
+        },
+        300,
+    );
+
+    let during_hold = eval_with_game_plan(
+        &world,
+        300 + BODY_COUNT_POSTURE_HOLD_TICKS - 60,
+        &BotParams::HARD,
+        &gp,
+    );
+    assert!(
+        matches!(
+            during_hold,
+            StrategicPosture::FlankAttack { .. } | StrategicPosture::Advance { .. }
+        ),
+        "committed FlankAttack must not bounce back to PokeAndScreen during hold window, got {during_hold:?}"
+    );
+
+    let mut close_world = LmothTestWorld::body_count(12_000);
+    close_world.elevated_y_min_wu = Some((17 * WORLD_UNITS_PER_CELL, 512));
+    let close_ranged = close_world.add_profile(ranged_profile(12));
+    for i in 0..4 {
+        close_world.add_unit(0, (20 + i, 10), 400);
+    }
+    close_world.add_unit_with_def(0, (20, 9), 400, close_ranged);
+    for i in 0..4 {
+        close_world.add_unit(1, (20 + i, 17), 400);
+    }
+    let mut fresh_gp = GamePlan::new(GameDoctrine::HighGroundAnchor, 0, 480);
+    fresh_gp.active_play_start_tick = Some(0);
+    fresh_gp.phase = GamePhase::DecisiveCommit {
+        target_team: Some(1),
+    };
+    let close_posture = eval_with_game_plan(&close_world, 600, &BotParams::HARD, &fresh_gp);
+    assert!(
+        !matches!(close_posture, StrategicPosture::PokeAndScreen { .. }),
+        "unfavorable_approach must not pull army out of <= 8-cell close combat, got {close_posture:?}"
+    );
+}
+
+#[test]
+fn lmoth_stage_poke_hysteresis_and_long_range_staging_ring_scaling() {
+    let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS * 2 + 4_000, hill_center(), -1);
+    world.map_cells = (96, 96);
+    let hill = (48 * WORLD_UNITS_PER_CELL, 48 * WORLD_UNITS_PER_CELL);
+    world.flags[0].position = hill;
+    let long_rifle = world.add_profile(ranged_profile(22));
+    world.add_unit_with_def(0, (18, 48), 400, long_rifle);
+    world.add_unit_with_def(0, (19, 48), 400, long_rifle);
+    world.add_unit_with_def(1, (48, 48), 400, long_rifle);
+    world.add_unit_with_def(2, (49, 48), 400, long_rifle);
+
+    let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+    gp.active_play_start_tick = Some(0);
+    gp.phase = GamePhase::SkirmishAndTrade;
+
+    let t0 = LMOTH_OPENING_STAGE_TICKS + 60;
+    let staged = eval_with_game_plan(&world, t0, &BotParams::HARD, &gp);
+    match staged {
+        StrategicPosture::StageOutsideHill { stage_pos, .. } => {
+            let dist =
+                mandrake_sim::engine_move::distance2d(stage_pos.0 - hill.0, stage_pos.1 - hill.1);
+            assert!(
+                dist >= LMOTH_CAPTURE_RADIUS + 10 * WORLD_UNITS_PER_CELL,
+                "long-range weapons must push staging ring out beyond default 7-12 cell ring, got {dist}"
+            );
+        }
+        other => panic!("expected StageOutsideHill, got {other:?}"),
+    }
+    gp.record_posture(staged, t0);
+
+    world.add_unit_with_def(1, (27, 48), 400, long_rifle);
+    let entered_poke = eval_with_game_plan(&world, t0 + 60, &BotParams::HARD, &gp);
+    assert!(
+        matches!(entered_poke, StrategicPosture::PokeAndScreen { .. }),
+        "closing enemy within 10 cells should transition to PokeAndScreen, got {entered_poke:?}"
+    );
+    gp.record_posture(entered_poke, t0 + 60);
+    assert_eq!(gp.lmoth_stage_entered_tick, Some(t0));
+    assert_eq!(gp.lmoth_stage_poke_entered_tick, Some(t0 + 60));
+
+    world.units[4].position = (
+        30 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+        48 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+    );
+    let stay_poke = eval_with_game_plan(&world, t0 + 120, &BotParams::HARD, &gp);
+    assert!(
+        matches!(stay_poke, StrategicPosture::PokeAndScreen { .. }),
+        "enemy backing off to ~11.5 cells must keep PokeAndScreen instead of oscillating, got {stay_poke:?}"
+    );
+
+    world.units[4].position = (
+        35 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+        48 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+    );
+    let back_to_stage = eval_with_game_plan(
+        &world,
+        t0 + 60 + LMOTH_STAGE_POKE_HOLD_TICKS + 60,
+        &BotParams::HARD,
+        &gp,
+    );
+    assert!(
+        matches!(back_to_stage, StrategicPosture::StageOutsideHill { .. }),
+        "once hold expires and enemy backs beyond 13 cells, should return to StageOutsideHill, got {back_to_stage:?}"
     );
 }
