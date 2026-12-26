@@ -14,11 +14,12 @@ use mandrake_net::game_description::{
 };
 use mandrake_net::player_data::{JoinRequest, PlayerData};
 use mandrake_net::plugin_transfer::{
-    HostPluginHashCache, HostSharedPlugin, M2PT_MAGIC, M2PT_MAX_HASH_CACHE_ENTRIES,
-    M2PT_QUERY_TIMEOUT, OfferedPlugin, PeerPluginHostState, PeerPluginServerConfig, PeerRequest,
-    PeerResponse, PeerTransferError, PeerTransferErrorCode, encode_request, encode_response,
-    fetch_peer_plugin_to_writer, handle_incoming_m2pt, query_peer_plugins, read_request,
-    read_response_header,
+    HostPluginHashCache, HostSharedPlugin, M2PT_MAGIC, M2PT_MAX_CONCURRENT_HANDLERS,
+    M2PT_MAX_HASH_CACHE_ENTRIES, M2PT_QUERY_TIMEOUT, M2PT_VERSION, OfferedPlugin,
+    PeerPluginHostState, PeerPluginServerConfig, PeerRequest, PeerResponse, PeerTransferError,
+    PeerTransferErrorCode, encode_request, encode_response, fetch_peer_plugin_to_writer,
+    handle_incoming_m2pt, query_peer_plugins, query_peer_plugins_cancellable, read_request,
+    read_request_with_deadline, read_response_header, spawn_m2pt_worker,
 };
 
 fn test_temp_dir(label: &str) -> PathBuf {
@@ -654,4 +655,148 @@ fn endpoint_accept_outbound_stream_demuxes_m2pt_and_myth2_over_reverse_connect()
         let _ = relay.join();
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn spawn_m2pt_worker_busy_overflow_stays_nonblocking_and_returns_busy() {
+    let state = Arc::new(PeerPluginHostState::new(PeerPluginServerConfig {
+        allow_peer_uploads: true,
+        ..PeerPluginServerConfig::default()
+    }));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut held_clients = Vec::new();
+    for _ in 0..M2PT_MAX_CONCURRENT_HANDLERS {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(&M2PT_MAGIC).unwrap();
+        c.flush().unwrap();
+        let (srv_stream, _) = listener.accept().unwrap();
+        spawn_m2pt_worker(srv_stream, Arc::clone(&state));
+        held_clients.push(c);
+    }
+    std::thread::sleep(Duration::from_millis(40));
+
+    let mut overflow_client = TcpStream::connect(addr).unwrap();
+    overflow_client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let (overflow_srv, _) = listener.accept().unwrap();
+    overflow_srv.set_nonblocking(true).unwrap();
+
+    let started = Instant::now();
+    spawn_m2pt_worker(overflow_srv, Arc::clone(&state));
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "Busy overflow path must return immediately without blocking poll()"
+    );
+    let resp = read_response_header(&mut overflow_client).unwrap();
+    assert!(matches!(
+        resp,
+        PeerResponse::Error {
+            code: PeerTransferErrorCode::Busy,
+            ..
+        }
+    ));
+
+    state.signal_shutdown();
+    drop(held_clients);
+}
+
+#[test]
+fn wall_clock_deadlines_and_query_cancellation_abort_slow_drip_headers() {
+    // 1. Slowloris request header exceeds total wall-clock deadline despite steady 1-byte drips.
+    let req_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let req_addr = req_listener.local_addr().unwrap();
+    let req_bytes = encode_request(&PeerRequest::Query {
+        checksums: vec![1, 2, 3, 4, 5, 6, 7, 8],
+    })
+    .unwrap();
+    let drip_client = std::thread::spawn(move || {
+        let mut c = TcpStream::connect(req_addr).unwrap();
+        for &b in &req_bytes {
+            if c.write_all(&[b]).is_err() {
+                break;
+            }
+            let _ = c.flush();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+    let (mut srv_stream, _) = req_listener.accept().unwrap();
+    srv_stream
+        .set_read_timeout(Some(Duration::from_millis(120)))
+        .unwrap();
+    let started = Instant::now();
+    let err = read_request_with_deadline(&mut srv_stream, started + Duration::from_millis(120))
+        .unwrap_err();
+    assert_eq!(err.0, PeerTransferErrorCode::BadRequest);
+    assert!(started.elapsed() < Duration::from_millis(400));
+    drop(srv_stream);
+    let _ = drip_client.join();
+
+    // 2. Slowloris Offer response header exceeds total wall-clock deadline in query_peer_plugins.
+    let resp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let resp_addr = resp_listener.local_addr().unwrap();
+    let offer_bytes = encode_response(&PeerResponse::Offer {
+        plugins: vec![OfferedPlugin {
+            name: "Slow Header Mod".to_owned(),
+            checksum: 0x1234_5678,
+            size_bytes: 2048,
+            sha256: [0x11; 32],
+        }],
+    })
+    .unwrap();
+    let drip_host = std::thread::spawn(move || {
+        let (mut s, _) = resp_listener.accept().unwrap();
+        let _ = read_request(&mut s);
+        s.write_all(&[
+            M2PT_MAGIC[0],
+            M2PT_MAGIC[1],
+            M2PT_MAGIC[2],
+            M2PT_MAGIC[3],
+            M2PT_VERSION,
+            0,
+        ])
+        .unwrap();
+        let _ = s.flush();
+        for &b in &offer_bytes[6..] {
+            if s.write_all(&[b]).is_err() {
+                break;
+            }
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+    let started = Instant::now();
+    let err =
+        query_peer_plugins(resp_addr, &[0x1234_5678], Duration::from_millis(150)).unwrap_err();
+    assert!(matches!(err, PeerTransferError::Protocol(_)));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    let _ = drip_host.join();
+
+    // 3. query_peer_plugins_cancellable exits promptly when cancel is signaled.
+    let hang_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let hang_addr = hang_listener.local_addr().unwrap();
+    let stop_hang = Arc::new(AtomicBool::new(false));
+    let stop_hang_srv = Arc::clone(&stop_hang);
+    let hang_srv = std::thread::spawn(move || {
+        let (_s, _) = hang_listener.accept().unwrap();
+        while !stop_hang_srv.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        cancel_trigger.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let err =
+        query_peer_plugins_cancellable(hang_addr, &[0x1234_5678], Duration::from_secs(5), &cancel)
+            .unwrap_err();
+    assert_eq!(err, PeerTransferError::Cancelled);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    stop_hang.store(true, Ordering::Release);
+    let _ = hang_srv.join();
 }

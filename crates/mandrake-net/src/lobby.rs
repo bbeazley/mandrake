@@ -511,6 +511,9 @@ impl HostLobby {
 
     pub fn start_vets(&mut self) -> Option<Message> {
         if self.kind == GameKind::Tfl {
+            if self.description.parameters.options & game_options::VETERANS == 0 {
+                self.description.parameters.options &= !game_options::CARRY_VETERANS;
+            }
             self.kept_vets = None;
             return None;
         }
@@ -523,6 +526,7 @@ impl HostLobby {
             (Some(raw), true) => raw.clone(),
             _ => {
                 p.options &= !game_options::CARRY_VETERANS;
+                self.vets = None;
                 return None;
             }
         };

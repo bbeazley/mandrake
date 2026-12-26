@@ -1,3 +1,4 @@
+pub mod controller;
 pub mod find_player;
 pub mod password;
 pub mod player_info;
@@ -7,8 +8,13 @@ pub mod server_select;
 pub mod url_prompt;
 
 use mandrake_common::FourCC;
+use mandrake_session::metaserver::{
+    FindPlayerModal, GamePasswordPrompt, MetaserverConnecting, MetaserverError, MetaserverRoom,
+    PlayerInfoModal, ServerSelect, UrlPromptModal,
+};
 use mandrake_session::{Action, FrameInput, MetaserverAction, MetaserverScreen, SoundCue, Text};
 
+pub use self::controller::{GenericMetaserverController, MetaserverUiStyle};
 use crate::core::{DialogStack, Hit};
 use crate::resources::Resources;
 
@@ -74,277 +80,200 @@ impl MetaserverScreenKind {
     }
 }
 
-enum ModalState {
-    None,
-    Error(progress::ProgressScreen),
-    Password(password::PasswordPromptScreen),
-    FindPlayer(find_player::FindPlayerScreen),
-    PlayerInfo(player_info::PlayerInfoScreen),
-    UrlPrompt(url_prompt::UrlPromptScreen),
-}
-
-enum ActiveState {
-    ServerSelect(server_select::ServerSelectScreen),
-    Connecting(progress::ProgressScreen),
-    Error(progress::ProgressScreen),
-    Room {
-        base: Box<room::RoomScreen>,
-        modal: ModalState,
-    },
-    StandaloneUrlPrompt(url_prompt::UrlPromptScreen),
-}
-
-pub struct MetaserverController {
-    kind: Option<MetaserverScreenKind>,
-    state: Option<ActiveState>,
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Myth2MetaserverStyle {
     alt_layout: bool,
 }
 
-impl Default for MetaserverController {
-    fn default() -> Self {
-        Self::new()
+impl MetaserverUiStyle for Myth2MetaserverStyle {
+    type OpenContext<'a> = ();
+    type ServerSelect = server_select::ServerSelectScreen;
+    type Room = room::RoomScreen;
+    type Progress = progress::ProgressScreen;
+    type Password = password::PasswordPromptScreen;
+    type FindPlayer = find_player::FindPlayerScreen;
+    type PlayerInfo = player_info::PlayerInfoScreen;
+    type UrlPrompt = url_prompt::UrlPromptScreen;
+
+    fn open_server_select(
+        &mut self,
+        data: &ServerSelect,
+        _ctx: &mut (),
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::ServerSelect> {
+        server_select::ServerSelectScreen::open(data, res, stack)
+    }
+
+    fn frame_server_select(
+        screen: &mut Self::ServerSelect,
+        data: &ServerSelect,
+        frame: &mut MetaserverFrame<'_>,
+    ) {
+        screen.frame(data, frame);
+    }
+
+    fn open_room(
+        &mut self,
+        room: &MetaserverRoom,
+        _ctx: &mut (),
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::Room> {
+        room::RoomScreen::open(room, self.alt_layout, res, stack)
+    }
+
+    fn sync_room_background(
+        screen: &mut Self::Room,
+        room: &MetaserverRoom,
+        stack: &mut DialogStack,
+        now_tick: u64,
+    ) {
+        screen.sync_background(room, stack, now_tick);
+    }
+
+    fn frame_room(screen: &mut Self::Room, room: &MetaserverRoom, frame: &mut MetaserverFrame<'_>) {
+        screen.frame(room, frame);
+    }
+
+    fn open_connecting(
+        &mut self,
+        data: &MetaserverConnecting,
+        _ctx: &mut (),
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::Progress> {
+        progress::ProgressScreen::open_connecting(data, res, stack)
+    }
+
+    fn open_error(
+        &mut self,
+        data: &MetaserverError,
+        _in_room: bool,
+        _ctx: &mut (),
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::Progress> {
+        progress::ProgressScreen::open_error(data, res, stack)
+    }
+
+    fn progress_dialog_id(_screen: &Self::Progress) -> FourCC {
+        progress::PRDN
+    }
+
+    fn frame_connecting(
+        screen: &mut Self::Progress,
+        data: &MetaserverConnecting,
+        frame: &mut MetaserverFrame<'_>,
+    ) {
+        screen.frame_connecting(data, frame);
+    }
+
+    fn frame_error(
+        screen: &mut Self::Progress,
+        data: &MetaserverError,
+        frame: &mut MetaserverFrame<'_>,
+    ) {
+        screen.frame_error(data, frame);
+    }
+
+    fn open_password(
+        &mut self,
+        data: &GamePasswordPrompt,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::Password> {
+        password::PasswordPromptScreen::open(data, res, stack)
+    }
+
+    fn password_dialog_id(_screen: &Self::Password) -> FourCC {
+        password::GAPD
+    }
+
+    fn frame_password(
+        screen: &mut Self::Password,
+        data: &GamePasswordPrompt,
+        frame: &mut MetaserverFrame<'_>,
+    ) {
+        screen.frame(data, frame);
+    }
+
+    fn open_find_player(
+        &mut self,
+        data: &FindPlayerModal,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::FindPlayer> {
+        find_player::FindPlayerScreen::open(data, res, stack)
+    }
+
+    fn find_player_dialog_id(_screen: &Self::FindPlayer) -> FourCC {
+        find_player::FIPL
+    }
+
+    fn frame_find_player(
+        screen: &mut Self::FindPlayer,
+        data: &FindPlayerModal,
+        frame: &mut MetaserverFrame<'_>,
+    ) {
+        screen.frame(data, frame);
+    }
+
+    fn open_player_info(
+        &mut self,
+        data: &PlayerInfoModal,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::PlayerInfo> {
+        player_info::PlayerInfoScreen::open(data, res, stack)
+    }
+
+    fn player_info_dialog_id(_screen: &Self::PlayerInfo) -> FourCC {
+        player_info::STAT
+    }
+
+    fn frame_player_info(
+        screen: &mut Self::PlayerInfo,
+        data: &PlayerInfoModal,
+        frame: &mut MetaserverFrame<'_>,
+    ) {
+        screen.frame(data, frame);
+    }
+
+    fn open_url_prompt(
+        &mut self,
+        data: &UrlPromptModal,
+        _in_room: bool,
+        _ctx: &mut (),
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::UrlPrompt> {
+        url_prompt::UrlPromptScreen::open(data, res, stack)
+    }
+
+    fn url_prompt_dialog_id(_screen: &Self::UrlPrompt) -> FourCC {
+        url_prompt::MEUD
+    }
+
+    fn frame_url_prompt(
+        screen: &mut Self::UrlPrompt,
+        data: &UrlPromptModal,
+        frame: &mut MetaserverFrame<'_>,
+    ) {
+        screen.frame(data, frame);
     }
 }
+
+pub type MetaserverController = GenericMetaserverController<Myth2MetaserverStyle>;
 
 impl MetaserverController {
     pub const fn new() -> Self {
-        Self {
-            kind: None,
-            state: None,
-            alt_layout: false,
-        }
+        Self::with_style(Myth2MetaserverStyle { alt_layout: false })
     }
 
     pub fn set_alt_layout(&mut self, alt_layout: bool) {
-        self.alt_layout = alt_layout;
+        self.style_mut().alt_layout = alt_layout;
     }
-
-    pub fn clear(&mut self) {
-        self.kind = None;
-        self.state = None;
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.kind.is_some()
-    }
-
-    pub fn ensure_open(
-        &mut self,
-        screen: &MetaserverScreen<'_>,
-        res: &mut Resources,
-        stack: &mut DialogStack,
-    ) -> bool {
-        let next = MetaserverScreenKind::of(screen);
-        let want_room = next.uses_room_base()
-            || matches!(
-                screen,
-                MetaserverScreen::Error(Some(_), _) | MetaserverScreen::UrlPrompt(Some(_), _)
-            );
-        let has_room = matches!(self.state, Some(ActiveState::Room { .. }));
-        if self.kind == Some(next) && self.state.is_some() && want_room == has_room {
-            return false;
-        }
-
-        let keep_room = has_room && want_room;
-        if keep_room {
-            if let Some(ActiveState::Room { base, modal }) = &mut self.state {
-                pop_modal(modal, stack);
-                *modal = match screen {
-                    MetaserverScreen::Room(_) => ModalState::None,
-                    MetaserverScreen::Error(_, e) => {
-                        progress::ProgressScreen::open_error(e, res, stack)
-                            .map_or(ModalState::None, ModalState::Error)
-                    }
-                    MetaserverScreen::PasswordPrompt(_, p) => {
-                        password::PasswordPromptScreen::open(p, res, stack)
-                            .map_or(ModalState::None, ModalState::Password)
-                    }
-                    MetaserverScreen::FindPlayer(_, f) => {
-                        find_player::FindPlayerScreen::open(f, res, stack)
-                            .map_or(ModalState::None, ModalState::FindPlayer)
-                    }
-                    MetaserverScreen::PlayerInfo(_, info) => {
-                        player_info::PlayerInfoScreen::open(info, res, stack)
-                            .map_or(ModalState::None, ModalState::PlayerInfo)
-                    }
-                    MetaserverScreen::UrlPrompt(_, u) => {
-                        url_prompt::UrlPromptScreen::open(u, res, stack)
-                            .map_or(ModalState::None, ModalState::UrlPrompt)
-                    }
-                    _ => ModalState::None,
-                };
-                let _ = base;
-            }
-            self.kind = Some(next);
-            return true;
-        }
-
-        stack.clear();
-        self.state = match screen {
-            MetaserverScreen::ServerSelect(s) => {
-                server_select::ServerSelectScreen::open(s, res, stack)
-                    .map(ActiveState::ServerSelect)
-            }
-            MetaserverScreen::Connecting(c) => {
-                progress::ProgressScreen::open_connecting(c, res, stack)
-                    .map(ActiveState::Connecting)
-            }
-            MetaserverScreen::Error(Some(r), e) => {
-                room::RoomScreen::open(r, self.alt_layout, res, stack).map(|base| {
-                    let modal = progress::ProgressScreen::open_error(e, res, stack)
-                        .map_or(ModalState::None, ModalState::Error);
-                    ActiveState::Room {
-                        base: Box::new(base),
-                        modal,
-                    }
-                })
-            }
-            MetaserverScreen::Error(None, e) => {
-                progress::ProgressScreen::open_error(e, res, stack).map(ActiveState::Error)
-            }
-            MetaserverScreen::Room(r) => room::RoomScreen::open(r, self.alt_layout, res, stack)
-                .map(|base| ActiveState::Room {
-                    base: Box::new(base),
-                    modal: ModalState::None,
-                }),
-            MetaserverScreen::PasswordPrompt(r, p) => {
-                room::RoomScreen::open(r, self.alt_layout, res, stack).map(|base| {
-                    let modal = password::PasswordPromptScreen::open(p, res, stack)
-                        .map_or(ModalState::None, ModalState::Password);
-                    ActiveState::Room {
-                        base: Box::new(base),
-                        modal,
-                    }
-                })
-            }
-            MetaserverScreen::FindPlayer(r, f) => {
-                room::RoomScreen::open(r, self.alt_layout, res, stack).map(|base| {
-                    let modal = find_player::FindPlayerScreen::open(f, res, stack)
-                        .map_or(ModalState::None, ModalState::FindPlayer);
-                    ActiveState::Room {
-                        base: Box::new(base),
-                        modal,
-                    }
-                })
-            }
-            MetaserverScreen::PlayerInfo(r, info) => {
-                room::RoomScreen::open(r, self.alt_layout, res, stack).map(|base| {
-                    let modal = player_info::PlayerInfoScreen::open(info, res, stack)
-                        .map_or(ModalState::None, ModalState::PlayerInfo);
-                    ActiveState::Room {
-                        base: Box::new(base),
-                        modal,
-                    }
-                })
-            }
-            MetaserverScreen::UrlPrompt(Some(r), u) => {
-                room::RoomScreen::open(r, self.alt_layout, res, stack).map(|base| {
-                    let modal = url_prompt::UrlPromptScreen::open(u, res, stack)
-                        .map_or(ModalState::None, ModalState::UrlPrompt);
-                    ActiveState::Room {
-                        base: Box::new(base),
-                        modal,
-                    }
-                })
-            }
-            MetaserverScreen::UrlPrompt(None, u) => {
-                url_prompt::UrlPromptScreen::open(u, res, stack)
-                    .map(ActiveState::StandaloneUrlPrompt)
-            }
-        };
-        self.kind = Some(next);
-        true
-    }
-
-    pub fn frame(&mut self, screen: &MetaserverScreen<'_>, frame: &mut MetaserverFrame<'_>) {
-        let Some(state) = &mut self.state else {
-            return;
-        };
-        match (state, screen) {
-            (ActiveState::ServerSelect(s), MetaserverScreen::ServerSelect(data)) => {
-                s.frame(data, frame);
-            }
-            (ActiveState::Connecting(c), MetaserverScreen::Connecting(data)) => {
-                c.frame_connecting(data, frame);
-            }
-            (ActiveState::Error(e), MetaserverScreen::Error(_, data)) => {
-                e.frame_error(data, frame);
-            }
-            (ActiveState::Room { base, modal }, MetaserverScreen::Room(r)) => {
-                let _ = modal;
-                base.frame(r, frame);
-            }
-            (
-                ActiveState::Room {
-                    base,
-                    modal: ModalState::Error(e),
-                },
-                MetaserverScreen::Error(Some(r), data),
-            ) => {
-                base.sync_background(r, frame.stack, frame.now_tick);
-                e.frame_error(data, frame);
-            }
-            (
-                ActiveState::Room {
-                    base,
-                    modal: ModalState::Password(p),
-                },
-                MetaserverScreen::PasswordPrompt(r, data),
-            ) => {
-                base.sync_background(r, frame.stack, frame.now_tick);
-                p.frame(data, frame);
-            }
-            (
-                ActiveState::Room {
-                    base,
-                    modal: ModalState::FindPlayer(f),
-                },
-                MetaserverScreen::FindPlayer(r, data),
-            ) => {
-                base.sync_background(r, frame.stack, frame.now_tick);
-                f.frame(data, frame);
-            }
-            (
-                ActiveState::Room {
-                    base,
-                    modal: ModalState::PlayerInfo(info),
-                },
-                MetaserverScreen::PlayerInfo(r, data),
-            ) => {
-                base.sync_background(r, frame.stack, frame.now_tick);
-                info.frame(data, frame);
-            }
-            (
-                ActiveState::Room {
-                    base,
-                    modal: ModalState::UrlPrompt(u),
-                },
-                MetaserverScreen::UrlPrompt(Some(r), data),
-            ) => {
-                base.sync_background(r, frame.stack, frame.now_tick);
-                u.frame(data, frame);
-            }
-            (ActiveState::StandaloneUrlPrompt(u), MetaserverScreen::UrlPrompt(_, data)) => {
-                u.frame(data, frame);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn pop_modal(modal: &mut ModalState, stack: &mut DialogStack) {
-    let expected = match modal {
-        ModalState::None => return,
-        ModalState::Error(_) => progress::PRDN,
-        ModalState::Password(_) => password::GAPD,
-        ModalState::FindPlayer(_) => find_player::FIPL,
-        ModalState::PlayerInfo(_) => player_info::STAT,
-        ModalState::UrlPrompt(_) => url_prompt::MEUD,
-    };
-    if stack.top().is_some_and(|d| d.id == expected) {
-        stack.pop();
-    }
-    *modal = ModalState::None;
 }
 
 pub fn format_profile_url(template: &[u8], player_id: u32) -> Option<Vec<u8>> {

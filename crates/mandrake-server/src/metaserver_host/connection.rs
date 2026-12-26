@@ -21,16 +21,19 @@ use mandrake_net::player_data::{APPEARANCE_SIZE, Appearance, PlayerData, until_n
 use mandrake_rec::CommandPacket;
 use mandrake_rec::header::MonsterInitializer;
 use mandrake_rec::m3::M3RecordingHeader;
+use mandrake_rec::tfl::TflNewGame;
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::metaserver::normalized_wire_game_name;
 use mandrake_session::metaserver_scoring::MetaserverRecordingStream;
 use mandrake_sim::Simulation;
+use mandrake_tfl_sim::TflSim;
 use tracing::{debug, info, warn};
 
 use super::proxy_dial::{PendingProxyDial, spawn_tcp_dial};
 use super::scoring::{
     build_hosted_game_blob_for_kind, game_player_teams_from_m3_sim, game_player_teams_from_sim,
-    game_score_from_m3_sim_with_dropped, game_score_from_sim,
+    game_player_teams_from_tfl_sim, game_score_from_m3_sim_with_dropped, game_score_from_sim,
+    game_score_from_tfl_sim,
 };
 use super::{
     INITIAL_RECONNECT_BACKOFF, MAX_METASERVER_READ_BYTES_PER_POLL, MAX_RECONNECT_BACKOFF,
@@ -560,6 +563,83 @@ impl DedicatedMetaserver {
         } else if let Some(err) = failed {
             self.pending_end = Some(pending_snapshot);
             self.schedule_reconnect(&format!("write error sending Myth III game score: {err}"));
+        }
+    }
+
+    pub fn on_tfl_sim_loaded(
+        &mut self,
+        sim: &TflSim,
+        game: &TflNewGame,
+        lobby_players: &[PlayerData],
+    ) {
+        let Some(active) = self.active_game.as_mut() else {
+            return;
+        };
+        let teams = game_player_teams_from_tfl_sim(active.game_id, sim, game, lobby_players);
+        active.player_teams = Some(teams.clone());
+        let now_ms = self.now_ms();
+        let failed = match &mut self.conn {
+            ConnState::Connected { stream, client, .. }
+                if matches!(client.phase(), ClientPhase::InRoom { .. }) =>
+            {
+                client.send_game_player_teams(teams, now_ms);
+                flush_stream(stream, client).err()
+            }
+            _ => None,
+        };
+        if let Some(err) = failed {
+            self.schedule_reconnect(&format!("write error sending TFL teams: {err}"));
+        }
+    }
+
+    pub fn on_tfl_game_end(
+        &mut self,
+        sim: &TflSim,
+        game: &TflNewGame,
+        lobby_players: &[PlayerData],
+        dropped_players: &[usize],
+    ) {
+        let Some(active) = self.active_game.as_mut() else {
+            return;
+        };
+        if active.score_sent {
+            return;
+        }
+        active.score_sent = true;
+        let score = game_score_from_tfl_sim(
+            active.game_id,
+            sim,
+            game,
+            lobby_players,
+            dropped_players,
+            self.user_id.unwrap_or(0),
+        );
+        let pending_snapshot = PendingCompletedGame {
+            port: active.port,
+            description: active.description.clone(),
+            locked: active.locked,
+            player_metaserver_ids: active.player_metaserver_ids.clone(),
+            player_teams: active.player_teams.clone(),
+            score: score.clone(),
+            recording_header: Vec::new(),
+            recording_commands: Vec::new(),
+            recording_end_tick: None,
+        };
+        let now_ms = self.now_ms();
+        let (in_room, failed) = match &mut self.conn {
+            ConnState::Connected { stream, client, .. }
+                if matches!(client.phase(), ClientPhase::InRoom { .. }) =>
+            {
+                client.send_game_score(score, now_ms);
+                (true, flush_stream(stream, client).err())
+            }
+            _ => (false, None),
+        };
+        if !in_room {
+            self.pending_end = Some(pending_snapshot);
+        } else if let Some(err) = failed {
+            self.pending_end = Some(pending_snapshot);
+            self.schedule_reconnect(&format!("write error sending TFL game score: {err}"));
         }
     }
 

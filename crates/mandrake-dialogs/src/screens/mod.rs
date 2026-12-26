@@ -10,6 +10,7 @@ pub mod join_failed;
 pub mod loading;
 pub mod lobby;
 pub mod lobby_failed;
+pub(crate) mod login_fields;
 pub mod main_menu;
 pub mod metaserver;
 pub mod net_join;

@@ -2475,3 +2475,40 @@ fn start_game_honors_time_limit_secs_and_negative_blob_time_limit_clamps_to_zero
 
     server.shutdown();
 }
+
+#[test]
+fn declared_client_login_does_not_leak_unused_1a_into_future_stock_login() {
+    use mandrake_net::metaserver::declaration::{ClientDeclaration, ClientKind, FEATURE_ROOM_MOVE};
+
+    let server = MetaserverHandle::start(test_config(sample_accounts(), None)).unwrap();
+    let addr = server.login_addr();
+
+    let mut declared_cfg = login_cfg(addr, "Alric", "sword", false).with_declaration(
+        ClientDeclaration::new(ClientKind::Player, FEATURE_ROOM_MOVE),
+    );
+    declared_cfg.update_appearance = true;
+    declared_cfg.player_data.unused_1a = [0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666];
+
+    let mut first = TcpMetaClient::connect_login(addr, declared_cfg);
+    first.complete_login();
+    first.enter_room(1);
+    drop(first);
+
+    // A subsequent stock 1.8.5 login (no declaration) must receive zeroed unused_1a in
+    // SetPlayerDataFromServer.
+    let mut stock = TcpMetaClient::connect_login(addr, login_cfg(addr, "Alric", "sword", false));
+    let login_events = stock.complete_login();
+    let canonical = login_events
+        .iter()
+        .find_map(|e| match e {
+            MetaserverEvent::CanonicalPlayerData { data, .. } => {
+                Some(MetaserverPlayerData::read(data).unwrap())
+            }
+            _ => None,
+        })
+        .expect("canonical player data on stock login");
+    assert_eq!(canonical.unused_1a, [0; 6]);
+    assert_eq!(ClientDeclaration::read(&canonical.to_bytes()), None);
+
+    server.shutdown();
+}

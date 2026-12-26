@@ -87,6 +87,7 @@ pub(super) fn process_login_packet(
                     && let Some(acc) = st.accounts_by_id.get_mut(user_id)
                 {
                     parsed.caste_index = acc.caste as u8;
+                    parsed.unused_1a = [0; 6];
                     acc.player_data = parsed;
                 }
                 valid
@@ -695,6 +696,7 @@ fn handle_set_player_data(
         let (canonical_raw, aux) = if conn.is_guest {
             let mut pd = MetaserverPlayerData::read(&raw).unwrap_or_default();
             pd.caste_index = 0xff;
+            pd.unused_1a = [0; 6];
             if pd.name.is_empty() {
                 pd.name = conn.username.as_bytes().to_vec();
             }
@@ -715,6 +717,7 @@ fn handle_set_player_data(
             let mut pd =
                 MetaserverPlayerData::read(&raw).unwrap_or_else(|_| acc.player_data.clone());
             pd.caste_index = acc.caste as u8;
+            pd.unused_1a = [0; 6];
             if pd.name.is_empty() {
                 pd.name = acc.username.as_bytes().to_vec();
             }

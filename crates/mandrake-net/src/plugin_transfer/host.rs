@@ -13,10 +13,12 @@ use mandrake_common::plugin_registry::{
 use mandrake_common::report::Sha256;
 
 use super::wire::{
-    CHUNK_SIZE, M2PT_HEADER_TIMEOUT, M2PT_MAX_CONCURRENT_HANDLERS, M2PT_MAX_HASH_CACHE_ENTRIES,
-    M2PT_MAX_OFFER_PLUGINS, M2PT_QUERY_TIMEOUT, M2PT_TRANSFER_IDLE_TIMEOUT, OfferedPlugin,
-    PeerPluginServerConfig, PeerRequest, PeerResponse, PeerTransferError, PeerTransferErrorCode,
-    encode_response, read_request,
+    CHUNK_SIZE, DeadlineTcpReader, M2PT_BODY_POLL_TIMEOUT, M2PT_HEADER_TIMEOUT,
+    M2PT_MAX_CONCURRENT_HANDLERS, M2PT_MAX_HASH_CACHE_ENTRIES, M2PT_MAX_OFFER_PLUGINS,
+    M2PT_MIN_TRANSFER_BYTES_PER_SEC, M2PT_QUERY_TIMEOUT, M2PT_TRANSFER_IDLE_TIMEOUT,
+    M2PT_TRANSFER_RATE_WINDOW, OfferedPlugin, PeerPluginServerConfig, PeerRequest, PeerResponse,
+    PeerTransferError, PeerTransferErrorCode, TransferRateGuard, encode_response,
+    read_request_with_deadline,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,7 +182,37 @@ fn write_error(stream: &mut TcpStream, code: PeerTransferErrorCode, message: imp
     }
 }
 
+fn write_busy_nonblocking(stream: &mut TcpStream) {
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.set_nodelay(true);
+    if let Ok(bytes) = encode_response(&PeerResponse::Error {
+        code: PeerTransferErrorCode::Busy,
+        message: "peer plugin server is busy".to_owned(),
+    }) {
+        let _ = stream.write(&bytes);
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
 pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostState>) {
+    handle_incoming_m2pt_with_timeouts(
+        &mut stream,
+        state,
+        M2PT_HEADER_TIMEOUT,
+        M2PT_TRANSFER_IDLE_TIMEOUT,
+        M2PT_TRANSFER_RATE_WINDOW,
+        M2PT_MIN_TRANSFER_BYTES_PER_SEC,
+    );
+}
+
+pub(crate) fn handle_incoming_m2pt_with_timeouts(
+    stream: &mut TcpStream,
+    state: &Arc<PeerPluginHostState>,
+    header_timeout: Duration,
+    idle_timeout: Duration,
+    rate_window: Duration,
+    min_bytes_per_sec: u64,
+) {
     if state.shutdown.load(Ordering::Acquire) {
         let _ = stream.shutdown(Shutdown::Both);
         return;
@@ -189,14 +221,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
         match SlotGuard::try_acquire(&state.active_handlers, M2PT_MAX_CONCURRENT_HANDLERS) {
             Some(g) => g,
             None => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_write_timeout(Some(M2PT_QUERY_TIMEOUT));
-                write_error(
-                    &mut stream,
-                    PeerTransferErrorCode::Busy,
-                    "peer plugin server is busy",
-                );
-                let _ = stream.shutdown(Shutdown::Both);
+                write_busy_nonblocking(stream);
                 return;
             }
         };
@@ -210,7 +235,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(M2PT_QUERY_TIMEOUT));
         write_error(
-            &mut stream,
+            stream,
             PeerTransferErrorCode::PeerUploadsDisabled,
             "host has disabled peer plugin uploads",
         );
@@ -220,13 +245,17 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
 
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(M2PT_HEADER_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(M2PT_TRANSFER_IDLE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(idle_timeout));
 
-    let req = match read_request(&mut stream) {
+    let header_deadline = Instant::now() + header_timeout;
+    let req = {
+        let mut reader = DeadlineTcpReader::new(stream, header_deadline, None);
+        read_request_with_deadline(&mut reader, header_deadline)
+    };
+    let req = match req {
         Ok(req) => req,
         Err((code, msg)) => {
-            write_error(&mut stream, code, msg);
+            write_error(stream, code, msg);
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
@@ -235,7 +264,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
     let cfg = state.config();
     if !cfg.allow_peer_uploads {
         write_error(
-            &mut stream,
+            stream,
             PeerTransferErrorCode::PeerUploadsDisabled,
             "host has disabled peer plugin uploads",
         );
@@ -291,7 +320,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
         PeerRequest::Fetch { checksum } => {
             if checksum == 0 || checksum == u32::MAX {
                 write_error(
-                    &mut stream,
+                    stream,
                     PeerTransferErrorCode::NotFound,
                     "invalid plugin checksum",
                 );
@@ -307,7 +336,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
                 .cloned();
             let Some(entry) = entry else {
                 write_error(
-                    &mut stream,
+                    stream,
                     PeerTransferErrorCode::NotFound,
                     "requested plugin is not active in this lobby",
                 );
@@ -318,7 +347,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
                 || sanitize_peer_plugin_filename(&entry.name).is_err()
             {
                 write_error(
-                    &mut stream,
+                    stream,
                     PeerTransferErrorCode::NotAllowedStockOrPatch,
                     "protected archive cannot be transferred",
                 );
@@ -327,7 +356,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
             }
             if entry.size_bytes == 0 || entry.size_bytes > cfg.max_plugin_bytes {
                 write_error(
-                    &mut stream,
+                    stream,
                     PeerTransferErrorCode::TooLarge,
                     format!(
                         "plugin size {} exceeds server limit {}",
@@ -342,7 +371,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
                     Some(g) => g,
                     None => {
                         write_error(
-                            &mut stream,
+                            stream,
                             PeerTransferErrorCode::Busy,
                             "host peer upload concurrency limit reached",
                         );
@@ -354,7 +383,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
                 Ok(f) => f,
                 Err(e) => {
                     write_error(
-                        &mut stream,
+                        stream,
                         PeerTransferErrorCode::IoError,
                         format!("failed to open plugin: {e}"),
                     );
@@ -368,7 +397,7 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
                 .is_some_and(|m| m.is_file() && m.len() == entry.size_bytes);
             if !meta_ok {
                 write_error(
-                    &mut stream,
+                    stream,
                     PeerTransferErrorCode::IoError,
                     "plugin file changed on disk",
                 );
@@ -386,14 +415,22 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
                     return;
                 }
             };
+            let _ = stream.set_write_timeout(Some(M2PT_BODY_POLL_TIMEOUT.min(idle_timeout)));
             if stream.write_all(&header).is_err() {
                 let _ = stream.shutdown(Shutdown::Both);
                 return;
             }
+            let effective_min_rate = if cfg.max_upload_bytes_per_sec > 0 {
+                min_bytes_per_sec.min((cfg.max_upload_bytes_per_sec / 2).max(1))
+            } else {
+                min_bytes_per_sec
+            };
             let start = Instant::now();
+            let mut rate_guard =
+                TransferRateGuard::new(start, idle_timeout, rate_window, effective_min_rate);
             let mut sent_bytes = 0u64;
             let mut buf = [0u8; CHUNK_SIZE];
-            while sent_bytes < entry.size_bytes {
+            'upload: while sent_bytes < entry.size_bytes {
                 if state.shutdown.load(Ordering::Acquire) {
                     break;
                 }
@@ -404,10 +441,34 @@ pub fn handle_incoming_m2pt(mut stream: TcpStream, state: &Arc<PeerPluginHostSta
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                if stream.write_all(&buf[..n]).is_err() {
-                    break;
+                let mut written = 0usize;
+                while written < n {
+                    if state.shutdown.load(Ordering::Acquire) {
+                        break 'upload;
+                    }
+                    match stream.write(&buf[written..n]) {
+                        Ok(0) => break 'upload,
+                        Ok(w) => {
+                            written += w;
+                            sent_bytes = sent_bytes.saturating_add(w as u64);
+                            if rate_guard.on_bytes(w, Instant::now()).is_err() {
+                                break 'upload;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if rate_guard.check(Instant::now()).is_err() {
+                                break 'upload;
+                            }
+                        }
+                        Err(_) => break 'upload,
+                    }
                 }
-                sent_bytes = sent_bytes.saturating_add(n as u64);
                 if cfg.max_upload_bytes_per_sec > 0 {
                     let expected_secs = sent_bytes as f64 / cfg.max_upload_bytes_per_sec as f64;
                     let expected = Duration::from_secs_f64(expected_secs);
@@ -430,14 +491,7 @@ pub fn spawn_m2pt_worker(stream: TcpStream, state: Arc<PeerPluginHostState>) {
     }
     if state.active_handlers.load(Ordering::Acquire) >= M2PT_MAX_CONCURRENT_HANDLERS {
         let mut s = stream;
-        let _ = s.set_nonblocking(false);
-        let _ = s.set_write_timeout(Some(M2PT_QUERY_TIMEOUT));
-        write_error(
-            &mut s,
-            PeerTransferErrorCode::Busy,
-            "peer plugin server is busy",
-        );
-        let _ = s.shutdown(Shutdown::Both);
+        write_busy_nonblocking(&mut s);
         return;
     }
     let _ = std::thread::Builder::new()

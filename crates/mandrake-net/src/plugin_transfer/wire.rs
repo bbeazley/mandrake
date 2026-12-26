@@ -1,7 +1,15 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, Read};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::TcpStream;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 use mandrake_common::plugin_registry::{
     DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES, MAX_PEER_PLUGIN_NAME_LEN,
@@ -17,6 +25,8 @@ pub const M2PT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const M2PT_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 pub const M2PT_BODY_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 pub const M2PT_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const M2PT_TRANSFER_RATE_WINDOW: Duration = Duration::from_secs(10);
+pub const M2PT_MIN_TRANSFER_BYTES_PER_SEC: u64 = 4 * 1024;
 pub const M2PT_PEEK_GRACE: Duration = Duration::from_millis(500);
 pub const M2PT_MAX_PENDING_PEEK_CONNS: usize = 32;
 pub const M2PT_MAX_QUERY_CHECKSUMS: usize = 32;
@@ -30,6 +40,195 @@ pub const M2PT_MAX_HASH_CACHE_ENTRIES: usize = 512;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const CHUNK_SIZE: usize = 32 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const HEADER_CANCEL_POLL_QUANTUM: Duration = Duration::from_millis(100);
+#[cfg(not(target_arch = "wasm32"))]
+const RATE_SAMPLE_COALESCE: Duration = Duration::from_millis(50);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct DeadlineTcpReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
+    cancelled: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> DeadlineTcpReader<'a> {
+    pub(super) fn new(
+        stream: &'a mut TcpStream,
+        deadline: Instant,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            stream,
+            deadline,
+            cancel,
+            cancelled: false,
+        }
+    }
+
+    pub(super) fn was_cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Read for DeadlineTcpReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                self.cancelled = true;
+                return Err(io::Error::other("cancelled"));
+            }
+            let now = Instant::now();
+            if now >= self.deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "header deadline exceeded",
+                ));
+            }
+            let remaining = self.deadline.saturating_duration_since(now);
+            let slice = if self.cancel.is_some() {
+                remaining.min(HEADER_CANCEL_POLL_QUANTUM)
+            } else {
+                remaining
+            }
+            .max(Duration::from_millis(1));
+            let _ = self.stream.set_read_timeout(Some(slice));
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if self.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        self.cancelled = true;
+                        return Err(io::Error::other("cancelled"));
+                    }
+                    if Instant::now() >= self.deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "header deadline exceeded",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct TransferRateGuard {
+    last_progress_at: Instant,
+    idle_timeout: Duration,
+    rate_window: Duration,
+    min_bytes_per_sec: u64,
+    samples: VecDeque<(Instant, u64)>,
+    total_bytes: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TransferRateGuard {
+    pub(super) fn new(
+        now: Instant,
+        idle_timeout: Duration,
+        rate_window: Duration,
+        min_bytes_per_sec: u64,
+    ) -> Self {
+        let mut samples = VecDeque::with_capacity(16);
+        samples.push_back((now, 0));
+        Self {
+            last_progress_at: now,
+            idle_timeout,
+            rate_window,
+            min_bytes_per_sec,
+            samples,
+            total_bytes: 0,
+        }
+    }
+
+    pub(super) fn on_bytes(&mut self, bytes: usize, now: Instant) -> Result<(), String> {
+        if bytes > 0 {
+            self.last_progress_at = now;
+            self.total_bytes = self.total_bytes.saturating_add(bytes as u64);
+            if let Some(back) = self.samples.back_mut()
+                && now.saturating_duration_since(back.0) < RATE_SAMPLE_COALESCE
+            {
+                back.1 = self.total_bytes;
+            } else {
+                self.samples.push_back((now, self.total_bytes));
+            }
+        }
+        self.check(now)
+    }
+
+    pub(super) fn check(&mut self, now: Instant) -> Result<(), String> {
+        if now.saturating_duration_since(self.last_progress_at) >= self.idle_timeout {
+            return Err(format!(
+                "stalled with no progress for {:?}",
+                self.idle_timeout
+            ));
+        }
+        if !self.rate_window.is_zero() {
+            while self.samples.len() >= 2
+                && now.saturating_duration_since(self.samples[1].0) >= self.rate_window
+            {
+                self.samples.pop_front();
+            }
+            if self.min_bytes_per_sec > 0
+                && let Some(&(base_at, base_bytes)) = self.samples.front()
+            {
+                let elapsed = now.saturating_duration_since(base_at);
+                if elapsed >= self.rate_window {
+                    let transferred = self.total_bytes.saturating_sub(base_bytes) as u128;
+                    let required =
+                        (u128::from(self.min_bytes_per_sec) * elapsed.as_millis()) / 1000;
+                    if transferred < required {
+                        return Err(format!(
+                            "transfer throughput below minimum {} B/s ({transferred} bytes in {elapsed:?})",
+                            self.min_bytes_per_sec
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_exact_before_deadline<R: Read>(
+    r: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "header deadline exceeded",
+            ));
+        }
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 const OP_QUERY: u8 = 1;
 const OP_FETCH: u8 = 2;
@@ -265,9 +464,13 @@ pub fn encode_response(resp: &PeerResponse) -> Result<Vec<u8>, PeerTransferError
 fn read_response_head_or_unsupported<R: Read>(
     r: &mut R,
     head: &mut [u8; 6],
+    deadline: Instant,
 ) -> Result<(), PeerTransferError> {
     let mut filled = 0;
     while filled < head.len() {
+        if Instant::now() >= deadline {
+            return Err(PeerTransferError::UnsupportedHost);
+        }
         match r.read(&mut head[filled..]) {
             Ok(0) => return Err(PeerTransferError::UnsupportedHost),
             Ok(n) => {
@@ -299,8 +502,16 @@ fn read_response_head_or_unsupported<R: Read>(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_request<R: Read>(r: &mut R) -> Result<PeerRequest, (PeerTransferErrorCode, String)> {
+    read_request_with_deadline(r, Instant::now() + M2PT_HEADER_TIMEOUT)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_request_with_deadline<R: Read>(
+    r: &mut R,
+    deadline: Instant,
+) -> Result<PeerRequest, (PeerTransferErrorCode, String)> {
     let mut head = [0u8; 6];
-    r.read_exact(&mut head).map_err(|e| {
+    read_exact_before_deadline(r, &mut head, deadline).map_err(|e| {
         (
             PeerTransferErrorCode::BadRequest,
             format!("short header: {e}"),
@@ -321,7 +532,7 @@ pub fn read_request<R: Read>(r: &mut R) -> Result<PeerRequest, (PeerTransferErro
     match head[5] {
         OP_QUERY => {
             let mut count_buf = [0u8; 1];
-            r.read_exact(&mut count_buf).map_err(|e| {
+            read_exact_before_deadline(r, &mut count_buf, deadline).map_err(|e| {
                 (
                     PeerTransferErrorCode::BadRequest,
                     format!("short query: {e}"),
@@ -335,7 +546,7 @@ pub fn read_request<R: Read>(r: &mut R) -> Result<PeerRequest, (PeerTransferErro
                 ));
             }
             let mut raw = vec![0u8; count * 4];
-            r.read_exact(&mut raw).map_err(|e| {
+            read_exact_before_deadline(r, &mut raw, deadline).map_err(|e| {
                 (
                     PeerTransferErrorCode::BadRequest,
                     format!("short checksums: {e}"),
@@ -347,7 +558,7 @@ pub fn read_request<R: Read>(r: &mut R) -> Result<PeerRequest, (PeerTransferErro
         }
         OP_FETCH => {
             let mut raw = [0u8; 4];
-            r.read_exact(&mut raw).map_err(|e| {
+            read_exact_before_deadline(r, &mut raw, deadline).map_err(|e| {
                 (
                     PeerTransferErrorCode::BadRequest,
                     format!("short fetch: {e}"),
@@ -366,8 +577,16 @@ pub fn read_request<R: Read>(r: &mut R) -> Result<PeerRequest, (PeerTransferErro
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_response_header<R: Read>(r: &mut R) -> Result<PeerResponse, PeerTransferError> {
+    read_response_header_with_deadline(r, Instant::now() + M2PT_HEADER_TIMEOUT)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_response_header_with_deadline<R: Read>(
+    r: &mut R,
+    deadline: Instant,
+) -> Result<PeerResponse, PeerTransferError> {
     let mut head = [0u8; 6];
-    read_response_head_or_unsupported(r, &mut head)?;
+    read_response_head_or_unsupported(r, &mut head, deadline)?;
     if head[..4] != M2PT_MAGIC {
         return Err(PeerTransferError::UnsupportedHost);
     }
@@ -380,7 +599,7 @@ pub fn read_response_header<R: Read>(r: &mut R) -> Result<PeerResponse, PeerTran
     match head[5] {
         STATUS_OFFER => {
             let mut count_buf = [0u8; 1];
-            r.read_exact(&mut count_buf)
+            read_exact_before_deadline(r, &mut count_buf, deadline)
                 .map_err(|e| PeerTransferError::Protocol(format!("short offer count: {e}")))?;
             let count = usize::from(count_buf[0]);
             if count > M2PT_MAX_OFFER_PLUGINS {
@@ -391,7 +610,7 @@ pub fn read_response_header<R: Read>(r: &mut R) -> Result<PeerResponse, PeerTran
             let mut plugins = Vec::with_capacity(count);
             for _ in 0..count {
                 let mut len_buf = [0u8; 1];
-                r.read_exact(&mut len_buf)
+                read_exact_before_deadline(r, &mut len_buf, deadline)
                     .map_err(|e| PeerTransferError::Protocol(format!("short name len: {e}")))?;
                 let name_len = usize::from(len_buf[0]);
                 if name_len == 0 || name_len > MAX_PEER_PLUGIN_NAME_LEN {
@@ -400,7 +619,7 @@ pub fn read_response_header<R: Read>(r: &mut R) -> Result<PeerResponse, PeerTran
                     )));
                 }
                 let mut name_bytes = vec![0u8; name_len];
-                r.read_exact(&mut name_bytes)
+                read_exact_before_deadline(r, &mut name_bytes, deadline)
                     .map_err(|e| PeerTransferError::Protocol(format!("short name: {e}")))?;
                 let name = String::from_utf8(name_bytes)
                     .map_err(|_| PeerTransferError::Protocol("non-UTF8 plugin name".to_owned()))?;
@@ -410,7 +629,7 @@ pub fn read_response_header<R: Read>(r: &mut R) -> Result<PeerResponse, PeerTran
                 let clean_name = sanitize_peer_plugin_filename(&name)
                     .map_err(|_| PeerTransferError::UnsafeFilename(name.clone()))?;
                 let mut meta = [0u8; 4 + 8 + 32];
-                r.read_exact(&mut meta)
+                read_exact_before_deadline(r, &mut meta, deadline)
                     .map_err(|e| PeerTransferError::Protocol(format!("short offer meta: {e}")))?;
                 let checksum = u32::from_be_bytes([meta[0], meta[1], meta[2], meta[3]]);
                 let size_bytes = u64::from_be_bytes([
@@ -429,7 +648,7 @@ pub fn read_response_header<R: Read>(r: &mut R) -> Result<PeerResponse, PeerTran
         }
         STATUS_FILE_DATA => {
             let mut meta = [0u8; 4 + 8 + 32];
-            r.read_exact(&mut meta)
+            read_exact_before_deadline(r, &mut meta, deadline)
                 .map_err(|e| PeerTransferError::Protocol(format!("short file header: {e}")))?;
             let checksum = u32::from_be_bytes([meta[0], meta[1], meta[2], meta[3]]);
             let size_bytes = u64::from_be_bytes([
@@ -445,7 +664,7 @@ pub fn read_response_header<R: Read>(r: &mut R) -> Result<PeerResponse, PeerTran
         }
         STATUS_ERROR => {
             let mut err_head = [0u8; 3];
-            r.read_exact(&mut err_head)
+            read_exact_before_deadline(r, &mut err_head, deadline)
                 .map_err(|e| PeerTransferError::Protocol(format!("short error header: {e}")))?;
             let code = PeerTransferErrorCode::from_byte(err_head[0]).ok_or_else(|| {
                 PeerTransferError::Protocol(format!("unknown error code {}", err_head[0]))
@@ -457,7 +676,7 @@ pub fn read_response_header<R: Read>(r: &mut R) -> Result<PeerResponse, PeerTran
                 )));
             }
             let mut msg_bytes = vec![0u8; msg_len];
-            r.read_exact(&mut msg_bytes)
+            read_exact_before_deadline(r, &mut msg_bytes, deadline)
                 .map_err(|e| PeerTransferError::Protocol(format!("short error body: {e}")))?;
             let message = String::from_utf8_lossy(&msg_bytes).into_owned();
             Ok(PeerResponse::Error { code, message })

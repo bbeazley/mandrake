@@ -507,8 +507,31 @@ fn session_forwards_dot_bot_to_dedicated_server_and_shows_local_notice_otherwise
         dot::parse(b".bot 4"),
         Some(DotCommand::Bot(Text(b".bot 4".to_vec())))
     );
-    assert_eq!(dot::parse(b".bots"), None);
-    assert!(dot::goes_nowhere(b".bots"));
+    assert_eq!(
+        dot::parse(b".bots"),
+        Some(DotCommand::Bot(Text(b".bots".to_vec())))
+    );
+    assert_eq!(
+        dot::parse(b".mode koth"),
+        Some(DotCommand::Server(Text(b".mode koth".to_vec())))
+    );
+    assert_eq!(
+        dot::parse(b".modes"),
+        Some(DotCommand::Server(Text(b".modes".to_vec())))
+    );
+    assert_eq!(
+        dot::parse(b".map 85gi"),
+        Some(DotCommand::Server(Text(b".map 85gi".to_vec())))
+    );
+    assert_eq!(
+        dot::parse(b".maps"),
+        Some(DotCommand::Server(Text(b".maps".to_vec())))
+    );
+    assert_eq!(
+        dot::parse(b".next"),
+        Some(DotCommand::Server(Text(b".next".to_vec())))
+    );
+    assert!(dot::goes_nowhere(b".unknowncmd"));
 
     let setup_lobby_session = |dedicated: bool| -> Session {
         let mut session = Session::new(

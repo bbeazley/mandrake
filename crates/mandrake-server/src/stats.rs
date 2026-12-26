@@ -6,10 +6,13 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, anyhow, bail};
 use mandrake_common::{FourCC, NativeVfs};
 use mandrake_net::ours::{SERVER_MARK, is_bot_record};
-use mandrake_net::player_data::{PlayerData, until_nul};
+use mandrake_net::player_data::PlayerData;
 use mandrake_rec::Recording;
 use mandrake_rec::writer::NewGameData;
-use mandrake_session::metaserver_scoring::player_records_from_new_game;
+use mandrake_session::metaserver_scoring::{
+    Myth2RawPlayer, decode_myth2_player_name, player_records_from_new_game,
+    resolve_myth2_player_records,
+};
 use mandrake_sim::engine_rng::GameParameters;
 use mandrake_sim::players::GameSetup;
 use mandrake_sim::{MapSource, Simulation};
@@ -393,165 +396,31 @@ pub fn replay_film_stats(
 }
 
 pub(crate) fn decode_myth2_text(raw: &[u8]) -> String {
-    let trimmed = until_nul(raw);
-    let mut cleaned = Vec::with_capacity(trimmed.len());
-    let mut i = 0;
-    while i < trimmed.len() {
-        let a = trimmed[i];
-        let b = trimmed.get(i + 1).copied().unwrap_or(0);
-        if a == b'|' && b != 0 && b != b'\r' {
-            i += 2;
-            if b == b'|' {
-                cleaned.push(b'|');
-            }
-            continue;
-        }
-        cleaned.push(a);
-        i += 1;
-    }
-    mandrake_rec::mac_roman::decode(&cleaned).trim().to_owned()
+    decode_myth2_player_name(raw)
 }
 
 fn resolve_player_records(records: &[PlayerData], sim: &Simulation) -> Vec<Option<usize>> {
-    let players = &sim.engine.players.players;
-    let mut matched = vec![None; players.len()];
-    let mut used = vec![false; records.len()];
-
-    let sim_name = |slot: usize| -> Option<String> {
-        sim.engine
-            .players
-            .names
-            .get(slot)
-            .map(|raw| decode_myth2_text(raw))
-            .filter(|s| !s.is_empty())
-    };
-    let name_matches =
-        |r: &PlayerData, target: &str| decode_myth2_text(&r.appearance.name) == target;
-    let slot_is_observer =
-        |pl: &mandrake_sim::players::Player| pl.field_09 != 0 || pl.flags & 0x40 != 0;
-    let record_compatible_with_slot =
-        |r: &PlayerData, is_obs: bool| is_obs || r.field_22 != SERVER_MARK;
-
-    for (slot, pl) in players.iter().enumerate() {
-        let dropped = pl.flags & 4 != 0;
-        if dropped || pl.id == 0 {
-            continue;
-        }
-        let idx = records
-            .get(slot)
-            .filter(|r| !used[slot] && r.net_id == pl.id)
-            .map(|_| slot)
-            .or_else(|| {
-                records
-                    .iter()
-                    .enumerate()
-                    .find(|&(i, r)| !used[i] && r.net_id == pl.id)
-                    .map(|(i, _)| i)
-            });
-        if let Some(i) = idx {
-            matched[slot] = Some(i);
-            used[i] = true;
-        }
-    }
-
-    for (slot, pl) in players.iter().enumerate() {
-        let dropped = pl.flags & 4 != 0;
-        if matched[slot].is_some() || dropped || pl.id != 0 {
-            continue;
-        }
-        let is_obs = slot_is_observer(pl);
-        let target_name = sim_name(slot);
-        let idx = target_name
-            .as_deref()
-            .and_then(|name| {
-                records
-                    .iter()
-                    .enumerate()
-                    .find(|&(i, r)| {
-                        !used[i]
-                            && r.net_id == 0
-                            && record_compatible_with_slot(r, is_obs)
-                            && name_matches(r, name)
-                    })
-                    .map(|(i, _)| i)
-            })
-            .or_else(|| {
-                records
-                    .get(slot)
-                    .filter(|r| {
-                        !used[slot] && r.net_id == 0 && record_compatible_with_slot(r, is_obs)
-                    })
-                    .map(|_| slot)
-            })
-            .or_else(|| {
-                records
-                    .iter()
-                    .enumerate()
-                    .find(|&(i, r)| {
-                        !used[i] && r.net_id == 0 && record_compatible_with_slot(r, is_obs)
-                    })
-                    .map(|(i, _)| i)
-            })
-            .or_else(|| {
-                target_name.as_deref().and_then(|name| {
-                    records
-                        .iter()
-                        .enumerate()
-                        .find(|&(i, r)| {
-                            !used[i]
-                                && record_compatible_with_slot(r, is_obs)
-                                && name_matches(r, name)
-                        })
-                        .map(|(i, _)| i)
-                })
-            });
-        if let Some(i) = idx {
-            matched[slot] = Some(i);
-            used[i] = true;
-        }
-    }
-
-    for (slot, pl) in players.iter().enumerate() {
-        if matched[slot].is_some() {
-            continue;
-        }
-        let is_obs = slot_is_observer(pl);
-        let target_name = sim_name(slot);
-        let idx = (pl.id != 0)
-            .then(|| {
-                records
-                    .get(slot)
-                    .filter(|r| !used[slot] && r.net_id == pl.id)
-                    .map(|_| slot)
-                    .or_else(|| {
-                        records
-                            .iter()
-                            .enumerate()
-                            .find(|&(i, r)| !used[i] && r.net_id == pl.id)
-                            .map(|(i, _)| i)
-                    })
-            })
-            .flatten()
-            .or_else(|| {
-                target_name.as_deref().and_then(|name| {
-                    records
-                        .iter()
-                        .enumerate()
-                        .find(|&(i, r)| {
-                            !used[i]
-                                && record_compatible_with_slot(r, is_obs)
-                                && name_matches(r, name)
-                        })
-                        .map(|(i, _)| i)
-                })
-            });
-        if let Some(i) = idx {
-            matched[slot] = Some(i);
-            used[i] = true;
-        }
-    }
-
-    matched
+    let raw_players: Vec<Myth2RawPlayer> = sim
+        .engine
+        .players
+        .players
+        .iter()
+        .map(|pl| Myth2RawPlayer {
+            id: pl.id,
+            team: pl.team,
+            active_team: pl.field_0b,
+            observer_flag: pl.field_09,
+            flags: pl.flags,
+        })
+        .collect();
+    let names: Vec<&[u8]> = sim
+        .engine
+        .players
+        .names
+        .iter()
+        .map(|n| n.as_slice())
+        .collect();
+    resolve_myth2_player_records(records, &raw_players, Some(&names))
 }
 
 fn mesh_tag_from_new_game(game: &NewGameData) -> Option<String> {

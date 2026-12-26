@@ -26,7 +26,7 @@ const TFL_MENU_MUSIC: [MenuTrack; 1] = [MenuTrack {
     weight: 1,
 }];
 
-struct TflFlow;
+pub(super) struct TflFlow;
 
 impl SoloFlow for TflFlow {
     const LOG_NAME: &'static str = "TFL menus";
@@ -275,22 +275,6 @@ impl Session {
             }
         }
         self.save_progress_if_changed();
-    }
-
-    pub(super) fn tfl_networked(&self, action: Option<&Action>) -> bool {
-        self.net.is_some()
-            || matches!(self.state, State::Net(_))
-            || (matches!(self.state, State::MainMenu)
-                && matches!(
-                    action,
-                    Some(Action::Multiplayer | Action::JoinByAddress { .. })
-                ))
-    }
-
-    pub(super) fn tfl_after_network(&mut self) {
-        if self.net.is_none() && matches!(self.state, State::MainMenu) {
-            self.solo_back_to_menu::<TflFlow>();
-        }
     }
 
     pub(super) fn tfl_act(&mut self, action: Action) {

@@ -7,6 +7,7 @@ use mandrake_common::game_options::{CARRY_VETERANS, VETERANS};
 use mandrake_net::endpoint::{Endpoint, Event};
 use mandrake_net::game_description::GameDescription;
 use mandrake_net::game_kind::GameKind;
+use mandrake_net::player_data::PlayerData;
 use mandrake_net::tfl::DataChecksums;
 use mandrake_rec::CommandPacket;
 use mandrake_rec::tfl::TflNewGame;
@@ -122,6 +123,7 @@ struct TflDriver {
     sim: TflSim,
     net: NetGame,
     game: TflNewGame,
+    lobby_players: Vec<PlayerData>,
     words: DataChecksums,
     names: Vec<String>,
     veterans: Vec<u8>,
@@ -230,13 +232,17 @@ impl DedicatedGameDriver for TflDriver {
         } else {
             server.tfl_survivors.clear();
         }
-        server.write_tfl_film(
+        let film = server.write_tfl_film(
             &self.game,
             self.words,
             &self.veterans,
             &self.net.recorded,
             self.sim.tick,
-        )
+        );
+        if let Some(meta) = &mut server.metaserver {
+            meta.on_tfl_game_end(&self.sim, &self.game, &self.lobby_players, &self.dropped);
+        }
+        film
     }
 
     fn sync_summary(&self) -> SyncSummary {
@@ -269,6 +275,7 @@ impl Server {
         endpoint: Endpoint,
         clock: Instant,
         game: TflNewGame,
+        lobby_players: Vec<PlayerData>,
         owner: &mut Owner,
     ) -> anyhow::Result<(GameResult, Next)> {
         let description = endpoint
@@ -333,6 +340,9 @@ impl Server {
             "game: {} veterans carried, {taken} taken",
             sim.monster_initializers().len()
         );
+        if let Some(meta) = &mut self.metaserver {
+            meta.on_tfl_sim_loaded(&sim, &game, &lobby_players);
+        }
         let bot_ids = net.host().bot_ids();
         let bot_overrides = if bot_ids.is_empty() {
             crate::bot::BotOverrides::default()
@@ -358,6 +368,7 @@ impl Server {
             sim,
             net: NetGame::new(0, self.tfl_sync_counter),
             game,
+            lobby_players,
             words,
             names,
             veterans,
@@ -452,7 +463,7 @@ mod tests {
         let game = mandrake_net::tfl::new_game(&d, &[a], 0).unwrap();
         let mut owner = Owner::default();
         let (_res, next) = server
-            .play_tfl(ep, Instant::now(), game, &mut owner)
+            .play_tfl(ep, Instant::now(), game, Vec::new(), &mut owner)
             .unwrap();
         assert!(matches!(next, Next::Leave));
         assert!(

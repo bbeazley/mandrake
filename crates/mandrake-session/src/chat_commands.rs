@@ -21,6 +21,7 @@ pub enum DotCommand {
     Seeds,
     Help,
     Bot(Text),
+    Server(Text),
 }
 
 pub const DEFAULT_VETERANS_FILE: &[u8] = b"vets";
@@ -52,6 +53,14 @@ fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
+fn has_command_head(text: &[u8], cmd: &[u8]) -> bool {
+    text.first() == Some(&b'.')
+        && text
+            .get(1..1 + cmd.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(cmd))
+        && text.get(1 + cmd.len()).is_none_or(|&b| is_space(b))
+}
+
 pub fn parse(text: &[u8]) -> Option<DotCommand> {
     Some(match text {
         b".version" => DotCommand::Version,
@@ -64,10 +73,20 @@ pub fn parse(text: &[u8]) -> Option<DotCommand> {
         b".ping" => DotCommand::Ping,
         b".seeds" => DotCommand::Seeds,
         b".help" => DotCommand::Help,
-        _ if text == b".bot"
-            || (text.starts_with(b".bot") && text.get(4).is_some_and(|&b| is_space(b))) =>
-        {
+        _ if has_command_head(text, b"bot") || has_command_head(text, b"bots") => {
             DotCommand::Bot(Text(text.to_vec()))
+        }
+        _ if [
+            b"mode".as_slice(),
+            b"modes".as_slice(),
+            b"map".as_slice(),
+            b"maps".as_slice(),
+            b"next".as_slice(),
+        ]
+        .into_iter()
+        .any(|cmd| has_command_head(text, cmd)) =>
+        {
+            DotCommand::Server(Text(text.to_vec()))
         }
         _ if text.starts_with(b".loadvets") || text.starts_with(b".savevets") => {
             let mut name = &text[9..];
@@ -242,7 +261,8 @@ pub fn lines(command: &DotCommand, lobby: &Lobby, local: &[LocalPlugin]) -> Vec<
         | DotCommand::LoadVets(_)
         | DotCommand::SaveVets(_)
         | DotCommand::Ping
-        | DotCommand::Bot(_) => Vec::new(),
+        | DotCommand::Bot(_)
+        | DotCommand::Server(_) => Vec::new(),
     }
 }
 
@@ -317,7 +337,29 @@ mod tests {
             parse(b".bot 3"),
             Some(DotCommand::Bot(Text(b".bot 3".to_vec())))
         );
-        assert_eq!(parse(b".bots"), None);
+        assert_eq!(
+            parse(b".bots"),
+            Some(DotCommand::Bot(Text(b".bots".to_vec())))
+        );
+        assert_eq!(
+            parse(b".bots 4 hard"),
+            Some(DotCommand::Bot(Text(b".bots 4 hard".to_vec())))
+        );
+        for server_cmd in [
+            b".mode".as_slice(),
+            b".mode koth".as_slice(),
+            b".modes".as_slice(),
+            b".map 85gi".as_slice(),
+            b".maps".as_slice(),
+            b".next".as_slice(),
+        ] {
+            assert_eq!(
+                parse(server_cmd),
+                Some(DotCommand::Server(Text(server_cmd.to_vec())))
+            );
+        }
+        assert_eq!(parse(b".mapquest"), None);
+        assert_eq!(parse(b".modern"), None);
     }
 
     #[test]

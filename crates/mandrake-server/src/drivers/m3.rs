@@ -144,6 +144,7 @@ struct M3Driver {
     game: M3RecordingHeader,
     lobby_players: Vec<PlayerData>,
     names: Vec<String>,
+    dropped_players: Vec<usize>,
     next_mesh: Option<(FourCC, Vec<u8>)>,
     bot_roster: BotMatchRoster,
     next_bot_tick: u32,
@@ -183,13 +184,15 @@ impl DedicatedGameDriver for M3Driver {
 
     fn on_tick_advanced(&mut self) {
         for drop in self.sim.take_drop_events() {
+            let slot = usize::from(drop.player);
+            if !self.dropped_players.contains(&slot) {
+                self.dropped_players.push(slot);
+            }
             info!(
                 "game: tick {}: DROP_PLAYER {} ({})",
                 drop.tick,
                 drop.player,
-                self.names
-                    .get(usize::from(drop.player))
-                    .map_or("", String::as_str)
+                self.names.get(slot).map_or("", String::as_str)
             );
         }
         for chat in self.net.take_chats() {
@@ -247,7 +250,12 @@ impl DedicatedGameDriver for M3Driver {
         }
         let film = server.write_m3_film(&self.game, &self.net.recorded, self.sim.tick);
         if let Some(meta) = &mut server.metaserver {
-            meta.on_m3_game_end(&self.sim, &self.game, &self.lobby_players);
+            meta.on_m3_game_end_with_dropped(
+                &self.sim,
+                &self.game,
+                &self.lobby_players,
+                &self.dropped_players,
+            );
         }
         film
     }
@@ -374,6 +382,7 @@ impl Server {
             game,
             lobby_players,
             names,
+            dropped_players: Vec::new(),
             next_mesh: None,
             bot_roster,
             next_bot_tick: 0,

@@ -168,9 +168,9 @@ impl TflNetPlayer {
             flags: self.flags,
             captain: self.captain as i16,
             net_id: self.net_id as i16,
-            field_0a: 0,
+            field_0a: i16::from_be_bytes(self.field_1c),
             metaserver_id: self.metaserver_id as u32,
-            field_10: [0; 8],
+            field_10: self.field_20,
             appearance_00: self.appearance_00,
             appearance_02: self.appearance_02,
         }

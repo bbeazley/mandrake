@@ -495,29 +495,53 @@ export function installTouchControls({
 
   const bindHoldButton = (btn, spec) => {
     let activePointerId = null;
-    const release = () => {
+    let captured = false;
+    const releaseForPointer = (e) => {
       if (activePointerId === null) return;
+      if (e && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      const id = activePointerId;
+      const wasCaptured = captured;
       activePointerId = null;
+      captured = false;
+      if (wasCaptured && e?.type !== 'lostpointercapture') {
+        try {
+          if (!btn.hasPointerCapture || btn.hasPointerCapture(id)) {
+            btn.releasePointerCapture?.(id);
+          }
+        } catch {}
+      }
       btn.classList.remove('is-active');
       releaseKeySpec(spec);
     };
     btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (!isActive()) return;
+      if (!isActive() || activePointerId !== null) return;
       activePointerId = e.pointerId;
+      captured = false;
       btn.classList.add('is-active');
-      try { btn.setPointerCapture(e.pointerId); } catch {}
+      try {
+        if (typeof btn.setPointerCapture === 'function') {
+          btn.setPointerCapture(e.pointerId);
+          captured = typeof btn.hasPointerCapture === 'function'
+            ? btn.hasPointerCapture(e.pointerId)
+            : true;
+        }
+      } catch {
+        captured = false;
+      }
       pressKeySpec(spec);
     });
     btn.addEventListener('pointerup', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      release();
+      releaseForPointer(e);
     });
-    btn.addEventListener('pointercancel', release);
-    btn.addEventListener('lostpointercapture', release);
-    btn.addEventListener('pointerleave', release);
+    btn.addEventListener('pointercancel', releaseForPointer);
+    btn.addEventListener('lostpointercapture', releaseForPointer);
+    btn.addEventListener('pointerleave', (e) => {
+      if (!captured) releaseForPointer(e);
+    });
   };
 
   bindHoldButton(orbitLeftBtn, ACTION_KEYS.orbitLeft);

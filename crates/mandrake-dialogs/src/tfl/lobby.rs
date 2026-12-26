@@ -323,7 +323,10 @@ fn send_chat(dialog: &mut Dialog, actions: &mut Vec<Action>) {
     if text.is_empty() {
         return;
     }
-    if let Some(cmd @ dot::DotCommand::Bot(_)) = dot::parse(&text) {
+    if let Some(
+        cmd @ (dot::DotCommand::Bot(_) | dot::DotCommand::Server(_) | dot::DotCommand::Help),
+    ) = dot::parse(&text)
+    {
         actions.push(Action::ChatCommand(cmd));
     } else {
         match selected_row(dialog) {

@@ -265,13 +265,40 @@ fn about_server(m: &Message) -> bool {
     }
 }
 
-fn is_private_bot_chat(chat: &Chat) -> bool {
+fn is_private_server_command_chat(chat: &Chat) -> bool {
     if chat.words[5] != crate::lobby::chat::PLAYER || chat.words[6] != u16::from(HOST_NET_ID) {
         return false;
     }
-    let text = crate::player_data::until_nul(&chat.text);
-    text == b".bot"
-        || (text.starts_with(b".bot") && text.get(4).is_some_and(u8::is_ascii_whitespace))
+    let mut text = crate::player_data::until_nul(&chat.text);
+    while let Some((&first, rest)) = text.split_first() {
+        if first.is_ascii_whitespace() {
+            text = rest;
+        } else {
+            break;
+        }
+    }
+    if text.first() != Some(&b'.') {
+        return false;
+    }
+    let after_dot = &text[1..];
+    for cmd in [
+        b"bots".as_slice(),
+        b"bot".as_slice(),
+        b"modes".as_slice(),
+        b"mode".as_slice(),
+        b"maps".as_slice(),
+        b"map".as_slice(),
+        b"next".as_slice(),
+        b"help".as_slice(),
+    ] {
+        if let Some(head) = after_dot.get(..cmd.len())
+            && head.eq_ignore_ascii_case(cmd)
+            && after_dot.get(cmd.len()).is_none_or(u8::is_ascii_whitespace)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 const DESTINATION_AT: usize = 4;
@@ -1017,7 +1044,10 @@ impl Host {
                             chat: chat.clone(),
                         });
                     }
-                    if !(self.dedicated && from != HOST_NET_ID && is_private_bot_chat(chat)) {
+                    if !(self.dedicated
+                        && from != HOST_NET_ID
+                        && is_private_server_command_chat(chat))
+                    {
                         self.queue(HOST_NET_ID, &m);
                     }
                 }
@@ -1155,7 +1185,7 @@ impl Host {
             if is_new_human
                 && self.topology.active_seat_count() + 1 > self.topology.effective_limit()
             {
-                if let Some(&evicted) = self.bots.keys().next_back() {
+                if !in_play && let Some(&evicted) = self.bots.keys().next_back() {
                     self.remove_bot(evicted);
                 } else {
                     return Err(Denial::Full);
@@ -1432,9 +1462,7 @@ impl Host {
     }
 
     pub fn restart_game(&mut self) {
-        if self.kind() == GameKind::Tfl {
-            self.after_game_ids = Some(self.topology.joined_ids());
-        }
+        self.after_game_ids = Some(self.topology.joined_ids());
         self.clear_ready();
         self.configure(crate::lobby::code::START, 0);
         self.lobby_opened();
@@ -1874,16 +1902,20 @@ impl Host {
     }
 
     pub fn set_after_game(&mut self, after_game: bool) {
+        let mut d = self.lobby.description().clone();
+        let non_coop =
+            self.kind() == GameKind::Tfl || d.parameters.options & game_options::COOPERATIVE == 0;
         let changed = self
             .after_game_ids
             .as_ref()
             .is_some_and(|ids| *ids != self.topology.joined_ids());
-        let after_game = after_game && !(self.kind() == GameKind::Tfl && changed);
-        let mut d = self.lobby.description().clone();
+        let veterans_enabled = d.parameters.options & game_options::VETERANS != 0;
+        let after_game = after_game && veterans_enabled && !(non_coop && changed);
         if after_game {
             d.parameters.options |= game_options::CARRY_VETERANS;
         } else {
             d.parameters.options &= !game_options::CARRY_VETERANS;
+            self.lobby.set_vets(None);
         }
         self.lobby.set_description(d);
     }

@@ -64,7 +64,7 @@ pub fn check_join(
         )
         .into_bytes());
     }
-    if not_arrived + sim_players == MAX_SIM_PLAYERS {
+    if not_arrived.saturating_add(sim_players) >= MAX_SIM_PLAYERS {
         return Err(NO_MORE_PLAYERS.to_vec());
     }
     Ok(())

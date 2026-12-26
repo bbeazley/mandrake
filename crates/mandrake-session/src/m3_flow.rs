@@ -20,7 +20,7 @@ use crate::screen::{Cutscene, Hints, LevelEntry, NewGame, Postgame, Restoring, S
 use crate::text::Text;
 use crate::tfl::LevelCarry;
 
-struct M3Flow;
+pub(super) struct M3Flow;
 
 impl SoloFlow for M3Flow {
     const LOG_NAME: &'static str = "Myth III menus";
@@ -274,22 +274,6 @@ impl Session {
             }
         }
         self.save_progress_if_changed();
-    }
-
-    pub(super) fn m3_networked(&self, action: Option<&Action>) -> bool {
-        self.net.is_some()
-            || matches!(self.state, State::Net(_))
-            || (matches!(self.state, State::MainMenu)
-                && matches!(
-                    action,
-                    Some(Action::Multiplayer | Action::JoinByAddress { .. })
-                ))
-    }
-
-    pub(super) fn m3_after_network(&mut self) {
-        if self.net.is_none() && matches!(self.state, State::MainMenu) {
-            self.solo_back_to_menu::<M3Flow>();
-        }
     }
 
     pub(super) fn m3_act(&mut self, action: Action) {

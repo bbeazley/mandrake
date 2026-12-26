@@ -7,15 +7,20 @@ use mandrake_net::game_kind::GameKind;
 use mandrake_net::metaserver::wire::{GamePlayerTeams, GameScorePacket, MetaserverGameBlob};
 use mandrake_net::player_data::PlayerData;
 use mandrake_rec::m3::{M3PlayerInfo, M3RecordingHeader};
+use mandrake_rec::tfl::TflNewGame;
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::metaserver::build_hosted_game_blob as session_build_hosted_game_blob;
 use mandrake_session::metaserver_scoring::{
-    M3GameScoreInput, M3ScorePlayerSnapshot, M3ScoreTeamRankingSnapshot, M3ScoreTeamSnapshot,
-    M3TeamCombatSnapshot, Myth2RawPlayer, Myth2RawPlayerRanking, Myth2RawTeam, Myth2RawTeamRanking,
-    Myth2ScoreInput, build_m3_game_player_teams, build_m3_game_score_packet,
-    build_myth2_game_player_teams, build_myth2_game_score_packet,
+    M3ScorePlayerSnapshot, M3ScoreTeamRankingSnapshot, M3ScoreTeamSnapshot, M3TeamCombatSnapshot,
+    Myth2RawPlayer, Myth2RawPlayerRanking, Myth2RawTeam, Myth2RawTeamRanking, Myth2ScoreInput,
+    TflGameScoreInput, TflPlayerRankingSnapshot, TflTeamRankingSnapshot,
+    build_myth2_game_player_teams_with_names, build_myth2_game_score_packet_with_names,
+    build_tfl_game_player_teams, build_tfl_game_score_packet,
+    m3_game_player_teams_from_parts as shared_m3_game_player_teams_from_parts,
+    m3_game_score_from_parts as shared_m3_game_score_from_parts,
 };
 use mandrake_sim::Simulation;
+use mandrake_tfl_sim::TflSim;
 
 pub fn build_hosted_game_blob(
     description: &GameDescription,
@@ -63,7 +68,14 @@ pub fn game_player_teams_from_sim(
     game: Option<&NewGameData>,
 ) -> GamePlayerTeams {
     let players = myth2_raw_players_from_sim(sim);
-    build_myth2_game_player_teams(game_id, &players, game)
+    let names: Vec<&[u8]> = sim
+        .engine
+        .players
+        .names
+        .iter()
+        .map(|n| n.as_slice())
+        .collect();
+    build_myth2_game_player_teams_with_names(game_id, &players, Some(&names), game)
 }
 
 pub fn game_score_from_sim(
@@ -73,6 +85,13 @@ pub fn game_score_from_sim(
     host_user_id: u32,
 ) -> GameScorePacket {
     let players = myth2_raw_players_from_sim(sim);
+    let names: Vec<&[u8]> = sim
+        .engine
+        .players
+        .names
+        .iter()
+        .map(|n| n.as_slice())
+        .collect();
     let view = sim.statistics();
     let (rebuilds, teams, team_rankings, player_rankings) = match view.as_ref() {
         Some(v) => (
@@ -120,21 +139,18 @@ pub fn game_score_from_sim(
         team_rankings: &team_rankings,
         player_rankings: &player_rankings,
     };
-    build_myth2_game_score_packet(game_id, &input, game, host_user_id)
+    build_myth2_game_score_packet_with_names(game_id, &input, Some(&names), game, host_user_id)
 }
 
-fn map_m3_runtime_players(runtime_players: &[M3PlayerRuntime]) -> Vec<M3ScorePlayerSnapshot> {
-    runtime_players
-        .iter()
-        .map(|p| M3ScorePlayerSnapshot {
-            slot: p.slot,
-            net_id: p.net_id,
-            team: p.team,
-            is_observer: p.is_observer,
-            is_computer: p.is_computer,
-            dropped: p.dropped,
-        })
-        .collect()
+fn m3_runtime_player_snapshot(p: &M3PlayerRuntime) -> M3ScorePlayerSnapshot {
+    M3ScorePlayerSnapshot {
+        slot: p.slot,
+        net_id: p.net_id,
+        team: p.team,
+        is_observer: p.is_observer,
+        is_computer: p.is_computer,
+        dropped: p.dropped,
+    }
 }
 
 pub fn m3_game_player_teams_from_parts(
@@ -143,8 +159,13 @@ pub fn m3_game_player_teams_from_parts(
     header_players: &[M3PlayerInfo],
     lobby_players: &[PlayerData],
 ) -> GamePlayerTeams {
-    let players = map_m3_runtime_players(runtime_players);
-    build_m3_game_player_teams(game_id, &players, header_players, lobby_players)
+    shared_m3_game_player_teams_from_parts(
+        game_id,
+        runtime_players,
+        m3_runtime_player_snapshot,
+        header_players,
+        lobby_players,
+    )
 }
 
 pub fn game_player_teams_from_m3_sim(
@@ -209,23 +230,23 @@ pub fn m3_game_score_from_parts(
             damage_taken: st.damage_taken,
         })
         .collect();
-    let players = map_m3_runtime_players(runtime_players);
-    build_m3_game_score_packet(&M3GameScoreInput {
+    shared_m3_game_score_from_parts(
         game_id,
         game_type,
         game_options,
         time_limit,
         elapsed_tick,
         host_user_id,
-        team_rankings: &rankings,
-        occupied_teams: &teams,
-        team_stats: &stats,
+        &rankings,
+        &teams,
+        &stats,
         coop_victory,
-        runtime_players: &players,
+        runtime_players,
+        m3_runtime_player_snapshot,
         header_players,
         lobby_players,
         dropped_players,
-    })
+    )
 }
 
 pub fn game_score_from_m3_sim(
@@ -271,4 +292,95 @@ pub fn game_score_from_m3_sim_with_dropped(
         lobby_players,
         dropped_players,
     )
+}
+
+pub fn game_player_teams_from_tfl_sim(
+    game_id: u32,
+    sim: &TflSim,
+    game: &TflNewGame,
+    lobby_players: &[PlayerData],
+) -> GamePlayerTeams {
+    let sim_teams = sim
+        .statistics_teams()
+        .map(|t| t.player_teams)
+        .unwrap_or_default();
+    build_tfl_game_player_teams(game_id, &game.players, &sim_teams, lobby_players)
+}
+
+pub fn game_score_from_tfl_sim(
+    game_id: u32,
+    sim: &TflSim,
+    game: &TflNewGame,
+    lobby_players: &[PlayerData],
+    dropped_players: &[usize],
+    host_user_id: u32,
+) -> GameScorePacket {
+    let sim_teams = sim
+        .statistics_teams()
+        .map(|t| t.player_teams)
+        .unwrap_or_default();
+    let stats = &sim.statistics;
+    let player_rankings: Vec<TflPlayerRankingSnapshot> = game
+        .players
+        .iter()
+        .enumerate()
+        .map(|(idx, _)| {
+            let ranking = stats
+                .players
+                .iter()
+                .find(|r| r.player == idx as i16)
+                .copied()
+                .unwrap_or_default();
+            let damage_taken = if idx < 16 {
+                stats
+                    .totals
+                    .rows
+                    .iter()
+                    .map(|row| row[idx])
+                    .fold(0i32, i32::wrapping_add)
+            } else {
+                0
+            };
+            TflPlayerRankingSnapshot {
+                player: idx as i16,
+                kills: ranking.kills,
+                losses: ranking.losses,
+                damage_dealt: ranking.damage,
+                damage_taken,
+            }
+        })
+        .collect();
+    let team_rankings: Vec<TflTeamRankingSnapshot> = stats
+        .teams
+        .iter()
+        .map(|tr| TflTeamRankingSnapshot {
+            team: tr.team,
+            rank: tr.rank,
+            eliminated: usize::try_from(tr.team)
+                .ok()
+                .and_then(|team| stats.team_data.get(team))
+                .is_some_and(|t| t.flags & 1 != 0),
+        })
+        .collect();
+    let mut dropped = sim.dropped_players();
+    for &p in dropped_players {
+        if !dropped.contains(&p) {
+            dropped.push(p);
+        }
+    }
+    build_tfl_game_score_packet(&TflGameScoreInput {
+        game_id,
+        game_type: game.parameters.game_type,
+        game_options: sim.game_options,
+        end_reason: sim.map_actions.game.end_reason,
+        time_limit: game.parameters.time_limit,
+        elapsed_tick: sim.tick,
+        host_user_id,
+        players: &game.players,
+        player_teams: &sim_teams,
+        player_rankings: &player_rankings,
+        team_rankings: &team_rankings,
+        dropped_players: &dropped,
+        lobby_players,
+    })
 }

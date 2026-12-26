@@ -14,8 +14,9 @@ pub use mandrake_session::metaserver_scoring::{
 };
 pub use scoring::{
     build_hosted_game_blob, build_hosted_game_blob_for_kind, game_player_teams_from_m3_sim,
-    game_player_teams_from_sim, game_score_from_m3_sim, game_score_from_m3_sim_with_dropped,
-    game_score_from_sim, m3_game_player_teams_from_parts, m3_game_score_from_parts,
+    game_player_teams_from_sim, game_player_teams_from_tfl_sim, game_score_from_m3_sim,
+    game_score_from_m3_sim_with_dropped, game_score_from_sim, game_score_from_tfl_sim,
+    m3_game_player_teams_from_parts, m3_game_score_from_parts,
 };
 
 pub const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);

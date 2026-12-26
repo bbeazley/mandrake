@@ -811,11 +811,13 @@ pub(crate) fn parse_help_chat_command(chat: &mandrake_net::wire::Chat) -> bool {
 pub(crate) fn parse_mode_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
     let text = extract_server_chat_text(chat)?;
     parse_dot_bang_command(&text, "mode")
+        .or_else(|| parse_dot_bang_command(&text, "modes").filter(|a| a.is_empty()))
 }
 
 pub(crate) fn parse_map_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
     let text = extract_server_chat_text(chat)?;
     parse_dot_bang_command(&text, "map")
+        .or_else(|| parse_dot_bang_command(&text, "maps").filter(|a| a.is_empty()))
 }
 
 pub(crate) fn parse_next_chat_command(chat: &mandrake_net::wire::Chat) -> bool {

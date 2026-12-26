@@ -6,6 +6,9 @@ use mandrake_tag::font::{STYLE_PLAIN, text_flags};
 use crate::core::{Dialog, DialogStack, dialog_flags, format_one};
 use crate::resources::Resources;
 use crate::screens::join_failed::{self, Notice};
+use crate::screens::login_fields::{
+    LOGIN_LENGTH, LoginFieldsIds, LoginFieldsState, PASSWORD_LENGTH,
+};
 use crate::screens::net_join::LanList;
 use crate::screens::net_player::{Appearance, protocol_info, split_colors};
 use crate::screens::{OpenScreen, ScreenFrame};
@@ -48,8 +51,8 @@ const STRING_VISIT: usize = 17;
 const STRING_GAME_NAME: usize = 24;
 const STRING_CREATE_FAILED: usize = 26;
 const GUEST_PLACEHOLDER: &[u8] = b"\xdc guest \xdd";
-const LOGIN_LENGTH: usize = 31;
-const PASSWORD_LENGTH: usize = 15;
+const LOGIN_IDS: LoginFieldsIds =
+    LoginFieldsIds::nesp(NESP_LOGIN, NESP_PASSWORD, SAVE_PASSWORD, UPDATE_APPEARANCE);
 const STRING_CANCELLED: usize = 1;
 const STRING_TIMED_OUT: usize = 2;
 const STRING_UNABLE: usize = 3;
@@ -107,47 +110,21 @@ enum Half {
     Protocols,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LoginState {
-    login: Vec<u8>,
-    password: Vec<u8>,
-    save_password: bool,
-    update_appearance: bool,
-}
-
-impl LoginState {
-    fn read(dialog: &Dialog) -> Self {
-        let login = dialog.edit_text_slice(NESP_LOGIN);
-        let password = dialog.edit_text_slice(NESP_PASSWORD);
-        Self {
-            login: login[..login.len().min(LOGIN_LENGTH)].to_vec(),
-            password: password[..password.len().min(PASSWORD_LENGTH)].to_vec(),
-            save_password: dialog.is_checked(SAVE_PASSWORD),
-            update_appearance: dialog.is_checked(UPDATE_APPEARANCE),
-        }
-    }
-}
-
 fn update_metaserver_ok_caption(dialog: &mut Dialog, enabled: bool, res: &mut Resources) {
-    let has_login = !dialog.edit_text_slice(NESP_LOGIN).is_empty();
-    let caption = if has_login {
-        res.string_line(INMN, STRING_LOGIN)
-    } else {
-        res.string_line(INMN, STRING_GUEST)
-    };
-    dialog.set_button_caption_if_changed(NESP_OK, caption);
-    dialog.set_enabled_if(SAVE_PASSWORD, enabled && has_login);
+    let login_caption = res.string_line(INMN, STRING_LOGIN).to_vec();
+    let guest_caption = res.string_line(INMN, STRING_GUEST).to_vec();
+    LoginFieldsState::update_login_button(
+        dialog,
+        LOGIN_IDS,
+        NESP_OK,
+        enabled,
+        &login_caption,
+        &guest_caption,
+    );
 }
 
 fn apply_settings(dialog: &mut Dialog, settings: &MetaserverSettings) {
-    dialog.set_edit_text(NESP_LOGIN, &settings.login.0);
-    if settings.save_password {
-        dialog.set_edit_text(NESP_PASSWORD, &settings.password_plaintext());
-    } else {
-        dialog.set_edit_text(NESP_PASSWORD, b"");
-    }
-    dialog.set_checked(SAVE_PASSWORD, settings.save_password);
-    dialog.set_checked(UPDATE_APPEARANCE, settings.update_appearance);
+    LoginFieldsState::apply_settings_to_dialog(dialog, settings, LOGIN_IDS);
 }
 
 fn show_half(
@@ -385,7 +362,7 @@ pub(super) fn open(
     };
     let (dialog, has_protocols) = nesp(&player, half, settings, res)?;
     let original = appearance(&dialog);
-    let last_login = LoginState::read(&dialog);
+    let last_login = LoginFieldsState::read(&dialog, LOGIN_IDS);
     stack.push(dialog);
     Some(Box::new(Open {
         half,
@@ -412,7 +389,7 @@ struct Open {
     original: Appearance,
     sent: Appearance,
     appearance_changed: bool,
-    last_login: LoginState,
+    last_login: LoginFieldsState,
     pending_metaserver_actions: Vec<MetaserverAction>,
     pending_clicked_urls: Vec<Text>,
     inet: Option<InetOpen>,
@@ -524,17 +501,9 @@ impl Open {
         }
         if self.metaserver_enabled && self.half == Half::Metaserver {
             update_metaserver_ok_caption(dialog, true, frame.res);
-            let now_login = LoginState::read(dialog);
-            if now_login != self.last_login {
-                self.pending_metaserver_actions
-                    .push(MetaserverAction::UpdateLogin {
-                        login: Text(now_login.login.clone()),
-                        password: Some(Text(now_login.password.clone())),
-                        save_password: now_login.save_password,
-                        update_appearance: now_login.update_appearance,
-                    });
-                self.last_login = now_login;
-            }
+            let now_login = LoginFieldsState::read(dialog, LOGIN_IDS);
+            self.last_login
+                .sync_changes(now_login, false, &mut self.pending_metaserver_actions);
         }
         for hit in frame.hits.iter().filter(|h| h.dialog == NESP) {
             match hit.item {
@@ -577,16 +546,12 @@ impl Open {
                         self.sent = now;
                         emitted_appearance = true;
                     }
-                    let state = LoginState::read(dialog);
-                    let guest = state.login.is_empty();
-                    self.pending_metaserver_actions
-                        .push(MetaserverAction::Connect {
-                            login: Text(state.login),
-                            password: Text(state.password),
-                            guest,
-                            save_password: state.save_password && !guest,
-                            update_appearance: state.update_appearance,
-                        });
+                    let state = LoginFieldsState::read(dialog, LOGIN_IDS);
+                    self.last_login.emit_connect(
+                        state,
+                        false,
+                        &mut self.pending_metaserver_actions,
+                    );
                 }
                 INFO if self.half == Half::Metaserver && self.metaserver_enabled => {
                     if let Some((_, stat)) =
@@ -749,7 +714,7 @@ impl OpenScreen for Open {
         } else if self.half == Half::Metaserver {
             update_metaserver_ok_caption(dialog, true, res);
         }
-        self.last_login = LoginState::read(dialog);
+        self.last_login = LoginFieldsState::read(dialog, LOGIN_IDS);
         self.settings_seeded = true;
     }
 

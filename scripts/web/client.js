@@ -40,6 +40,73 @@ const isOsJunkFile = (name) => {
 };
 const isOsJunkDir = (name) => (name.startsWith('.') && name !== '.256') || name === '__MACOSX';
 const HEAD = 128;
+const MAX_WASM_VFS_BYTES = 1024 * 1024 * 1024;
+const MAX_HARD_WASM_VFS_BYTES = 1536 * 1024 * 1024;
+const MAX_SINGLE_OPTIONAL_PLUGIN_BYTES = 256 * 1024 * 1024;
+
+function isEssentialGamePath(path, requiredPlugins) {
+  if (path.startsWith('preferences/') || path.startsWith('recordings/')) return true;
+  if (/^tags\/local\/reco\//i.test(path)) return true;
+  if (path.startsWith('tags/') && !/^tags\/plugins\//i.test(path)) return true;
+  if (path.startsWith('plugins/')) {
+    const leaf = path.slice('plugins/'.length);
+    if (requiredPlugins && requiredPlugins.has(leaf.toLowerCase())) return true;
+    if (/^(?:patch |myth ii interface|bagrada metaserver|gateofstormsnet)/i.test(leaf)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function applyVfsByteBudget(files, paths, requiredPlugins = null) {
+  const essential = [];
+  const optional = [];
+  let essentialBytes = 0;
+  for (const p of paths) {
+    const size = files.get(p)?.size ?? 0;
+    if (isEssentialGamePath(p, requiredPlugins)) {
+      essential.push(p);
+      essentialBytes += size;
+    } else {
+      optional.push({ path: p, size });
+    }
+  }
+  if (essentialBytes > MAX_HARD_WASM_VFS_BYTES) {
+    throw new Error(
+      `Selected core game files total ${mb(essentialBytes)}, exceeding the 32-bit WebAssembly `
+      + `memory limit (${mb(MAX_HARD_WASM_VFS_BYTES)}). Choose a standard Myth install folder.`,
+    );
+  }
+  const totalCandidateBytes = essentialBytes + optional.reduce((n, e) => n + e.size, 0);
+  if (
+    totalCandidateBytes <= MAX_WASM_VFS_BYTES
+    && optional.every((e) => e.size <= MAX_SINGLE_OPTIONAL_PLUGIN_BYTES)
+  ) {
+    return { paths, skipped: [], skippedBytes: 0 };
+  }
+  optional.sort((a, b) => (a.size - b.size) || a.path.localeCompare(b.path));
+  let usedBytes = essentialBytes;
+  const keptSet = new Set(essential);
+  const skipped = [];
+  let skippedBytes = 0;
+  for (const entry of optional) {
+    if (
+      entry.size <= MAX_SINGLE_OPTIONAL_PLUGIN_BYTES
+      && usedBytes + entry.size <= MAX_WASM_VFS_BYTES
+    ) {
+      keptSet.add(entry.path);
+      usedBytes += entry.size;
+    } else {
+      skipped.push(entry.path);
+      skippedBytes += entry.size;
+    }
+  }
+  return {
+    paths: paths.filter((p) => keptSet.has(p)),
+    skipped,
+    skippedBytes,
+  };
+}
 const film = params.get('film') ?? 'salvation_vic_new';
 const play = params.get('play');
 const mesh = params.get('mesh');
@@ -636,7 +703,43 @@ async function keep(files, paths) {
 
 async function run(files, picked, words0) {
   const t0 = performance.now();
-  const paths = await needed(files);
+  const rawPaths = await needed(files);
+  const requiredPlugins = new Set();
+  if (!tfl && !menu && !play && !mesh) {
+    const filmPath = 'recordings/' + film + '.m2rec';
+    if (files.has(filmPath)) {
+      const bytes = new Uint8Array(await (await files.get(filmPath).file()).arrayBuffer());
+      for (const name of film_plugin_names(bytes)) requiredPlugins.add(name.toLowerCase());
+    }
+  }
+  const pref = !tfl ? files.get('preferences/metaserver plugin') : null;
+  if (pref) {
+    const rawPref = new Uint8Array(await (await pref.file()).arrayBuffer());
+    const nul = rawPref.indexOf(0);
+    const activeMeta = new TextDecoder('latin1')
+      .decode(nul >= 0 ? rawPref.subarray(0, nul) : rawPref)
+      .trim()
+      .toLowerCase();
+    if (activeMeta) requiredPlugins.add(activeMeta);
+  }
+  const budget = applyVfsByteBudget(
+    files,
+    rawPaths,
+    requiredPlugins.size > 0 ? requiredPlugins : null,
+  );
+  const paths = budget.paths;
+  if (budget.skipped.length > 0) {
+    const notice = `Skipped ${budget.skipped.length} large/excess optional plugin(s) `
+      + `(${mb(budget.skippedBytes)}) to stay within the 1 GB 32-bit WebAssembly memory budget; `
+      + 'loaded stock tags and required Patch files first.';
+    status('notice: ' + notice);
+    console.warn('[page] ' + notice, budget.skipped);
+    const errEl = $('error');
+    if (errEl) {
+      errEl.hidden = false;
+      errEl.textContent = notice;
+    }
+  }
   const total = paths.reduce((n, p) => n + files.get(p).size, 0);
   status(`${paths.length} files, ${(total / 1e6).toFixed(0)} MB: ${paths.join(', ')}`);
   if (picked) {

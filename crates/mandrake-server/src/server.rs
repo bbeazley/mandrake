@@ -591,8 +591,23 @@ impl Server {
             let (game, preloaded) = match end {
                 LobbyEnd::Start(game, sim) => (game, sim),
                 LobbyEnd::StartTfl(game) => {
+                    let start_policy = self.policy();
+                    let lobby_players: Vec<PlayerData> = endpoint
+                        .as_host()
+                        .expect("a host")
+                        .topology()
+                        .joined()
+                        .map(|p| p.data.clone())
+                        .collect();
+                    if let Some(meta) = &mut self.metaserver {
+                        let host = endpoint.as_host().expect("a host");
+                        let (desc, locked) = metaserver_game_snapshot(host, &owner, &start_policy);
+                        let player_ids = metaserver_player_ids(host);
+                        meta.on_game_start(desc, locked, player_ids);
+                    }
                     self.games += 1;
-                    let (result, next) = self.play_tfl(endpoint, clock, game, &mut owner)?;
+                    let (result, next) =
+                        self.play_tfl(endpoint, clock, game, lobby_players, &mut owner)?;
                     hosted.games.push(result);
                     match next {
                         Next::Lobby {
@@ -615,13 +630,27 @@ impl Server {
                                     .clone();
                                 self.sync_host_plugins(&endpoint, &rotated_desc);
                             }
+                            let lobby_policy = self.policy();
+                            if let Some(meta) = &mut self.metaserver {
+                                let (desc, locked) = metaserver_game_snapshot(
+                                    endpoint.as_host().expect("a host"),
+                                    &owner,
+                                    &lobby_policy,
+                                );
+                                meta.on_return_to_lobby(desc, locked);
+                            }
                             carry = LobbyCarry {
                                 vets: Some(Vec::new()),
                                 start_now: false,
                             };
                             continue;
                         }
-                        Next::Leave => return Ok(hosted),
+                        Next::Leave => {
+                            if let Some(meta) = &mut self.metaserver {
+                                meta.on_lobby_close();
+                            }
+                            return Ok(hosted);
+                        }
                     }
                 }
                 LobbyEnd::StartM3(game) => {

@@ -4,6 +4,7 @@ use mandrake_session::{Action, MetaserverAction, MetaserverSettings, Screen, Tex
 use mandrake_tag::Rect;
 use mandrake_tag::font::{STYLE_PLAIN, text_flags};
 
+use super::login_fields::{LOGIN_LENGTH, LoginFieldsIds, LoginFieldsState, PASSWORD_LENGTH};
 use super::{OpenScreen, ScreenFrame, main_menu};
 use crate::core::{Dialog, DialogStack, dialog_flags, format_one};
 use crate::resources::Resources;
@@ -45,8 +46,8 @@ const STRING_GUEST: usize = 12;
 const STRING_LOGIN: usize = 13;
 const STRING_OK: usize = 14;
 const STRING_VISIT: usize = 17;
-const LOGIN_LENGTH: usize = 31;
-const PASSWORD_LENGTH: usize = 15;
+const LOGIN_IDS: LoginFieldsIds =
+    LoginFieldsIds::nesp(LOGIN, PASSWORD, SAVE_PASSWORD, UPDATE_APPEARANCE);
 const TCP_IP_NAME: &[u8] = b"TCP/IP (Internet)";
 const TCP_IP_PLAYERS: i32 = 16;
 const ICON_SEQUENCE: i32 = 0;
@@ -169,14 +170,16 @@ fn set_radio_family(dialog: &mut Dialog, chosen: i16) {
 }
 
 fn update_metaserver_ok_caption(dialog: &mut Dialog, enabled: bool, res: &mut Resources) {
-    let has_login = !dialog.edit_text_slice(LOGIN).is_empty();
-    let caption = if has_login {
-        res.string_line(INMN, STRING_LOGIN)
-    } else {
-        res.string_line(INMN, STRING_GUEST)
-    };
-    dialog.set_button_caption_if_changed(OK, caption);
-    dialog.set_enabled_if(SAVE_PASSWORD, enabled && has_login);
+    let login_caption = res.string_line(INMN, STRING_LOGIN).to_vec();
+    let guest_caption = res.string_line(INMN, STRING_GUEST).to_vec();
+    LoginFieldsState::update_login_button(
+        dialog,
+        LOGIN_IDS,
+        OK,
+        enabled,
+        &login_caption,
+        &guest_caption,
+    );
 }
 
 fn show_half(dialog: &mut Dialog, half: Half, metaserver_enabled: bool, res: &mut Resources) {
@@ -295,7 +298,7 @@ pub fn open(
     show_half(&mut dialog, half, metaserver_enabled, res);
     dialog.set_focus(NAME);
     let original = appearance(&dialog);
-    let login_state = LoginState::read(&dialog);
+    let login_state = LoginFieldsState::read(&dialog, LOGIN_IDS);
     stack.push(dialog);
     Some(Box::new(Open {
         half,
@@ -310,27 +313,6 @@ pub fn open(
     }))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LoginState {
-    login: Vec<u8>,
-    password: Vec<u8>,
-    save_password: bool,
-    update_appearance: bool,
-}
-
-impl LoginState {
-    fn read(dialog: &Dialog) -> Self {
-        let login = dialog.edit_text_slice(LOGIN);
-        let password = dialog.edit_text_slice(PASSWORD);
-        Self {
-            login: login[..login.len().min(LOGIN_LENGTH)].to_vec(),
-            password: password[..password.len().min(PASSWORD_LENGTH)].to_vec(),
-            save_password: dialog.is_checked(SAVE_PASSWORD),
-            update_appearance: dialog.is_checked(UPDATE_APPEARANCE),
-        }
-    }
-}
-
 struct Open {
     half: Half,
     metaserver_enabled: bool,
@@ -338,7 +320,7 @@ struct Open {
     sent: Appearance,
     appearance_changed: bool,
     settings_seeded: bool,
-    last_login: LoginState,
+    last_login: LoginFieldsState,
     pending_metaserver_actions: Vec<MetaserverAction>,
     pending_clicked_urls: Vec<Text>,
 }
@@ -371,18 +353,11 @@ impl OpenScreen for Open {
         let Some(dialog) = stack.find_mut(NESP) else {
             return;
         };
-        dialog.set_edit_text(LOGIN, &settings.login.0);
-        if settings.save_password {
-            dialog.set_edit_text(PASSWORD, &settings.password_plaintext());
-        } else {
-            dialog.set_edit_text(PASSWORD, b"");
-        }
-        dialog.set_checked(SAVE_PASSWORD, settings.save_password);
-        dialog.set_checked(UPDATE_APPEARANCE, settings.update_appearance);
+        LoginFieldsState::apply_settings_to_dialog(dialog, settings, LOGIN_IDS);
         if self.half == Half::Metaserver {
             update_metaserver_ok_caption(dialog, true, res);
         }
-        self.last_login = LoginState::read(dialog);
+        self.last_login = LoginFieldsState::read(dialog, LOGIN_IDS);
         self.settings_seeded = true;
     }
 
@@ -420,17 +395,9 @@ impl OpenScreen for Open {
         }
         if self.metaserver_enabled && self.half == Half::Metaserver {
             update_metaserver_ok_caption(dialog, true, frame.res);
-            let now_login = LoginState::read(dialog);
-            if now_login != self.last_login {
-                self.pending_metaserver_actions
-                    .push(MetaserverAction::UpdateLogin {
-                        login: Text(now_login.login.clone()),
-                        password: Some(Text(now_login.password.clone())),
-                        save_password: now_login.save_password,
-                        update_appearance: now_login.update_appearance,
-                    });
-                self.last_login = now_login;
-            }
+            let now_login = LoginFieldsState::read(dialog, LOGIN_IDS);
+            self.last_login
+                .sync_changes(now_login, false, &mut self.pending_metaserver_actions);
         }
         let hits: Vec<i16> = frame
             .hits
@@ -449,16 +416,12 @@ impl OpenScreen for Open {
                         .push(MetaserverAction::OpenServerSelect);
                 }
                 (OK, Half::Metaserver) if self.metaserver_enabled => {
-                    let state = LoginState::read(dialog);
-                    let guest = state.login.is_empty();
-                    self.pending_metaserver_actions
-                        .push(MetaserverAction::Connect {
-                            login: Text(state.login),
-                            password: Text(state.password),
-                            guest,
-                            save_password: state.save_password && !guest,
-                            update_appearance: state.update_appearance,
-                        });
+                    let state = LoginFieldsState::read(dialog, LOGIN_IDS);
+                    self.last_login.emit_connect(
+                        state,
+                        false,
+                        &mut self.pending_metaserver_actions,
+                    );
                 }
                 (INFO, Half::Metaserver) if self.metaserver_enabled => {
                     if let Some((_, stat)) =

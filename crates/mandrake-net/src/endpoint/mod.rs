@@ -668,7 +668,7 @@ mod tests {
             password: Vec::new(),
             player: PlayerData::new(b"Host", b"Team", [0; 8]),
         };
-        let mut d = description(game_options::TEAMS);
+        let mut d = description(game_options::TEAMS | game_options::VETERANS);
         d.parameters.version = crate::game_kind::TFL_GAMEPLAY_VERSION;
         let mut h = Host::new(
             HostOptions {
@@ -872,5 +872,209 @@ mod tests {
         j.receive(&start.encode().unwrap());
         j.poll(10);
         assert!(j.deferred_drops.is_empty());
+    }
+
+    fn join_kind(h: &mut Host, kind: GameKind, name: &[u8], now: u64) -> (u8, Joiner) {
+        let id = h.accept().unwrap();
+        let mut player = PlayerData::new(name, b"Team", [0; 8]);
+        player.net_id = i32::from(id);
+        let mut j = Joiner::new_as(
+            kind,
+            JoinRequest {
+                name: name.to_vec(),
+                password: Vec::new(),
+                player,
+            },
+            0x1000,
+            now,
+        );
+        h.receive(id, &j.take_outgoing());
+        h.poll(now + 10);
+        j.receive(&h.take_outgoing(id));
+        j.poll(now + 10);
+        (id, j)
+    }
+
+    #[test]
+    fn non_coop_rematch_clears_veterans_when_roster_changes_or_veterans_unchecked() {
+        for kind in [GameKind::Myth2, GameKind::Myth3] {
+            let player = JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: PlayerData::new(b"Host", b"Team", [0; 8]),
+            };
+            let mut d = description(game_options::TEAMS | game_options::VETERANS);
+            if kind == GameKind::Myth2 {
+                d.parameters.version = u32::from(crate::player_data::GAMEPLAY_VERSION);
+            }
+            let mut h = Host::new_with_mode(
+                HostOptions {
+                    player,
+                    password: Vec::new(),
+                    description: d,
+                },
+                super::host::HostMode::LAN.with_kind(kind),
+                0xa635,
+                0,
+            );
+            h.poll(0);
+
+            let (p1_id, _p1) = join_kind(&mut h, kind, b"P1", 10);
+            h.set_vets(Some(vec![1, 2, 3, 4]));
+            h.restart_game();
+            h.set_after_game(true);
+            assert_ne!(
+                h.lobby().description().parameters.options & game_options::CARRY_VETERANS,
+                0,
+                "{kind:?} same-roster rematch keeps CARRY_VETERANS"
+            );
+
+            // Adding a new player clears CARRY_VETERANS and stored vets in non-coop.
+            let (_p2_id, _p2) = join_kind(&mut h, kind, b"P2", 40);
+            h.set_vets(Some(vec![1, 2, 3, 4]));
+            h.set_after_game(true);
+            assert_eq!(
+                h.lobby().description().parameters.options & game_options::CARRY_VETERANS,
+                0,
+                "{kind:?} roster addition must clear CARRY_VETERANS"
+            );
+            h.start(1000);
+            assert!(h.lobby().kept_vets().is_none());
+
+            // Player leaving after restart_game also clears CARRY_VETERANS.
+            h.restart_game();
+            h.kick(p1_id);
+            h.set_vets(Some(vec![5, 6, 7, 8]));
+            h.set_after_game(true);
+            assert_eq!(
+                h.lobby().description().parameters.options & game_options::CARRY_VETERANS,
+                0,
+                "{kind:?} roster removal must clear CARRY_VETERANS"
+            );
+
+            // Unchecking VETERANS clears CARRY_VETERANS even with unchanged roster.
+            h.restart_game();
+            let mut no_vets = h.lobby().description().clone();
+            no_vets.parameters.options &= !game_options::VETERANS;
+            h.set_options(no_vets);
+            h.set_vets(Some(vec![9, 10]));
+            h.set_after_game(true);
+            assert_eq!(
+                h.lobby().description().parameters.options & game_options::CARRY_VETERANS,
+                0,
+                "{kind:?} unchecked VETERANS must clear CARRY_VETERANS"
+            );
+            h.start(2000);
+            assert!(h.lobby().kept_vets().is_none());
+        }
+
+        // Cooperative games preserve CARRY_VETERANS across roster changes when VETERANS is set.
+        let mut coop_d = description(game_options::COOPERATIVE | game_options::VETERANS);
+        coop_d.parameters.version = u32::from(crate::player_data::GAMEPLAY_VERSION);
+        let mut coop = Host::new(
+            HostOptions {
+                player: JoinRequest {
+                    name: b"Host".to_vec(),
+                    password: Vec::new(),
+                    player: PlayerData::new(b"Host", b"Team", [0; 8]),
+                },
+                password: Vec::new(),
+                description: coop_d,
+            },
+            0xa635,
+            0,
+        );
+        coop.poll(0);
+        coop.set_vets(Some(vec![0xaa, 0xbb]));
+        coop.restart_game();
+        let (_new_id, _new_joiner) = join_kind(&mut coop, GameKind::Myth2, b"LateCoop", 20);
+        coop.set_after_game(true);
+        assert_ne!(
+            coop.lobby().description().parameters.options & game_options::CARRY_VETERANS,
+            0,
+            "cooperative rematch keeps CARRY_VETERANS when a new player joins"
+        );
+    }
+
+    #[test]
+    fn midgame_observer_join_on_full_bot_match_returns_full_without_evicting_bot() {
+        let mut host_player = PlayerData::new(b"Host", b"Team", [0; 8]);
+        host_player.version = crate::player_data::GAMEPLAY_VERSION;
+        host_player.build = crate::player_data::BUILD_NUMBER;
+        let mut d = description(game_options::TEAMS);
+        d.parameters.max_players = 2;
+        d.parameters.version = u32::from(crate::player_data::GAMEPLAY_VERSION);
+        d.parameters.build = crate::player_data::BUILD_NUMBER;
+        let mut h = Host::new(
+            HostOptions {
+                player: JoinRequest {
+                    name: b"Host".to_vec(),
+                    password: Vec::new(),
+                    player: host_player,
+                },
+                password: Vec::new(),
+                description: d,
+            },
+            0xa635,
+            0,
+        );
+        h.poll(0);
+        let bot_id = h.add_bot(b"[Bot] Alpha", [0; 8], 10).expect("bot added");
+        assert_eq!(h.bot_ids(), vec![bot_id]);
+
+        // Start match and complete start barrier so server is running (in_play == true)
+        // and midgame joining reopens on 1.8.5.
+        h.start(100);
+        h.poll(20);
+        h.begin_barrier(crate::lobby::BarrierKind::Start);
+        h.poll(25);
+        assert!(h.local_mut().loaded());
+        h.poll(30);
+        assert!(h.server().is_running());
+        assert!(h.topology().accepting(), "1.8.5 match reopens for midgame");
+
+        let mid_id = h.accept().expect("midgame connection accepted for check");
+        let mut obs_pd = PlayerData::new(b"Observer", b"Team", [0; 8]);
+        obs_pd.version = crate::player_data::GAMEPLAY_VERSION;
+        obs_pd.build = crate::player_data::BUILD_NUMBER;
+        let mut obs = Joiner::new(
+            JoinRequest {
+                name: b"Observer".to_vec(),
+                password: Vec::new(),
+                player: obs_pd,
+            },
+            0x1000,
+            40,
+        );
+        h.receive(mid_id, &obs.take_outgoing());
+        h.poll(50);
+
+        let events = h.take_events();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                 super::host::HostEvent::Denied {
+                    id,
+                    denial: crate::topology::Denial::Full
+                } if *id == mid_id
+            )),
+            "mid-game join on full bot match must return Denial::Full, got {events:?}"
+        );
+        assert_eq!(
+            h.bot_ids(),
+            vec![bot_id],
+            "live playing bot must not be evicted mid-match"
+        );
+        assert!(h.topology().player(bot_id).is_some());
+
+        // Also verify midgame::check_join rejects >= MAX_SIM_PLAYERS safely without overflow.
+        let mut candidate = PlayerData::new(b"Candidate", b"Team", [0; 8]);
+        candidate.version = crate::player_data::GAMEPLAY_VERSION;
+        candidate.build = crate::player_data::BUILD_NUMBER;
+        assert!(
+            crate::midgame::check_join(&candidate, 0x889, 1, crate::midgame::MAX_SIM_PLAYERS)
+                .is_err()
+        );
+        assert!(crate::midgame::check_join(&candidate, 0x889, usize::MAX, 2).is_err());
     }
 }

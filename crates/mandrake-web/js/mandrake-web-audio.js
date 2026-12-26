@@ -167,6 +167,8 @@ export class M2WebAudio {
   installUnlock(target) {
     if (this.removeUnlock) this.removeUnlock();
     let armed = false;
+    let wasRunning = this.context.state === "running";
+    let autoResuming = false;
 
     const disarmGestures = () => {
       if (!armed) return;
@@ -182,27 +184,32 @@ export class M2WebAudio {
 
     const attemptResume = () => {
       if (this.context.state === "closed") {
+        wasRunning = false;
         this.unlocked = false;
         cleanup();
-        return;
+        return null;
       }
       if (this.context.state === "running") {
+        wasRunning = true;
         this.unlocked = true;
         disarmGestures();
-        return;
+        return null;
       }
       const pending = unlockAudioContext(this.context);
       if (this.context.state === "running") {
+        wasRunning = true;
         this.unlocked = true;
         disarmGestures();
       } else if (pending) {
         pending.then(() => {
           if (this.context.state === "running") {
+            wasRunning = true;
             this.unlocked = true;
             disarmGestures();
           }
         });
       }
+      return pending;
     };
 
     const unlock = () => {
@@ -210,15 +217,31 @@ export class M2WebAudio {
     };
 
     const onStateChange = () => {
-      if (this.context.state === "closed") {
+      const state = this.context.state;
+      if (state === "closed") {
+        wasRunning = false;
+        autoResuming = false;
         this.unlocked = false;
         cleanup();
-      } else if (this.context.state === "running") {
+      } else if (state === "running") {
+        wasRunning = true;
+        autoResuming = false;
         this.unlocked = true;
         disarmGestures();
       } else {
+        const shouldAutoResume =
+          wasRunning &&
+          !autoResuming &&
+          globalThis.document?.visibilityState === "visible" &&
+          (state === "interrupted" || state === "suspended");
         this.unlocked = false;
         armGestures();
+        if (shouldAutoResume) {
+          autoResuming = true;
+          Promise.resolve(attemptResume()).finally(() => {
+            autoResuming = false;
+          });
+        }
       }
     };
 

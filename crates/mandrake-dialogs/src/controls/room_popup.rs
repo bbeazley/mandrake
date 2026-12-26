@@ -537,7 +537,8 @@ impl ControlProc for RoomPopup {
                     if !self.cell_rect(slot).contains(click.point.0, click.point.1) {
                         return false;
                     }
-                    slot == 0 || self.rooms[self.room_index_at_slot(slot)].selectable()
+                    let entry = &self.rooms[self.room_index_at_slot(slot)];
+                    Some(entry.room_id) == self.selected_room_id || entry.selectable()
                 })
             } else {
                 None
@@ -548,8 +549,8 @@ impl ControlProc for RoomPopup {
             }
         } else if self.open {
             if let Some(slot) = self.hot
-                && slot != 0
                 && let Some(entry) = self.rooms.get(self.room_index_at_slot(slot))
+                && Some(entry.room_id) != self.selected_room_id
                 && entry.selectable()
             {
                 self.selected_room_id = Some(entry.room_id);
@@ -907,5 +908,60 @@ mod tests {
         let no_art = render(None, 2);
         let name_area_white = (22..44).any(|y| (36..120).any(|x| no_art.get(x, y) == 0xffff_ffff));
         assert!(name_area_white);
+    }
+
+    #[test]
+    fn clicking_slot_zero_from_unlisted_room_selects_first_listed_room() {
+        let mut res = Resources::from_source(|_, _| None);
+        let mut item = make_item();
+        let mut popup = RoomPopup::new(&item, &mut res);
+        let rooms = vec![sample_room(1, false, false), sample_room(2, false, false)];
+        popup.set_rooms(&mut item, rooms, Some(99));
+
+        let c0 = popup.cell_rect(0);
+        let pt = ((c0.left + c0.right) / 2, (c0.top + c0.bottom) / 2);
+        assert!(!popup.click(
+            &mut item,
+            &Click {
+                point: pt,
+                held: true,
+                shift: false,
+                double: false,
+                now_tick: 1,
+            },
+        ));
+        assert!(popup.click(
+            &mut item,
+            &Click {
+                point: pt,
+                held: false,
+                shift: false,
+                double: false,
+                now_tick: 2,
+            },
+        ));
+        assert_eq!(popup.selected_room_id(), Some(1));
+
+        assert!(!popup.click(
+            &mut item,
+            &Click {
+                point: pt,
+                held: true,
+                shift: false,
+                double: false,
+                now_tick: 3,
+            },
+        ));
+        assert!(!popup.click(
+            &mut item,
+            &Click {
+                point: pt,
+                held: false,
+                shift: false,
+                double: false,
+                now_tick: 4,
+            },
+        ));
+        assert_eq!(popup.selected_room_id(), Some(1));
     }
 }

@@ -17,7 +17,7 @@ use crate::screen::{
 };
 #[path = "m3_flow.rs"]
 mod m3_flow;
-#[path = "net_flow.rs"]
+#[path = "net_flow/mod.rs"]
 mod net_flow;
 #[path = "solo_flow.rs"]
 mod solo_flow;
@@ -453,24 +453,17 @@ impl Session {
             return;
         }
         if self.m3.is_some() {
-            if self.m3_networked(Some(&action)) {
-                self.myth2_act(action);
-                self.m3_after_network();
-                return;
+            if let Some(action) = self.dispatch_subgame_net_action::<m3_flow::M3Flow>(action) {
+                self.m3_act(action);
+                self.save_progress_if_changed();
             }
-            self.m3_act(action);
-            self.save_progress_if_changed();
             return;
         }
-        let tfl_net = self.tfl.is_some() && self.tfl_networked(Some(&action));
-        if self.tfl.is_some() && !tfl_net {
-            self.tfl_act(action);
-            self.save_progress_if_changed();
-            return;
-        }
-        if tfl_net {
-            self.myth2_act(action);
-            self.tfl_after_network();
+        if self.tfl.is_some() {
+            if let Some(action) = self.dispatch_subgame_net_action::<tfl_flow::TflFlow>(action) {
+                self.tfl_act(action);
+                self.save_progress_if_changed();
+            }
             return;
         }
         self.myth2_act(action);
@@ -932,23 +925,17 @@ impl Session {
             return;
         }
         if self.m3.is_some() {
-            if matches!(event, GameEvent::Net(_)) || self.m3_networked(None) {
-                self.myth2_game_event(event);
-                self.m3_after_network();
-                return;
+            if let Some(event) = self.dispatch_subgame_net_event::<m3_flow::M3Flow>(event) {
+                self.m3_event(event);
+                self.save_progress_if_changed();
             }
-            self.m3_event(event);
-            self.save_progress_if_changed();
             return;
         }
         if self.tfl.is_some() {
-            if matches!(event, GameEvent::Net(_)) || self.tfl_networked(None) {
-                self.myth2_game_event(event);
-                self.tfl_after_network();
-                return;
+            if let Some(event) = self.dispatch_subgame_net_event::<tfl_flow::TflFlow>(event) {
+                self.tfl_event(event);
+                self.save_progress_if_changed();
             }
-            self.tfl_event(event);
-            self.save_progress_if_changed();
             return;
         }
         self.myth2_game_event(event);

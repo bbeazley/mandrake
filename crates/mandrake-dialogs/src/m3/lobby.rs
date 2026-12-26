@@ -839,7 +839,7 @@ impl LobbyComposite {
         }
     }
 
-    fn send_chat(&mut self, stack: &mut DialogStack, actions: &mut Vec<Action>) {
+    fn send_chat(stack: &mut DialogStack, actions: &mut Vec<Action>) {
         let chosen = selected_plli_row(stack);
         let Some(nema) = stack.find_mut(NEMA) else {
             return;
@@ -853,6 +853,7 @@ impl LobbyComposite {
             actions.push(Action::ChatCommand(cmd));
         } else {
             match chosen {
+                None if dot::goes_nowhere(&text) => {}
                 None => actions.push(Action::LobbyChat(Text(text))),
                 Some(row) if row & TEAM_ROW != 0 => {
                     let leader = u16::try_from(row & !TEAM_ROW).unwrap_or(u16::MAX);
@@ -948,7 +949,7 @@ impl OpenScreen for LobbyComposite {
                         _ => true,
                     };
                     if can_chat {
-                        self.send_chat(frame.stack, &mut frame.out.actions);
+                        Self::send_chat(frame.stack, &mut frame.out.actions);
                     }
                 }
                 NEMA_LEAVE => match *net {
@@ -1038,5 +1039,61 @@ impl OpenScreen for LobbyComposite {
         }
 
         self.update_nema_buttons(net, frame.stack, frame.res);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandrake_tag::{DialogDefinition, DialogItem, Rect};
+
+    #[test]
+    fn m3_lobby_send_chat_forwards_server_dot_commands_and_suppresses_unknown_dots() {
+        let def = DialogDefinition {
+            version: 1,
+            rect: Rect::new(0, 0, 200, 400),
+            items: vec![DialogItem {
+                kind: FourCC(*b"edit"),
+                field_04: 0,
+                id: NEMA_CHAT_EDIT as u32,
+                fields_08: [0; 4],
+                rect: Rect::new(0, 0, 30, 200),
+                name: Vec::new(),
+            }],
+        };
+        let mut res = Resources::from_source(|_, _| None);
+        let mut stack = DialogStack::m3();
+        stack.push(Dialog::new(&def, NEMA, 0, &mut res));
+
+        for cmd in [
+            b".bots".as_slice(),
+            b".mode koth",
+            b".modes",
+            b".map 85gi",
+            b".maps",
+            b".next",
+            b".help",
+        ] {
+            let mut actions = Vec::new();
+            stack
+                .find_mut(NEMA)
+                .unwrap()
+                .set_edit_text(NEMA_CHAT_EDIT, cmd);
+            LobbyComposite::send_chat(&mut stack, &mut actions);
+            assert_eq!(
+                actions,
+                vec![Action::ChatCommand(dot::parse(cmd).unwrap())],
+                "{:?}",
+                String::from_utf8_lossy(cmd)
+            );
+        }
+
+        let mut actions = Vec::new();
+        stack
+            .find_mut(NEMA)
+            .unwrap()
+            .set_edit_text(NEMA_CHAT_EDIT, b".unknown");
+        LobbyComposite::send_chat(&mut stack, &mut actions);
+        assert!(actions.is_empty());
     }
 }
