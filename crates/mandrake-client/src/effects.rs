@@ -255,23 +255,23 @@ pub(crate) fn local_projectile_billboards_from_surfaces_into(
     let frame =
         mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
     let map = sprite_mgr.scenery_objects.media.as_deref();
-    sprite_mgr
-        .local_projectile_sprites
-        .instances_with_fire_into(
-            surfaces,
-            &sprite_mgr.atlas,
+    sprite_mgr.local_projectile_sprites.instances_into(
+        surfaces,
+        &projectile_local::LocalInstanceContext {
+            atlas: &sprite_mgr.atlas,
             frame,
-            camera.view_axes(),
-            &|reference, base, permutation| {
+            axes: camera.view_axes(),
+            permuted: &|reference, base, permutation| {
                 sprite_mgr.permuted(Some(&reference), base, permutation)
             },
-            (
+            tints: (
                 map.map_or_else(Default::default, |m| m.global_tint),
                 &|core| map.map_or([0; 8], |m| m.reflection_tint(core)),
             ),
             fire_enhanced,
-            out,
-        )
+        },
+        out,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

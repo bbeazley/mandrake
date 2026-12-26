@@ -177,23 +177,6 @@ pub(crate) fn open_archive_role_with_metaserver(
     Ok((base.with_overrides(files), missing))
 }
 
-#[cfg(test)]
-pub(crate) fn load_mesh_and_texture(
-    archive_path: &Path,
-    textures_archive_path: Option<&Path>,
-    query: &MeshQuery,
-    plugins: &[&str],
-) -> anyhow::Result<LoadedMap> {
-    load_mesh_and_texture_with_metaserver(
-        archive_path,
-        textures_archive_path,
-        query,
-        plugins,
-        None,
-        false,
-    )
-}
-
 pub(crate) fn load_mesh_and_texture_with_metaserver(
     archive_path: &Path,
     textures_archive_path: Option<&Path>,
@@ -432,12 +415,15 @@ pub(crate) fn myth2_enhancement_dirs(
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(cfg) = config_dir {
-        dirs.push(crate::conf::presets::resolve_ci_subdir(cfg, "enhancements"));
+        dirs.push(mandrake_common::fs_ci::resolve_ci_dir_or_join(
+            cfg,
+            "enhancements",
+        ));
     }
     if let Some(plugins) = archive_path
         .parent()
         .and_then(Path::parent)
-        .map(|g| g.join("plugins"))
+        .map(|g| mandrake_common::fs_ci::resolve_ci_dir_or_join(g, "plugins"))
     {
         dirs.push(plugins);
     }

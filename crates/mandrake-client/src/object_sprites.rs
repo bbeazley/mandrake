@@ -459,8 +459,9 @@ pub fn object_draw<S: ObjectSprites + ?Sized>(
     if instance_flags & INSTANCE_FLAG_VELOCITY_ALIGNED != 0 {
         let draws = draws();
         let world_size = sprite.world_size.map(|w| w * sprites.rules().sprite_scale);
-        let base =
+        let mut base =
             atlas.create_instance_with_world_size(atlas_index, position, world_size, false)?;
+        base.flags |= atlas_flags;
         let base = own_tint(base);
         let rect = InstanceRect::from_sprite(world_size, base.anchor);
         let quad = |reflection| VelocityQuad::new(rows, v.velocity, rect, v.scale, reflection);
@@ -928,5 +929,120 @@ mod tests {
         corpse.colour_row = None;
         let (_, idx, flag) = mgr.placed(&corpse, 0).expect("placed plain corpse");
         assert_eq!((idx, flag), (0, 0));
+    }
+
+    #[test]
+    fn velocity_aligned_team_cached_sprite_preserves_team_cache_flag() {
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let config = RenderPipelineConfig {
+            width: 16,
+            height: 16,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let renderer = BillboardRenderer::new(&device, &queue, &config);
+        let primary_atlas = create_atlas_from_images_with_offsets(
+            &device,
+            &queue,
+            &renderer.texture_bind_group_layout,
+            &[image::RgbaImage::from_pixel(
+                8,
+                8,
+                image::Rgba([0, 200, 0, 255]),
+            )],
+            &[(4, 4)],
+        );
+        let team_atlas = create_atlas_from_images_with_offsets(
+            &device,
+            &queue,
+            &renderer.texture_bind_group_layout,
+            &[image::RgbaImage::from_pixel(
+                8,
+                8,
+                image::Rgba([220, 30, 30, 255]),
+            )],
+            &[(4, 4)],
+        );
+
+        struct VelocityTeamSprites {
+            primary_atlas: TextureAtlas,
+            team_atlas: TextureAtlas,
+            seq: SequenceVisual,
+        }
+
+        impl ObjectSprites for VelocityTeamSprites {
+            fn sequence(&self, _object: &DrawnObject) -> Option<&SequenceVisual> {
+                Some(&self.seq)
+            }
+
+            fn instance_flags(&self, _object: &DrawnObject, _slot: usize) -> u32 {
+                INSTANCE_FLAG_VELOCITY_ALIGNED
+            }
+
+            fn atlas(&self) -> &TextureAtlas {
+                &self.primary_atlas
+            }
+
+            fn atlas_index(&self, _object: &DrawnObject, base: usize) -> usize {
+                base
+            }
+
+            fn placed<'a>(
+                &'a self,
+                object: &DrawnObject,
+                base: usize,
+            ) -> Option<(&'a TextureAtlas, usize, u32)> {
+                if object.colour_row.is_some() {
+                    Some((&self.team_atlas, 0, crate::sprite_manager::TEAM_CACHE_FLAG))
+                } else {
+                    Some((&self.primary_atlas, base, 0))
+                }
+            }
+
+            fn table_core(&self, _object: &DrawnObject) -> media::CoreRef {
+                media::CoreRef::default()
+            }
+
+            fn media(&self) -> Option<&media::MapMedia> {
+                None
+            }
+
+            fn surface_reflection(&self, _object: &DrawnObject) -> Option<SurfaceReflection> {
+                Some(SurfaceReflection {
+                    surface: 0,
+                    clip: true,
+                    tint: [255; 8],
+                    ripple: 0,
+                })
+            }
+        }
+
+        let sprites = VelocityTeamSprites {
+            primary_atlas,
+            team_atlas,
+            seq: test_sequence(0, 0, 1, 1),
+        };
+        let arch = FourCC(*b"test");
+        let mut obj = monster_object(arch, 0, 0, 0, false, false);
+        obj.velocity = [64, 0, 0];
+        obj.colour_row = Some((arch, 1));
+        let frame = ObjectFrame {
+            sprites: &sprites,
+            camera_ground: (0, 0),
+            axes: ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
+            tick: 0,
+            local_time: 0,
+            stopped: false,
+        };
+        let rows =
+            EngineViewRows::from_camera_axes([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]);
+
+        let draw = object_draw(&obj, &frame, &rows).expect("velocity-aligned draw");
+        let own = draw.own.expect("own instance");
+        let refl = draw.reflection.expect("reflection instance");
+        assert_ne!(own.flags & crate::sprite_manager::TEAM_CACHE_FLAG, 0);
+        assert_ne!(refl.flags & crate::sprite_manager::TEAM_CACHE_FLAG, 0);
     }
 }

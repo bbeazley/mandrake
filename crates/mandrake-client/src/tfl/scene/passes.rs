@@ -237,7 +237,7 @@ impl TflScene {
                 },
                 map,
                 &self.cell_flags,
-                &self.terrain_mesh,
+                &mut self.terrain_mesh,
                 settings,
                 self.ground.as_ref().map(|g| &g.stains.texels),
                 map.water_color_texture.as_ref(),
@@ -351,7 +351,7 @@ impl TflScene {
             w.set_ground(&changed);
         }
         if let Some(w) = self.water.as_mut() {
-            w.follow_ground(device, queue, &self.cell_flags, &self.terrain_mesh);
+            w.follow_ground(device, queue, &self.cell_flags, &mut self.terrain_mesh);
         }
         if let Some(g) = self.ground.as_mut() {
             let vw = self.cells.0 + 1;
@@ -1320,10 +1320,12 @@ impl TflScene {
             .filter(|p| p.camera == *camera && p.size == size && p.sun == sun)
             .map(|p| p.bounds);
         let frame = WorldFrame::prepare(
-            device,
-            queue,
-            &self.terrain_renderer,
-            &mut self.billboard_renderer,
+            crate::world_assembly::WorldPrepareGpu {
+                device,
+                queue,
+                terrain_renderer: &self.terrain_renderer,
+                billboard_renderer: &mut self.billboard_renderer,
+            },
             WorldFeed {
                 rules: RULES,
                 camera,
@@ -1400,15 +1402,17 @@ impl TflScene {
             },
             encoder,
             targets,
-            self.ground.as_ref().map(|g| &g.texture.bind_group),
-            self.water.as_ref().map(crate::tfl_water::TflWater::shading),
-            None,
-            WorldPasses {
-                rule: RULES.pass,
-                clear: wgpu::Color::BLACK,
-                skip: PassSkips::default(),
+            crate::world_assembly::WorldEncodePass {
+                landscape: self.ground.as_ref().map(|g| &g.texture.bind_group),
+                water: self.water.as_ref().map(crate::tfl_water::TflWater::shading),
+                fire: None,
+                passes: WorldPasses {
+                    rule: RULES.pass,
+                    clear: wgpu::Color::BLACK,
+                    skip: PassSkips::default(),
+                },
+                timer: None,
             },
-            None,
         );
     }
 

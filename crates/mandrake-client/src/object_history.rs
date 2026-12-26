@@ -174,7 +174,15 @@ pub(crate) fn interpolated_drawn(
         sequence: shape.sequence,
         frame: shape.frame,
         view: shape.view,
+        flags: shape.flags,
+        hidden: shape.hidden,
+        mirror_x: shape.mirror_x,
+        mirror_y: shape.mirror_y,
+        permutation: shape.permutation,
+        shading_slot: shape.shading_slot,
+        core: shape.core,
         colour_row: shape.colour_row,
+        transfer: shape.transfer,
         ..live.clone()
     }
 }
@@ -366,14 +374,22 @@ mod tests {
                 None,
             )
         };
-        let before = object([1000, 2000, 64], 0xf000, 4);
+        let mut before = object([1000, 2000, 64], 0xf000, 4);
+        before.flags = 0x10;
+        before.mirror_y = true;
+        before.transfer = (1, 128, 255);
+        before.colour_row = Some((mandrake_common::FourCC::new(*b"dwar"), 1));
         let mut after = object([1040, 1960, 96], 0x1000, 5);
         after.scale = 0x180;
+        after.flags = 0x2_0000;
+        after.hidden = true;
         after.mirror_x = true;
+        after.mirror_y = false;
+        after.transfer = (2, 64, 255);
+        after.colour_row = Some((mandrake_common::FourCC::new(*b"dwar"), 2));
         let at = |f| interpolated_drawn(&before, &after, f);
         assert_eq!(at(0), {
             let mut o = before.clone();
-            o.mirror_x = true;
             o.position = after.position;
             o
         });
@@ -383,9 +399,26 @@ mod tests {
             (quarter.facing, quarter.scale, quarter.frame),
             (0xf800, 0x120, 4)
         );
+        assert!(!quarter.hidden);
+        assert!(!quarter.mirror_x);
+        assert!(quarter.mirror_y);
+        assert_eq!(quarter.flags, 0x10);
+        assert_eq!(quarter.transfer, (1, 128, 255));
+        assert_eq!(quarter.colour_row, before.colour_row);
+        let at_7fff = at(0x7fff);
+        assert!(!at_7fff.hidden);
+        assert!(!at_7fff.mirror_x);
+        assert!(at_7fff.mirror_y);
+        assert_eq!(at_7fff.colour_row, before.colour_row);
         let half = at(0x8000);
         assert_eq!(half.world, [1020, 1980, 80]);
         assert_eq!((half.facing, half.scale, half.frame), (0, 0x140, 5));
+        assert!(half.hidden);
+        assert!(half.mirror_x);
+        assert!(!half.mirror_y);
+        assert_eq!(half.flags, 0x2_0000);
+        assert_eq!(half.transfer, (2, 64, 255));
+        assert_eq!(half.colour_row, after.colour_row);
         assert_eq!((at(0xc000).world, at(0xc000).frame), ([1030, 1970, 88], 5));
         assert_eq!(at(FRACTION_ONE), after);
     }

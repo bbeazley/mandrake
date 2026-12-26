@@ -304,19 +304,7 @@ pub fn mandrake_m3_dir() -> Option<PathBuf> {
     mandrake_m3_dir_for_target(
         crate::conf::in_use().as_deref(),
         cfg!(target_arch = "wasm32"),
-        || {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                mandrake_common::user_dirs::resolve_portable_or_os_config_dir(
-                    crate::user_dirs::config_dir(),
-                    !cfg!(test),
-                )
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                None
-            }
-        },
+        crate::user_dirs::config_dir,
     )
 }
 

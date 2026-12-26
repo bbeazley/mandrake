@@ -76,14 +76,57 @@ impl DrawnWorldCacheKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MovingProjectileShape {
     collection: mandrake_common::FourCC,
     sequence: u8,
     frame: i32,
     view: u8,
+    flags: u32,
+    hidden: bool,
+    mirror_x: bool,
+    mirror_y: bool,
     permutation: i16,
     shading_slot: u8,
     core: Option<mandrake_common::FourCC>,
+    colour_row: Option<(mandrake_common::FourCC, i16)>,
+    transfer: (u8, u8, u8),
+}
+
+impl MovingProjectileShape {
+    fn from_projectile_view(v: &mandrake_sim::ProjectileView) -> Self {
+        Self {
+            collection: v.collection,
+            sequence: v.sequence,
+            frame: i32::from(v.frame),
+            view: v.view,
+            flags: v.flags,
+            hidden: v.hidden,
+            mirror_x: v.mirror_x,
+            mirror_y: v.mirror_y,
+            permutation: v.permutation,
+            shading_slot: v.shading_slot,
+            core: v.core,
+            colour_row: v.colour_row,
+            transfer: v.transfer,
+        }
+    }
+
+    fn apply_to(&self, obj: &mut DrawnObject) {
+        obj.collection = self.collection;
+        obj.sequence = self.sequence;
+        obj.frame = self.frame;
+        obj.view = self.view;
+        obj.flags = self.flags;
+        obj.hidden = self.hidden;
+        obj.mirror_x = self.mirror_x;
+        obj.mirror_y = self.mirror_y;
+        obj.permutation = self.permutation;
+        obj.shading_slot = self.shading_slot;
+        obj.core = self.core;
+        obj.colour_row = self.colour_row;
+        obj.transfer = self.transfer;
+    }
 }
 
 struct MovingProjectileEntry {
@@ -277,6 +320,7 @@ impl DrawnWorldCache {
                 }
                 None => {
                     let live_views = sim.projectile_views();
+                    let drawn_views = sim.drawn_projectile_views();
                     let marker_views = object_history::marker_projectile_views(sim);
                     let fade_copies_history: Vec<DrawnObject> = sim
                         .drawn_fade_copy_views()
@@ -292,57 +336,37 @@ impl DrawnWorldCache {
                     let mut base_objects =
                         Vec::with_capacity(live_views.len() + marker_views.len() + extra_fade);
                     let mut moving_objects = Vec::new();
-                    for (index, live_v) in live_views.iter().enumerate() {
-                        if let Some(h) = sim.engine.object_history.get(&live_v.object) {
-                            let history_motion = object_history::ObjectMotion {
-                                world: h.position,
-                                velocity: h.velocity,
-                                facing: h.facing,
-                                elevation: h.elevation,
-                                scale: h.scale as i16,
-                            };
-                            let live_motion = object_history::ObjectMotion {
-                                world: live_v.world,
-                                velocity: live_v.velocity,
-                                facing: live_v.facing,
-                                elevation: live_v.elevation,
-                                scale: live_v.scale as i16,
-                            };
-                            let motion_differs = history_motion != live_motion;
-                            let shape_differs = h.collection != live_v.collection
-                                || h.sequence != live_v.sequence
-                                || i32::from(h.frame) != i32::from(live_v.frame)
-                                || h.view != live_v.view
-                                || h.permutation != live_v.permutation
-                                || h.shading_slot != live_v.shading_slot
-                                || h.core != live_v.core;
-                            if motion_differs || shape_differs {
-                                moving_objects.push(MovingProjectileEntry {
-                                    index,
-                                    history_motion,
-                                    live_motion,
-                                    history_shape: MovingProjectileShape {
-                                        collection: h.collection,
-                                        sequence: h.sequence,
-                                        frame: i32::from(h.frame),
-                                        view: h.view,
-                                        permutation: h.permutation,
-                                        shading_slot: h.shading_slot,
-                                        core: h.core,
-                                    },
-                                    live_shape: MovingProjectileShape {
-                                        collection: live_v.collection,
-                                        sequence: live_v.sequence,
-                                        frame: i32::from(live_v.frame),
-                                        view: live_v.view,
-                                        permutation: live_v.permutation,
-                                        shading_slot: live_v.shading_slot,
-                                        core: live_v.core,
-                                    },
-                                    motion_differs,
-                                    shape_differs,
-                                });
-                            }
+                    for (index, (live_v, drawn_v)) in
+                        live_views.iter().zip(drawn_views.iter()).enumerate()
+                    {
+                        let history_motion = object_history::ObjectMotion {
+                            world: drawn_v.world,
+                            velocity: drawn_v.velocity,
+                            facing: drawn_v.facing,
+                            elevation: drawn_v.elevation,
+                            scale: drawn_v.scale as i16,
+                        };
+                        let live_motion = object_history::ObjectMotion {
+                            world: live_v.world,
+                            velocity: live_v.velocity,
+                            facing: live_v.facing,
+                            elevation: live_v.elevation,
+                            scale: live_v.scale as i16,
+                        };
+                        let history_shape = MovingProjectileShape::from_projectile_view(drawn_v);
+                        let live_shape = MovingProjectileShape::from_projectile_view(live_v);
+                        let motion_differs = history_motion != live_motion;
+                        let shape_differs = history_shape != live_shape;
+                        if motion_differs || shape_differs {
+                            moving_objects.push(MovingProjectileEntry {
+                                index,
+                                history_motion,
+                                live_motion,
+                                history_shape,
+                                live_shape,
+                                motion_differs,
+                                shape_differs,
+                            });
                         }
                         base_objects.push(DrawnObject::from(live_v));
                     }
@@ -543,13 +567,7 @@ impl DrawnWorldCache {
                 } else {
                     &entry.live_shape
                 };
-                obj.collection = s.collection;
-                obj.sequence = s.sequence;
-                obj.frame = s.frame;
-                obj.view = s.view;
-                obj.permutation = s.permutation;
-                obj.shading_slot = s.shading_slot;
-                obj.core = s.core;
+                s.apply_to(obj);
             }
             if entry.motion_differs {
                 let m = object_history::ObjectMotion::interpolated(
@@ -1425,6 +1443,87 @@ mod tests {
                 }
                 drop(world);
             }
+        }
+    }
+
+    #[test]
+    fn moving_projectile_shape_restores_all_history_fields_across_half_tick_boundary() {
+        let arch = mandrake_common::FourCC(*b"warr");
+        let hist = MovingProjectileShape {
+            collection: mandrake_common::FourCC(*b"wa01"),
+            sequence: 2,
+            frame: 1,
+            view: 3,
+            flags: 0x2_0000,
+            hidden: false,
+            mirror_x: true,
+            mirror_y: false,
+            permutation: 1,
+            shading_slot: 0,
+            core: Some(arch),
+            colour_row: Some((arch, 1)),
+            transfer: (1, 100, 200),
+        };
+        let live = MovingProjectileShape {
+            collection: mandrake_common::FourCC(*b"wa02"),
+            sequence: 4,
+            frame: 5,
+            view: 7,
+            flags: 0x4_0000,
+            hidden: true,
+            mirror_x: false,
+            mirror_y: true,
+            permutation: 2,
+            shading_slot: 3,
+            core: None,
+            colour_row: Some((arch, 2)),
+            transfer: (2, 50, 200),
+        };
+        let mut obj = DrawnObject {
+            kind: ObjectKind::Projectile,
+            object: 9,
+            world: [0; 3],
+            position: [0.0; 3],
+            velocity: [0; 3],
+            facing: 0,
+            collection: live.collection,
+            sequence: live.sequence,
+            frame: live.frame,
+            view: live.view,
+            scale: 256,
+            flags: live.flags,
+            hidden: live.hidden,
+            mirror_x: live.mirror_x,
+            mirror_y: live.mirror_y,
+            permutation: live.permutation,
+            player: -1,
+            shading_slot: live.shading_slot,
+            core: live.core,
+            colour_row: live.colour_row,
+            transfer: live.transfer,
+            monster: None,
+        };
+
+        for fraction in [0, 0x4000, 0x7fff] {
+            assert!(object_history::shows_history_shape(fraction));
+            hist.apply_to(&mut obj);
+            assert_eq!(obj.hidden, hist.hidden);
+            assert_eq!(obj.mirror_x, hist.mirror_x);
+            assert_eq!(obj.mirror_y, hist.mirror_y);
+            assert_eq!(obj.flags, hist.flags);
+            assert_eq!(obj.transfer, hist.transfer);
+            assert_eq!(obj.colour_row, hist.colour_row);
+        }
+
+        for fraction in [0x8000, 0xc000, 0x10000] {
+            assert!(!object_history::shows_history_shape(fraction));
+            live.apply_to(&mut obj);
+            assert_eq!(obj.hidden, live.hidden);
+            assert_eq!(obj.mirror_x, live.mirror_x);
+            assert_eq!(obj.mirror_y, live.mirror_y);
+            assert_eq!(obj.flags, live.flags);
+            assert_eq!(obj.transfer, live.transfer);
+            assert_eq!(obj.colour_row, live.colour_row);
         }
     }
 }

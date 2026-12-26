@@ -139,17 +139,6 @@ impl<L> Field<L> {
         }
     }
 
-    fn is_set(&self, layer: &mut L) -> bool {
-        match self {
-            Field::Number { slot, .. } => slot(layer).is_some(),
-            Field::Color { slot, .. } => slot(layer).is_some(),
-            Field::Bool { slot, .. } => slot(layer).is_some(),
-            Field::LandscapeTag { slot, .. } | Field::LandscapeFile { slot, .. } => {
-                slot(layer).is_some()
-            }
-        }
-    }
-
     fn clear_landscape(&self, layer: &mut L) {
         if let Field::LandscapeTag { slot, .. } | Field::LandscapeFile { slot, .. } = self {
             *slot(layer) = None;
@@ -184,11 +173,6 @@ pub(crate) trait Layer: Default + Clone + 'static {
             field.apply(self, &mut over);
         }
     }
-
-    fn is_set(&self) -> bool {
-        let mut layer = self.clone();
-        Self::FIELDS.iter().any(|f| f.is_set(&mut layer))
-    }
 }
 
 pub(crate) fn section(game: Game) -> &'static str {
@@ -199,19 +183,7 @@ pub(crate) fn section(game: Game) -> &'static str {
     }
 }
 
-pub(crate) fn map_key(game: Game, mesh_tag: &str) -> String {
-    match game {
-        Game::Myth2 => mesh_tag.to_owned(),
-        Game::Tfl => format!("tfl.{mesh_tag}"),
-        Game::Myth3 => format!("myth3.{mesh_tag}"),
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct LayeredFile<L> {
-    pub(crate) default: L,
-    pub(crate) maps: BTreeMap<String, L>,
-}
+pub(crate) use mandrake_conf::preset_sidecar::{LayeredFile, map_key};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Layered<L> {
@@ -452,10 +424,12 @@ pub(crate) fn parse_map_tables<L: Layer>(
             report(at, format!("`{section}.{tag}` must be a table"));
             continue;
         };
-        if tag.len() != 4 || !tag.is_ascii() {
+        if mandrake_conf::preset_sidecar::parse_fourcc_mac_roman(tag).is_err() {
             report(
                 at,
-                format!("[{section}.{tag}]: a mesh tag has four characters (ASCII), as cr01"),
+                format!(
+                    "[{section}.{tag}]: a mesh tag has four characters (Mac Roman FourCC), as cr01"
+                ),
             );
             continue;
         }

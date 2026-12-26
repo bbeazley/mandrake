@@ -104,16 +104,26 @@ pub(crate) fn assemble_world(
     (billboards, order, visible_len)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Myth2SceneryInputs {
+    objects: Vec<BillboardInstance>,
+    scenery_prefiltered_len: usize,
+    sun_shadow_casters: Vec<BillboardInstance>,
+    sun_caster_xz: Option<([f32; 2], [f32; 2])>,
+    shadows: Vec<ObjectShadow>,
+}
+
 fn myth2_sprites(
     f: &Myth2Frame<'_>,
-    mut objects: Vec<BillboardInstance>,
-    scenery_prefiltered_len: usize,
-    mut sun_shadow_casters: Vec<BillboardInstance>,
-    sun_caster_xz: Option<([f32; 2], [f32; 2])>,
-    mut shadows: Vec<ObjectShadow>,
+    inputs: Myth2SceneryInputs,
     caches: &mut Myth2FrameCaches,
 ) -> (WorldLists, Vec<ObjectShadow>) {
+    let Myth2SceneryInputs {
+        mut objects,
+        scenery_prefiltered_len,
+        mut sun_shadow_casters,
+        sun_caster_xz,
+        mut shadows,
+    } = inputs;
     let (region_view, view_region) = f.region;
     let fraction = f.v.animator.fraction();
     let aspect = f.v.size.0 as f32 / f.v.size.1 as f32;
@@ -330,6 +340,21 @@ pub(crate) struct WorldGpu<'g> {
     pub(crate) gtao: Option<&'g mandrake_render::GtaoPass>,
 }
 
+pub(crate) struct WorldPrepareGpu<'g> {
+    pub(crate) device: &'g wgpu::Device,
+    pub(crate) queue: &'g wgpu::Queue,
+    pub(crate) terrain_renderer: &'g TerrainRenderer,
+    pub(crate) billboard_renderer: &'g mut BillboardRenderer,
+}
+
+pub(crate) struct WorldEncodePass<'a> {
+    pub(crate) landscape: Option<&'a wgpu::BindGroup>,
+    pub(crate) water: Option<&'a WaterShading>,
+    pub(crate) fire: Option<&'a FireShading>,
+    pub(crate) passes: WorldPasses,
+    pub(crate) timer: Option<&'a GpuTimer>,
+}
+
 pub(crate) struct WorldFrame<'a> {
     pub(crate) billboards: Vec<BillboardInstance>,
     pub(crate) visible_billboard_len: u32,
@@ -341,18 +366,20 @@ pub(crate) struct WorldFrame<'a> {
 }
 
 impl<'a> WorldFrame<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        terrain_renderer: &TerrainRenderer,
-        billboard_renderer: &mut BillboardRenderer,
+        gpu: WorldPrepareGpu<'_>,
         feed: WorldFeed<'_>,
         clock: &mut Option<FrameClock>,
         ground_height: impl Fn(f32, f32) -> f32,
         landscape: impl FnOnce(Vec<ObjectShadow>),
         models: impl FnOnce() -> WorldModels<'a>,
     ) -> Self {
+        let WorldPrepareGpu {
+            device,
+            queue,
+            terrain_renderer,
+            billboard_renderer,
+        } = gpu;
         let uniforms = world_uniforms(feed.camera, feed.size, &feed.look);
         terrain_renderer.update_uniforms(queue, &uniforms);
         let point_shadows = crate::render_passes::select_world_point_shadows(
@@ -396,18 +423,20 @@ impl<'a> WorldFrame<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &self,
         gpu: &WorldGpu<'_>,
         encoder: &mut wgpu::CommandEncoder,
         targets: &WorldTargets<'_>,
-        landscape: Option<&wgpu::BindGroup>,
-        water: Option<&WaterShading>,
-        fire: Option<&FireShading>,
-        passes: WorldPasses,
-        timer: Option<&GpuTimer>,
+        pass: WorldEncodePass<'_>,
     ) {
+        let WorldEncodePass {
+            landscape,
+            water,
+            fire,
+            passes,
+            timer,
+        } = pass;
         let reflection_draws: &[ModelDraw<'_>] = self.models.media.as_ref().map_or(
             self.models.reflections.as_slice(),
             ModelMediaDraws::reflection_instances,
@@ -872,18 +901,30 @@ struct ViewRegionCacheKey {
     mesh_id: mandrake_common::FourCC,
 }
 
+#[derive(Clone, Copy)]
+struct ViewRegionKeyInputs<'a> {
+    camera: &'a Camera,
+    mesh_tag: &'a MeshTag,
+    media_ptr: usize,
+    media_revision: u64,
+    size: (u32, u32),
+    bars: (i32, i32),
+    local_time: i32,
+    sim_tick: u32,
+}
+
 impl ViewRegionCacheKey {
-    #[allow(clippy::too_many_arguments)]
-    fn of(
-        camera: &Camera,
-        mesh_tag: &MeshTag,
-        media_ptr: usize,
-        media_revision: u64,
-        size: (u32, u32),
-        bars: (i32, i32),
-        local_time: i32,
-        sim_tick: u32,
-    ) -> Self {
+    fn of(inputs: ViewRegionKeyInputs<'_>) -> Self {
+        let ViewRegionKeyInputs {
+            camera,
+            mesh_tag,
+            media_ptr,
+            media_revision,
+            size,
+            bars,
+            local_time,
+            sim_tick,
+        } = inputs;
         Self {
             target: camera.target.map(f32::to_bits),
             distance: camera.distance.to_bits(),
@@ -953,6 +994,14 @@ pub(crate) struct Myth2FrameCaches {
     pub(crate) media_revision: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct StagedStaticScenery<'a> {
+    pub(crate) all: &'a [BillboardInstance],
+    pub(crate) index: &'a StaticSceneryIndex,
+    pub(crate) generation: u64,
+    pub(crate) ripples_gen: u64,
+}
+
 impl Myth2FrameCaches {
     pub(crate) fn invalidate_sprites(&mut self) {
         self.visible_static_key = None;
@@ -963,31 +1012,31 @@ impl Myth2FrameCaches {
         self.unit_shadows = UnitShadowCache::default();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve_view_parts(
         &mut self,
-        camera: &Camera,
-        mesh_tag: &MeshTag,
+        v: &Myth2View<'_>,
         map_media: Option<&crate::media::MapMedia>,
-        size: (u32, u32),
-        bars: (i32, i32),
-        local_time: i32,
-        sim_tick: u32,
     ) -> Option<(RegionView, ViewRegion)> {
         let media_ptr = map_media.map_or(0, |m| m as *const _ as usize);
-        let key = ViewRegionCacheKey::of(
-            camera,
-            mesh_tag,
+        let key = ViewRegionCacheKey::of(ViewRegionKeyInputs {
+            camera: v.camera,
+            mesh_tag: v.mesh_tag,
             media_ptr,
-            self.media_revision,
-            size,
-            bars,
-            local_time,
-            sim_tick,
-        );
+            media_revision: self.media_revision,
+            size: v.size,
+            bars: v.bars,
+            local_time: v.local_time,
+            sim_tick: v.sim.current_tick,
+        });
         if self.view_region_key != Some(key) {
-            self.view_region =
-                frame_view_parts(camera, mesh_tag, map_media, size, bars, local_time);
+            self.view_region = frame_view_parts(
+                v.camera,
+                v.mesh_tag,
+                map_media,
+                v.size,
+                v.bars,
+                v.local_time,
+            );
             self.view_region_key = Some(key);
             self.view_region_version = self.view_region_version.wrapping_add(1);
         }
@@ -996,12 +1045,15 @@ impl Myth2FrameCaches {
 
     fn visible_static_billboards<'a>(
         &'a mut self,
-        static_all: &[BillboardInstance],
-        static_index: &StaticSceneryIndex,
-        static_gen: u64,
-        static_ripples_gen: u64,
+        static_scenery: StagedStaticScenery<'_>,
         region: &ViewRegion,
     ) -> &'a [BillboardInstance] {
+        let StagedStaticScenery {
+            all: static_all,
+            index: static_index,
+            generation: static_gen,
+            ripples_gen: static_ripples_gen,
+        } = static_scenery;
         let key = (self.view_region_version, static_gen, static_ripples_gen);
         if self.visible_static_key != Some(key) {
             static_index.collect_visible_indices(region, &mut self.visible_indices_scratch);
@@ -1016,17 +1068,19 @@ impl Myth2FrameCaches {
         &self.visible_static
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn offscreen_sun_static_billboards<'a>(
         &'a mut self,
-        static_all: &[BillboardInstance],
-        static_index: &StaticSceneryIndex,
-        static_gen: u64,
-        static_ripples_gen: u64,
+        static_scenery: StagedStaticScenery<'_>,
         region: &ViewRegion,
         world_frame: mandrake_view::model_surfaces::WorldFrame,
         caster_xz: ([f32; 2], [f32; 2]),
     ) -> &'a [BillboardInstance] {
+        let StagedStaticScenery {
+            all: static_all,
+            index: static_index,
+            generation: static_gen,
+            ripples_gen: static_ripples_gen,
+        } = static_scenery;
         let (quant_key, (qmin, qmax)) = quantize_caster_xz(caster_xz);
         let vis_key = (self.view_region_version, static_gen, static_ripples_gen);
         let rect_key = (static_gen, static_ripples_gen, quant_key);
@@ -1086,14 +1140,17 @@ impl Myth2FrameCaches {
 pub(crate) enum FrameScenery<'a> {
     Direct(Vec<BillboardInstance>, Vec<ObjectShadow>),
     Staged {
-        static_all: &'a [BillboardInstance],
-        static_index: &'a StaticSceneryIndex,
-        static_gen: u64,
-        static_ripples_gen: u64,
+        static_scenery: StagedStaticScenery<'a>,
         dynamic_billboards: &'a [BillboardInstance],
         dynamic_shadows: &'a [ObjectShadow],
         scratch: Vec<BillboardInstance>,
     },
+}
+
+pub(crate) struct Myth2PrepareState<'a> {
+    pub(crate) caches: &'a mut Myth2FrameCaches,
+    pub(crate) lightning_random: &'a mut LocalRandom,
+    pub(crate) clock: &'a mut Option<FrameClock>,
 }
 
 pub(crate) struct Myth2World<'a> {
@@ -1105,27 +1162,21 @@ pub(crate) struct Myth2World<'a> {
 }
 
 impl<'a> Myth2World<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         v: &Myth2View<'_>,
         gpu: &mut Myth2Gpu<'_, 'a>,
         scenery: FrameScenery<'_>,
-        caches: &mut Myth2FrameCaches,
-        lightning_random: &mut LocalRandom,
-        clock: &mut Option<FrameClock>,
+        state: Myth2PrepareState<'_>,
         landscape: impl FnOnce(Vec<ObjectShadow>),
     ) -> Self {
+        let Myth2PrepareState {
+            caches,
+            lightning_random,
+            clock,
+        } = state;
         let sprite_mgr = gpu.sprite_mgr;
         let (region_view, view_region) = caches
-            .resolve_view_parts(
-                v.camera,
-                v.mesh_tag,
-                sprite_mgr.scenery_objects.media.as_deref(),
-                v.size,
-                v.bars,
-                v.local_time,
-                v.sim.current_tick,
-            )
+            .resolve_view_parts(v, sprite_mgr.scenery_objects.media.as_deref())
             .unzip();
         let aspect = if v.size.1 > 0 {
             v.size.0 as f32 / v.size.1 as f32
@@ -1156,23 +1207,14 @@ impl<'a> Myth2World<'a> {
         let (scenery_billboards, scenery_prefiltered_len, scenery_shadows) = match scenery {
             FrameScenery::Direct(billboards, shadows) => (billboards, 0, shadows),
             FrameScenery::Staged {
-                static_all,
-                static_index,
-                static_gen,
-                static_ripples_gen,
+                static_scenery,
                 dynamic_billboards,
                 dynamic_shadows,
                 mut scratch,
             } => {
                 scratch.clear();
                 let prefiltered_len = if let Some(region) = view_region.as_ref() {
-                    let vis_static = caches.visible_static_billboards(
-                        static_all,
-                        static_index,
-                        static_gen,
-                        static_ripples_gen,
-                        region,
-                    );
+                    let vis_static = caches.visible_static_billboards(static_scenery, region);
                     scratch.extend_from_slice(vis_static);
                     let world_frame = mandrake_view::model_surfaces::WorldFrame::new(
                         v.mesh_tag.cell_width,
@@ -1180,10 +1222,7 @@ impl<'a> Myth2World<'a> {
                     );
                     if let Some(caster_xz) = sun_caster_xz {
                         let off_static = caches.offscreen_sun_static_billboards(
-                            static_all,
-                            static_index,
-                            static_gen,
-                            static_ripples_gen,
+                            static_scenery,
                             region,
                             world_frame,
                             caster_xz,
@@ -1205,7 +1244,7 @@ impl<'a> Myth2World<'a> {
                     }
                     scratch.len()
                 } else {
-                    scratch.extend_from_slice(static_all);
+                    scratch.extend_from_slice(static_scenery.all);
                     scratch.extend_from_slice(dynamic_billboards);
                     0
                 };
@@ -1597,11 +1636,13 @@ impl<'a> Myth2World<'a> {
                 proj_config: &proj_config,
                 proj_defs: &proj_defs,
             },
-            scenery_billboards,
-            scenery_prefiltered_len,
-            offscreen_sun_casters,
-            sun_caster_xz,
-            scenery_shadows,
+            Myth2SceneryInputs {
+                objects: scenery_billboards,
+                scenery_prefiltered_len,
+                sun_shadow_casters: offscreen_sun_casters,
+                sun_caster_xz,
+                shadows: scenery_shadows,
+            },
             caches,
         );
         if let Some(lm) = v.m3_lightmap {
@@ -1678,10 +1719,12 @@ impl<'a> Myth2World<'a> {
         };
         let mesh_tag = v.mesh_tag;
         let frame = WorldFrame::prepare(
-            gpu.device,
-            gpu.queue,
-            gpu.terrain_renderer,
-            gpu.billboard_renderer,
+            WorldPrepareGpu {
+                device: gpu.device,
+                queue: gpu.queue,
+                terrain_renderer: gpu.terrain_renderer,
+                billboard_renderer: gpu.billboard_renderer,
+            },
             feed,
             clock,
             |x, z| mesh_tag.terrain_height_at(half_w - x, z + half_d),
@@ -1697,17 +1740,12 @@ impl<'a> Myth2World<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &self,
         gpu: &Myth2Gpu<'_, '_>,
         encoder: &mut wgpu::CommandEncoder,
         targets: &WorldTargets<'_>,
-        landscape: Option<&wgpu::BindGroup>,
-        water: Option<&WaterShading>,
-        fire: Option<&FireShading>,
-        passes: WorldPasses,
-        timer: Option<&GpuTimer>,
+        pass: WorldEncodePass<'_>,
     ) {
         let sprite_mgr = gpu.sprite_mgr;
         self.frame.encode(
@@ -1732,11 +1770,7 @@ impl<'a> Myth2World<'a> {
             },
             encoder,
             targets,
-            landscape,
-            water,
-            fire,
-            passes,
-            timer,
+            pass,
         );
     }
 
@@ -2075,26 +2109,58 @@ mod tests {
         let mut caches = Myth2FrameCaches::default();
 
         let first = caches
-            .visible_static_billboards(&all, &index, 0, 0, &region)
+            .visible_static_billboards(
+                StagedStaticScenery {
+                    all: &all,
+                    index: &index,
+                    generation: 0,
+                    ripples_gen: 0,
+                },
+                &region,
+            )
             .to_vec();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].tint[0], 1.0);
 
         all[0].media[2] = 0.75;
         let stale_if_same_gen = caches
-            .visible_static_billboards(&all, &index, 0, 0, &region)
+            .visible_static_billboards(
+                StagedStaticScenery {
+                    all: &all,
+                    index: &index,
+                    generation: 0,
+                    ripples_gen: 0,
+                },
+                &region,
+            )
             .to_vec();
         assert_eq!(stale_if_same_gen[0].media[2], 0.0);
 
         let updated_ripple = caches
-            .visible_static_billboards(&all, &index, 0, 1, &region)
+            .visible_static_billboards(
+                StagedStaticScenery {
+                    all: &all,
+                    index: &index,
+                    generation: 0,
+                    ripples_gen: 1,
+                },
+                &region,
+            )
             .to_vec();
         assert_eq!(updated_ripple[0].media[2], 0.75);
 
         all.remove(0);
         index = StaticSceneryIndex::build(&all, 32, 32);
         let after_destroy = caches
-            .visible_static_billboards(&all, &index, 1, 1, &region)
+            .visible_static_billboards(
+                StagedStaticScenery {
+                    all: &all,
+                    index: &index,
+                    generation: 1,
+                    ripples_gen: 1,
+                },
+                &region,
+            )
             .to_vec();
         assert!(after_destroy.is_empty());
 
@@ -2107,7 +2173,15 @@ mod tests {
             built: Vec::new(),
         };
         let after_pan = caches
-            .visible_static_billboards(&all, &index, 1, 1, &panned)
+            .visible_static_billboards(
+                StagedStaticScenery {
+                    all: &all,
+                    index: &index,
+                    generation: 1,
+                    ripples_gen: 1,
+                },
+                &panned,
+            )
             .to_vec();
         assert_eq!(after_pan.len(), 1);
         assert_eq!(after_pan[0].tint[0], 2.0);
@@ -2117,23 +2191,40 @@ mod tests {
     fn view_region_cache_key_distinguishes_camera_tick_and_media_changes() {
         let mesh = test_mesh_tag(64, 64);
         let cam = Camera::new([0.0, 0.0, 0.0], 12.0, 0.5, 0.7);
-        let base = ViewRegionCacheKey::of(&cam, &mesh, 100, 0, (1280, 720), (32, 32), 10, 5);
-        assert_eq!(
-            base,
-            ViewRegionCacheKey::of(&cam, &mesh, 100, 0, (1280, 720), (32, 32), 10, 5)
-        );
+        let base_inputs = ViewRegionKeyInputs {
+            camera: &cam,
+            mesh_tag: &mesh,
+            media_ptr: 100,
+            media_revision: 0,
+            size: (1280, 720),
+            bars: (32, 32),
+            local_time: 10,
+            sim_tick: 5,
+        };
+        let base = ViewRegionCacheKey::of(base_inputs);
+        assert_eq!(base, ViewRegionCacheKey::of(base_inputs));
         let turned = Camera::new([0.0, 0.0, 0.0], 12.0, 0.6, 0.7);
         assert_ne!(
             base,
-            ViewRegionCacheKey::of(&turned, &mesh, 100, 0, (1280, 720), (32, 32), 10, 5)
+            ViewRegionCacheKey::of(ViewRegionKeyInputs {
+                camera: &turned,
+                ..base_inputs
+            })
         );
         assert_ne!(
             base,
-            ViewRegionCacheKey::of(&cam, &mesh, 100, 0, (1280, 720), (32, 32), 12, 6)
+            ViewRegionCacheKey::of(ViewRegionKeyInputs {
+                local_time: 12,
+                sim_tick: 6,
+                ..base_inputs
+            })
         );
         assert_ne!(
             base,
-            ViewRegionCacheKey::of(&cam, &mesh, 100, 1, (1280, 720), (32, 32), 10, 5)
+            ViewRegionCacheKey::of(ViewRegionKeyInputs {
+                media_revision: 1,
+                ..base_inputs
+            })
         );
     }
 
@@ -2353,15 +2444,21 @@ mod tests {
             visible_tree.position[2].max(offscreen_sun_tree.position[2]) + 2.0,
         ];
 
+        let static_scenery = StagedStaticScenery {
+            all: &all,
+            index: &index,
+            generation: 0,
+            ripples_gen: 0,
+        };
         let mut caches = Myth2FrameCaches::default();
         let vis = caches
-            .visible_static_billboards(&all, &index, 0, 0, &region)
+            .visible_static_billboards(static_scenery, &region)
             .to_vec();
         assert_eq!(vis.len(), 1);
         assert_eq!(vis[0].tint[0], 1.0);
 
         let off = caches
-            .offscreen_sun_static_billboards(&all, &index, 0, 0, &region, frame, (cmin, cmax))
+            .offscreen_sun_static_billboards(static_scenery, &region, frame, (cmin, cmax))
             .to_vec();
         assert_eq!(off.len(), 1);
         assert_eq!(off[0].tint[0], 2.0);
@@ -2491,16 +2588,22 @@ mod tests {
         let (key_b, _) = quantize_caster_xz(box_b);
         assert_eq!(key_a, key_b);
 
+        let static_scenery = StagedStaticScenery {
+            all: &all,
+            index: &index,
+            generation: 0,
+            ripples_gen: 0,
+        };
         let mut caches = Myth2FrameCaches::default();
         let first = caches
-            .offscreen_sun_static_billboards(&all, &index, 0, 0, &region, frame, box_a)
+            .offscreen_sun_static_billboards(static_scenery, &region, frame, box_a)
             .to_vec();
         assert_eq!(first.len(), 1);
         assert_eq!(caches.offscreen_sun_rect_rebuilds, 1);
 
         caches.view_region_version += 1;
         let second = caches
-            .offscreen_sun_static_billboards(&all, &index, 0, 0, &region, frame, box_b)
+            .offscreen_sun_static_billboards(static_scenery, &region, frame, box_b)
             .to_vec();
         assert_eq!(second.len(), 1);
         assert_eq!(

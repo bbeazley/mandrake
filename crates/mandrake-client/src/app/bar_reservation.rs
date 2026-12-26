@@ -116,20 +116,26 @@ impl BarPreReserve {
         let raw_instance = hal.shared_instance().raw_instance();
         let phys = hal.raw_physical_device();
         let props = unsafe { raw_instance.get_physical_device_memory_properties(phys) };
-        let (type_index, memory_type) = props.memory_types[..props.memory_type_count as usize]
+        let type_count = (props.memory_type_count as usize).min(props.memory_types.len());
+        let (type_index, memory_type) = props
+            .memory_types
+            .get(..type_count)?
             .iter()
             .enumerate()
             .find(|(_, t)| t.property_flags.as_raw() & BAR_FLAGS == BAR_FLAGS)?;
-        let heap_size = props.memory_heaps[memory_type.heap_index as usize].size;
+        let heap_count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+        let heap_size = props
+            .memory_heaps
+            .get(..heap_count)?
+            .get(memory_type.heap_index as usize)?
+            .size;
         if !is_small_bar(heap_size) {
             return None;
         }
         let queue_families =
             unsafe { raw_instance.get_physical_device_queue_family_properties(phys) };
-        let queue_family_index = queue_families
-            .iter()
-            .position(|f| f.queue_count > 0)
-            .unwrap_or(0) as u32;
+        let queue_family_index =
+            u32::try_from(queue_families.iter().position(|f| f.queue_count > 0)?).ok()?;
         let priorities = [1.0f32];
         let mut queues = [Default::default()];
         let raw_device = create_vulkan_device(
@@ -243,11 +249,19 @@ impl BarReservation {
                 .raw_instance()
                 .get_physical_device_memory_properties(hal.raw_physical_device())
         };
-        let (type_index, memory_type) = props.memory_types[..props.memory_type_count as usize]
+        let type_count = (props.memory_type_count as usize).min(props.memory_types.len());
+        let (type_index, memory_type) = props
+            .memory_types
+            .get(..type_count)?
             .iter()
             .enumerate()
             .find(|(_, t)| t.property_flags.as_raw() & BAR_FLAGS == BAR_FLAGS)?;
-        let heap_size = props.memory_heaps[memory_type.heap_index as usize].size;
+        let heap_count = (props.memory_heap_count as usize).min(props.memory_heaps.len());
+        let heap_size = props
+            .memory_heaps
+            .get(..heap_count)?
+            .get(memory_type.heap_index as usize)?
+            .size;
         if !is_small_bar(heap_size) {
             return None;
         }

@@ -86,12 +86,16 @@ impl HangPhase {
 
 pub(crate) struct PhaseGuard {
     prev: u8,
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 #[inline]
 pub(crate) fn enter_phase(phase: HangPhase) -> PhaseGuard {
     let prev = PHASE.swap(phase as u8, Ordering::Relaxed);
-    PhaseGuard { prev }
+    PhaseGuard {
+        prev,
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 impl Drop for PhaseGuard {
@@ -113,24 +117,24 @@ mod imp {
     const SIGHUP: i32 = 1;
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
-    const SIG_DFL: usize = 0;
+
+    type SigHandler = Option<unsafe extern "C" fn(i32)>;
 
     unsafe extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
+        fn signal(signum: i32, handler: SigHandler) -> SigHandler;
     }
 
-    extern "C" fn on_signal(sig: i32) {
+    unsafe extern "C" fn on_signal(sig: i32) {
         CAUGHT.store(sig, Ordering::SeqCst);
         unsafe {
-            signal(sig, SIG_DFL);
+            signal(sig, None);
         }
     }
 
     pub(super) fn install() {
-        let handler = on_signal as extern "C" fn(i32) as usize;
         for sig in [SIGHUP, SIGINT, SIGTERM] {
             unsafe {
-                signal(sig, handler);
+                signal(sig, Some(on_signal));
             }
         }
     }

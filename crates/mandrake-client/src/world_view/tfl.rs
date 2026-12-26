@@ -80,6 +80,15 @@ fn drawn_differs_for_interpolation(history: &DrawnObject, live: &DrawnObject) ->
         || history.sequence != live.sequence
         || history.frame != live.frame
         || history.view != live.view
+        || history.flags != live.flags
+        || history.hidden != live.hidden
+        || history.mirror_x != live.mirror_x
+        || history.mirror_y != live.mirror_y
+        || history.permutation != live.permutation
+        || history.shading_slot != live.shading_slot
+        || history.core != live.core
+        || history.colour_row != live.colour_row
+        || history.transfer != live.transfer
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

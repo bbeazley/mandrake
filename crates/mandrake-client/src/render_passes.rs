@@ -10,13 +10,19 @@ use mandrake_render::{
 use mandrake_view::billboard::{
     BILLBOARD_FLAG_FIRE_ANY, BillboardInstance, Category4Step, SpritePassOrder, SpritePassScratch,
     SpriteStep, category4_steps_into, merge_sprite_steps, order_for_sprite_pass_into,
-    place_sprites_in_engine_view, sprite_category_steps,
+    place_sprites_in_engine_view,
 };
 use std::cell::RefCell;
 use std::ops::Range;
 
+#[derive(Default)]
+struct RenderPassScratch {
+    view: SpritePassScratch,
+    sprite_steps: Vec<SpriteStep>,
+}
+
 thread_local! {
-    static SPRITE_PASS_SCRATCH: RefCell<SpritePassScratch> = RefCell::new(SpritePassScratch::default());
+    static SPRITE_PASS_SCRATCH: RefCell<RenderPassScratch> = RefCell::new(RenderPassScratch::default());
 }
 
 #[derive(Clone, Copy)]
@@ -228,7 +234,7 @@ pub(crate) fn finish_sprites(
     let mut order = SpritePassOrder::default();
     SPRITE_PASS_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
-            finish_sprites_into(billboards, camera, &mut scratch, &mut order);
+            finish_sprites_into(billboards, camera, &mut scratch.view, &mut order);
         } else {
             let mut scratch = SpritePassScratch::default();
             finish_sprites_into(billboards, camera, &mut scratch, &mut order);
@@ -761,6 +767,66 @@ fn encode_sprite_steps<'a>(
     }
 }
 
+fn sprite_category_steps_into(
+    instances: &[BillboardInstance],
+    order: &SpritePassOrder,
+    tri_keys: &[f32],
+    steps: &mut Vec<SpriteStep>,
+) {
+    steps.clear();
+    let push_billboards = |steps: &mut Vec<SpriteStep>, range: Range<u32>| {
+        let mut start = range.start;
+        while start < range.end {
+            let iface = instances[start as usize].is_interface_rect();
+            let mut end = start + 1;
+            while end < range.end && instances[end as usize].is_interface_rect() == iface {
+                end += 1;
+            }
+            steps.push(if iface {
+                SpriteStep::Interface(start..end)
+            } else {
+                SpriteStep::Billboards(start..end)
+            });
+            start = end;
+        }
+    };
+    let sprite_keys = &order.keys;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < sprite_keys.len() || j < tri_keys.len() {
+        let tri_first = |i: usize, j: usize| {
+            j < tri_keys.len()
+                && (i >= sprite_keys.len()
+                    || (!order.interface[i] && tri_keys[j] >= sprite_keys[i]))
+        };
+        if tri_first(i, j) {
+            let start = j;
+            while tri_first(i, j) {
+                j += 1;
+            }
+            steps.push(SpriteStep::Triangles(start as u32..j as u32));
+        } else {
+            let start = i;
+            while i < sprite_keys.len() && !tri_first(i, j) {
+                i += 1;
+            }
+            let base = order.sorted.start;
+            push_billboards(steps, base + start as u32..base + i as u32);
+        }
+    }
+    push_billboards(steps, order.overlay.clone());
+}
+
+fn return_sprite_steps_scratch(mut steps: Vec<SpriteStep>) {
+    steps.clear();
+    SPRITE_PASS_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut()
+            && steps.capacity() > scratch.sprite_steps.capacity()
+        {
+            scratch.sprite_steps = steps;
+        }
+    });
+}
+
 fn encode_sprite_category(
     encoder: &mut wgpu::CommandEncoder,
     targets: &WorldTargets<'_>,
@@ -771,8 +837,27 @@ fn encode_sprite_category(
 ) {
     let (instances, translucent_batch) = (draws.billboards, draws.translucent);
     let only_translucent_triangles = rule == PassRule::Tfl && tfl_opaque_pre_gtao;
-    let steps = sprite_category_steps(instances, draws.sprite_order, translucent_batch.keys());
-    let steps = match translucent_batch.view_proj() {
+    let mut steps = SPRITE_PASS_SCRATCH.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut s| std::mem::take(&mut s.sprite_steps))
+            .unwrap_or_default()
+    });
+    sprite_category_steps_into(
+        instances,
+        draws.sprite_order,
+        translucent_batch.keys(),
+        &mut steps,
+    );
+    let has_multiple_tri_runs = steps
+        .iter()
+        .filter(|s| matches!(s, SpriteStep::Triangles(_)))
+        .take(2)
+        .count()
+        >= 2;
+    let steps = match translucent_batch
+        .view_proj()
+        .filter(|_| has_multiple_tri_runs)
+    {
         Some(view_proj) => merge_sprite_steps(steps, instances, view_proj, |range| {
             translucent_batch.screen_bounds(range)
         }),
@@ -818,6 +903,8 @@ fn encode_sprite_category(
         if !steps.is_empty() {
             encode_sprite_steps(&mut pass, draws, &steps, only_translucent_triangles);
         }
+        drop(pass);
+        return_sprite_steps_scratch(steps);
         return;
     }
     {
@@ -854,6 +941,7 @@ fn encode_sprite_category(
         after_occluders(&mut pass);
     }
     if steps.is_empty() {
+        return_sprite_steps_scratch(steps);
         return;
     }
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -880,6 +968,8 @@ fn encode_sprite_category(
         multiview_mask: None,
     });
     encode_sprite_steps(&mut pass, draws, &steps, only_translucent_triangles);
+    drop(pass);
+    return_sprite_steps_scratch(steps);
 }
 
 fn encode_category4(
@@ -892,7 +982,7 @@ fn encode_category4(
     let uniform_bind_group = &draws.terrain_renderer.uniform_bind_group;
     let mut steps = SPRITE_PASS_SCRATCH.with(|cell| {
         cell.try_borrow_mut()
-            .map(|mut s| std::mem::take(&mut s.category4_steps))
+            .map(|mut s| std::mem::take(&mut s.view.category4_steps))
             .unwrap_or_default()
     });
     category4_steps_into(draws.sprite_order, draws.reflections.keys(), &mut steps);
@@ -1019,9 +1109,9 @@ fn encode_category4(
     steps.clear();
     SPRITE_PASS_SCRATCH.with(|cell| {
         if let Ok(mut s) = cell.try_borrow_mut()
-            && steps.capacity() > s.category4_steps.capacity()
+            && steps.capacity() > s.view.category4_steps.capacity()
         {
-            s.category4_steps = steps;
+            s.view.category4_steps = steps;
         }
     });
 }

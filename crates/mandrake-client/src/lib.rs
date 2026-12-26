@@ -43,17 +43,14 @@ mod effects;
 mod fast_hash;
 mod fire_fx;
 mod fog;
-mod fog_config;
+pub(crate) use fog::config as fog_config;
 #[cfg(not(target_arch = "wasm32"))]
 mod folder_picker;
 mod game_files;
 mod headless;
-mod headless_render;
-mod headless_run;
-mod headless_video;
+pub(crate) use headless::{render as headless_render, run as headless_run};
 mod interface_config;
 mod interface_setup;
-mod invite;
 mod landscape_edit;
 mod landscape_override;
 mod lighting;
@@ -65,12 +62,13 @@ mod m3_in_m2_adapter;
 pub mod m3_menu;
 pub mod m3_menu_net;
 mod map_load;
-pub mod metaserver;
 mod model_effects;
 mod model_instances;
 mod myth2_rig;
-mod net_game;
-mod net_menu_common;
+pub mod net;
+pub(crate) use net as net_game;
+pub use net::metaserver;
+pub(crate) use net::{invite, menu_common as net_menu_common};
 mod overlays;
 mod picking;
 pub(crate) mod plugin_fetch;
@@ -104,9 +102,10 @@ mod tfl_objects;
 mod tfl_sound;
 mod tfl_water;
 mod unit_billboards;
-mod water_bed;
-mod water_config;
-mod water_ripples_input;
+mod water;
+pub(crate) use water::{
+    bed as water_bed, config as water_config, ripples_input as water_ripples_input,
+};
 mod world_assembly;
 mod world_view;
 pub use controls::user_dirs;
@@ -260,6 +259,19 @@ pub unsafe fn init_audio_env() {
 /// Runs the client for parsed command-line arguments ([`parse_command_line`]): everything `main`
 /// does after the logger.
 pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if args.open_url.is_some() {
+            anyhow::bail!("--open-url is not supported on wasm32");
+        }
+        if args.import_m3_mp_assets.is_some() {
+            anyhow::bail!("--import-m3-mp-assets is not supported on wasm32");
+        }
+        if args.tfl_sprite_cache_cli_requested() {
+            anyhow::bail!("--tfl-sprite-cache-* flags are not supported on wasm32");
+        }
+    }
+
     let parsed_open_url_target = if let Some(raw_url) = args.open_url.as_deref() {
         if args.check_preset_requested()
             || args.write_default_conf.is_some()
@@ -313,12 +325,6 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     if args.tfl_sprite_cache_cli_requested() {
         return sprite_interp_gen::run_tfl_sprite_cache_cli(&args);
     }
-    crash_report::init_session_from_args(&args);
-    let _running_sentinel = if !args.is_headless() {
-        crash_report::RunningSentinel::acquire()
-    } else {
-        None
-    };
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(raw_url) = args.open_url.clone() {
         if matches!(
@@ -349,6 +355,12 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     if !folder_picker::ensure_game_data(&mut args)? {
         return Ok(());
     }
+    crash_report::init_session_from_args(&args);
+    let _running_sentinel = if !args.is_headless() {
+        crash_report::RunningSentinel::acquire()
+    } else {
+        None
+    };
     if let Some(values) = &args.view_camera {
         screenshot::set_view_camera(values)?;
     }

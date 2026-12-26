@@ -8,8 +8,9 @@ use mandrake_rec::m3::{M3PlayerInfo, M3RecordingHeader};
 use mandrake_session::Text;
 use mandrake_session::metaserver::{DEFAULT_METASERVER_HOST, MetaserverConfig, MetaserverSettings};
 use mandrake_session::metaserver_scoring::{
-    M3GameScoreInput, M3ScorePlayerSnapshot, M3ScoreTeamRankingSnapshot, M3ScoreTeamSnapshot,
-    M3TeamCombatSnapshot, build_m3_game_player_teams, build_m3_game_score_packet,
+    M3ScorePlayerSnapshot, M3ScoreTeamRankingSnapshot, M3ScoreTeamSnapshot, M3TeamCombatSnapshot,
+    m3_game_player_teams_from_parts as session_m3_game_player_teams_from_parts,
+    m3_game_score_from_parts as session_m3_game_score_from_parts,
 };
 use mandrake_session::net::NetSettings;
 use mandrake_tag::TagArchive;
@@ -45,18 +46,15 @@ pub fn default_m3_game_name(net: &NetSettings) -> Text {
     crate::metaserver::default_metaserver_game_name(net)
 }
 
-fn map_m3_runtime_players(runtime_players: &[M3PlayerRuntime]) -> Vec<M3ScorePlayerSnapshot> {
-    runtime_players
-        .iter()
-        .map(|p| M3ScorePlayerSnapshot {
-            slot: p.slot,
-            net_id: p.net_id,
-            team: p.team,
-            is_observer: p.is_observer,
-            is_computer: p.is_computer,
-            dropped: p.dropped,
-        })
-        .collect()
+fn map_m3_player(p: &M3PlayerRuntime) -> M3ScorePlayerSnapshot {
+    M3ScorePlayerSnapshot {
+        slot: p.slot,
+        net_id: p.net_id,
+        team: p.team,
+        is_observer: p.is_observer,
+        is_computer: p.is_computer,
+        dropped: p.dropped,
+    }
 }
 
 pub fn m3_game_player_teams_from_parts(
@@ -65,8 +63,13 @@ pub fn m3_game_player_teams_from_parts(
     header_players: &[M3PlayerInfo],
     lobby_players: &[PlayerData],
 ) -> GamePlayerTeams {
-    let players = map_m3_runtime_players(runtime_players);
-    build_m3_game_player_teams(game_id, &players, header_players, lobby_players)
+    session_m3_game_player_teams_from_parts(
+        game_id,
+        runtime_players,
+        map_m3_player,
+        header_players,
+        lobby_players,
+    )
 }
 
 pub fn m3_game_player_teams_from_sim(
@@ -131,23 +134,23 @@ pub fn m3_game_score_from_parts(
             damage_taken: st.damage_taken,
         })
         .collect();
-    let players = map_m3_runtime_players(runtime_players);
-    build_m3_game_score_packet(&M3GameScoreInput {
+    session_m3_game_score_from_parts(
         game_id,
         game_type,
         game_options,
         time_limit,
         elapsed_tick,
         host_user_id,
-        team_rankings: &rankings,
-        occupied_teams: &teams,
-        team_stats: &stats,
+        &rankings,
+        &teams,
+        &stats,
         coop_victory,
-        runtime_players: &players,
+        runtime_players,
+        map_m3_player,
         header_players,
         lobby_players,
         dropped_players,
-    })
+    )
 }
 
 pub fn m3_game_score_from_sim(

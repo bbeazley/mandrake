@@ -477,7 +477,18 @@ const SLOTS: usize = AHEAD_FRAMES + 3;
 struct Slot {
     size: (u32, u32),
     textures: [wgpu::Texture; 3],
+    staging: wgpu::Buffer,
+    staging_offsets: [u64; 3],
     bind_group: wgpu::BindGroup,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.staging.destroy();
+        for texture in &self.textures {
+            texture.destroy();
+        }
+    }
 }
 
 impl Slot {
@@ -504,6 +515,13 @@ impl Slot {
             texture("Cutscene HD U", cw, ch),
             texture("Cutscene HD V", cw, ch),
         ];
+        let (offsets, total) = plane_staging_layout(&[size, (cw, ch), (cw, ch)]);
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Cutscene HD Staging"),
+            size: total.max(wgpu::COPY_BUFFER_ALIGNMENT),
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let views: Vec<_> = textures
             .iter()
             .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
@@ -519,6 +537,8 @@ impl Slot {
         Self {
             size,
             textures,
+            staging,
+            staging_offsets: [offsets[0], offsets[1], offsets[2]],
             bind_group,
         }
     }
@@ -530,22 +550,31 @@ impl Slot {
             (&frame.u, (cw, ch)),
             (&frame.v, (cw, ch)),
         ];
-        let (offsets, total) = plane_staging_layout(&[frame.size, (cw, ch), (cw, ch)]);
-        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Cutscene HD Staging"),
-            size: total,
-            usage: wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        });
+        let done = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let done_cb = std::sync::Arc::clone(&done);
+        self.staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Write, move |result| {
+                if let Ok(mut guard) = done_cb.lock() {
+                    *guard = Some(result);
+                }
+            });
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        match done.lock().ok().and_then(|mut g| g.take()) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(format!("staging buffer map: {e}")),
+            None => return Err("staging buffer map did not complete".to_owned()),
+        }
         {
-            let mut mapped = staging
+            let mut mapped = self
+                .staging
                 .slice(..)
                 .get_mapped_range_mut()
                 .map_err(|e| format!("staging buffer: {e}"))?;
-            for ((samples, (w, _)), offset) in planes.iter().zip(&offsets) {
+            for ((samples, (w, _)), &offset) in planes.iter().zip(&self.staging_offsets) {
                 let (row, pitch) = (2 * *w as usize, plane_row_pitch(*w) as usize);
                 let bytes = u16_bytes(samples);
-                let start = *offset as usize;
+                let start = offset as usize;
                 if row == pitch {
                     mapped
                         .slice(start..start + bytes.len())
@@ -558,16 +587,18 @@ impl Slot {
                 }
             }
         }
-        staging.unmap();
+        self.staging.unmap();
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Cutscene HD Upload"),
             });
-        for ((texture, (_, (w, h))), offset) in self.textures.iter().zip(planes).zip(offsets) {
+        for ((texture, (_, (w, h))), offset) in
+            self.textures.iter().zip(planes).zip(self.staging_offsets)
+        {
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
-                    buffer: &staging,
+                    buffer: &self.staging,
                     layout: wgpu::TexelCopyBufferLayout {
                         offset,
                         bytes_per_row: Some(plane_row_pitch(w)),
@@ -1223,5 +1254,60 @@ mod tests {
         let (offsets, total) = plane_staging_layout(&[(128, 3), (64, 1), (64, 1)]);
         assert_eq!(offsets, vec![0, 1024, 1536]);
         assert_eq!(total, 1792);
+    }
+
+    #[test]
+    fn cutscene_hd_shader_passes_strict_naga_validation_and_slot_reuses_staging() {
+        let module = wgpu::naga::front::wgsl::parse_str(SHADER).unwrap_or_else(|e| {
+            panic!(
+                "cutscene_hd SHADER parse failed: {}",
+                e.emit_to_string(SHADER)
+            )
+        });
+        let info = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("cutscene_hd SHADER must pass strict Capabilities::empty() validation");
+        let (overridden, _) = wgpu::naga::back::pipeline_constants::process_overrides(
+            &module,
+            &info,
+            None,
+            &wgpu::naga::back::PipelineConstants::default(),
+        )
+        .expect("cutscene_hd SHADER overrides");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&overridden)
+        .expect("cutscene_hd SHADER post-override validation");
+
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let layout = plane_layout(&device);
+        let gpu = GpuLink {
+            device: device.clone(),
+            queue,
+            layout,
+        };
+        let slot = Slot::new(&gpu, (16, 8));
+        for index in 0..3 {
+            let frame = HdFrame {
+                index,
+                size: (16, 8),
+                y: vec![64 + index as u16; 16 * 8],
+                u: vec![512; 8 * 4],
+                v: vec![512; 8 * 4],
+            };
+            slot.write(&gpu, &frame).expect("reused staging upload");
+        }
+        drop(slot);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "wgpu validation error: {err:?}");
     }
 }

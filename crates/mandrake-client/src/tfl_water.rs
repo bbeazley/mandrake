@@ -102,7 +102,7 @@ impl TflWater {
         gpu: &WaterGpu<'_>,
         map: &TflMap,
         cells: &[TflCell],
-        terrain_mesh: &mandrake_render::TerrainMesh,
+        terrain_mesh: &mut mandrake_render::TerrainMesh,
         settings: &WaterSettings,
         texels: Option<&mandrake_view::landscape::LandscapeTexels>,
         water_color_texture: Option<&mandrake_tag::collection::TerrainTexture>,
@@ -126,14 +126,18 @@ impl TflWater {
             gpu.shared,
         );
         if terrain_mesh.is_plain_grid() {
+            let lowered = lowered_vertices(&mesh);
+            terrain_mesh.extend_shadow_bounds_for_lowered(&lowered);
             shading.set_lowered(
                 gpu.device,
                 gpu.queue,
                 &mesh,
-                &lowered_vertices(&mesh),
+                &lowered,
                 Some(&water_triangles(&mesh, cells)),
             );
         } else {
+            let lowered = terrain_mesh.lowered_vertices(&mesh);
+            terrain_mesh.extend_shadow_bounds_for_lowered(&lowered);
             shading.update_terrain(gpu.device, gpu.queue, &mesh, terrain_mesh);
         }
         if let Some(texels) = texels {
@@ -181,18 +185,22 @@ impl TflWater {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         cells: &[TflCell],
-        terrain_mesh: &mandrake_render::TerrainMesh,
+        terrain_mesh: &mut mandrake_render::TerrainMesh,
     ) {
         let mesh = water_mesh(&self.mesh, cells);
         if terrain_mesh.is_plain_grid() {
+            let lowered = lowered_vertices(&mesh);
+            terrain_mesh.extend_shadow_bounds_for_lowered(&lowered);
             self.shading.set_lowered(
                 device,
                 queue,
                 &mesh,
-                &lowered_vertices(&mesh),
+                &lowered,
                 Some(&water_triangles(&mesh, cells)),
             );
         } else {
+            let lowered = terrain_mesh.lowered_vertices(&mesh);
+            terrain_mesh.extend_shadow_bounds_for_lowered(&lowered);
             self.shading
                 .update_terrain(device, queue, &mesh, terrain_mesh);
         }

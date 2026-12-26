@@ -18,14 +18,17 @@ pub(super) fn resolve_tfl_enhancement_packs(
     }
     let mut plugin_dirs = Vec::new();
     if let Some(cfg) = config_dir {
-        plugin_dirs.push(crate::conf::presets::resolve_ci_subdir(cfg, "enhancements"));
+        plugin_dirs.push(mandrake_common::fs_ci::resolve_ci_dir_or_join(
+            cfg,
+            "enhancements",
+        ));
     }
-    let tfl_plugins = tfl_dir.join("plugins");
+    let tfl_plugins = mandrake_common::fs_ci::resolve_ci_dir_or_join(tfl_dir, "plugins");
     plugin_dirs.push(tfl_plugins.clone());
     if let Some(myth2_plugins) = myth2_archive
         .parent()
         .and_then(std::path::Path::parent)
-        .map(|g| g.join("plugins"))
+        .map(|g| mandrake_common::fs_ci::resolve_ci_dir_or_join(g, "plugins"))
         && myth2_plugins != tfl_plugins
     {
         plugin_dirs.push(myth2_plugins);

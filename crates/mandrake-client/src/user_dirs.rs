@@ -16,6 +16,9 @@ pub const TEST_CONFIG_BASE: &str = "mandrake-client-test-config";
 #[cfg(not(target_arch = "wasm32"))]
 static CONF_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+#[cfg(not(target_arch = "wasm32"))]
+static FALLBACK_CONFIG_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
 pub fn extract_conf_arg(raw_args: &[OsString]) -> Option<PathBuf> {
     let mut iter = raw_args.iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -34,12 +37,61 @@ pub fn extract_conf_arg(raw_args: &[OsString]) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn conf_dir_to_adopt_with(
+    conf_path: &Path,
+    portable_dir: Option<&Path>,
+    os_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = mandrake_common::user_dirs::config_dir_from_conf_path(conf_path)?;
+    let file_name = conf_path.file_name().and_then(|n| n.to_str());
+    if file_name == Some(mandrake_common::user_dirs::DEFAULT_CONF_NAME) {
+        return Some(dir);
+    }
+    let is_launcher_shipped = conf_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("shipped")
+        && file_name.is_some_and(|n| n.starts_with("mandrake.") && n.ends_with(".toml"));
+    if is_launcher_shipped {
+        return Some(dir);
+    }
+    if portable_dir.is_some_and(|p| same_dir(&dir, p)) || os_dir.is_some_and(|o| same_dir(&dir, o))
+    {
+        return Some(dir);
+    }
+    if dir
+        .join(mandrake_common::user_dirs::DEFAULT_CONF_NAME)
+        .is_file()
+        || dir.join("launcher.toml").is_file()
+    {
+        return Some(dir);
+    }
+    None
+}
+
 pub fn init_from_conf(conf_path: &Path) {
     #[cfg(not(target_arch = "wasm32"))]
-    if !cfg!(test)
-        && let Some(dir) = mandrake_common::user_dirs::config_dir_from_conf_path(conf_path)
-    {
-        let _ = CONF_CONFIG_DIR.set(dir);
+    if !cfg!(test) {
+        let os_dir = config_base().map(|b| b.join(APP_DIR));
+        let portable_dir = mandrake_common::data_dirs::portable_exe_dir();
+        if let Some(dir) =
+            conf_dir_to_adopt_with(conf_path, portable_dir.as_deref(), os_dir.as_deref())
+        {
+            let _ = CONF_CONFIG_DIR.set(dir);
+        }
     }
     #[cfg(target_arch = "wasm32")]
     let _ = conf_path;
@@ -98,6 +150,28 @@ fn ensure_legacy_config_migrated(base: &Path) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn fallback_config_dir() -> Option<PathBuf> {
+    FALLBACK_CONFIG_DIR
+        .get_or_init(|| {
+            let os_base = config_base();
+            let os_dir = os_base.as_ref().map(|b| b.join(APP_DIR));
+            let resolved = resolve_config_dir_with(
+                None,
+                mandrake_common::data_dirs::portable_exe_dir(),
+                os_dir.clone(),
+                true,
+            );
+            if let (Some(base), Some(os_dir_path)) = (&os_base, &os_dir)
+                && resolved.as_ref() == Some(os_dir_path)
+            {
+                ensure_legacy_config_migrated(base);
+            }
+            resolved
+        })
+        .clone()
+}
+
 pub fn config_dir() -> Option<PathBuf> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -111,20 +185,7 @@ pub fn config_dir() -> Option<PathBuf> {
         if let Some(dir) = CONF_CONFIG_DIR.get() {
             return Some(dir.clone());
         }
-        let os_base = config_base();
-        let os_dir = os_base.as_ref().map(|b| b.join(APP_DIR));
-        let resolved = resolve_config_dir_with(
-            None,
-            mandrake_common::data_dirs::portable_exe_dir(),
-            os_dir.clone(),
-            true,
-        );
-        if let (Some(base), Some(os_dir_path)) = (&os_base, &os_dir)
-            && resolved.as_ref() == Some(os_dir_path)
-        {
-            ensure_legacy_config_migrated(base);
-        }
-        resolved
+        fallback_config_dir()
     }
 }
 
@@ -308,5 +369,86 @@ mod tests {
         assert!(dir.join("progress.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn conf_dir_adoption_accepts_config_dirs_and_rejects_external_templates() {
+        let root =
+            std::env::temp_dir().join(format!("mandrake-client-conf-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let portable = root.join("portable");
+        let os_dir = root.join("os-config").join(APP_DIR);
+        let custom_cfg = root.join("custom-cfg");
+        let launcher_cfg = root.join("launcher-cfg");
+        let external = root.join("external-templates");
+        let crate_dir = root.join("crates").join("mandrake-client");
+        std::fs::create_dir_all(&portable).unwrap();
+        std::fs::create_dir_all(&os_dir).unwrap();
+        std::fs::create_dir_all(custom_cfg.join("shipped")).unwrap();
+        std::fs::create_dir_all(&launcher_cfg).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::write(launcher_cfg.join("launcher.toml"), "").unwrap();
+        std::fs::write(external.join("template.toml"), "").unwrap();
+        std::fs::write(crate_dir.join("mandrake.modernretro.toml"), "").unwrap();
+
+        assert_eq!(
+            conf_dir_to_adopt_with(
+                &custom_cfg.join("mandrake.toml"),
+                Some(&portable),
+                Some(&os_dir),
+            ),
+            Some(custom_cfg.clone())
+        );
+        assert_eq!(
+            conf_dir_to_adopt_with(
+                &custom_cfg.join("shipped").join("mandrake.modernretro.toml"),
+                Some(&portable),
+                Some(&os_dir),
+            ),
+            Some(custom_cfg)
+        );
+        assert_eq!(
+            conf_dir_to_adopt_with(
+                &os_dir.join("mandrake.Custom.toml"),
+                Some(&portable),
+                Some(&os_dir),
+            ),
+            Some(os_dir.clone())
+        );
+        assert_eq!(
+            conf_dir_to_adopt_with(
+                &portable.join("my-preset.toml"),
+                Some(&portable),
+                Some(&os_dir),
+            ),
+            Some(portable.clone())
+        );
+        assert_eq!(
+            conf_dir_to_adopt_with(
+                &launcher_cfg.join("mandrake.Custom.toml"),
+                Some(&portable),
+                Some(&os_dir),
+            ),
+            Some(launcher_cfg)
+        );
+        assert_eq!(
+            conf_dir_to_adopt_with(
+                &external.join("template.toml"),
+                Some(&portable),
+                Some(&os_dir),
+            ),
+            None
+        );
+        assert_eq!(
+            conf_dir_to_adopt_with(
+                &crate_dir.join("mandrake.modernretro.toml"),
+                Some(&portable),
+                Some(&os_dir),
+            ),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -287,6 +287,7 @@ unsafe extern "C" fn silent_alsa_error_handler(
 
 #[cfg(target_os = "linux")]
 fn silence_alsa_logging() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
     unsafe extern "C" {
         fn snd_lib_error_set_handler(
             handler: Option<
@@ -301,9 +302,9 @@ fn silence_alsa_logging() {
             >,
         ) -> std::ffi::c_int;
     }
-    unsafe {
+    ONCE.call_once(|| unsafe {
         snd_lib_error_set_handler(Some(silent_alsa_error_handler));
-    }
+    });
 }
 #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
 fn silence_alsa_logging() {}

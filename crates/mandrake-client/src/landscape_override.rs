@@ -1,91 +1,20 @@
 use mandrake_common::FourCC;
+pub use mandrake_conf::preset_sidecar::LandscapeSource;
+pub(crate) use mandrake_conf::preset_sidecar::{
+    EMBEDDED_PRESET_TAG_NAME, MAX_LANDSCAPE_SIDECAR_BYTES, PresetOrigin, parse_fourcc_mac_roman,
+    validate_landscape_rel_path,
+};
 use mandrake_tag::collection::TerrainTexture;
 use mandrake_tag::header::SBTagHeader;
 use mandrake_tag::{LandscapeShading, TagArchive};
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tracing::warn;
 
-pub(crate) const MAX_LANDSCAPE_SIDECAR_BYTES: u64 = 32 * 1024 * 1024;
-pub(crate) const EMBEDDED_PRESET_TAG_NAME: &str = "mandrake.preset.toml";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LandscapeSource {
-    Tag(FourCC),
-    File {
-        base_dir: Option<PathBuf>,
-        rel_path: String,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PresetOrigin<'a> {
-    Filesystem(Option<&'a Path>),
-    EmbeddedTag,
-}
-
 pub(crate) fn parse_landscape_tag_fourcc(s: &str) -> Result<FourCC, String> {
-    let enc = mandrake_common::mac_roman::encode(s);
-    if s.chars().count() == 4
-        && enc.len() == 4
-        && mandrake_common::mac_roman::decode(&enc) == s
-        && !s.trim().is_empty()
-        && !enc.iter().any(u8::is_ascii_control)
-    {
-        Ok(FourCC([enc[0], enc[1], enc[2], enc[3]]))
-    } else {
-        Err("`landscape_tag` must be a 4-character non-whitespace Mac Roman tag ID".to_owned())
-    }
-}
-
-fn is_windows_reserved_device(stem: &str) -> bool {
-    if stem.eq_ignore_ascii_case("CON")
-        || stem.eq_ignore_ascii_case("PRN")
-        || stem.eq_ignore_ascii_case("AUX")
-        || stem.eq_ignore_ascii_case("NUL")
-    {
-        return true;
-    }
-    let bytes = stem.as_bytes();
-    if bytes.len() == 4 && matches!(bytes[3], b'1'..=b'9') {
-        let prefix = &stem[..3];
-        if prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT") {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn validate_landscape_rel_path(s: &str) -> Result<(), String> {
-    if s.is_empty() {
-        return Err("`landscape_file` must be a non-empty relative path".to_owned());
-    }
-    if s.trim() != s || s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
-        return Err("`landscape_file` must not have leading or trailing whitespace".to_owned());
-    }
-    if s.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-        return Err("`landscape_file` must not contain control characters".to_owned());
-    }
-    if s.contains('\\') || s.contains(':') || s.starts_with('/') {
-        return Err(
-            "`landscape_file` must be a relative `/` path without `\\`, `:`, or leading `/`"
-                .to_owned(),
-        );
-    }
-    for seg in s.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(
-                "`landscape_file` must not contain empty, `.`, or `..` path segments".to_owned(),
-            );
-        }
-        let stem = seg.split('.').next().unwrap_or(seg).trim();
-        if is_windows_reserved_device(stem) {
-            return Err(format!(
-                "`landscape_file` segment `{seg}` uses a reserved Windows device name"
-            ));
-        }
-    }
-    Ok(())
+    parse_fourcc_mac_roman(s).map_err(|_| {
+        "`landscape_tag` must be a 4-character non-whitespace Mac Roman tag ID".to_owned()
+    })
 }
 
 pub(crate) fn neutral_rgb16([r, g, b]: [u16; 3]) -> [u16; 3] {
@@ -99,28 +28,42 @@ pub(crate) fn neutralize_landscape_shading(shading: &mut LandscapeShading) {
     shading.light_color = neutral_rgb16(shading.light_color);
 }
 
-pub(crate) fn extract_dot256_payload(bytes: &[u8]) -> &[u8] {
+pub(crate) fn extract_dot256_payload(bytes: &[u8]) -> Result<&[u8], String> {
     if bytes.len() >= SBTagHeader::SIZE {
         let mut cursor = Cursor::new(&bytes[..SBTagHeader::SIZE]);
         if let Ok(header) = SBTagHeader::read(&mut cursor)
             && header.signature == SBTagHeader::SIGNATURE
-            && header.tag_type == FourCC(*b".256")
         {
+            if header.tag_type != FourCC(*b".256") {
+                return Err(format!(
+                    "loose tag header has type `{}`, expected `.256`",
+                    header.tag_type
+                ));
+            }
             let start = usize::try_from(header.tag_data_offset)
                 .ok()
                 .filter(|&off| off >= SBTagHeader::SIZE && off <= bytes.len())
-                .unwrap_or(SBTagHeader::SIZE);
+                .ok_or_else(|| {
+                    format!(
+                        "loose `.256` tag header has invalid data offset {}",
+                        header.tag_data_offset
+                    )
+                })?;
             let slice = &bytes[start..];
-            if let Ok(sz) = usize::try_from(header.tag_data_size)
-                && sz > 0
-                && sz <= slice.len()
-            {
-                return &slice[..sz];
-            }
-            return slice;
+            let sz = usize::try_from(header.tag_data_size)
+                .ok()
+                .filter(|&sz| sz > 0 && sz <= slice.len())
+                .ok_or_else(|| {
+                    format!(
+                        "loose `.256` tag payload is truncated (declared {} bytes, available {} bytes)",
+                        header.tag_data_size,
+                        slice.len()
+                    )
+                })?;
+            return Ok(&slice[..sz]);
         }
     }
-    bytes
+    Ok(bytes)
 }
 
 pub(crate) fn decode_landscape_dot256(
@@ -128,7 +71,7 @@ pub(crate) fn decode_landscape_dot256(
     submesh_w: u16,
     submesh_h: u16,
 ) -> Result<(TerrainTexture, &[u8]), String> {
-    let payload = extract_dot256_payload(bytes);
+    let payload = extract_dot256_payload(bytes)?;
     let expected_sections = 2usize
         .checked_mul(usize::from(submesh_w))
         .and_then(|v| v.checked_mul(usize::from(submesh_h)))
@@ -172,9 +115,20 @@ pub(crate) fn decode_landscape_dot256(
             payload[e_pos + 66],
             payload[e_pos + 67],
         ]) as usize;
+        let sec_size = u32::from_be_bytes([
+            payload[e_pos + 68],
+            payload[e_pos + 69],
+            payload[e_pos + 70],
+            payload[e_pos + 71],
+        ]) as usize;
+        let tex_hdr = if sec_size >= TerrainTexture::TEXHDR_WITH_ROW_TABLE + 256 * 256 {
+            TerrainTexture::TEXHDR_WITH_ROW_TABLE
+        } else {
+            TerrainTexture::TEXHDR
+        };
         let end = TerrainTexture::HDR
             .checked_add(rel_off)
-            .and_then(|p| p.checked_add(TerrainTexture::TEXHDR))
+            .and_then(|p| p.checked_add(tex_hdr))
             .and_then(|p| p.checked_add(256 * 256))
             .ok_or_else(|| format!(".256 section {i} pixel offset overflow"))?;
         if end > payload.len() {
@@ -183,8 +137,9 @@ pub(crate) fn decode_landscape_dot256(
             ));
         }
     }
-    let tex = TerrainTexture::from_dot256(payload, u32::from(submesh_w), u32::from(submesh_h))
-        .map_err(|e| e.to_string())?;
+    let tex =
+        TerrainTexture::from_dot256_strict(payload, u32::from(submesh_w), u32::from(submesh_h))
+            .map_err(|e| e.to_string())?;
     Ok((tex, payload))
 }
 
@@ -266,25 +221,35 @@ pub(crate) fn load_landscape_sidecar_bytes(
         let candidate = base_dir.join(rel_path);
         let key = candidate.to_string_lossy();
         let vfs = mandrake_common::game_vfs();
-        if !vfs.is_file(&key) {
-            return Err(format!(
-                "landscape_file `{rel_path}` is not available in browser VFS"
-            ));
+        if vfs.is_file(&key) {
+            let reader = vfs
+                .open_reader(&key)
+                .map_err(|e| format!("cannot open `{rel_path}` in VFS: {e}"))?;
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_LANDSCAPE_SIDECAR_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("cannot read `{rel_path}` in VFS: {e}"))?;
+            if bytes.len() as u64 > MAX_LANDSCAPE_SIDECAR_BYTES {
+                return Err(format!(
+                    "landscape sidecar `{rel_path}` exceeds maximum size of {MAX_LANDSCAPE_SIDECAR_BYTES} bytes"
+                ));
+            }
+            return Ok(bytes);
         }
-        let reader = vfs
-            .open_reader(&key)
-            .map_err(|e| format!("cannot open `{rel_path}` in VFS: {e}"))?;
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_LANDSCAPE_SIDECAR_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("cannot read `{rel_path}` in VFS: {e}"))?;
-        if bytes.len() as u64 > MAX_LANDSCAPE_SIDECAR_BYTES {
-            return Err(format!(
-                "landscape sidecar `{rel_path}` exceeds maximum size of {MAX_LANDSCAPE_SIDECAR_BYTES} bytes"
-            ));
+        if crate::config_store::is_file(&candidate) {
+            let bytes = crate::config_store::read_bytes(&candidate)
+                .map_err(|e| format!("cannot read `{rel_path}` from config store: {e}"))?;
+            if bytes.len() as u64 > MAX_LANDSCAPE_SIDECAR_BYTES {
+                return Err(format!(
+                    "landscape sidecar `{rel_path}` exceeds maximum size of {MAX_LANDSCAPE_SIDECAR_BYTES} bytes"
+                ));
+            }
+            return Ok(bytes);
         }
-        Ok(bytes)
+        Err(format!(
+            "landscape_file `{rel_path}` is not available in browser VFS or config store"
+        ))
     }
 }
 
@@ -401,6 +366,7 @@ mod tests {
     use mandrake_tag::header::{SBMonoHeader, encode_c_string};
     use mandrake_tag::mesh::MeshFog;
     use mandrake_view::landscape::LandscapeTexels;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn unique_tmp(label: &str) -> PathBuf {
@@ -649,7 +615,11 @@ mod tests {
         );
         assert!(
             load_landscape_sidecar_bytes(Some(&preset_dir), "colormaps").is_err(),
-            "directory must be rejected as non-regular file"
+            "directory must be rejected"
+        );
+        assert!(
+            load_landscape_sidecar_bytes(Some(&preset_dir), "missing.256").is_err(),
+            "missing .256 must be rejected"
         );
         assert!(
             load_landscape_sidecar_bytes(None, "colormaps/raw.256").is_err(),
@@ -750,6 +720,94 @@ mod tests {
         assert_eq!(
             res_fallback_to_stock.texture.unwrap().palette16[1][2] >> 8,
             210
+        );
+    }
+
+    #[test]
+    fn decode_landscape_dot256_rejects_truncated_row_table_and_malformed_loose_headers() {
+        let hdr = TerrainTexture::HDR;
+        let clut_size = 256 * 8;
+        let bref_rel = 32 + clut_size;
+        let bref_pos = hdr + bref_rel;
+        let bref_count = 2usize;
+        let sec_hdr = TerrainTexture::TEXHDR_WITH_ROW_TABLE;
+        let sec_stride = sec_hdr + 256 * 256;
+        let first_sec_rel = bref_rel + bref_count * TerrainTexture::SECSZ;
+        let full_len = hdr + first_sec_rel + bref_count * sec_stride;
+
+        let mut row_table_dot256 = vec![0u8; full_len];
+        row_table_dot256[0x06..0x08].copy_from_slice(&1i16.to_be_bytes());
+        row_table_dot256[0x40..0x44].copy_from_slice(&1u32.to_be_bytes());
+        row_table_dot256[0x44..0x48].copy_from_slice(&0u32.to_be_bytes());
+        row_table_dot256[hdr..hdr + 4].copy_from_slice(&256u32.to_be_bytes());
+        row_table_dot256[0x60..0x64].copy_from_slice(&(bref_count as i32).to_be_bytes());
+        row_table_dot256[0x64..0x68].copy_from_slice(&(bref_rel as i32).to_be_bytes());
+        for idx in 0..bref_count {
+            let sec_rel = first_sec_rel + idx * sec_stride;
+            let bref = bref_pos + idx * TerrainTexture::SECSZ;
+            row_table_dot256[bref + 64..bref + 68].copy_from_slice(&(sec_rel as u32).to_be_bytes());
+            row_table_dot256[bref + 68..bref + 72]
+                .copy_from_slice(&(sec_stride as u32).to_be_bytes());
+            let bmp = hdr + sec_rel;
+            row_table_dot256[bmp..bmp + 2].copy_from_slice(&256i16.to_be_bytes());
+            row_table_dot256[bmp + 2..bmp + 4].copy_from_slice(&256i16.to_be_bytes());
+            row_table_dot256[bmp + 4..bmp + 6].copy_from_slice(&256i16.to_be_bytes());
+            row_table_dot256[bmp + sec_hdr..bmp + sec_stride].fill(if idx == 0 { 7 } else { 200 });
+        }
+
+        let (decoded_full, _) = decode_landscape_dot256(&row_table_dot256, 1, 1)
+            .expect("valid row-table .256 must decode");
+        assert_eq!(decoded_full.color_index[0], 7);
+        assert_eq!(decoded_full.shadow_map[0], 200);
+
+        let truncated_row_table = &row_table_dot256[..full_len - 512];
+        assert!(
+            decode_landscape_dot256(truncated_row_table, 1, 1).is_err(),
+            "truncated row-table .256 must be rejected even when >= 52 + 65536 bytes remain"
+        );
+
+        let valid_raw = make_synthetic_landscape_dot256(1, 1, [90, 120, 150]);
+        let mut wrong_type_header = SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string("wrong type"),
+            tag_type: FourCC(*b"mesh"),
+            tag_id: FourCC(*b"badt"),
+            tag_data_offset: SBTagHeader::SIZE as i32,
+            tag_data_size: valid_raw.len() as i32,
+            user_data: 0,
+            version: 1,
+            destination: 0,
+            owner_index: 0,
+            signature: SBTagHeader::SIGNATURE,
+        };
+        let mut wrong_type_bytes = Vec::new();
+        wrong_type_header.write(&mut wrong_type_bytes).unwrap();
+        wrong_type_bytes.extend_from_slice(&valid_raw);
+        assert!(
+            decode_landscape_dot256(&wrong_type_bytes, 1, 1).is_err(),
+            "loose SBTagHeader with non-.256 tag_type must be rejected"
+        );
+
+        wrong_type_header.tag_type = FourCC(*b".256");
+        wrong_type_header.tag_data_size = (valid_raw.len() + 64) as i32;
+        let mut truncated_loose = Vec::new();
+        wrong_type_header.write(&mut truncated_loose).unwrap();
+        truncated_loose.extend_from_slice(&valid_raw);
+        assert!(
+            decode_landscape_dot256(&truncated_loose, 1, 1).is_err(),
+            "loose .256 with truncated payload slice must be rejected"
+        );
+
+        wrong_type_header.tag_data_size = valid_raw.len() as i32;
+        wrong_type_header.tag_data_offset = 16;
+        let mut bad_offset_loose = Vec::new();
+        wrong_type_header.write(&mut bad_offset_loose).unwrap();
+        bad_offset_loose.extend_from_slice(&valid_raw);
+        assert!(
+            decode_landscape_dot256(&bad_offset_loose, 1, 1).is_err(),
+            "loose .256 with data offset inside header must be rejected"
         );
     }
 }

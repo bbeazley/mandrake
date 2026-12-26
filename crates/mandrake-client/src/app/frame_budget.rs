@@ -604,7 +604,7 @@ impl FrameBudget {
         if self.phase == Phase::Done {
             return false;
         }
-        if self.options.scan_ticks.is_none() {
+        if self.phase == Phase::Measuring && self.options.scan_ticks.is_none() {
             self.print_report();
         }
         self.phase = Phase::Done;
@@ -1094,9 +1094,13 @@ mod tests {
         assert!(!budget.finish_early());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel");
 
-        let mut warming = FrameBudget::new(test_options());
+        let warming_csv = dir.join("warming.csv");
+        let mut warming_opts = test_options();
+        warming_opts.csv_path = Some(warming_csv.clone());
+        let mut warming = FrameBudget::new(warming_opts);
         assert!(warming.finish_early());
         assert!(warming.finished());
+        assert!(!warming_csv.exists());
         assert!(!warming.finish_early());
 
         let _ = std::fs::remove_dir_all(&dir);
