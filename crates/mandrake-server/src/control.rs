@@ -308,7 +308,8 @@ fn installed_plugin(game_dir: &Path, choice: &PluginChoice) -> Result<Plugin, St
     })
 }
 
-/// Every network map in the game folder, with what a [`GameChange`] needs to choose it.
+/// Every network map in the game folder, with what a [`GameChange`] needs to choose it. Campaign
+/// levels, which network games play cooperatively, come last, with `"cooperative": true`.
 pub fn maps(game_dir: &Path) -> Value {
     let tags = CampaignTags::open(game_dir);
     let catalog = mandrake_session::catalog::Catalog::from_tags(&tags);
@@ -321,29 +322,48 @@ pub fn maps(game_dir: &Path) -> Value {
             url: Vec::new(),
         })
         .collect();
-    let sets = mandrake_session::net::net_mapsets(
+    let versus = mandrake_session::net::net_mapsets(
         &catalog.net_mapsets,
         &installed,
         mandrake_session::catalog::ENTRY_NET_MASK,
         &catalog.net_max_teams,
     );
+    let cooperative = mandrake_session::net::net_mapsets(
+        &catalog.campaigns,
+        &installed,
+        mandrake_session::rules::ENTRY_SOLO,
+        &catalog.net_max_teams,
+    );
     let mut out = Vec::new();
-    for set in &sets {
-        for map in &set.maps {
-            let plugins = if map.plugins.is_empty() {
-                &set.plugins
-            } else {
-                &map.plugins
-            };
-            let types = mandrake_session::net::game_type_mask(map.flags);
-            out.push(json!({
-                "map": mac_roman::decode(&map.mesh.0),
-                "name": mac_roman::decode(until_nul(&map.name.0)),
-                "mapset": mac_roman::decode(until_nul(&set.name.0)),
-                "game_types": (0..16).filter(|t| types & (1 << t) != 0).collect::<Vec<u32>>(),
-                "max_teams": map.max_teams,
-                "plugins": plugins.iter().map(plugin_json).collect::<Vec<_>>(),
-            }));
+    for (sets, coop) in [(&versus, false), (&cooperative, true)] {
+        for set in sets {
+            for map in &set.maps {
+                let plugins = if map.plugins.is_empty() {
+                    &set.plugins
+                } else {
+                    &map.plugins
+                };
+                let types = if coop {
+                    Vec::new()
+                } else {
+                    let mask = mandrake_session::net::game_type_mask(map.flags);
+                    (0..16)
+                        .filter(|t| mask & (1 << t) != 0)
+                        .collect::<Vec<u32>>()
+                };
+                let mut entry = json!({
+                    "map": mac_roman::decode(&map.mesh.0),
+                    "name": mac_roman::decode(until_nul(&map.name.0)),
+                    "mapset": mac_roman::decode(until_nul(&set.name.0)),
+                    "game_types": types,
+                    "max_teams": map.max_teams,
+                    "plugins": plugins.iter().map(plugin_json).collect::<Vec<_>>(),
+                });
+                if coop {
+                    entry["cooperative"] = json!(true);
+                }
+                out.push(entry);
+            }
         }
     }
     Value::Array(out)
