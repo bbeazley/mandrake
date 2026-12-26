@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 pub use crate::legacy_config::{APP_DIR, LEGACY_APP_DIR};
@@ -155,6 +155,37 @@ pub fn resolve_portable_or_os_config_dir(
         os_dir,
         allow_portable,
     )
+}
+
+pub fn os_app_config_dir() -> Option<PathBuf> {
+    let base = os_config_base()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        migrate_legacy_config_once(&base);
+    }
+    Some(base.join(APP_DIR))
+}
+
+pub fn resolve_app_config_dir_with(
+    override_env: Option<&OsStr>,
+    allow_portable: bool,
+) -> Option<PathBuf> {
+    if let Some(custom) = override_env.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(custom));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = allow_portable;
+        os_app_config_dir()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        resolve_portable_or_os_config_dir(os_app_config_dir(), allow_portable)
+    }
+}
+
+pub fn resolve_app_config_dir(override_env: Option<&OsStr>) -> Option<PathBuf> {
+    resolve_app_config_dir_with(override_env, true)
 }
 
 pub fn config_dir_from_conf_path(conf_path: &Path) -> Option<PathBuf> {
@@ -322,5 +353,18 @@ mod tests {
             Some(PathBuf::from("/portable"))
         );
         assert_eq!(config_dir_from_conf_path(Path::new("mandrake.toml")), None);
+    }
+
+    #[test]
+    fn resolve_app_config_dir_honors_non_empty_override_env() {
+        let custom = OsString::from("/tmp/custom-mandrake-cfg");
+        assert_eq!(
+            resolve_app_config_dir(Some(custom.as_os_str())),
+            Some(PathBuf::from("/tmp/custom-mandrake-cfg"))
+        );
+        assert_eq!(
+            resolve_app_config_dir_with(Some(OsStr::new("")), false),
+            os_app_config_dir()
+        );
     }
 }

@@ -15,6 +15,7 @@ pub mod data_dirs;
 pub mod desktop;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows")))]
 mod desktop_win;
+pub mod fs_ci;
 pub mod game_options;
 pub mod game_types;
 pub mod invite_url;
@@ -28,6 +29,10 @@ pub mod user_dirs;
 pub mod world;
 pub mod zip;
 
+pub use fs_ci::{
+    find_ci_child, find_ci_child_dir, find_ci_child_file, resolve_ci_dir_or_join,
+    vfs_find_ci_child, vfs_find_ci_child_dir, vfs_find_ci_child_file, vfs_resolve_ci_dir_or_join,
+};
 pub use stop::Stop;
 pub use world::{ChannelObject, LocalRandom, ObjectPlace, WorldPoint};
 

@@ -7,6 +7,7 @@ pub mod per_map;
 pub mod plugin_settings;
 pub mod plugins;
 pub mod preferences;
+pub mod preset_sidecar;
 pub mod toml_patch;
 
 pub const DEFAULT_CONF_TOML: &str = include_str!("../../mandrake-client/mandrake.default.toml");
@@ -67,6 +68,19 @@ pub use preferences::{
     step_night_brightness, sync_configured_water_maps_after_per_map, validate_custom_name,
     write_preferences, write_resolution_scale,
 };
+pub use preset_sidecar::{
+    ActivePlugin, EMBEDDED_PRESET_TAG_NAME, LandscapeSource, MAX_LANDSCAPE_SIDECAR_BYTES,
+    MAX_PRESET_FILE_BYTES, ParsedPresetFile, PresetCheckReport, PresetCheckResult,
+    PresetDiagnostic, PresetGlowMode, PresetMeta, PresetOrigin, PresetSectionDiagnostics,
+    PresetSeverity, PresetSparkStyle, PresetValidationMode, PresetWaterColorMode, SCHEMA_VERSION,
+    has_preset_table, is_strict_checksum_hex, non_numeric_stem, normalize_preset_line_endings,
+    parse_checksum_hex, parse_fourcc_mac_roman, parse_preset_doc, parse_preset_file,
+    parse_preset_file_with_origin, patch_preset_table, patch_preset_table_values,
+    plugin_name_matches, preset_table_keys, remove_preset_table, rename_preset_header_ci,
+    validate_landscape_rel_path, validate_preset_text, validate_preset_toml_strict,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use preset_sidecar::{check_preset_paths, validate_preset_file};
 pub use toml_patch::{
     ConfiguredGamePaths, ExperimentalConfig, Header, M3_DISPLAY_PRESET_KEYS,
     MetaserverHostOverrides, Moved, NET_PROFILE_HEADER, NET_PROFILE_NAME, NEW_FILE_HEADER,

@@ -79,7 +79,7 @@ pub fn plugin_entries(plugins_dir: &Path) -> io::Result<Vec<PluginEntry>> {
         if h.r#type == TYPE_PATCH
             && !REQUIRED_PATCHES
                 .iter()
-                .any(|&(c, n)| c == checksum && n.as_bytes() == name.as_slice())
+                .any(|&(c, n)| c == checksum && name.eq_ignore_ascii_case(n.as_bytes()))
         {
             continue;
         }
@@ -95,7 +95,10 @@ pub fn plugin_entries(plugins_dir: &Path) -> io::Result<Vec<PluginEntry>> {
             {
                 version &= !4;
             }
-            if TFL_PLUGINS.iter().any(|t| t.as_bytes() == name.as_slice()) {
+            if TFL_PLUGINS
+                .iter()
+                .any(|t| name.eq_ignore_ascii_case(t.as_bytes()))
+            {
                 version = 0;
             }
         }
@@ -134,8 +137,10 @@ pub fn patch_limit(plugins: &[PluginEntry]) -> u16 {
 }
 
 pub fn foundation_checksum(game_dir: &Path, metaserver: &str) -> io::Result<Option<u32>> {
-    let plugins = plugin_entries(&game_dir.join("plugins"))?;
-    let foundations = foundation_checksums(&game_dir.join("tags"))?;
+    let plugins_dir = mandrake_common::resolve_ci_dir_or_join(game_dir, "plugins");
+    let tags_dir = mandrake_common::resolve_ci_dir_or_join(game_dir, "tags");
+    let plugins = plugin_entries(&plugins_dir)?;
+    let foundations = foundation_checksums(&tags_dir)?;
     Ok(foundation_checksum_of(&foundations, &plugins, metaserver))
 }
 
@@ -167,6 +172,11 @@ pub fn foundation_checksum_of(
     if let Some(p) = plugins
         .iter()
         .find(|p| p.name == PATCH_18_INTERFACE.as_bytes())
+        .or_else(|| {
+            plugins
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(PATCH_18_INTERFACE.as_bytes()))
+        })
     {
         sum ^= p.checksum;
     }
@@ -185,8 +195,11 @@ pub fn foundation_checksum_of(
 }
 
 pub fn chosen_metaserver(game_dir: &Path) -> String {
-    let path = game_dir.join("preferences/metaserver plugin");
-    let bytes = mandrake_common::game_vfs()
+    let vfs = mandrake_common::game_vfs();
+    let prefs_dir = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "preferences");
+    let path = mandrake_common::vfs_find_ci_child_file(vfs, &prefs_dir, "metaserver plugin")
+        .unwrap_or_else(|| prefs_dir.join("metaserver plugin"));
+    let bytes = vfs
         .open_reader(&path.to_string_lossy())
         .ok()
         .and_then(|mut r| {
@@ -266,6 +279,55 @@ mod tests {
             foundation_checksum_with_metaserver(&dir, Some("   ")).unwrap(),
             Some(default_sum)
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lowercase_required_patches_and_mixed_case_dirs_match_foundation_checksum() {
+        let dir = std::env::temp_dir().join(format!("m2-tagset-ci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tags_dir = dir.join("Tags");
+        let plugins_dir = dir.join("Plugins");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let write_head = |path: &Path, kind: i16, version: u16, checksum: u32| {
+            let mut buf = [0u8; crate::header::SBMonoHeader::SIZE];
+            buf[0..2].copy_from_slice(&kind.to_be_bytes());
+            buf[2..4].copy_from_slice(&version.to_be_bytes());
+            buf[104..108].copy_from_slice(&checksum.to_be_bytes());
+            buf[124..128].copy_from_slice(&crate::header::SBMonoHeader::SIG_DNG2.0);
+            std::fs::write(path, buf).unwrap();
+        };
+
+        let mut expected = FOUNDATION_SALT;
+        for (i, name) in FOUNDATION_NAMES.iter().enumerate() {
+            let ck = (i as u32 + 1) * 0x1010;
+            expected ^= ck;
+            write_head(
+                &tags_dir.join(name.to_ascii_uppercase()),
+                TYPE_FOUNDATION,
+                0,
+                ck,
+            );
+        }
+        for (&(ck, name), ver) in REQUIRED_PATCHES.iter().zip([2u16, 3, 4, 5, 8]) {
+            expected ^= ck;
+            write_head(
+                &plugins_dir.join(name.to_ascii_lowercase()),
+                TYPE_PATCH,
+                ver,
+                ck,
+            );
+        }
+
+        let entries = plugin_entries(&plugins_dir).unwrap();
+        assert_eq!(entries.len(), 5);
+        let actual = foundation_checksum(&dir, DEFAULT_METASERVER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, expected);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

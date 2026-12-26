@@ -967,11 +967,51 @@ fn inspect_myth2_file(
 }
 
 pub fn scan_myth2_plugins(game_dir: &Path, downloads_dir: Option<&Path>) -> Vec<Myth2PluginInfo> {
+    scan_myth2_plugins_with_enhancements(game_dir, downloads_dir, None)
+}
+
+pub fn scan_myth2_plugins_with_enhancements(
+    game_dir: &Path,
+    downloads_dir: Option<&Path>,
+    enhancements_dir: Option<&Path>,
+) -> Vec<Myth2PluginInfo> {
     let vfs = mandrake_common::game_vfs();
     let mut entries = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
-    let plugins_dir = game_dir.join("plugins");
+    if let Some(enh_dir) = enhancements_dir {
+        let mut enh_paths: Vec<PathBuf> = vfs
+            .list_dir(&enh_dir.to_string_lossy())
+            .into_iter()
+            .filter(|p| vfs.is_file(p))
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()).is_none_or(|e| {
+                    !e.eq_ignore_ascii_case("part") && !e.eq_ignore_ascii_case("etag")
+                })
+            })
+            .collect();
+        enh_paths.sort();
+
+        for path in enh_paths {
+            let Some(p_name) = plugin_name(&path) else {
+                continue;
+            };
+            let key = p_name.to_ascii_lowercase();
+            if seen_names.contains(&key) {
+                continue;
+            }
+            if let Some(info) = inspect_myth2_file(path, p_name, PluginSource::Installed, false)
+                && info.header_type == TYPE_ADDON
+            {
+                seen_names.insert(key);
+                seen_names.insert(info.file_name.to_ascii_lowercase());
+                entries.push(info);
+            }
+        }
+    }
+
+    let plugins_dir = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "plugins");
     let mut installed_paths: Vec<PathBuf> = vfs
         .list_dir(&plugins_dir.to_string_lossy())
         .into_iter()
@@ -984,6 +1024,14 @@ pub fn scan_myth2_plugins(game_dir: &Path, downloads_dir: Option<&Path>) -> Vec<
         let Some(p_name) = plugin_name(&path) else {
             continue;
         };
+        let key = p_name.to_ascii_lowercase();
+        let file_key = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase());
+        if seen_names.contains(&key) || file_key.as_ref().is_some_and(|fk| seen_names.contains(fk))
+        {
+            continue;
+        }
         if let Some(info) = inspect_myth2_file(path, p_name, PluginSource::Installed, false) {
             seen_names.insert(info.plugin_name.to_ascii_lowercase());
             seen_names.insert(info.file_name.to_ascii_lowercase());
@@ -1120,29 +1168,7 @@ fn resolve_ci_dir(
     parent: &Path,
     name: &str,
 ) -> Option<PathBuf> {
-    // Scan list_dir before probing parent.join(name) so case-insensitive
-    // filesystems preserve the existing on-disk directory casing.
-    let mut matches = Vec::new();
-    for entry in vfs.list_dir(&parent.to_string_lossy()) {
-        let path = PathBuf::from(&entry);
-        let Some(entry_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !entry_name.eq_ignore_ascii_case(name) || vfs.is_file(&entry) {
-            continue;
-        }
-        if entry_name == name {
-            return Some(path);
-        }
-        matches.push(path);
-    }
-    matches.sort();
-    if let Some(found) = matches.into_iter().next() {
-        return Some(found);
-    }
-    let direct = parent.join(name);
-    let direct_s = direct.to_string_lossy();
-    (vfs.exists(&direct_s) && !vfs.is_file(&direct_s)).then_some(direct)
+    mandrake_common::vfs_find_ci_child_dir(vfs, parent, name)
 }
 
 fn is_os_metadata_file(path: &str) -> bool {
@@ -1156,6 +1182,14 @@ fn is_os_metadata_file(path: &str) -> bool {
 }
 
 pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCatalog {
+    scan_tfl_plugins_with_enhancements(tfl_dir, myth2_dir, None)
+}
+
+pub fn scan_tfl_plugins_with_enhancements(
+    tfl_dir: &Path,
+    myth2_dir: Option<&Path>,
+    enhancements_dir: Option<&Path>,
+) -> TflPluginCatalog {
     let vfs = mandrake_common::game_vfs();
     let tags_dir = resolve_ci_dir(vfs, tfl_dir, "tags").unwrap_or_else(|| tfl_dir.join("tags"));
     let mut gor_files = Vec::new();
@@ -1259,8 +1293,17 @@ pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCa
 
     let mut enhancement_packs = Vec::new();
     let mut seen = HashSet::new();
+    if let Some(enh_dir) = enhancements_dir {
+        scan_tfl_enhancements_in_dir(
+            enh_dir,
+            TflEnhancementSource::TflDir,
+            &mut seen,
+            &mut enhancement_packs,
+        );
+    }
+    let tfl_plugins_dir = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, tfl_dir, "plugins");
     scan_tfl_enhancements_in_dir(
-        &tfl_dir.join("plugins"),
+        &tfl_plugins_dir,
         TflEnhancementSource::TflDir,
         &mut seen,
         &mut enhancement_packs,
@@ -1268,8 +1311,9 @@ pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCa
     if let Some(m2_dir) = myth2_dir
         && m2_dir != tfl_dir
     {
+        let m2_plugins_dir = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, m2_dir, "plugins");
         scan_tfl_enhancements_in_dir(
-            &m2_dir.join("plugins"),
+            &m2_plugins_dir,
             TflEnhancementSource::Myth2Fallback,
             &mut seen,
             &mut enhancement_packs,
@@ -1292,7 +1336,7 @@ pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCa
 
 pub fn scan_m3_plugins(m3_dir: &Path) -> M3PluginCatalog {
     let vfs = mandrake_common::game_vfs();
-    let plugins_dir = m3_dir.join("plugins");
+    let plugins_dir = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, m3_dir, "plugins");
     let mut paths: Vec<PathBuf> = vfs
         .list_dir(&plugins_dir.to_string_lossy())
         .into_iter()
@@ -2462,6 +2506,131 @@ mod tests {
         assert_eq!(
             resolve_ci_dir(&no_list_vfs, Path::new("tfl"), "tags"),
             Some(Path::new("tfl").join("tags"))
+        );
+    }
+
+    #[test]
+    fn mixed_case_plugins_and_enhancements_dir_precedence_for_myth2_and_tfl() {
+        let tmp = TempDir::new("enhancements-ci");
+        let m2_dir = tmp.0.join("myth2");
+        let tfl_dir = tmp.0.join("tfl");
+        let enh_dir = tmp.0.join("config_enhancements");
+        fs::create_dir_all(m2_dir.join("Plugins")).unwrap();
+        fs::create_dir_all(tfl_dir.join("Tags")).unwrap();
+        fs::create_dir_all(tfl_dir.join("Plugins")).unwrap();
+        fs::create_dir_all(&enh_dir).unwrap();
+
+        write_gor(
+            &tfl_dir.join("Tags/TAGS.GOR"),
+            "public.gor",
+            &[(b"mesh", b"01tl", b"data")],
+        );
+
+        write_monolith(
+            &enh_dir.join("Shared Detail Pack"),
+            &TestMonolith {
+                file_type: TYPE_ADDON,
+                version: 20,
+                header_name: "Config Detail",
+                checksum: 0xaaaa_1111,
+                tags: &[(b"dmap", b"01tl", b"dm")],
+                ..Default::default()
+            },
+        );
+        write_monolith(
+            &enh_dir.join("Extra HD Pack"),
+            &TestMonolith {
+                file_type: TYPE_ADDON,
+                version: 12,
+                header_name: "Config HD",
+                checksum: 0xaaaa_2222,
+                tags: &[(b"d256", b"wam2", b"hd")],
+                ..Default::default()
+            },
+        );
+        write_monolith(
+            &enh_dir.join("Ignored Type1 In Enhancements"),
+            &TestMonolith {
+                file_type: TYPE_PLUGIN,
+                version: 1,
+                header_name: "Should Ignore",
+                checksum: 0xaaaa_3333,
+                ..Default::default()
+            },
+        );
+
+        write_monolith(
+            &m2_dir.join("Plugins/Shared Detail Pack"),
+            &TestMonolith {
+                file_type: TYPE_ADDON,
+                version: 10,
+                header_name: "Shadowed M2 Detail",
+                checksum: 0xbbbb_1111,
+                tags: &[(b"dmap", b"01tl", b"dm")],
+                ..Default::default()
+            },
+        );
+        write_monolith(
+            &m2_dir.join("Plugins/Mixed Case Tagset"),
+            &TestMonolith {
+                file_type: TYPE_PLUGIN,
+                version: 1,
+                header_name: "Tagset",
+                checksum: 0xbbbb_2222,
+                ..Default::default()
+            },
+        );
+        write_monolith(
+            &tfl_dir.join("Plugins/Shared Detail Pack"),
+            &TestMonolith {
+                file_type: TYPE_ADDON,
+                version: 10,
+                header_name: "Shadowed TFL Detail",
+                checksum: 0xcccc_1111,
+                tags: &[(b"dmap", b"01tl", b"dm")],
+                ..Default::default()
+            },
+        );
+
+        let m2_without = scan_myth2_plugins(&m2_dir, None);
+        assert_eq!(m2_without.len(), 2);
+        assert_eq!(
+            m2_without
+                .iter()
+                .find(|p| p.plugin_name == "Shared Detail Pack")
+                .unwrap()
+                .checksum,
+            0xbbbb_1111
+        );
+
+        let m2_with = scan_myth2_plugins_with_enhancements(&m2_dir, None, Some(&enh_dir));
+        assert_eq!(m2_with.len(), 3);
+        assert_eq!(
+            m2_with
+                .iter()
+                .find(|p| p.plugin_name == "Shared Detail Pack")
+                .unwrap()
+                .checksum,
+            0xaaaa_1111
+        );
+        assert!(m2_with.iter().any(|p| p.plugin_name == "Extra HD Pack"));
+        assert!(
+            !m2_with
+                .iter()
+                .any(|p| p.plugin_name == "Ignored Type1 In Enhancements")
+        );
+
+        let tfl_with = scan_tfl_plugins_with_enhancements(&tfl_dir, Some(&m2_dir), Some(&enh_dir));
+        assert_eq!(tfl_with.gor_files.len(), 1);
+        assert_eq!(tfl_with.enhancement_packs.len(), 2);
+        assert_eq!(
+            tfl_with
+                .enhancement_packs
+                .iter()
+                .find(|p| p.plugin_name == "Shared Detail Pack")
+                .unwrap()
+                .checksum,
+            0xaaaa_1111
         );
     }
 }

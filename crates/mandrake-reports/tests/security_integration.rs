@@ -378,7 +378,7 @@ fn healthz_methods_and_unknown_routes() {
         &build_http_request("GET", "/api/v1/reports", &[], None),
     );
     assert_eq!(wrong_reports.status, 405);
-    assert_eq!(wrong_reports.header("allow"), Some("POST"));
+    assert_eq!(wrong_reports.header("allow"), Some("POST, OPTIONS"));
     assert_security_headers(&wrong_reports);
 
     let not_found = send_raw(
@@ -1760,6 +1760,90 @@ fn external_delete_allows_new_submissions_after_507_without_restart() {
         ),
     );
     assert_eq!(r3_ok.status, 201);
+
+    server.shutdown();
+}
+
+#[test]
+fn cors_options_preflight_allows_configured_origin_and_rejects_missing_or_disallowed() {
+    let dir = TempDir::new("cors-preflight");
+    let clock = FakeClock::new(1_796_474_101);
+    let mut cfg = base_test_config(dir.path());
+    cfg.allowed_origins = vec!["https://play.example.test".to_owned()];
+
+    let server = ReportsServer::spawn_with_hooks(
+        cfg,
+        ServerHooks {
+            disk_probe: FakeDiskProbe::new(10 * 1024 * 1024 * 1024),
+            clock,
+            log_sink: CapturingLogSink::new(),
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr();
+
+    for path in ["/api/v1/reports", "/api/v1/reports/challenge"] {
+        let ok = send_raw(
+            addr,
+            &build_http_request(
+                "OPTIONS",
+                path,
+                &[
+                    ("Origin", "https://play.example.test"),
+                    ("Access-Control-Request-Method", "POST"),
+                ],
+                None,
+            ),
+        );
+        assert_eq!(ok.status, 204, "path={path}");
+        assert!(ok.body.is_empty(), "path={path}");
+        assert!(ok.header("content-length").is_none(), "path={path}");
+        assert!(ok.header("content-type").is_none(), "path={path}");
+        assert_eq!(
+            ok.header("access-control-allow-origin"),
+            Some("https://play.example.test")
+        );
+        assert_eq!(
+            ok.header("access-control-allow-methods"),
+            Some("GET, POST, OPTIONS")
+        );
+        assert_eq!(
+            ok.header("access-control-allow-headers"),
+            Some("Content-Type, Content-Encoding")
+        );
+        assert_eq!(ok.header("access-control-max-age"), Some("86400"));
+        assert_eq!(ok.header("vary"), Some("Origin"));
+        assert_security_headers(&ok);
+
+        let missing_origin = send_raw(addr, &build_http_request("OPTIONS", path, &[], None));
+        assert_eq!(missing_origin.status, 403, "path={path}");
+        assert!(
+            missing_origin
+                .header("access-control-allow-origin")
+                .is_none()
+        );
+        assert_security_headers(&missing_origin);
+
+        let evil_origin = send_raw(
+            addr,
+            &build_http_request("OPTIONS", path, &[("Origin", "https://evil.example")], None),
+        );
+        assert_eq!(evil_origin.status, 403, "path={path}");
+        assert!(evil_origin.header("access-control-allow-origin").is_none());
+        assert_security_headers(&evil_origin);
+    }
+
+    let health_options = send_raw(
+        addr,
+        &build_http_request(
+            "OPTIONS",
+            "/api/v1/reports/healthz",
+            &[("Origin", "https://play.example.test")],
+            None,
+        ),
+    );
+    assert_eq!(health_options.status, 405);
+    assert_eq!(health_options.header("allow"), Some("GET"));
 
     server.shutdown();
 }

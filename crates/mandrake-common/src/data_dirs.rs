@@ -77,32 +77,41 @@ pub fn myth2_dir() -> PathBuf {
     }
     let exe_dir = portable_exe_dir();
     if let Some(dir) = exe_dir.as_ref()
-        && dir.join("tags").is_dir()
+        && crate::fs_ci::find_ci_child_dir(dir, "tags").is_some()
     {
         return dir.clone();
     }
-    beside_exe_fallback(Path::new("tags").is_dir(), exe_dir.map(|d| d.join("data")))
+    beside_exe_fallback(
+        crate::fs_ci::find_ci_child_dir(Path::new("."), "tags").is_some(),
+        exe_dir.map(|d| d.join("data")),
+    )
 }
 
 /// [`myth2_dir`]'s last two choices: the current folder (`""`) when it holds the game, else
 /// `beside` (the executable's `data`) when it holds `tags`, else the current folder.
 fn beside_exe_fallback(here_has_tags: bool, beside: Option<PathBuf>) -> PathBuf {
     match beside {
-        Some(dir) if !here_has_tags && dir.join("tags").is_dir() => dir,
+        Some(dir) if !here_has_tags && crate::fs_ci::find_ci_child_dir(&dir, "tags").is_some() => {
+            dir
+        }
         _ => PathBuf::new(),
     }
 }
 
 /// Whether `dir` has a `tags/` folder containing at least one `.gor` file (TFL's tag archives).
-fn has_tfl_tags(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir.join("tags")) else {
+pub fn has_tfl_tags(dir: &Path) -> bool {
+    let Some(tags_dir) = crate::fs_ci::find_ci_child_dir(dir, "tags") else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(tags_dir) else {
         return false;
     };
     entries.filter_map(|e| e.ok()).any(|e| {
-        e.path()
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gor"))
+        let p = e.path();
+        p.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gor"))
     })
 }
 
@@ -117,8 +126,8 @@ pub fn tfl_dir() -> PathBuf {
         if has_tfl_tags(&exe_dir) {
             return exe_dir;
         }
-        let beside_tfl = exe_dir.join("Myth_TFL");
-        if beside_tfl.join("tags").is_dir() {
+        let beside_tfl = crate::fs_ci::resolve_ci_dir_or_join(&exe_dir, "Myth_TFL");
+        if crate::fs_ci::find_ci_child_dir(&beside_tfl, "tags").is_some() {
             return beside_tfl;
         }
     }
@@ -129,16 +138,22 @@ pub fn tfl_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("Myth_TFL"))
 }
 
+fn has_m3_small_tag(dir: &Path) -> bool {
+    crate::fs_ci::find_ci_child_dir(dir, "tags")
+        .and_then(|tags| crate::fs_ci::find_ci_child_file(&tags, "small.tag"))
+        .is_some()
+}
+
 pub fn myth3_dir() -> PathBuf {
     if let Some(dir) = env_or(std::env::var_os("MYTH3_DATA_DIR"), myth3_from_settings()) {
         return dir;
     }
     if let Some(exe_dir) = portable_exe_dir() {
-        if exe_dir.join("tags").join("small.tag").is_file() {
+        if has_m3_small_tag(&exe_dir) {
             return exe_dir;
         }
-        let beside = exe_dir.join("Myth III - The Wolf Age");
-        if beside.join("tags").join("small.tag").is_file() {
+        let beside = crate::fs_ci::resolve_ci_dir_or_join(&exe_dir, "Myth III - The Wolf Age");
+        if has_m3_small_tag(&beside) {
             return beside;
         }
     }
@@ -161,7 +176,7 @@ fn proton_install(folder: &str) -> Option<PathBuf> {
     prefixes
         .into_iter()
         .map(|p| p.join("pfx/drive_c/Program Files (x86)").join(folder))
-        .find(|dir| dir.join("tags").is_dir())
+        .find(|dir| crate::fs_ci::find_ci_child_dir(dir, "tags").is_some())
 }
 
 #[cfg(test)]
@@ -195,6 +210,26 @@ mod tests {
             PathBuf::new()
         );
         assert_eq!(beside_exe_fallback(false, None), PathBuf::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_case_tags_folders_are_detected_for_tfl_and_myth3() {
+        let dir = std::env::temp_dir().join(format!("m2-data-dirs-ci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tfl = dir.join("tfl");
+        std::fs::create_dir_all(tfl.join("Tags")).unwrap();
+        assert!(!has_tfl_tags(&tfl));
+        std::fs::write(tfl.join("Tags").join("TAGS.GOR"), b"gor").unwrap();
+        assert!(has_tfl_tags(&tfl));
+        assert_eq!(beside_exe_fallback(false, Some(tfl.clone())), tfl);
+
+        let m3 = dir.join("m3");
+        std::fs::create_dir_all(m3.join("TAGS")).unwrap();
+        assert!(!has_m3_small_tag(&m3));
+        std::fs::write(m3.join("TAGS").join("SMALL.TAG"), b"dng2").unwrap();
+        assert!(has_m3_small_tag(&m3));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

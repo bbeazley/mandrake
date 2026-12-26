@@ -2141,4 +2141,66 @@ mod tests {
             .expect("textured part loads");
         assert_eq!(loaded.parts.len(), 1);
     }
+
+    #[test]
+    fn m3_water_reflection_shader_passes_strict_naga_validation() {
+        let src = format!(
+            "{}{}",
+            BillboardRenderer::BILLBOARD_SHADER_SRC,
+            M3_WATER_REFLECTION_SHADER_APPEND
+        );
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("m3 water reflection WGSL parse failed: {e:?}"));
+
+        for (_, constant) in module.constants.iter() {
+            if let Some(const_name) = constant.name.as_deref() {
+                assert!(
+                    matches!(module.types[constant.ty].inner, naga::TypeInner::Scalar(_)),
+                    "m3 water reflection shader declares non-scalar module constant `{const_name}`: {:?}",
+                    module.types[constant.ty].inner
+                );
+            }
+        }
+
+        let caps = naga::valid::Capabilities::empty();
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("m3 water reflection WGSL strict validation failed: {e:?}"));
+
+        assert!(
+            module
+                .entry_points
+                .iter()
+                .any(|ep| ep.stage == naga::ShaderStage::Vertex
+                    && ep.name == "vs_m3_water_reflection"),
+            "missing vs_m3_water_reflection vertex entry point"
+        );
+
+        let default_constants = naga::back::PipelineConstants::default();
+        let (default_mod, _) = naga::back::pipeline_constants::process_overrides(
+            &module,
+            &info,
+            None,
+            &default_constants,
+        )
+        .unwrap_or_else(|e| panic!("default process_overrides failed: {e:?}"));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&default_mod)
+            .unwrap_or_else(|e| panic!("post-default-override validation failed: {e:?}"));
+
+        let mut active = naga::back::PipelineConstants::default();
+        for (k, v) in [
+            ("SCENE_ENCODE_SRGB", 1.0),
+            ("SKIP_FIRE_BILLBOARDS", 1.0),
+            ("SPRITE_HEIGHT_FOG_AFTER", 1.0),
+        ] {
+            active.insert(k.to_owned(), v);
+        }
+        let (active_mod, _) =
+            naga::back::pipeline_constants::process_overrides(&module, &info, None, &active)
+                .unwrap_or_else(|e| panic!("active process_overrides failed: {e:?}"));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&active_mod)
+            .unwrap_or_else(|e| panic!("post-active-override validation failed: {e:?}"));
+    }
 }

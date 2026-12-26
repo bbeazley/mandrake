@@ -1037,6 +1037,22 @@ pub fn show_message_dialog(title: &str, message: &str, kind: DialogKind) {
     }
 }
 
+#[cfg(unix)]
+fn spawn_and_reap(mut cmd: Command, label: &str) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Cannot open {label}: {e}"))?;
+    let _ = std::thread::Builder::new()
+        .name("mandrake-open-wait".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
 pub fn open_in_os(path: &Path) -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
@@ -1049,20 +1065,43 @@ pub fn open_in_os(path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Cannot open {}: {e}", path.display()))
+        let mut cmd = Command::new("open");
+        cmd.arg(path);
+        spawn_and_reap(cmd, &path.display().to_string())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Cannot open {}: {e}", path.display()))
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(path);
+        spawn_and_reap(cmd, &path.display().to_string())
+    }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    crate::plugin_registry::parse_http_url(url)
+        .map_err(|e| format!("Refusing to open invalid URL: {e}"))?;
+    if cfg!(test) {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::desktop_win::open_in_os(Path::new(url))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        cmd.arg(url);
+        spawn_and_reap(cmd, url)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url);
+        spawn_and_reap(cmd, url)
     }
 }
 
@@ -1749,5 +1788,49 @@ mod tests {
             None
         );
         assert!(pick_open_files("test", None, "Mods", &["zip"]).is_empty());
+    }
+
+    #[test]
+    fn open_url_validates_http_urls_and_rejects_invalid_or_unsafe_inputs() {
+        assert!(open_url("https://tain.totalcodex.net/items/show/1").is_ok());
+        assert!(open_url("http://127.0.0.1:8080/verify?code=ABCD").is_ok());
+
+        for bad in [
+            "",
+            "--version",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "mandrake://join/ABCD",
+            "https://example.com/with space",
+            "https://example.com/with\nnewline",
+            "https://example.com/with\x7fctrl",
+            "https://user@localhost/path",
+            "https://",
+        ] {
+            assert!(open_url(bad).is_err(), "expected `{bad:?}` to be rejected");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_reap_reaps_short_lived_child_and_reports_spawn_failure() {
+        let dir = unique_temp_dir("spawn-and-reap");
+        let marker = dir.join("reaped.txt");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("printf done > \"$1\"")
+            .arg("sh")
+            .arg(&marker);
+        spawn_and_reap(cmd, "test-sh").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "done");
+
+        let bad_cmd = Command::new(dir.join("nonexistent-open-helper"));
+        assert!(spawn_and_reap(bad_cmd, "missing-helper").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

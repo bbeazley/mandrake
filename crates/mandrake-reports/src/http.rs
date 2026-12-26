@@ -272,24 +272,34 @@ impl HttpResponse {
         }
     }
 
+    pub fn no_content() -> Self {
+        Self {
+            status: 204,
+            reason: "No Content",
+            extra_headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_headers.push((name.into(), value.into()));
         self
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut head = format!(
-            "HTTP/1.1 {} {}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             X-Content-Type-Options: nosniff\r\n\
+        let mut head = format!("HTTP/1.1 {} {}\r\n", self.status, self.reason);
+        if self.status != 204 {
+            head.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                self.body.len(),
+            ));
+        }
+        head.push_str(
+            "X-Content-Type-Options: nosniff\r\n\
              Cache-Control: no-store\r\n\
              Content-Security-Policy: default-src 'none'\r\n\
              X-Frame-Options: DENY\r\n\
              Connection: close\r\n",
-            self.status,
-            self.reason,
-            self.body.len(),
         );
         for (k, v) in &self.extra_headers {
             head.push_str(k);
@@ -299,7 +309,9 @@ impl HttpResponse {
         }
         head.push_str("\r\n");
         let mut out = head.into_bytes();
-        out.extend_from_slice(&self.body);
+        if self.status != 204 {
+            out.extend_from_slice(&self.body);
+        }
         out
     }
 }

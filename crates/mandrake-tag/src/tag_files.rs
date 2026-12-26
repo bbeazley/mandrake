@@ -138,10 +138,11 @@ impl EngineTagFiles {
 }
 
 fn international_files(game_dir: &Path) -> Vec<PathBuf> {
+    let vfs = mandrake_common::game_vfs();
+    let tags = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "tags");
     INTERNATIONAL_FILES
         .iter()
-        .map(|n| game_dir.join("tags").join(n))
-        .filter(|p| is_file(p))
+        .filter_map(|n| mandrake_common::vfs_find_ci_child_file(vfs, &tags, n))
         .collect()
 }
 
@@ -195,13 +196,11 @@ pub fn engine_tag_files_with_metaserver(
     plugins: &[&str],
     metaserver: Option<&str>,
 ) -> EngineTagFiles {
-    let tags = game_dir.join("tags");
+    let vfs = mandrake_common::game_vfs();
+    let tags = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "tags");
     let chosen = resolve_metaserver(game_dir, metaserver);
     order_engine_tag_files(
-        &|name| {
-            let p = tags.join(name);
-            is_file(&p).then_some(p)
-        },
+        &|name| mandrake_common::vfs_find_ci_child_file(vfs, &tags, name),
         &installed_files(game_dir),
         plugins,
         &chosen,
@@ -235,6 +234,11 @@ fn order_tag_files_inner(
         installed
             .iter()
             .find(|f| f.header.r#type == ty && f.name == name)
+            .or_else(|| {
+                installed
+                    .iter()
+                    .find(|f| f.header.r#type == ty && f.name.eq_ignore_ascii_case(name))
+            })
     };
     for version in 2..=5 {
         out.paths.extend(
@@ -244,12 +248,7 @@ fn order_tag_files_inner(
                 .map(|f| f.path.clone()),
         );
     }
-    if let Some(f) = find(metaserver, crate::tagset::TYPE_COMPONENT).or_else(|| {
-        installed.iter().find(|f| {
-            f.header.r#type == crate::tagset::TYPE_COMPONENT
-                && f.name.eq_ignore_ascii_case(metaserver)
-        })
-    }) {
+    if let Some(f) = find(metaserver, crate::tagset::TYPE_COMPONENT) {
         out.paths.push(f.path.clone());
     }
     if let Some(f) = find("Patch 1.8 Interface", TYPE_PATCH) {
@@ -278,7 +277,7 @@ fn order_tag_files_inner(
         .filter(|n| {
             installed
                 .iter()
-                .all(|f| f.header.r#type != TYPE_PATCH || f.name != **n)
+                .all(|f| f.header.r#type != TYPE_PATCH || !f.name.eq_ignore_ascii_case(n))
         })
         .map(|n| n.to_string())
         .collect();
@@ -300,8 +299,12 @@ impl TagFileHead {
     }
 }
 
+fn plugins_dir_of(game_dir: &Path) -> PathBuf {
+    mandrake_common::vfs_resolve_ci_dir_or_join(mandrake_common::game_vfs(), game_dir, "plugins")
+}
+
 fn installed_files(game_dir: &Path) -> Vec<TagFileHead> {
-    let mut installed: Vec<TagFileHead> = list_dir(&game_dir.join("plugins"))
+    let mut installed: Vec<TagFileHead> = list_dir(&plugins_dir_of(game_dir))
         .into_iter()
         .filter(|p| is_file(p))
         .filter_map(|path| {
@@ -318,7 +321,7 @@ fn installed_files(game_dir: &Path) -> Vec<TagFileHead> {
 }
 
 pub fn interface_plugins(game_dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = list_dir(&game_dir.join("plugins"))
+    let mut names: Vec<String> = list_dir(&plugins_dir_of(game_dir))
         .into_iter()
         .filter(|p| is_file(p))
         .filter_map(|path| {
@@ -336,7 +339,7 @@ pub fn interface_plugins(game_dir: &Path) -> Vec<String> {
 }
 
 pub fn metaserver_plugins(game_dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = list_dir(&game_dir.join("plugins"))
+    let mut names: Vec<String> = list_dir(&plugins_dir_of(game_dir))
         .into_iter()
         .filter(|p| is_file(p))
         .filter_map(|path| {
@@ -376,7 +379,7 @@ pub fn order_addon_tag_files(installed: &[TagFileHead]) -> Vec<PathBuf> {
 }
 
 pub fn addon_tag_files(game_dir: &Path) -> Vec<PathBuf> {
-    let installed: Vec<TagFileHead> = list_dir(&game_dir.join("plugins"))
+    let installed: Vec<TagFileHead> = list_dir(&plugins_dir_of(game_dir))
         .into_iter()
         .filter(|p| is_file(p))
         .filter_map(|path| {
@@ -554,13 +557,11 @@ pub fn engine_interface_tag_files_with_options(
     interface: Option<&str>,
     metaserver: Option<&str>,
 ) -> EngineTagFiles {
-    let tags = game_dir.join("tags");
+    let vfs = mandrake_common::game_vfs();
+    let tags = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "tags");
     let chosen = resolve_metaserver(game_dir, metaserver);
     order_tag_files_inner(
-        &|name| {
-            let p = tags.join(name);
-            is_file(&p).then_some(p)
-        },
+        &|name| mandrake_common::vfs_find_ci_child_file(vfs, &tags, name),
         &installed_files(game_dir),
         plugins,
         &chosen,
@@ -578,13 +579,11 @@ pub fn dialog_tag_files_with_metaserver(
     interface: Option<&str>,
     metaserver: Option<&str>,
 ) -> EngineTagFiles {
-    let tags = game_dir.join("tags");
+    let vfs = mandrake_common::game_vfs();
+    let tags = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "tags");
     let chosen = resolve_metaserver(game_dir, metaserver);
     order_tag_files_inner(
-        &|name| {
-            let p = tags.join(name);
-            is_file(&p).then_some(p)
-        },
+        &|name| mandrake_common::vfs_find_ci_child_file(vfs, &tags, name),
         &installed_files(game_dir),
         &[],
         &chosen,
@@ -667,29 +666,7 @@ fn resolve_child_dir(
     parent: &Path,
     name: &str,
 ) -> Option<PathBuf> {
-    // Scan list_dir before probing parent.join(name) so case-insensitive
-    // filesystems preserve the existing on-disk directory casing.
-    let mut matches = Vec::new();
-    for entry in vfs.list_dir(&parent.to_string_lossy()) {
-        let path = PathBuf::from(&entry);
-        let Some(entry_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !entry_name.eq_ignore_ascii_case(name) || vfs.is_file(&entry) {
-            continue;
-        }
-        if entry_name == name {
-            return Some(path);
-        }
-        matches.push(path);
-    }
-    matches.sort();
-    if let Some(found) = matches.into_iter().next() {
-        return Some(found);
-    }
-    let direct = parent.join(name);
-    let direct_s = direct.to_string_lossy();
-    (vfs.exists(&direct_s) && !vfs.is_file(&direct_s)).then_some(direct)
+    mandrake_common::vfs_find_ci_child_dir(vfs, parent, name)
 }
 
 fn resolve_child_file(
@@ -697,28 +674,7 @@ fn resolve_child_file(
     parent: &Path,
     name: &str,
 ) -> Option<PathBuf> {
-    // Scan list_dir before probing parent.join(name) so case-insensitive
-    // filesystems preserve the existing on-disk file casing.
-    let mut matches = Vec::new();
-    for entry in vfs.list_dir(&parent.to_string_lossy()) {
-        let path = PathBuf::from(&entry);
-        let Some(entry_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !entry_name.eq_ignore_ascii_case(name) || !vfs.is_file(&entry) {
-            continue;
-        }
-        if entry_name == name {
-            return Some(path);
-        }
-        matches.push(path);
-    }
-    matches.sort();
-    if let Some(found) = matches.into_iter().next() {
-        return Some(found);
-    }
-    let direct = parent.join(name);
-    vfs.is_file(&direct.to_string_lossy()).then_some(direct)
+    mandrake_common::vfs_find_ci_child_file(vfs, parent, name)
 }
 
 fn tfl_plugin_fallback_name(path: &Path) -> String {
@@ -1877,5 +1833,54 @@ mod order_tests {
         assert_eq!(archive.get_tag_data(mons).unwrap(), b"dwarf-payload");
         assert!(archive.find_tag_by_id(fc(b"mesh"), fc(b"bad1")).is_none());
         assert!(archive.find_tag_by_id(fc(b"text"), fc(b"ign1")).is_none());
+    }
+
+    #[test]
+    fn mixed_case_dirs_and_lowercase_required_patches_resolve_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-tag-files-ci-patches-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Tags")).unwrap();
+        std::fs::create_dir_all(dir.join("Plugins")).unwrap();
+        std::fs::write(dir.join("Tags").join("Small Install"), b"").unwrap();
+        std::fs::write(dir.join("Tags").join("International Small Install"), b"").unwrap();
+
+        let mut hdr = vec![0u8; SBMonoHeader::SIZE];
+        hdr[0..2].copy_from_slice(&TYPE_PATCH.to_be_bytes());
+        hdr[124..128].copy_from_slice(b"mth2");
+        for (name, ver) in [
+            ("patch 1.2", 2u16),
+            ("patch 1.3", 3u16),
+            ("patch 1.4", 4u16),
+            ("patch 1.5", 5u16),
+            ("patch 1.8 interface", 8u16),
+        ] {
+            hdr[2..4].copy_from_slice(&ver.to_be_bytes());
+            std::fs::write(dir.join("Plugins").join(name), &hdr).unwrap();
+        }
+
+        let files = engine_interface_tag_files(&dir, &[]);
+        assert!(files.complete(), "{files:?}");
+        let file_names: Vec<String> = files
+            .paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            file_names,
+            vec![
+                "International Small Install",
+                "Small Install",
+                "patch 1.2",
+                "patch 1.3",
+                "patch 1.4",
+                "patch 1.5",
+                "patch 1.8 interface",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

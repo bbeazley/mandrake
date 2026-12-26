@@ -295,18 +295,16 @@ fn dispatch(
             }
             HttpResponse::json(200, "OK", br#"{"status":"ok"}"#)
         }
-        PATH_CHALLENGE => {
-            if req.method != "GET" {
-                return method_not_allowed("GET");
-            }
-            handle_challenge(req, state)
-        }
-        PATH_REPORTS => {
-            if req.method != "POST" {
-                return method_not_allowed("POST");
-            }
-            handle_post_report(stream, peer, req, early, state)
-        }
+        PATH_CHALLENGE => match req.method.as_str() {
+            "GET" => handle_challenge(req, state),
+            "OPTIONS" => handle_cors_preflight(req, state),
+            _ => method_not_allowed("GET, OPTIONS"),
+        },
+        PATH_REPORTS => match req.method.as_str() {
+            "POST" => handle_post_report(stream, peer, req, early, state),
+            "OPTIONS" => handle_cors_preflight(req, state),
+            _ => method_not_allowed("POST, OPTIONS"),
+        },
         _ => HttpResponse::json(404, "Not Found", br#"{"error":"not found"}"#),
     }
 }
@@ -318,6 +316,24 @@ fn method_not_allowed(allow: &str) -> HttpResponse {
         br#"{"error":"method not allowed"}"#,
     )
     .with_header("Allow", allow)
+}
+
+fn handle_cors_preflight(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let Some(origin) = req
+        .header("origin")
+        .filter(|o| state.config.is_origin_allowed(o))
+    else {
+        return HttpResponse::json(403, "Forbidden", br#"{"error":"origin not allowed"}"#);
+    };
+    HttpResponse::no_content()
+        .with_header("Access-Control-Allow-Origin", origin)
+        .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        .with_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Content-Encoding",
+        )
+        .with_header("Access-Control-Max-Age", "86400")
+        .with_header("Vary", "Origin")
 }
 
 fn attach_allowed_origin(resp: HttpResponse, matched_origin: Option<&str>) -> HttpResponse {

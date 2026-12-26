@@ -29,11 +29,18 @@ impl Game {
             return Some(Self::Myth3);
         }
         let vfs = mandrake_common::game_vfs();
-        let tags = game_dir.join("tags");
-        let tags = tags.to_string_lossy();
-        if !vfs.exists(&tags) || vfs.is_file(&tags) {
-            return None;
+        let tags_dir = mandrake_common::vfs_find_ci_child_dir(vfs, game_dir, "tags")?;
+        if let Some(small_tag) =
+            mandrake_common::vfs_find_ci_child_file(vfs, &tags_dir, "small.tag")
+            && vfs
+                .open_reader(&small_tag.to_string_lossy())
+                .ok()
+                .and_then(|mut f| SBMonoHeader::read(&mut f).ok())
+                .is_some_and(|h| h.signature == SBMonoHeader::SIG_DNG2)
+        {
+            return Some(Self::Myth3);
         }
+        let tags = tags_dir.to_string_lossy();
         let files: Vec<_> = vfs
             .list_dir(&tags)
             .into_iter()
@@ -77,13 +84,14 @@ impl Game {
     pub fn normalize_game_dir(self, picked: &Path) -> PathBuf {
         match self {
             Self::Myth2 => {
-                if picked.join("tags").join("small install").is_file()
-                    || Self::detect(picked) == Some(Self::Myth2)
-                {
+                let has_tags_small = mandrake_common::find_ci_child_dir(picked, "tags")
+                    .and_then(|t| mandrake_common::find_ci_child_file(&t, "small install"))
+                    .is_some();
+                if has_tags_small || Self::detect(picked) == Some(Self::Myth2) {
                     return picked.to_path_buf();
                 }
                 if let Some(parent) = picked.parent()
-                    && (picked.join("small install").is_file()
+                    && (mandrake_common::find_ci_child_file(picked, "small install").is_some()
                         || Self::detect(parent) == Some(Self::Myth2))
                 {
                     return parent.to_path_buf();
@@ -102,14 +110,15 @@ impl Game {
                 picked.to_path_buf()
             }
             Self::Myth3 => {
-                if Self::detect(picked) == Some(Self::Myth3)
-                    || picked.join("tags").join("small.tag").is_file()
-                {
+                let has_tags_small = mandrake_common::find_ci_child_dir(picked, "tags")
+                    .and_then(|t| mandrake_common::find_ci_child_file(&t, "small.tag"))
+                    .is_some();
+                if Self::detect(picked) == Some(Self::Myth3) || has_tags_small {
                     return picked.to_path_buf();
                 }
                 if let Some(parent) = picked.parent()
                     && (Self::detect(parent) == Some(Self::Myth3)
-                        || picked.join("small.tag").is_file())
+                        || mandrake_common::find_ci_child_file(picked, "small.tag").is_some())
                 {
                     return parent.to_path_buf();
                 }
@@ -127,16 +136,14 @@ impl Game {
                 hint: "Folder does not exist".to_owned(),
             };
         }
-        let tags_dir = dir.join("tags");
-        if !tags_dir.is_dir() {
+        let Some(tags_dir) = mandrake_common::find_ci_child_dir(dir, "tags") else {
             return FolderValidation::Invalid {
                 hint: "Missing tags/ folder".to_owned(),
             };
-        }
+        };
         match self {
             Self::Myth2 => {
-                let small_install = tags_dir.join("small install");
-                if !small_install.is_file() {
+                if mandrake_common::find_ci_child_file(&tags_dir, "small install").is_none() {
                     return FolderValidation::Invalid {
                         hint: "Missing tags/small install".to_owned(),
                     };
@@ -170,7 +177,7 @@ impl Game {
                     FolderValidation::Valid {
                         label: "Valid Myth III data",
                     }
-                } else if tags_dir.join("small.tag").is_file() {
+                } else if mandrake_common::find_ci_child_file(&tags_dir, "small.tag").is_some() {
                     FolderValidation::Invalid {
                         hint: "tags/small.tag is not a valid Myth III tag archive".to_owned(),
                     }
@@ -299,5 +306,83 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_case_tags_plugins_and_lowercase_patches_validate_across_games() {
+        let root = std::env::temp_dir().join(format!(
+            "mandrake-tag-mixed-case-validate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let m2 = root.join("myth2");
+        std::fs::create_dir_all(m2.join("Tags")).unwrap();
+        std::fs::create_dir_all(m2.join("Plugins")).unwrap();
+        let mut foundation_hdr = SBMonoHeader {
+            r#type: crate::tagset::TYPE_FOUNDATION,
+            version: 0,
+            name: [0; 32],
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [1, 2, 3, 4],
+            flags: 0,
+            size: SBMonoHeader::SIZE as u32,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let mut foundation_bytes = Vec::new();
+        foundation_hdr.write(&mut foundation_bytes).unwrap();
+        std::fs::write(m2.join("Tags").join("Small Install"), &foundation_bytes).unwrap();
+        for (name, ver) in [
+            ("patch 1.2", 2),
+            ("patch 1.3", 3),
+            ("patch 1.4", 4),
+            ("patch 1.5", 5),
+            ("patch 1.8 interface", 8),
+        ] {
+            write_patch_header(&m2.join("Plugins").join(name), ver);
+        }
+        assert_eq!(Game::detect(&m2), Some(Game::Myth2));
+        assert_eq!(Game::Myth2.normalize_game_dir(&m2.join("Tags")), m2);
+        assert_eq!(
+            Game::Myth2.validate_game_dir(Some(&m2)),
+            FolderValidation::Valid {
+                label: "Valid Myth II data"
+            }
+        );
+
+        let tfl = root.join("tfl");
+        std::fs::create_dir_all(tfl.join("Tags")).unwrap();
+        std::fs::write(
+            tfl.join("Tags").join("TAGS.GOR"),
+            crate::tfl::gor::tests::gor(&[(b"mesh", b"00tm", b"x")]),
+        )
+        .unwrap();
+        assert_eq!(Game::detect(&tfl), Some(Game::Tfl));
+        assert_eq!(
+            Game::Tfl.validate_game_dir(Some(&tfl)),
+            FolderValidation::Valid {
+                label: "Valid TFL data"
+            }
+        );
+
+        let m3 = root.join("myth3");
+        std::fs::create_dir_all(m3.join("Tags")).unwrap();
+        foundation_hdr.signature = SBMonoHeader::SIG_DNG2;
+        let mut m3_bytes = Vec::new();
+        foundation_hdr.write(&mut m3_bytes).unwrap();
+        std::fs::write(m3.join("Tags").join("SMALL.TAG"), &m3_bytes).unwrap();
+        assert_eq!(Game::detect(&m3), Some(Game::Myth3));
+        assert_eq!(
+            Game::Myth3.validate_game_dir(Some(&m3)),
+            FolderValidation::Valid {
+                label: "Valid Myth III data"
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
