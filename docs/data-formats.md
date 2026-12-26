@@ -117,12 +117,16 @@ JSON response parsing for room-resolution endpoints (`RoomControlJson`, `parse_r
 
 ### 1.8 Shared paths, world primitives, desktop helpers, and crash-report redaction
 
-- `data_dirs`, `user_dirs`, and `legacy_config`: cross-platform game-folder discovery (Myth II,
-  TFL, Myth III), portable vs OS configuration directory resolution, and one-time migration from the
-  legacy `myth2-sourceport` config folder.
-- `game_options`, `world` (`WorldPoint`, `ObjectPlace`, `ChannelObject`, client-only `LocalRandom`),
-  and `stop` (`Stop`): deterministic option bitflags and pure value types shared below the sims.
-- `desktop` (non-`wasm32`): OS file/folder/confirmation dialogs, `open_in_os`, atomic file replacement
+- `data_dirs`, `user_dirs`, `fs_ci`, and `legacy_config`: cross-platform game-folder discovery
+  (Myth II, TFL, Myth III), case-insensitive filesystem and VFS path resolvers
+  (`resolve_ci_dir_or_join`, `find_ci_child`, `vfs_resolve_ci_dir`, `vfs_resolve_ci_file`), portable
+  vs OS configuration directory resolution, and one-time migration from the legacy
+  `myth2-sourceport` config folder.
+- `game_options`, `game_types`, `world` (`WorldPoint`, `ObjectPlace`, `ChannelObject`, client-only
+  `LocalRandom`), and `stop` (`Stop`): deterministic option bitflags, multiplayer game-type IDs and
+  names, and pure value types shared below the sims.
+- `desktop` (non-`wasm32`): OS file/folder/confirmation dialogs, `open_in_os` (reaping helper child
+  processes without zombies), `open_url` (validated with `parse_http_url`), atomic file replacement
   (`write_replacing`), process launching (`LaunchCommand`, `run_mandrake_blocking`), and bounded
   output capture (`BoundedTailBuffer`).
 - `report`: opt-in bug/crash report envelope, deterministic PII redaction (usernames, home paths, IP
@@ -548,7 +552,8 @@ exact splitting (any run of NUL/LF/CR ends a string, so empty lines are not stri
 optional `text` tag named `"mandrake.preset.toml"` (bounded to `256 KiB` before reading, sliced at
 the first NUL via `mesh_links::text_bytes`, decoded as UTF-8 with Mac Roman fallback, and
 CR/CRLF-normalized) to ship unified lighting/fog/water/projectile-lighting presets inside the
-read-only archive (`mandrake_client::conf::presets`).
+read-only archive (`mandrake_conf::preset_sidecar::EMBEDDED_PRESET_TAG_NAME`,
+`mandrake_client::conf::presets`).
 
 **`font`** (`font::FontTag`): a 64-byte definition: `u32` flags, `i16` ascent, descent, leading,
 `i32` glyph count `0x0c`, glyph data offset and size `0x10`/`0x14`, four style font FourCCs at
@@ -721,13 +726,17 @@ the folder the player picks, mounted at `/game` in the `MemoryVfs`.
     bagrada metaserver                                    metaserver component (type 7)
     Myth II Interface (800x600)                           interface plugin (type 5), optional
     <map and unit plugins>                                type 1, used only when a game names them
+  local/                                                  optional loose tag overrides (solo & save restores;
+    formations/                                           also read in live MP unless --no-local / --formation-addon stock)
+    observer constants/                                   client-side camera constants unless --no-local / --camera-addon
+  bots/                                                   optional per-map tactical bot sidecars (<mesh>.bot.toml, <mesh>.policy.toml)
   preferences/
     metaserver plugin                                     the chosen metaserver component's name (bytes)
     game 2, sound, ...                                    the original's preference files
   recordings/                                             films (mandrake_session::films::FOLDER)
   saved games/                                            saves (mandrake_session::saves::FOLDER)
   veterans/                                               veteran files for network games
-  cutscenes/                                              Smacker films named by mesh headers
+  cutscenes/                                              Smacker / QuickTime films named by mesh headers
 ```
 
 Without `medium install` or `large install` the lists simply skip them, but the landscape

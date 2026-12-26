@@ -140,10 +140,11 @@ it through `set_listener`.
 defines `TflLevelSound`. TFL levels reuse `MapSound` with `[display.tfl] sound_rules` (`SoundRules::TFL`
 for TFL 1.5's 4 one-shot channels and forward listener, or Myth II's 5-channel rules by default).
 
-**Myth III.** `m3_audio.rs` handles both level audio (reusing `SoundManager`, `resolve_reverb_preset`,
-and `SharedAudio` for 3D one-shots and ambient sound markers) and `M3MenuSound` (menu music, briefing
-narration, and epilogue tracks decoded from `movies/*.mp3` via `decode_m3_mp3` /
-`mandrake_audio::decode_mp3_file`, plus UI sound effects). See [myth3.md](myth3.md).
+**Myth III.** `m3/audio.rs` handles both level audio (reusing `SoundManager`,
+`resolve_reverb_preset`, and `SharedAudio` for 3D one-shots and ambient sound markers) and
+`M3MenuSound` (menu music, briefing narration, and epilogue tracks decoded from `movies/*.mp3` via
+`decode_m3_mp3` / `mandrake_audio::decode_mp3_file`, plus UI sound effects). See
+[myth3.md](myth3.md).
 
 ## Cutscenes
 

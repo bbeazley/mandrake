@@ -88,8 +88,8 @@ A replacement must:
 - map pointer coordinates itself, as described above;
 - leave the game flow to `Session`.
 
-`crates/mandrake-session/tests/second_front_end.rs` is a minimal second front end that drives the whole
-flow. Read it first.
+`crates/mandrake-session/tests/all/second_front_end.rs` is a minimal second front end that drives the
+whole flow. Read it first.
 
 A replacement does **not** cover these, which stay in the client:
 
@@ -98,7 +98,7 @@ A replacement does **not** cover these, which stay in the client:
 - **The Fallen Lords' menus.** They run inside `mandrake_session::Session` (via
   `Session::new_tfl`), but drive a TFL-specific front end: `mandrake_dialogs::tfl::TflDialogs`,
   whose `frame(&Session, &MenuInput) -> MenuOutput` returns `Action`s rather than going through
-  `FrontEnd`. Replacing them means changing `crates/mandrake-dialogs/src/tfl.rs` and
+  `FrontEnd`. Replacing them means changing `crates/mandrake-dialogs/src/tfl/` and
   `crates/mandrake-client/src/tfl/shell.rs` too.
 
 ## mandrake-dialogs internals
@@ -132,7 +132,7 @@ interface)`. Each dialog comes from these tags:
 
 `Resources::dialog(id)` loads one dialog.
 
-**Core** (`src/core.rs`).
+**Core** (`src/core/{mod,blit,dialog,host,stack}.rs`).
 - `Dialog` is built with `Dialog::new(def, id, flags, res)`. Its methods include `set_enabled`,
   `set_visible`, `set_focus`, `press_item`, `set_background` and `redraw`.
 - `DialogStack` provides `push`, `pop`, `top`, `find_mut`, `event`, `tick`, `place` and
@@ -169,14 +169,14 @@ interface)`. Each dialog comes from these tags:
 | `save_film` | Name prompt for saving a film |
 | `film_report` | Carnage report |
 | `unit_trading` | Modeless network unit trading (the only `modeless_rect` user) |
-| `net_player` | Network player setup |
+| `net_player`, `login_fields` | Network player setup and shared metaserver login/password/save-password state (`LoginFieldsState`, reused across Myth II, TFL `tfl/net.rs`, and Myth III `m3/net/`) |
 | `net_join` | Host, join by address, LAN list |
 | `join_failed`, `lobby_failed`, `net_notice`, `plugins_missing`, `plugins_download`, `plugin_fetch` | Join, post-lobby notice (`HostLost`, `LoadFailed`), missing-plugin, server-download, and curated-registry/M2PT plugin-fetch confirmation & progress dialogs |
 | `lobby` | Lobby |
 | `game_options` | Host's game options |
 | `net_postgame` | Network postgame |
 | `end_barrier` | Wait-for-everyone at a network game's end |
-| `metaserver/` | Myth II metaserver screens (`server_select`, `progress` / `prdn`, `room` / `medi`, `password` / `gapd`, `find_player`, `player_info`, `url_prompt` / `meud`) |
+| `metaserver/` | Myth II metaserver screens (`controller::GenericMetaserverController<S>` / `MetaserverUiStyle` parameterized across Myth II, TFL `tfl/metaserver.rs`, and Myth III `m3/metaserver/`, plus `server_select`, `progress` / `prdn`, `room` / `medi`, `password` / `gapd`, `find_player`, `player_info`, `url_prompt` / `meud`) |
 
 Some kinds have no dialog: `Playing` without an overlay, `Cutscene` and `Quit`. For these
 `screens::open` returns `None`. `answer_to_unbuilt_screen` in the client answers
@@ -235,18 +235,25 @@ pause overlay itself.
 
 These are drawn by the client into overlay layers, using the original game's interface tags:
 
-- **`hud.rs`**: `Hud`, the status bar at the top and the control bar at the bottom. `BarId`,
-  `Button` and `HudEvent` (`Pause`, `Help`, `OverheadMap`, `Command`) describe them. The module also
-  has the frame-rate display (`FpsDisplay`) and the score table.
+- **`hud.rs` (`unit_info.rs`)**: `Hud`, the status bar at the top and the control bar at the bottom.
+  `BarId`, `Button` and `HudEvent` (`Pause`, `Help`, `OverheadMap`, `Command`) describe them. In
+  multiplayer games and multiplayer film replays across Myth II (`unit_info.rs`), TFL
+  (`tfl_hud_selection.rs`), and Myth III (`m3/hud/`, from `M3MonsterSnapshot::owner_player`),
+  selecting units shows the owning player's name in the status bar alongside unit health, kills, and
+  status. The module also has the frame-rate display (`FpsDisplay`) and the score table.
 - **`command_bar.rs`**: the control bar's commands (`BarAction`: whisper, ally, the general orders,
   special, formation), the console prompts (`ConsolePrompts`) and chat packing.
 - **`console.rs`**: `Console`, the message lines and chat history, and `ConsoleInput`, the chat
   line. It also handles narration subtitles. In-game chat has no command interpreter; the dot
-  commands (`.version`, `.count`, `.plugins`, `.ping`, `.bot`, ...) exist in lobby and network
-  postgame chat (`mandrake_session::chat_commands::DotCommand`), while live client settings live in
-  the separate drop-down settings console (`dev_console/`, opened with `Shift+Backquote` / `~`; see
-  [client.md](client.md)).
-- **`minimap.rs`**: the overhead map, including Shift+drag resizing (`begin_resize`, `resize_drag`).
+  commands (`.version`, `.count`, `.plugins`, `.ping`, `.help`, plus dedicated-server `.bot`/`.bots`,
+  `.mode`/`.modes`, `.map`/`.maps`, and `.next` forwarded privately to player 0 on `is_our_server`
+  lobbies) exist in lobby and network postgame chat (`mandrake_session::chat_commands::DotCommand`),
+  while live client settings live in the separate drop-down settings console (`dev_console/`, opened
+  with `Shift+Backquote` / `~`; see [client.md](client.md)).
+- **`minimap.rs`**: the overhead map, including direct move and attack orders across Myth II, TFL
+  (`tfl_minimap.rs`), and Myth III (`m3/hud/minimap.rs`) — right-click/drag in
+  `modern_mouse_controls` or `Option + Left-Click` in classic mouse controls, plus `Shift` waypoint
+  queueing — and `Shift+drag` dynamic resizing (`begin_resize`, `resize_drag`).
 - **`interface_setup.rs`**: loads the bars and the overhead map and lays them out (`load_hud`,
   `load_minimap`, `layout_interface`). `interface_state.rs` holds the selection-box and health-bar
   inputs.
@@ -258,9 +265,11 @@ These are drawn by the client into overlay layers, using the original game's int
 
 The Fallen Lords' status bar (`tfl_hud.rs`) reuses `mandrake_dialogs::core::Dialog`, `Resources` and
 `ThreeSlice`, and TFL's multiplayer and metaserver dialogs live in `mandrake_dialogs::tfl/`
-(`net.rs` `nesp`/`Inet`, `metaserver.rs` `medi`/`prdn`/`gapd`/`meud`, `lobby.rs` `ne#1`,
-`options.rs` `nepd`, `endi.rs`, `notice.rs`). Myth III's menus use `mandrake_dialogs::m3::M3Dialogs`
-(which implements `FrontEnd` on a `1600x1200` canvas, bridged by `m3_menu.rs` and `m3_menu_net.rs`,
-covering solo, multiplayer `net`/`metaserver`/`lobby`/`options`/`unit_trading`/`postgame`, films,
-and saves), and its in-game bars, overhead map, and unit sets live in `m3_hud/` (`mod.rs`,
-`bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`; see [myth3.md](myth3.md)).
+(`net.rs` `nesp`/`Inet`, `metaserver.rs` `medi`/`prdn`/`gapd`/`meud` via `TflMetaserverController`,
+`lobby.rs` `ne#1`, `options.rs` `nepd`, `endi.rs`, `notice.rs`). Myth III's menus use
+`mandrake_dialogs::m3::M3Dialogs` (which implements `FrontEnd` on a `1600x1200` canvas, bridged by
+`m3/menu/` and `m3/menu_net.rs`, covering solo, multiplayer `m3/net/`, `m3/metaserver/` via
+`M3MetaserverController`, `lobby`, `options`, `unit_trading`, `postgame`, films, and saves), and its
+in-game bars, overhead map, and unit sets live in `m3/hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`,
+`minimap.rs`, `strings.rs`; see [myth3.md](myth3.md)). Integration tests for `mandrake-dialogs` live
+in one consolidated binary at `crates/mandrake-dialogs/tests/all/main.rs`.

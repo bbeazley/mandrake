@@ -68,7 +68,7 @@ The code expects a TFL 1.5 install: the retail data (the 1.2 CD's `.gor` archive
   `lighting/*.toml`) in `<tfl dir>/tags/plugins/`, as well as embedded `"mandrake.preset.toml"`
   `text` tags inside `.gor` plugins (including swap-in `.256` landscape colormaps via
   `landscape_tag` / `landscape_file`), are discovered and live-watched automatically by
-  `mandrake-client` (`conf/presets.rs`).
+  `mandrake-client` (`conf/presets/`, backed by `mandrake_conf::preset_sidecar`).
 - The install is treated as **read-only**. The client writes its own TFL films to
   `<config dir>/tfl/RECO` (`our_films_dir` in `tfl_live.rs`), and Saved Films lists those before
   the install's. Campaign progress goes to `mandrake_session::tfl::TFL_PROGRESS_FILE` in the config
@@ -654,8 +654,20 @@ clients:
   - Game joins use no-greeting metaserver streams (`Endpoint::join_metaserver` /
     `Endpoint::join_over_metaserver_as`), and TFL hosts support metaserver reverse-connect proxy
     peers (`Endpoint::accept_outbound_peer`) with `is_private_or_special_ip` SSRF validation.
-  - Post-game team registration (`tfl_game_player_teams_from_sim`) and scoring
-    (`tfl_game_score_from_sim`) build on `mandrake_session::metaserver_scoring`.
+  - Post-game team registration (`build_tfl_game_player_teams`) and scoring
+    (`build_tfl_game_score_packet`) build on `mandrake_session::metaserver_scoring` across both the
+    client and `mandrake-server` (`[metaserver]` `MYTH1` dedicated-host auto-registration).
+- **Dedicated server & tactical bots (`mandrake-server`, `mandrake-bot`):**
+  - `mandrake-server` (`game_kind = "tfl"`, `drivers/tfl.rs`, `tfl_game.rs`) hosts headless TFL
+    lobbies with `.tflrec` film recording (whose filenames `stats::sidecar_path` normalizes alongside
+    `.m2rec`/`.m3rec`), per-entry `[[game.rotation]]` `plugins` `.gor` support, lobby `.bot`/`.bots`,
+    `.help`, `.mode`/`.modes`, `.map`/`.maps`, and `.next` chat commands, loopback `[control]`, and
+    optional `[metaserver]` auto-registration.
+  - `mandrake-bot` (`TflWorldView`) drives server-side and standalone (`mandrake-bot --game tfl`)
+    tactical AI bots across all 13 non-co-op multiplayer modes (`0..=12`, preserving surviving
+    veterans across rematches), and `mandrake-bot-arena --game tfl` runs multi-threaded TFL
+    benchmarks and parameter/policy training (`<game_dir>/bots/<mesh>.bot.toml` and `.policy.toml`
+    sidecars).
 
 ## Menus and session (`mandrake_session::tfl`)
 
@@ -713,9 +725,9 @@ What a TFL run reuses and what is its own:
 | shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl/shell.rs` + `tfl/game_scene.rs`, `TflApp`, reporting active `game_tick()` to the hang watchdog), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
 | menus | the dialog engine, `mandrake_session::Session` (`Session::new_tfl`), the cutscene player, the post-game page, shared `app/menu_sound.rs` | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs` |
 | sim state to drawing | `world_view::WorldView`, read by every drawing module; the interpolation between ticks | the adapter `world_view/tfl.rs` and `TflReplay` (`tfl_game.rs`), which work out each object's colours when it appears |
-| rendering | the frame's passes, the model renderer, the sprite path, point-light & directional sun shadows, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local.rs` with `Rules::Tfl`), fog, lighting, projectile lighting, and enhanced water config (keys `tfl.map` / `[water.tfl.map.*]` / `[projectile_lighting.tfl.*]` and unified plugin presets) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl/scene/{mod,cache,cull,ground,look,passes,weather}.rs`) |
-| interface | score line layout (`scores.rs`), `F10` Film Theater replay HUD (`replay_hud/`, `tfl/replay_theater.rs`) | status bar and HUD (`tfl_hud.rs`), score table (`tfl_hud_scores.rs`), the 8-bit overhead map (`tfl_minimap.rs`) |
-| input | the controls file, camera keys and observer, selection rules with TFL's parameters (`SelectionRules::TFL`, `ClientRules::TFL`) | TFL's mouse and selection (`tfl_input.rs`, `tfl/input.rs`); TFL's default key sets as presets (`mandrake_conf::controls_tfl`, `controls_tfl.rs`) |
+| rendering | the frame's passes, the model renderer, the sprite path, point-light & directional sun shadows, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local/` with `Rules::Tfl`), fog, lighting, projectile lighting, and enhanced water config (keys `tfl.map` / `[water.tfl.map.*]` / `[projectile_lighting.tfl.*]` and unified plugin presets) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl/scene/{mod,cache,cull,ground,look,passes,weather}.rs`) |
+| interface | score line layout (`scores.rs`), `F10` Film Theater replay HUD (`replay_hud/`, `tfl/replay_theater.rs`) | status bar and HUD (`tfl_hud.rs`, `tfl_hud_selection.rs`, including owning player name on selected units in multiplayer and replays), score table (`tfl_hud_scores.rs`), the 8-bit overhead map (`tfl_minimap.rs`, including direct move/attack orders and `Shift` waypoints) |
+| input | the controls file, camera keys and observer, modern mouse controls, overhead minimap order dispatch, selection rules with TFL's parameters (`SelectionRules::TFL`, `ClientRules::TFL`) | TFL's mouse and selection (`tfl_input.rs`, `tfl/input.rs`); TFL's default key sets as presets (`mandrake_conf::controls_tfl`, `controls_tfl.rs`) |
 | sound | the mixer and `mandrake_audio::SoundManager` (`SoundRules::TFL` or Myth II's rules via `[display.tfl] sound_rules`) | the sim's sound events played by `tfl_sound.rs` |
 | live game and films | the film command stream | `tfl_live.rs` (the solo game, 30 ticks a second, recording `LAST RECORDING`), `tfl_live_film.rs` (the solo film header) |
 

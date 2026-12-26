@@ -85,19 +85,19 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 | `monster_matching` | Pairing of the local player's monsters with destinations or targets before a command is sent (live games only; a film holds the result) |
 | `attack_ai` | Monster attack AI: attack definitions, target choice, TARGET command execution |
 | `engine_attack` | Attack choice, aim and release inside the monster loop; the `CombatHost` trait through which an attack launches a projectile mid-update |
-| `engine_damage` | Damage amount, damage to objects, hit reactions, kills, dropped ammunition |
+| `engine_damage/` | Split across `mod.rs`, `hit.rs`, `status_modes.rs`, `death.rs`: damage amount, damage to objects, hit reactions and status modes, kills, dropped ammunition |
 | `combat` | `CombatState`, `CombatDefinitions`, `CombatEvent` (events for the client), damage rolls, the version-dependent probability test |
-| `flight` | Projectiles in flight in the `Simulation`: the projectile stage, `FlightState`, object history for interpolation, `ProjectileView` for the renderer |
+| `flight/` | Split across `mod.rs`, `history.rs`, `collision.rs`, `step.rs`, `detonate.rs`: projectiles in flight in the `Simulation`, `FlightState`, object history for interpolation, collision checks, `detonate_record` / `detonate_record_hit`, `ProjectileView` for the renderer |
 | `projectiles` | The flight model: ballistic launch, `FlightTerrain`, collision with objects, terrain and media |
 | `projectile_groups` | Projectile groups and projectile creation |
-| `explosions` | Delayed area damage records and the explosion stage |
+| `explosions/` | Split across `mod.rs`, `sim_scan.rs`, `sim_hit.rs`, `engine_scan.rs`, `engine_hit.rs`: delayed area damage records, victim scans, and the explosion stage |
 | `lightning` | Lightning records (beams from projectiles with a lightning definition) |
 | `fire` | Burning cells, their spread, and the mirror groups (flame and smoke records) |
 | `particles` | The weather particle system's intensity clock (the particles themselves are the client's) |
 | `mesh_effects` | Travelling waves that move mesh vertex heights |
 | `model_effects`, `model_animations`, `models` | Model effects started by map actions; flip-book model animations (gates, drawbridges, windmills); the mesh cells models block |
 | `connectors` | Walls between scenery posts, taken down when a post is gone |
-| `carried_objects` | Giving a monster an object, pick-ups, inventories, artifacts |
+| `carried_objects/` | Split across `mod.rs`, `morph.rs`, `pickup.rs`, `launch_and_lifecycle.rs`, `inventory_cmds.rs`: giving a monster an object, artifact morphs, pick-ups, inventories (`Inventory` / `InventoryDrop` / `InventoryPrev` / `InventoryNext`), artifacts |
 | `artifact_order` | `LoadOrder { artifacts, projectiles }`: the order of artifact and projectile definitions as the map load reaches them |
 | `tutorial_heal` (private) | Tutorial-specific healing rule |
 | `flags` | Flags and goals of the multiplayer game types (capture the flag, Rugby goal-crossing scoring, and similar) |
@@ -313,9 +313,11 @@ The client calls the queue functions with monster identifiers and world-unit poi
 `Simulation::queue_local_movement` (`LocalMovement`, built by `Simulation::local_move_click` and
 `Simulation::local_movement_header`), `queue_local_general` (`LocalGeneral`: Stop, Hold, Scatter,
 Retreat), `queue_local_target` (`LocalTarget`), `queue_local_attack_location`
-(`LocalAttackLocation`), `queue_local_pick_up` (`LocalPickUp`), `queue_local_ally`, and the
-network helpers `queue_unit_adjustment` and `queue_detach`. They go on `Simulation::local_commands`
-(`QueuedCommand`), unstamped.
+(`LocalAttackLocation`), `queue_local_pick_up` (`LocalPickUp`), `queue_local_inventory`
+(`LocalInventory`), `queue_local_inventory_drop` (`LocalInventoryDrop`), `queue_local_ally`, and
+the network helpers `queue_unit_adjustment` and `queue_detach` (with `QueuedCommand::Packet`
+handling pre-encoded packets such as `Rotation`, `InventoryPrev`, `InventoryNext`, `Sync`, and
+`SyncFormation`). They go on `Simulation::local_commands` (`QueuedCommand`), unstamped.
 
 At the start of the next body, `stamp_local_commands` gives each one tick
 `current_tick + command_lead` and the local player's index, passes it through the tutorial's
@@ -468,13 +470,14 @@ in `MapActions::camera_actions` for the client.
 
 ### Projectiles, explosions, lightning, fire, particles, effects
 
-- `flight` / `projectiles` / `projectile_groups`: projectile records are created by attacks,
+- `flight/` / `projectiles` / `projectile_groups`: projectile records are created by attacks,
   projectile groups and markers (including collection-less projectiles whose sequence indices
   normalize to `[-1, -1, -1]` and take no shape RNG draws or terrain stains); each tick
   `update_projectile_flight` moves them (gravity, drag, wind), tests collisions with objects,
-  terrain, media and models, and detonates them via `detonate_engine_record` (damage, groups,
-  stains, fire, lightning, and chained detonations). Objects that come to rest become dormant
-  objects (`flight::DormantObject`) that can be picked up or woken by explosions.
+  terrain, media and models, and detonates them via `detonate_record` / `detonate_record_hit`
+  (`flight/detonate.rs`: damage, groups, stains, fire, lightning, and chained detonations). Objects
+  that come to rest become dormant objects (`flight::DormantObject`) that can be picked up or woken
+  by explosions.
 - Respawned or dynamically shown monsters track lifecycle order via monotonic `creation_seq`
   watermarks and rebuild their unit and movement state cleanly on respawn.
 - `explosions`: area damage with a delay grows an explosion record's radius each tick and damages

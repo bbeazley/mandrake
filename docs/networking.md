@@ -465,8 +465,10 @@ After a game, the sim's surviving units' monster initializers (`Simulation::mons
 with the co-op adjustment applied) are given to the host (`Host::set_vets`). At the next start,
 `HostLobby::start_vets` builds a type-8 VETS message when the gameplay version is at least
 `VETS_MIN_VERSION` (0x87a) and the options have both `OPTION_VETERANS` and `OPTION_VETS`; it is
-**sent only in a co-operative game**, before the description. With none built, option 0x40 is
-cleared from the description. A TFL game has no VETS message.
+**sent only in a co-operative game**, before the description. With none built, or whenever non-co-op
+roster changes occur across Myth II, TFL, or Myth III (or `OPTION_VETERANS` is cleared in
+`Host::set_after_game`), option 0x40 (`CARRY_VETERANS`) and buffered `vets` are cleared so all peers
+build identical tick-0 initializers. A TFL game has no VETS message.
 
 ### The film of a network game
 
@@ -517,8 +519,9 @@ without the 2-byte UDP greeting and optional metaserver foundation-checksum chec
 outbound TCP `TcpStream` (opened by a host in answer to a metaserver reverse-connect
 `HostProxyConnect` request) through the same `M2PT` peek demuxer into the host's peer table without
 a UDP greeting. Dedicated hosts also expose virtual bot management (`add_bot`, `remove_bot`,
-`bot_ids`, `send_bot_command`, `set_bot_evict_cap`) and peer plugin sharing controls
-(`peer_plugins_state`, `set_peer_plugin_config`, `set_peer_shared_plugins`).
+`bot_ids`, `bot_team_mode`, `set_bot_team_mode`, `send_bot_command`, `set_bot_evict_cap` — evicting
+a virtual bot for an incoming human only in the pregame lobby, never mid-game) and peer plugin
+sharing controls (`peer_plugins_state`, `set_peer_plugin_config`, `set_peer_shared_plugins`).
 `Endpoint::poll(now_ms)` reads every socket, accepts connections, answers LAN queries while
 advertising, and polls the state machine; `Endpoint::flush` sends; `Endpoint::wait(timeout)` sleeps
 until something arrives; `Endpoint::leave` closes. `Endpoint::joiner` / `joiner_mut` give our own
@@ -629,11 +632,15 @@ lobby packets. The public API is re-exported directly under `mandrake_net::plugi
 - **Protocol v1 framing:** `M2PT` connections carry a 1-byte version (`M2PT_VERSION = 1`)
   and 1-byte opcode/status (`Query { checksums }` -> `Offer { plugins }`, `Fetch { checksum }` ->
   `FileData` followed by raw bytes, or structured `Error`).
-- **Timeouts & cancellation (`fetch_peer_plugin_to_writer`):** Fetch connections enforce
-  the caller's header timeout (`M2PT_HEADER_TIMEOUT = 5 s` by default) while reading the response
-  header, then switch to `500 ms` socket read polling (`M2PT_BODY_POLL_TIMEOUT`) bounded by a
-  `30 s` zero-progress deadline (`M2PT_TRANSFER_IDLE_TIMEOUT`) so user cancellation exits within
-  `<= 500 ms`.
+- **Timeouts, bounded deadlines & cancellation (`query_peer_plugins`, `fetch_peer_plugin_to_writer`):**
+  Both host `read_request` and client `read_response_header` enforce wall-clock 5 s total deadlines
+  (`M2PT_HEADER_TIMEOUT = 5 s`), and `query_peer_plugins` accepts a `cancel: &AtomicBool` for prompt
+  cancellation. When worker slots are saturated (`Err(Busy)`), `spawn_m2pt_worker` keeps the
+  accepted stream non-blocking for a best-effort error write + `Shutdown::Both` so `Endpoint::poll`
+  can never block. `OP_FETCH` transfers switch to `500 ms` socket read polling
+  (`M2PT_BODY_POLL_TIMEOUT`) bounded by both a `30 s` zero-progress idle deadline
+  (`M2PT_TRANSFER_IDLE_TIMEOUT`) and a sliding-window minimum throughput deadline so stalled peers
+  and user cancellations exit promptly.
 - **Opt-in & security guards:** Peer uploads default to **off** (`PeerPluginServerConfig`:
   `allow_peer_uploads = false`) and disabled hosts reject `M2PT` connections immediately before
   blocking on request header reads. Enabled hosts advertise only active third-party `TYPE_PLUGIN`
@@ -731,12 +738,13 @@ Myth III (`mandrake_net::m3`) carries `M3_HOST_OBSERVER` (`0x10000`), archive/pl
 `Joiner::m3_new_game`, `Host::m3_start_preview`), and player-index mapping (`m3::player_order`,
 `m3::player_index`).
 
-## Test binaries
+## Test binaries (`host_peer`, `join_peer`)
 
-`src/bin/` has two small headless command-line tools that host or join a game with no sim (they
-send the default SYNC_FORMATION, answer both barriers and record a film of the stamped commands).
-They are development aids for checking wire compatibility by hand against other copies of the game;
-nothing else depends on them, and the client and server don't use them.
+`src/bin/host_peer.rs` and `src/bin/join_peer.rs` are two small headless command-line tools that
+host or join a game with no sim (they send the default SYNC_FORMATION, answer both barriers and
+record a film of the stamped commands). They are development aids for checking wire compatibility
+by hand against other copies of the game; nothing else depends on them, and the client and server
+don't use them.
 
 ## Verifying changes
 

@@ -34,13 +34,14 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 | `mandrake_session::text` | `Text`: Mac Roman bytes with the font's `|` style codes |
 | `mandrake_session::films` | the recordings folder: `FilmFolder`, `FilmFile`, `FilmGame`, film file operations |
 | `mandrake_session::saves` | the saved games folder: `SaveFolder`, `SaveFile`, save naming and writing |
-| `mandrake_session::chat_commands` | the lobby's dot commands (`.version`, `.vets`, ...) |
+| `mandrake_session::chat_commands` | the lobby's dot commands (`.version`, `.vets`, `.bot`/`.bots`, `.help`, `.mode`/`.modes`, `.map`/`.maps`, `.next`, ...) |
 | `mandrake_session::net` | multiplayer screen data and rules, `NetRequest`, `NetEvent`, `NetGameStart` |
+| `mandrake_session::lobby_validation` | TFL and Myth III lobby description and plugin-checksum validators (`check_tfl_description*`, `resolve_tfl_plugin_for_checksum`, `check_m3_description*`, `validate_m3_plugin_checksums`) shared with `mandrake-server` and `mandrake-bot` |
 | `mandrake_session::plugin_fetch` | missing-plugin resolution and confirmation modal state (`PluginFetchModal`, `PluginFetchSource`, `PluginFetchConfirmItem`, `PluginFetchEvent`, `MissingPluginSpec`, `format_bytes`) |
 | `mandrake_session::m3_in_m2` | Myth III multiplayer mapsets mounted inside Myth II lobbies (`M3InM2NetCatalog`, `Session::set_m3_in_m2`) |
-| `mandrake_session::metaserver` | metaserver session state machine (`MetaserverSession`, `MetaserverScreen`, `MetaserverAction`, `MetaserverRequest`, `MetaserverSessionEvent`, `MetaserverSettings`, `MetaserverConfig`, `MetaserverStartupTarget`, `MetaserverStartupAction`, `check_game_compatibility_with_tfl`) |
-| `mandrake_session::metaserver_scoring` | shared metaserver scoring and chunked recording-upload builders (`GameScoreSnapshot`, `build_game_player_teams`, `build_game_score_packet`, `MetaserverRecordingStream`) reused across Myth II, TFL, and `mandrake-server` |
-| `session::net_flow` (private, `src/net_flow.rs`) | the multiplayer state transitions, part of `Session` |
+| `mandrake_session::metaserver` (`src/metaserver/{mod,actions,compat,config,hosting_join,protocol,types,wire_state}.rs`) | metaserver session state machine (`MetaserverSession`, `MetaserverScreen`, `MetaserverAction`, `MetaserverRequest`, `MetaserverSessionEvent`, `MetaserverSettings`, `MetaserverConfig`, `MetaserverStartupTarget`, `MetaserverStartupAction`, `check_game_compatibility_with_tfl`) |
+| `mandrake_session::metaserver_scoring` | shared metaserver scoring, dropped-player matching, and chunked recording-upload builders (`GameScoreSnapshot`, `build_game_player_teams*`, `build_game_score_packet*`, `build_myth2_game_player_teams*`, `build_myth2_game_score_packet*`, `build_tfl_game_player_teams`, `build_tfl_game_score_packet`, `build_m3_game_player_teams`, `build_m3_game_score_packet`, `MetaserverRecordingStream`) reused across Myth II, TFL, Myth III, and `mandrake-server` |
+| `session::net_flow` (private, `src/net_flow/{mod,connect_host,match_lifecycle,metaserver_bridge,plugins,setup_actions,wire_events}.rs`) | the multiplayer state transitions, part of `Session` (with shared subgame action dispatch across `tfl_flow.rs` and `m3_flow.rs`) |
 | `mandrake_session::net_game` | `NetLoop`: one network game's loop on an endpoint, shared by client and server |
 | `session::solo_flow` (private, `src/solo_flow.rs`) | Shared solo campaign, film, and saved-game flow helpers used across Myth II, TFL, and Myth III |
 | `mandrake_session::tfl` + `tfl_flow.rs` | TFL's menus and lobby/plugin helpers (`Session::new_tfl`, `Session::set_tfl`, `Session::set_tfl_external_plugins`), see [tfl.md](tfl.md) |
@@ -63,7 +64,7 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 The client's frame loop, in order:
 
 1. `let screen = session.screen();`
-2. `let out = front_end.frame(&screen, &FrameInput { now_ms, size, events, sound_busy, shift_held });`
+2. `let out = front_end.frame(&screen, &FrameInput { now_ms, size, events, sound_busy, shift_held, ctrl_held });`
 3. for each `Action` in `out.actions`: `session.act(action)`; play `out.sounds` (`SoundCue`).
 4. for each `Request` in `session.take_requests()`: do it, and later answer with
    `session.game_event(...)` where the request says so.
@@ -78,9 +79,10 @@ Rules of the boundary:
 - **The front end reads only `Screen`.** It holds no game state of its own beyond what it needs
   to draw (cursor, focus, scroll). `FourCC` values in screens are always game data tags (a mesh,
   its art, a sound), never dialog or control ids, so a non-original interface can use them.
-- **No key is named on the game side.** `Action::NewGame { all_levels }` carries the result of
-  "Shift held" as the front end sampled it; `Action::Quicksave` is sent by whoever checked the
-  key binding.
+- **No key is named on the game side.** `Action::NewGame { all_levels, include_secret }` carries
+  the result of `"Shift held"` (`all_levels`) and `"Shift+Ctrl held"` (`include_secret`, unlocking
+  secret campaign levels across Myth II, TFL, and Myth III) as the front end sampled them;
+  `Action::Quicksave` is sent by whoever checked the key binding.
 - **Actions that do not apply are ignored**, logged at debug level. A front end may send anything
   at any time.
 - `Session::front_end_has_input` is true everywhere except in play with no dialog open: the client
@@ -89,8 +91,8 @@ Rules of the boundary:
 
 `FrontEnd` is in `mandrake_session::front_end` and names no wgpu type. Drawing is a separate trait,
 `mandrake_render::DrawInterface`; the client combines both (`crates/mandrake-client/src/app/shell_menu.rs`).
-`crates/mandrake-session/tests/second_front_end.rs` is a minimal non-drawing front end that walks a
-whole campaign path through the trait; use it as the template for a new interface.
+`crates/mandrake-session/tests/all/second_front_end.rs` is a minimal non-drawing front end that
+walks a whole campaign path through the trait; use it as the template for a new interface.
 
 ## Screens
 
@@ -212,12 +214,13 @@ where the two games' epilogues differ; `rules::postgame_with` takes either.
 
 ### The level list rule
 
-`rules::level_list(entries, visited, current, all_levels)` reproduces the original New Game list:
+`rules::level_list` / `level_list_with_secret(entries, visited, current, all_levels, include_secret)`
+reproduces the original New Game list:
 
 - Only entries with `ENTRY_SOLO` are considered. Without `all_levels` (Shift not held) only
-  `ENTRY_LISTED` entries without `ENTRY_OPEN_HIDDEN` are listed. Alternate levels
+  `ENTRY_LISTED` entries without `ENTRY_OPEN_HIDDEN` are listed. Secret/alternate levels
   (`ENTRY_EXTRA_ALTERNATE` in `ListEntry::extra_flags`, or the two hard-coded alternate meshes) are
-  listed only once visited.
+  listed once visited, or immediately when `include_secret` (Shift+Ctrl) is true.
 - The list is sorted by `order`. A row is selectable if Shift is held, it is visited (by mesh and
   plugin checksum together) or current, it has `ENTRY_OPEN_HIDDEN`, its order is the lowest, or
   its order ends in 01 (the first level of each hundred).
@@ -237,8 +240,8 @@ mesh header: briefing art and text, captions, narration, post art, next and alte
 ambient sounds, flags, objectives, hints, cutscene names), the difficulties, the hint tabs and
 general hints, the menu music, the campaign-end narration, and the network mapsets. A tag that
 does not resolve is `None` in the catalog, so the session never has to ask. Tests build a
-`Catalog` by hand (`crates/mandrake-session/tests/common/mod.rs`), which is why no session test needs
-game data.
+`Catalog` by hand (`crates/mandrake-session/tests/all/common/mod.rs`), which is why no session test
+needs game data.
 
 ## Saved Films
 
@@ -353,13 +356,15 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
 - `Action::SaveReplay` in `endi` copies the last recording as `Netgame- <name>`
   (`net::NETGAME_FILM_PREFIX`).
 - `chat_commands` implements the dot commands typed into lobby chat (`chat_commands::parse` into
-  `DotCommand`). Their output goes only to this machine's chat list, with one exception:
-  `DotCommand::Bot(Text)` (`.bot ...`) whispers to player 0 via
-  `Request::NetChatTo(ChatTo::Player(0), ...)` so dedicated servers can act on it. `.savevets` /
-  `.loadvets` write and read veterans tables in the `veterans` folder
+  `DotCommand`). Client-only commands print only to this machine's chat list, while dedicated-server
+  commands whisper privately to player 0 via `Request::NetChatTo(ChatTo::Player(0), ...)` when
+  `is_our_server` is in `net.lobby.players`: `DotCommand::Bot(Text)` (`.bot` / `.bots`),
+  `DotCommand::Server(Text)` (`.mode`, `.modes`, `.map`, `.maps`, `.next`), and `DotCommand::Help`
+  (`.help`, which prints local help and also forwards `.help` to player 0 on `is_our_server`
+  lobbies). `.savevets` / `.loadvets` write and read veterans tables in the `veterans` folder
   (`chat_commands::save_veterans`, `chat_commands::load_veterans`).
 
-### Metaserver session and shared scoring (`metaserver.rs`, `metaserver_scoring.rs`)
+### Metaserver session and shared scoring (`metaserver/`, `metaserver_scoring.rs`)
 
 `mandrake_session::metaserver::MetaserverSession` models the Myth II, TFL, and Myth III metaserver
 screens with no sockets or GPU:
@@ -387,13 +392,17 @@ screens with no sockets or GPU:
   game, send chat, search players, query info, refresh buddies/order every
   `BUDDY_ORDER_REFRESH_INTERVAL_MS = 60_000`) and consumes `MetaserverSessionEvent`s produced by
   the client's `mandrake_net::metaserver::client::MetaserverClient`.
-- **Shared scoring core (`metaserver_scoring.rs`)**: turns a game's `NewGameData` and
-  `GameScoreSnapshot` (`ScorePlayerSnapshot`, `ScoreTeamRankingSnapshot`) into wire-ready
-  `GamePlayerTeams` (`build_game_player_teams`) and `GameScorePacket` (`build_game_score_packet`),
-  resolves player metaserver IDs (`player_records_from_new_game`, `resolve_player_metaserver_id`),
-  and chunks finished film bytes (`MetaserverRecordingStream`, `RECORDING_HEADER_CHUNK_SIZE = 1024`,
-  `RECORDING_COMMAND_CHUNK_SIZE = 1024`). Reused by Myth II client, TFL client, and dedicated
-  hosts (`mandrake-server`).
+- **Shared scoring core (`metaserver_scoring.rs`)**: turns a game's `NewGameData` (Myth II),
+  `TflNewGame` (TFL), or `M3RecordingHeader` (Myth III) and per-player/team snapshots
+  (`GameScoreSnapshot`, `ScorePlayerSnapshot`, `ScoreTeamRankingSnapshot`, `TflGameScoreInput`,
+  `M3GameScoreInput`) into wire-ready `GamePlayerTeams` (`build_game_player_teams*`,
+  `build_myth2_game_player_teams*`, `build_tfl_game_player_teams`, `build_m3_game_player_teams`)
+  and `GameScorePacket` (`build_game_score_packet*`, `build_myth2_game_score_packet*`,
+  `build_tfl_game_score_packet`, `build_m3_game_score_packet`), excludes `SERVER_MARK` observers
+  and `BOT_MARK` virtual bots while matching dropped players via a 3-pass name/slot resolver, and
+  chunks finished film bytes (`MetaserverRecordingStream`, `RECORDING_HEADER_CHUNK_SIZE = 1024`,
+  `RECORDING_COMMAND_CHUNK_SIZE = 1024`). Reused across Myth II, TFL, and Myth III clients and
+  dedicated hosts (`mandrake-server`).
 
 ### The network game loop (`net_game.rs`)
 
@@ -436,28 +445,32 @@ See [tfl.md](tfl.md).
 
 ## Verifying changes
 
-All of the following run with no game data:
+All of the following run with no game data (integration tests are consolidated into one binary at
+`crates/mandrake-session/tests/all/main.rs`):
 
 ```
 cargo test -p mandrake-session
 ```
 
-- `tests/flow.rs`: every step of the solo flow, with a stand-in client that reads the requests
+- `tests/all/flow.rs`: every step of the solo flow, with a stand-in client that reads the requests
   (menu buttons, New Game and the level list, briefings, loads, pause, postgame exits for each end
   code, campaign end, restart with the original veterans).
-- `tests/rules.rs`: `level_list` and `postgame` tables.
-- `tests/second_front_end.rs`: a whole campaign path driven only through `FrontEnd` and `Screen`.
-- `tests/net.rs`, `tests/net_tfl.rs`, `tests/net_m3.rs`, `tests/m3_in_m2.rs`: the multiplayer
-  screens and their transitions across Myth II, TFL, Myth III, and Myth III maps in Myth II, with
-  fake `NetEvent`s.
-- `tests/metaserver.rs`, `tests/metaserver_m3.rs`: metaserver login, rooms, compatibility checks,
-  startup targets, and game hosting/joining.
-- `tests/plugin_fetch.rs`: missing-plugin resolution, confirmation, cancellation, hot-mount catalog refresh, and auto-resume across Saved Films, multiplayer lobbies, and Metaserver rooms.
-- `tests/cutscenes.rs`, `tests/films.rs`, `tests/save_film.rs`, `tests/save_manage.rs`,
-  `tests/film_manage.rs`, `tests/quicksave.rs`, `tests/saves.rs`, `tests/save_game.rs`: the
-  folder screens and file operations, on films and saves the tests write into a temporary folder.
+- `tests/all/rules.rs`: `level_list` and `postgame` tables.
+- `tests/all/second_front_end.rs`: a whole campaign path driven only through `FrontEnd` and `Screen`.
+- `tests/all/net.rs`, `tests/all/net_tfl.rs`, `tests/all/net_m3.rs`, `tests/all/m3_in_m2.rs`: the
+  multiplayer screens and their transitions across Myth II, TFL, Myth III, and Myth III maps in
+  Myth II, with fake `NetEvent`s.
+- `tests/all/metaserver.rs`, `tests/all/metaserver_m3.rs`: metaserver login, rooms, compatibility
+  checks, startup targets, and game hosting/joining.
+- `tests/all/plugin_fetch.rs`: missing-plugin resolution, confirmation, cancellation, hot-mount
+  catalog refresh, and auto-resume across Saved Films, multiplayer lobbies, and Metaserver rooms.
+- `tests/all/cutscenes.rs`, `tests/all/films.rs`, `tests/all/save_film.rs`,
+  `tests/all/save_manage.rs`, `tests/all/film_manage.rs`, `tests/all/quicksave.rs`,
+  `tests/all/saves.rs`, `tests/all/save_game.rs`: the folder screens and file operations, on films
+  and saves the tests write into a temporary folder.
 - Unit tests in `films.rs` (sorting, naming), `saves.rs` (dates, zones, quicksave names),
-  `progress.rs` (the progress file) and `chat_commands.rs`.
+  `progress.rs` (the progress file), `lobby_validation.rs`, `metaserver_scoring.rs`, and
+  `chat_commands.rs`.
 
 A new screen or action should get a `flow.rs`-style test that drives `Session::act` and
 `Session::game_event` and checks `Session::screen` and `Session::take_requests`. For changes that

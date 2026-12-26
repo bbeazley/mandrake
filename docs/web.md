@@ -83,7 +83,7 @@ page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the cl
 
 | File | What it does |
 |---|---|
-| `mandrake-web-audio.js` | `M2WebAudio.attach(client, {workletUrl})`: creates an `AudioContext`, gives its sample rate to the game, then pumps `mix_audio` every 10 ms in 128-frame blocks and keeps about 2048 frames queued in the worklet. It falls back to a `ScriptProcessorNode`. The context is resumed on the first pointer or key event. |
+| `mandrake-web-audio.js` | `M2WebAudio.attach(client, {workletUrl})`: sets `navigator.audioSession.type = "playback"` (`preferPlaybackAudioSession`, so iOS Safari plays WebAudio even when the hardware silent switch is on), creates an `AudioContext`, gives its sample rate to the game, then pumps `mix_audio` every 20 ms in 512-frame blocks and keeps about 2560 frames queued in the worklet (falling back to a `ScriptProcessorNode`). Unlocks iOS/mobile Safari audio on the first touch/pointer/click/key gesture (`unlockAudioContext`, including a 1-frame buffer pulse) and automatically resumes foreground audio interruptions on `AudioContext` `statechange` / `visibilitychange`. |
 | `mandrake-audio-worklet.js` | `"m2-mixer-output"` worklet: plays the posted blocks and reports what it consumed. All mixing happens in wasm on the main thread. |
 | `mandrake-net-ws.js` | `installNet()` sets `globalThis.m2Net` (`open`, `state`, `take`, `send`, `close`, `url`, `why`), enforcing same-origin WebSocket targets (`wss:` on https) on public origins while permitting cross-port localhost URLs during local development. Also exports `sanitizeMetaserverParam` and `sanitizeExtraArgs`. |
 | `mandrake-report.js` | `installReporter(...)`: opt-in redacted bug/crash report UI (`globalThis.m2Report`), Proof-of-Work solver, offline bundle download, and `mandrake-reports` submission hook. |
@@ -101,8 +101,11 @@ preview; single-room deployments leave it hidden. The `/join/<room>` invite page
 
 1. Finds the data. If the site serves data, it uses `GET /game/list` and fetches the needed files,
    caching them in the browser's OPFS by version, so a second visit downloads nothing. Otherwise
-   (or with `?own`) it uses the player's own Myth II folder from a directory picker, copied into
-   OPFS.
+   (or with `?own`) it uses the player's own Myth II folder from a directory picker, preflighting
+   archive and plugin sizes against WASM `MemoryVfs` byte caps (`MAX_WASM_VFS_BYTES = 1 GiB` soft
+   budget, `MAX_HARD_WASM_VFS_BYTES = 1.5 GiB` hard limit on essential base/patch files, and
+   `MAX_SINGLE_OPTIONAL_PLUGIN_BYTES = 256 MiB` per optional plugin, skipping oversized optional
+   plugins so the 4 GB wasm32 address space is never exhausted) before copying into OPFS.
 2. Calls `add_game_file('/game/' + path, bytes)` for each file.
 3. Starts audio, then calls `start_game(['--archive', '/game/tags/small install', ...preset])`.
 
@@ -134,7 +137,7 @@ A browser can't open raw TCP sockets. Instead:
   protocol code is identical to native for both Myth II and TFL.
 - **Myth II and TFL metaserver client:** browsers connect to a metaserver through
   `mandrake-ws-proxy`'s allowlist-only metaserver bridge (`[metaserver]` in `proxy.toml`, default
-  path `DEFAULT_WEB_METASERVER_PATH = "/metaserver-ws"`). `crates/mandrake-client/src/metaserver.rs`
+  path `DEFAULT_WEB_METASERVER_PATH = "/metaserver-ws"`). `crates/mandrake-client/src/net/metaserver/`
   maps login, room, and game targets from `WebOrigin` (`web::site_origin`) into WebSocket URLs:
   - `web_bridge_login_url` → `<ws-origin>/metaserver-ws/login`
   - `web_bridge_room_url` → `<ws-origin>/metaserver-ws/room/<id>`
@@ -155,7 +158,7 @@ A browser can't open raw TCP sockets. Instead:
 The page needs a **secure context** (https, or `localhost`) for WebGPU and OPFS. `mandrake-ws-proxy`
 serves `web_root` (the built page) on port 8080. With the site data option it also serves
 `/game/list`, `/game/tags/*` and `/game/plugins/*` from the mounted game folder. The Docker image
-does all of this, so see the [README](../README.md#run-the-dedicated-server-docker). Terminate TLS
+does all of this, so see the [README](../README.md#docker-server--web-client). Terminate TLS
 in front of the container.
 
 ## Limits compared to native

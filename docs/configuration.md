@@ -1,9 +1,10 @@
 # Configuration
 
 The client has no Preferences screen. Its settings live in one TOML file, `mandrake.toml`,
-with one table per kind of setting. Shared parsing, typed presets, controls, and format-preserving
-TOML patching live in the pure-Rust crate `mandrake-conf` (`crates/mandrake-conf`), used by both
-`mandrake-client` and `mandrake-launcher`. The shipped values are
+with one table per kind of setting. Shared parsing, typed presets, unified `*.preset.toml` sidecar
+validation/patching, controls, and format-preserving TOML patching live in the pure-Rust crate
+`mandrake-conf` (`crates/mandrake-conf`), used by `mandrake-client`, `mandrake-launcher`,
+`mandrake-ballistic`, `mandrake-bot`, and `mandrake-server`. The shipped values are
 `crates/mandrake-client/mandrake.default.toml`, compiled in via `mandrake_conf::DEFAULT_CONF_TOML`;
 each module takes its table of it (`conf::shipped_table`). The player's file is merged over the
 shipped one, so it only needs the keys it changes, and a table left out keeps the shipped values. A
@@ -19,10 +20,10 @@ bad value or an unknown key is logged as a warning and skipped. It is never fata
 | `[sound]` | master volume, 3D spatial sound, HRTF binaural headphone mode, and EAX reverb mode | `settings`, `conf::parse_args` (`mandrake_conf::sound_preset_flags`) | at the start |
 | `[interface]` | windows, menus, cutscenes, TFL status bar and selection | `interface_config::load` | at the start |
 | `[controls]` (+ `controls.left_handed.toml`) | Myth II's key bindings and mouse options (`mandrake_conf::controls`) | `controls::load` | at the start |
-| `[fog]` | the height fog | `fog_config::load_native` | live |
+| `[fog]` | the height fog | `fog::config::load_native` | live |
 | `[lighting]` | real-time lighting, point-light shadows, and directional sun per map | `lighting::load_native` | live |
 | `[projectile_lighting]` | per-projectile, per-lightning, and per-plugin dynamic light, bloom, spark, shockwave, and ambient-pulse rules | `lighting::projectiles` | live |
-| `[water]` | the enhanced water (Myth II `[water.map.*]` and TFL `[water.tfl.map.*]`) | `water_config::load` | at a map's load |
+| `[water]` | the enhanced water (Myth II `[water.map.*]` and TFL `[water.tfl.map.*]`) | `water::config::load` | at a map's load |
 | `[tfl.controls]` | TFL's key bindings (built-in presets in `mandrake_conf::controls_tfl`) | `controls::tfl::load` | at the start |
 
 A table's text is cut out of the file line by line (`conf::table_text`, `mandrake_conf::slice_table`),
@@ -30,10 +31,10 @@ so a diagnostic names the file's own line.
 
 **Which file.** `--conf FILE` picks it: a bare name (`--conf mandrake.modernretro.toml`) is looked
 up beside the executable first (when present) and then in the OS config folder, a path with a folder
-is used as it is, and a named file that doesn't exist is an error. When `--conf` is given,
-`user_dirs::init_from_conf` also aligns the portable config directory to that file's parent (so
-`net_profile.toml`, `downloads/`, `logs/`, `crash/`, and launcher `shipped/` presets stay together
-with the chosen config file). Without `--conf` it is
+is used as it is, and a named file that doesn't exist is an error. When `--conf` points inside the
+user's config or portable directory, `user_dirs::init_from_conf` aligns the active config directory
+to that file's parent (keeping `net_profile.toml`, `downloads/`, `logs/`, `crash/`, and launcher
+`shipped/` presets together without polluting external template folders). Without `--conf` it is
 `mandrake.toml` beside the `mandrake` executable (or beside `Mandrake.app` on macOS) when that
 directory is writable (`conf::default_path`), otherwise `<base>/mandrake/mandrake.toml`
 (`user_dirs::config_dir`, where `<base>` is `$XDG_CONFIG_HOME`, else `$HOME/.config`, else
@@ -60,17 +61,19 @@ multiplayer profile intact. On Unix, `net_profile.toml` is written atomically wi
 
 **Writing a starting file & validating presets.** `--write-default-conf PATH` writes the shipped
 file, every table with its comments, and exits. `--check-preset PATH... [--strict]` validates
-unified `*.preset.toml` and legacy `*.lighting.toml` plugin sidecars headlessly (`conf/presets.rs`),
-reporting unknown keys, invalid ranges, and (with `--strict`) strict community-registry checks and
-warning-as-error exit codes.
+unified `*.preset.toml` and legacy `*.lighting.toml` plugin sidecars headlessly (`conf/presets/`,
+backed by `mandrake_conf::preset_sidecar`), reporting unknown keys, invalid ranges, and (with
+`--strict`) strict community-registry checks and warning-as-error exit codes.
 
-**Unified plugin preset sidecars (`conf/presets.rs`).** Plugins can ship or sync unified
-`*.preset.toml` sidecars (schema version 1, `SCHEMA_VERSION = 1`, max `256 KiB`) combining
-`[lighting]` (including directional sun keys), `[fog]`, `[water]`, and `[projectile_lighting]` in
-one file (legacy `*.lighting.toml` and shorthand `[map.*]` / `[proj.*]` / `[ligh.*]` / `[tfl.*]`
-tables remain supported). `mandrake-ballistic` (`--game myth2`) provides a live WYSIWYG Preset Studio
-for authoring, strict-validating, preserving untouched sections on sidecar re-export, and testing
-`*.preset.toml` files in `mandrake`. Sidecars are discovered from:
+**Unified plugin preset sidecars (`mandrake_conf::preset_sidecar`, `conf/presets/`).** Plugins can
+ship or sync unified `*.preset.toml` sidecars (schema version 1, `SCHEMA_VERSION = 1`, max
+`256 KiB`) combining `[lighting]` (including directional sun and swap-in `.256` colormap keys),
+`[fog]`, `[water]`, and `[projectile_lighting]` in one file (legacy `*.lighting.toml` and shorthand
+`[map.*]` / `[proj.*]` / `[ligh.*]` / `[tfl.*]` tables remain supported). `mandrake-ballistic`
+(`--game myth2`) reuses `mandrake_conf::preset_sidecar` for a live WYSIWYG Preset Studio for
+authoring, strict-validating, preserving untouched sections on sidecar re-export, embedding
+`"mandrake.preset.toml"` `text` tags in `.tag` plugins, and testing `*.preset.toml` files in
+`mandrake`. Sidecars are discovered from:
 
 1. `<config_dir>/presets/synced/*.toml` (community presets synced by `mandrake-launcher`),
 2. embedded `text` tags named `"mandrake.preset.toml"` inside active Myth II plugin monoliths
@@ -228,7 +231,7 @@ Module `interface_config.rs`, type `InterfaceConfig`.
 
 ## Height fog (`[fog]`)
 
-Module `fog_config.rs` (`FogConfig`, `FogLayer`, `FogSettings`), drawn by `crate::fog`. This applies
+Module `fog/config.rs` (`FogConfig`, `FogLayer`, `FogSettings`), drawn by `crate::fog`. This applies
 with `--fog on`, which is the default unless `--sampling linear` is used. With `--fog engine` the
 original game's depth fog is drawn instead and this table is ignored.
 
@@ -260,7 +263,7 @@ sets the patch clock, so a headless frame is reproducible.
 
 ## Lighting (`[lighting]`)
 
-Module `lighting.rs` (`LightingConfig`, `LightingLayer`, `MapLighting`, `DirectionalSun`). Real-time
+Module `lighting/config.rs` (`LightingConfig`, `LightingLayer`, `MapLighting`, `DirectionalSun`). Real-time
 lighting is on by default in both games (`--lighting off` disables it). The original maps are lit in
 their textures, so a map without a `[map.<mesh>]` table (in shipped defaults, an active plugin
 preset sidecar, or `mandrake.toml`) stays unlit unless `--lighting-darkness` or
@@ -331,7 +334,7 @@ sidecars, user local sidecars, shipped plugin overrides, user base, user plugin 
 
 ## Enhanced water (`[water]`)
 
-Module `water_config.rs` merges the table into `mandrake_render::water::WaterSettings`. It applies
+Module `water/config.rs` merges the table into `mandrake_render::water::WaterSettings`. It applies
 with `--water enhanced` or `--water low` (or `[display]` `water = "enhanced"` / `water = "low"`),
 and `--water-maps 85tl,...` limits that to the listed meshes; `[water.map.<mesh>]` (Myth II) and
 `[water.tfl.map.<mesh>]` (TFL) tables set keys for one map (in `mandrake.toml` or unified plugin
@@ -381,7 +384,7 @@ for what each stage draws. All lengths are in cells (512 world units) unless the
 | `ripple_strength` | `1.0` | Disturbance height scale |
 | `ripple_damping` | `0.8` | Share of a ripple's height lost per second |
 
-**Wind waves, gusts, shelter** (generated; one of the three named exceptions to the art rule)
+**Wind waves, gusts, shelter** (generated; one of the four named exceptions to the art rule)
 | Key | Default | Meaning |
 |---|---|---|
 | `wind_ripples` | `true` | FFT wind-wave cascades in the surface normal |
@@ -449,7 +452,7 @@ for what each stage draws. All lengths are in cells (512 world units) unless the
 
 Shipped per-map water tables: `[water.map.85tl]` and `[water.map.85tn]` (peat lake tannins).
 The river-bed repaint is cached at `$XDG_CACHE_HOME/myth2/water-bed/` (else `~/.cache/...`),
-keyed by a hash of its inputs (`water_bed.rs`).
+keyed by a hash of its inputs (`water/bed.rs`).
 
 ---
 
@@ -503,7 +506,7 @@ write inside the game directory.
 | `[plugins]` `registry_url` | HTTPS URL of a curated JSON or TOML plugin registry manifest (`schema_version = 1`; default `""`, disabling remote registry fetches; optional local `<config_dir>/plugin-registry.toml` sidecar still works) | `--plugin-registry` |
 | `[plugins]` `allowed_hosts` | Host allowlist for registry manifests, plugin downloads, and HTTP redirects (default `["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]`) | none |
 | `[plugins]` `allow_peer_uploads` | `false` (default): opt-in toggle allowing a hosting Myth II lobby to offer and transfer active third-party `TYPE_PLUGIN` files to connecting Mandrake joiners over `M2PT` | `--allow-peer-plugin-uploads` (`on`/`off`) |
-| Invite & room CLI options | Direct invite deep-link and browser room entry (`mandrake_conf::invite_url`): `--open-url <mandrake://...>` (explicit confirmation before resolving over HTTPS and joining), `--room <CODE>` (browser `?room=CODE` launch) | `--open-url`, `--room` |
+| Invite, lobby & room CLI options | Direct invite deep-link, interactive lobby join, and browser room entry (`mandrake_conf::invite_url`): `--join-lobby <HOST:PORT>` (opens a windowed session straight into the multiplayer lobby for `<HOST:PORT>` across Myth II, TFL, and Myth III, honoring `--net-password`; unlike session-less `--net-join`, returns cleanly to menus on leave/postgame), `--open-url <mandrake://...>` (explicit confirmation before resolving over HTTPS and joining), `--room <CODE>` (browser `?room=CODE` launch) | `--join-lobby`, `--open-url`, `--room` |
 | In-game settings console startup | Start with the drop-down settings console (`dev_console/`) already open (`Shift+Backquote` (`~`) toggles interactively; also drawn in `--headless --screenshot` captures) | `--console-open` |
 | `mandrake_conf::PRESET_KEYS` | All 22 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `night_brightness`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `ao`, `detail_textures`, `hd_sprites`, `async_streaming`, `stream_budget_mb`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
 | `[experimental]` `m3_maps_in_myth2` | Off-by-default experimental option (`false`) enabling Myth III multiplayer maps inside Myth II (Mandrake-to-Mandrake only) | `--experimental-m3-maps`, `--m3-map <NAME>`, `--m3-balance <NAME>`, `--import-m3-mp-assets <DIR>` |
@@ -554,7 +557,7 @@ format-preservingly patched so comments and unknown keys survive):
 | `game` | `"soulblighter"` | Active game tab: `"soulblighter"` (Myth II), `"tfl"`, or `"myth3"` | — |
 | `preset` | `"shipped:modernretro"` | Fallback selected preset (`"shipped:modernretro"`, `"shipped:original"`, or `"custom:<name>"`; bare `"modernretro"`, `"original"`, or `"<name>"` and legacy `last_preset` are also accepted on load) | — |
 | `myth2_preset`, `tfl_preset`, `myth3_preset` | unset | Optional per-game default presets (`"shipped:..."` or `"custom:<name>"`) overriding `preset` when switching games | — |
-| `extra_args` | `""` | Extra command-line flags appended when launching `mandrake` (one-off `Join Invite...` `--net-join` and `Replay Film...` `--replay` quick-launches append temporary session flags without modifying `extra_args`) | — |
+| `extra_args` | `""` | Extra command-line flags appended when launching `mandrake` (one-off `Join Invite...` / `Join Server` `--join-lobby` and `Replay Film...` `--replay` quick-launches append temporary session flags without modifying `extra_args`) | — |
 | `report_url` | unset | Optional custom `mandrake-reports` HTTP(S) endpoint URL for opt-in bug/crash report submissions | — |
 | `check_updates_on_startup` | `true` | Check GitHub Releases silently on launcher startup (`false` disables automatic checks) | — |
 | `dismissed_update_tag` | unset | Optional release tag dismissed from the startup update banner | — |
@@ -578,13 +581,17 @@ format-preservingly patched so comments and unknown keys survive):
 `mandrake-launcher`, inside `Mandrake Ballistic.app` / `Mandrake.app` on macOS, or on `PATH`) so
 Myth II Studio / Preset Studio and Myth III Editor can be opened from Games & Folders, Per-Map
 Options, or the Plugins inspector (forwarding `--game`, `--m2-data`, `--m3-data`, `--theme`, and
-optional `--plugin`). Its Bagrada tab (`bagrada_api/`) provides a live multi-title Bagrada
-Metaserver API v1 lobby for browsing rooms, linking an account via device code, chatting/whispering,
-and launching straight into Myth II, TFL, or Myth III rooms and hosted games while staying
-connected in companion mode, and its footer and Advanced tab also provide one-off `Join Invite...`
-(`mandrake://join/...`, `mandrake://tcp/...`, `https://<host>/join/<room>`, `https://<host>/?room=<room>`,
-or direct `<host>:<port>`, with explicit confirmation and SSRF-safe HTTPS `/api/rooms/<room>`
-resolution) and `Replay Film...` quick-launching without altering `extra_args`.
+optional `--plugin`). Its **Bagrada** tab (`bagrada_api/`, `app/bagrada_tab/`) provides a live
+multi-title Bagrada Metaserver API v1 lobby for browsing rooms, linking an account via device code,
+chatting/whispering, and launching straight into Myth II, TFL, or Myth III rooms and hosted games
+while staying connected in companion mode. Its **Server** tab (`server_host.rs`, `app/server_tab.rs`)
+manages a local `mandrake-server` process backed by `<config_dir>/server.toml` (preserved across
+self-updates, with live bounded log viewing, graceful shutdown before updates/repairs, and one-click
+**Join Lobby** via `mandrake --join-lobby 127.0.0.1:<port>`). Its footer and Advanced tab also
+provide one-off `Join Invite...` (`mandrake://join/...`, `mandrake://tcp/...`,
+`https://<host>/join/<room>`, `https://<host>/?room=<room>`, or direct `<host>:<port>`, with
+explicit confirmation, SSRF-safe HTTPS `/api/rooms/<room>` resolution, and `--join-lobby` launching)
+and `Replay Film...` quick-launching without altering `extra_args`.
 
 ### Map, preset, and tag editor (`ballistic.toml`)
 
@@ -594,19 +601,42 @@ resolution) and `Replay Film...` quick-launching without altering `extra_args`.
 
 ### Dedicated server settings & bot profiles (`server.toml` & `.bot.toml` / `.policy.toml` sidecars)
 
-`mandrake-server` supports optional top-level `lobby_message` (trimmed, non-empty string whispered
-to each human player upon joining the lobby alongside the bot welcome line), `bot_params`, and
-`bot_policy` TOML paths in `server.toml` (with `bot_params` and `bot_policy` overridden by
-`--bot-params <PATH>` and `--bot-policy <PATH>` on the command line). Under `[game]`, optional `unit_trading` (`true`/`false`) sets or clears the `UNIT_TRADING` option
-flag and optional `planning_time_seconds` (`0..=600`) sets the pre-game planning timer (converted
-to 30 Hz ticks). Optional `[[game.rotation]]` tables define an ordered map/mode rotation: each
-entry takes a required 4-character ASCII `map` tag and optional `game_type` (`0..=15`) and
-`time_limit_minutes` (`1..=240`) overrides (falling back to `[game]`'s defaults). When configured,
-ownerless autohost lobbies automatically advance to the next entry after each completed game, and
-players (owner-only when a game owner is present) can advance immediately in lobby chat with
-`.next` or `!next`:
+`mandrake-server` reads `server.toml` (explicit path, `./server.toml`, `<exe_dir>/server.toml`, or
+`<config_dir>/server.toml` written by `mandrake-launcher`'s Server tab; see
+[server.md](server.md#config-file-mandrake_serverconfig) for every key). Key server settings
+include:
+
+- **Top-level:** `game_kind` (`"myth2"` | `"tfl"` | `"myth3"`), `data_dir`, optional `plugins_dir`,
+  `port`, `name`, `films_dir`, `work_dir`, `download_url`, `tfl_wire` / `tfl_plugin` /
+  `tfl_data_words`, `experimental_m3_maps` / `myth3_data` / `m3_maps_dir` / `m3_assets_dir`,
+  optional `lobby_message` (trimmed non-empty string whispered privately to each human player
+  joining the lobby alongside the bot welcome line), and optional `bot_params` / `bot_policy` TOML
+  paths (overridden by `--bot-params <PATH>` and `--bot-policy <PATH>`).
+- **`[game]`:** `map` (4-character mesh tag), optional `plugins = ["Plugin Name", ...]` (resolved
+  with wire checksums for the initial lobby and inherited by rotation entries unless overridden),
+  `game_type` (`0..=15`), `time_limit_minutes` (`1..=240`), `planning_time_seconds` (`0..=600`,
+  converted to 30 Hz ticks), `difficulty`, `max_players`, `cooperative` (`0x80`), `unit_trading`
+  (`0x1000`), `veterans` (`0x20`, clearing `0x40` when `false`), and `password`.
+- **`[[game.rotation]]`:** ordered map/mode rotation entries, each taking a required 4-character
+  `map` tag and optional `game_type`, `time_limit_minutes`, and `plugins` overrides across Myth II,
+  TFL, and Myth III (omit `plugins` to inherit `[game] plugins` / `tfl_plugin`, or set `plugins = []`
+  to return to stock maps; Myth II also auto-attaches `Patch 1.8.5 Maps` or `m3_in_m2` virtual
+  plugins when needed). Ownerless autohost lobbies advance automatically after each completed game,
+  and players (owner-only when an owner is present) can advance immediately in lobby chat with
+  `.next` or `!next`:
 
 ```toml
+lobby_message = "Welcome! Type .help for lobby commands."
+
+[game]
+map = "85gi"
+plugins = []
+game_type = 0
+time_limit_minutes = 10
+planning_time_seconds = 0
+unit_trading = false
+veterans = false
+
 [[game.rotation]]
 map = "85gi"
 game_type = 0
@@ -616,12 +646,13 @@ time_limit_minutes = 10
 map = "87lb"
 game_type = 2
 time_limit_minutes = 15
+plugins = []
 ```
 
-When `bot_params` or `bot_policy` is unset or unreadable, the server also checks plugin sidecars
-next to active plugins in reverse load order (`<plugin_path>.bot.toml`,
+When `bot_params` or `bot_policy` is unset or unreadable, `mandrake-bot` (`resolve_bot_overrides`)
+checks plugin sidecars next to active plugins in reverse load order (`<plugin_path>.bot.toml`,
 `<plugin_dir>/<plugin_stem>.bot.toml`, and `.policy.toml`) followed by per-map sidecars under
 `<game_dir>/bots/<mesh>.bot.toml` and `<mesh>.policy.toml`, falling back to built-in game defaults
 on missing or invalid files. See
-[server.md](server.md#dedicated-server-bots-mandrake_serverbot) for the full `mandrake-bot-arena`
-mod-training workflow.
+[server.md](server.md#dedicated-server-bots--lobby-chat-commands-mandrake-bot-mandrake_serverlobby)
+for the full `mandrake-bot-arena` mod-training workflow.

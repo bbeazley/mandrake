@@ -95,7 +95,7 @@ Myth III supports deterministic lockstep multiplayer (native dialogs, all 14 gam
 ### Quality-of-Life Shortcuts
 - **`~` (`Shift + Backquote`)** opens the floating in-game settings console for live visual, audio, control, and plugin/preset tuning (`save` persists modified settings to `mandrake.toml`).
 - **`F6`** toggles the top status bar across Myth II, TFL, and Myth III (`Shift+F6` toggles the bottom control bar in Myth II).
-- **Modern mouse controls (opt-in):** enable **Modern Mouse Controls** in `mandrake-launcher`'s Controls tab, the `~` console, or `[controls.options] modern_mouse_controls = true` for left-click select / band-select and right-click move / attack.
+- **Modern mouse controls (opt-in):** enable **Modern Mouse Controls** in `mandrake-launcher`'s Controls tab, the `~` console, or `[controls.options] modern_mouse_controls = true` for left-click select / band-select and right-click move / attack (including right-click move/attack orders directly on the overhead minimap across Myth II, TFL, and Myth III; `Option+Left-Click` issues minimap orders in classic controls).
 - **Shift+drag** the overhead minimap to resize it dynamically (as in the original Myth II 1.8.5 engine).
 - **Ctrl + / Ctrl -** adjusts the interface zoom level and persists it to `mandrake.toml` (and adjusts launcher UI scale `75%`–`200%` in `mandrake-launcher`).
 - **`[` / `]`** adjusts night-map ambient brightness (`-50%` to `+100%`) while keeping dynamic lighting and point-light shadows active, and persists `[display] night_brightness` to `mandrake.toml` (also adjustable via **Darken / Brighten** buttons in `mandrake-launcher`).
@@ -148,6 +148,9 @@ cargo build --release --locked -p mandrake-ballistic --bin mandrake-ballistic
 # Dedicated server, WebSocket proxy & standalone metaserver (self-hosted multiplayer)
 cargo build --release --locked -p mandrake-server --bin mandrake-server --bin mandrake-ws-proxy --bin mandrake-metaserver
 
+# Standalone network/metaserver AI bot client & headless bot benchmark/trainer (crates/mandrake-bot)
+cargo build --release --locked -p mandrake-bot --bin mandrake-bot --bin mandrake-bot-arena
+
 # Data inspection tools (tag archives & recordings)
 cargo build --release --locked -p m2-tag-dump -p m2-rec-dump
 
@@ -169,6 +172,7 @@ Run `mandrake --help` for the full list. Common flags:
 | `--m3-data DIR` | Path to your Myth III folder (containing `tags/small.tag`) |
 | `--plugin NAME` | Load an installed Myth II or Myth III `.tag` plugin (repeatable) |
 | `--no-local` | Disable default single-player loose tag overrides from `local/` (Myth II & Myth III; always disabled in multiplayer and replays) |
+| `--formation-addon AUTO\|STOCK\|NAME` / `--camera-addon AUTO\|STOCK\|NAME` | Select custom or stock formation (`local/formations/`) and camera (`local/observer constants/`) add-ons |
 | `--conf FILE` | Use an alternate config file (e.g. `mandrake.original.toml`) |
 | `--write-default-conf FILE` | Write all shipped settings with comments, then exit |
 | `--check-preset PATH... [--strict]` | Validate unified `*.preset.toml` / `.lighting.toml` sidecars without opening a window, then exit |
@@ -183,7 +187,8 @@ Run `mandrake --help` for the full list. Common flags:
 | `--3d-sound on\|off\|hrtf` / `--hrtf on\|off` / `--reverb auto\|on\|off` | Control 3D spatial audio, MIT KEMAR binaural headphone HRTF, and EAX reverb (`auto` skips outdoor presets) |
 | `--play MESH --difficulty 0..4` | Jump straight into a solo level (e.g. `cr01`) |
 | `--replay NAME` | Replay a film from `recordings/` |
-| `--net-host PORT` / `--net-join HOST:PORT` | Host or join a TCP/IP game (default port `3453`) |
+| `--join-lobby HOST:PORT` | Launch straight into the windowed multiplayer lobby for `HOST:PORT` (returns cleanly to menus on leave/postgame) |
+| `--net-host PORT` / `--net-join HOST:PORT` | Host or join a direct TCP/IP game without menus (default port `3453`) |
 | `--room CODE` / `--open-url URL` | Join a hosted multi-room lobby by room code or open a `mandrake://` room invite link (prompts before connecting) |
 | `--metaserver-plugin NAME` / `--metaserver-host ADDR` | Select a type-7 metaserver plugin or override the metaserver login host / WebSocket bridge URL |
 | `--metaserver-room ID` / `--metaserver-join-host USER` / `--metaserver-join-game NAME` / `--metaserver-host-game` / `--metaserver-guest` | Connect directly to a metaserver room, join a hosted game, or open the host screen on startup (Myth II, TFL, and Myth III) |
@@ -194,14 +199,14 @@ Run `mandrake --help` for the full list. Common flags:
 
 ## Self-Hosting: Dedicated Server, Local AI Bots & Web Client
 
-Every release archive ships **`mandrake-server`** (`mandrake-server.exe` on Windows) alongside `server.example.toml` for zero-config local and LAN Myth II hosting (including tactical AI bots), and the full server + WebSocket proxy (`mandrake-ws-proxy`) + WebGPU browser client (`mandrake-web`) can also be self-hosted via Docker or from source.
+Every release archive ships **`mandrake-server`** (`mandrake-server.exe` on Windows) alongside `server.example.toml` for zero-config local and LAN hosting (powered by **`crates/mandrake-bot`**, which also builds the standalone `mandrake-bot` network/metaserver bot client and `mandrake-bot-arena` headless benchmark/trainer), and the full server + WebSocket proxy (`mandrake-ws-proxy`) + WebGPU browser client (`mandrake-web`) can also be self-hosted via Docker or from source.
 
 ### Local / LAN Dedicated Server & AI Bots (Zero Config)
 
-1. Run **`mandrake-server.exe`** (Windows) or **`./mandrake-server`** (macOS / Linux) with no arguments. It automatically finds your Myth II 1.8.5 folder (beside the executable, via `[game] myth2_data` from `mandrake-launcher`, or via `MYTH2_DATA_DIR`) and hosts `"Myth II Server"` on TCP port `3453`.
-2. In Mandrake (or original Myth II 1.8.5), open **Multiplayer → Join Game** and join **`"Myth II Server"`** (`127.0.0.1:3453`). The first Mandrake player to join owns the lobby and can change maps, modes, and plugins in **Game Options**.
-3. Type **`.bot 3`** in Myth II lobby chat (or `!bot 3` from original Myth II 1.8.5) to add tactical AI bots in Body Count, Last Man on the Hill, or King of the Hill (`.bot 0` to clear).
-4. To customize the port, server name, password, TFL / Myth III hosting, or metaserver auto-registration, copy `server.example.toml` to `server.toml` beside `mandrake-server` (preserved across launcher updates) or pass `mandrake-server my-server.toml`.
+1. Run **`mandrake-server.exe`** (Windows) or **`./mandrake-server`** (macOS / Linux) with no arguments (or start a local server directly from `mandrake-launcher`'s **Server** tab). It automatically finds your Myth II 1.8.5 folder (beside the executable, via `[game] myth2_data` from `mandrake-launcher`, or via `MYTH2_DATA_DIR`) and hosts `"Myth II Server"` on TCP port `3453`.
+2. In Mandrake (or original Myth II 1.8.5, TFL 1.5, or Myth III 1.3.1), open **Multiplayer → Join Game** (or run `mandrake --join-lobby 127.0.0.1:3453`) and join **`"Myth II Server"`**. The first Mandrake player to join owns the lobby and can change maps, modes, and plugins in **Game Options** or via lobby chat (`.help`, `.mode`, `.map`, `.next`).
+3. Type **`.bot 3`** (or **`.bots 3`**) in lobby chat (or `!bot 3` from original clients) to add tactical AI bots across **all 13 non-co-op multiplayer modes** (`Body Count`, `Steal the Bacon`, `Last Man on the Hill`, `Scavenger Hunt`, `Flag Rally`, `Capture the Flag`, `Balls on Parade`, `Territories`, `Captures`, `King of the Hill`, `Stampede`, `Assassin`, and `Hunting`) in **Myth II, TFL, and Myth III** — e.g. `.bot 3 hard`, `.bot 4 team`, or `.bot 0` to clear.
+4. To customize the port, server name, password, `[[game.rotation]]` map rotations, TFL / Myth III hosting, or Myth II / TFL / Myth III metaserver auto-registration, copy `server.example.toml` to `server.toml` beside `mandrake-server` (preserved across launcher updates) or pass `mandrake-server my-server.toml`.
 
 ### Docker (Server + Web Client)
 
@@ -212,7 +217,7 @@ MYTH2_DATA="/path/to/Myth II" docker compose -f docker/compose.yaml up -d
 curl -s http://127.0.0.1:8080/healthz                # ok
 ```
 
-- **Port `3453/tcp`** accepts native Mandrake and original 1.8.5 clients (dedicated hosts can also auto-register Myth II and Myth III lobbies with a metaserver via `[metaserver]` in `server.toml`), and **ports `3460–3467/tcp`** serve on-demand multi-room lobbies when `M2_ROOMS_ENABLED=1` (`3454/tcp` for optional TFL hosting).
+- **Port `3453/tcp`** accepts native Mandrake and original 1.8.5 clients (dedicated hosts can also auto-register Myth II, TFL, and Myth III lobbies with a metaserver via `[metaserver]` in `server.toml`), and **ports `3460–3467/tcp`** serve on-demand multi-room lobbies when `M2_ROOMS_ENABLED=1` (`3454/tcp` for optional TFL hosting).
 - **Port `8080`** (bound to `127.0.0.1` by default) serves the WebGPU web client, `/join/<room>` room invite links & web room picker, `/myth2-ws` game proxy, and optional allowlist-only `/metaserver-ws` metaserver bridge; place behind HTTPS for remote players.
 - Set **`M2_SITE_DATA=1`** only with data you are permitted to distribute (such as the Myth II demo).
 

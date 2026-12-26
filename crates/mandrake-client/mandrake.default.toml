@@ -1,5 +1,5 @@
-# Myth II source port settings (Myth II and The Fallen Lords): mandrake.toml, every setting with
-# its shipped value.
+# Myth II source port settings (Myth II, The Fallen Lords, and Myth III): mandrake.toml, every
+# setting with its shipped value.
 #
 # The client reads mandrake.toml beside the mandrake executable (or beside Mandrake.app on
 # macOS) when writable, else in the OS config folder, or the file --conf FILE names: a bare
@@ -20,13 +20,15 @@
 # ---------------------------------------------------------------------------------------------
 # [game]: which game a run plays and where the games' data is (read at the start, before the data
 # is opened). Nothing is set here. Lowest first, what decides each is: the shipped behaviour, your
-# file, the environment (MYTH2_DATA_DIR, TFL_DATA_DIR), then the flags (--game, --archive,
-# --tfl-data). A relative folder is relative to this file's folder.
+# file, the environment (MYTH2_DATA_DIR, TFL_DATA_DIR, MYTH3_DATA_DIR), then the flags (--game,
+# --archive, --tfl-data, --m3-data). A relative folder is relative to this file's folder.
 # ---------------------------------------------------------------------------------------------
 [game]
-# "soulblighter" (Myth II: Soulblighter; "myth2" works too) or "tfl" (Myth: The Fallen Lords), as
-# --game. By default a TFL film or a --tfl-data folder that holds TFL means tfl, else soulblighter.
-# One file serves both games: leave game out and start The Fallen Lords with --game tfl.
+# "soulblighter" (Myth II: Soulblighter; "myth2" works too), "tfl" (Myth: The Fallen Lords), or
+# "myth3" (Myth III: The Wolf Age; "m3" works too), as --game. By default a Myth III archive /
+# --m3-data folder means myth3, a TFL film or a --tfl-data folder holding TFL means tfl, else
+# soulblighter. One file serves all three games: leave game out and start TFL or Myth III with
+# --game tfl or --game myth3.
 # game = "soulblighter"
 # Myth II's game folder (the one holding tags/ and plugins/), as MYTH2_DATA_DIR. By default the
 # current folder, else data/ beside the mandrake executable. A folder starting with ~/ is in your
@@ -35,6 +37,10 @@
 # The Fallen Lords' game folder (the one holding tags/*.gor), as --tfl-data / TFL_DATA_DIR. By
 # default TFL in a Steam Proton prefix, else Myth_TFL in the current folder.
 # tfl_data = "~/Games/Myth_TFL"
+# Myth III: The Wolf Age's game folder (the one holding tags/small.tag and plugins/ffPatch.tag),
+# as --m3-data / MYTH3_DATA_DIR. By default Myth III beside the executable, in a Steam Proton
+# prefix, or "Myth III - The Wolf Age" in the current folder.
+# myth3_data = "~/Games/Myth III"
 
 # ---------------------------------------------------------------------------------------------
 # [display]: the loose settings and the command-line settings a whole setup takes. Nothing is set
@@ -419,10 +425,11 @@ modern_mouse_controls = false       # left click/drag selects; right click moves
 #
 # Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
 # `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
-# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can also define `[fog]`,
-# `[fog.default]`, `[fog.map.<mesh tag>]`, and `[fog.tfl.map.<mesh tag>]`, layered between these
-# shipped defaults and your `mandrake.toml` (CLI flags still win over all layers), and re-applied
-# live when `mandrake.toml` reloads.
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`), as well as embedded `text`
+# tags named `"mandrake.preset.toml"` inside active Myth II and TFL plugin archives, can also
+# define `[fog]`, `[fog.default]`, `[fog.map.<mesh tag>]`, and `[fog.tfl.map.<mesh tag>]`, layered
+# between these shipped defaults and your `mandrake.toml` (CLI flags still win over all layers),
+# and re-applied live when `mandrake.toml` reloads.
 # ---------------------------------------------------------------------------------------------
 [fog]
 
@@ -527,8 +534,9 @@ softness = 0.5
 #
 # Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
 # `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
-# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can define per-map ambient
-# lighting with `[lighting]`, `[lighting.default]`, `[lighting.map.<mesh tag>]`, and
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`), as well as embedded `text`
+# tags named `"mandrake.preset.toml"` inside active Myth II and TFL plugin archives, can define
+# per-map ambient lighting with `[lighting]`, `[lighting.default]`, `[lighting.map.<mesh tag>]`, and
 # `[lighting.tfl.map.<mesh tag>]` (plus legacy `[map.<mesh tag>]` / `[tfl.map.<mesh tag>]`
 # shorthand, scoped by optional top-level `game = "myth2" | "tfl"`, default `"myth2"`), layered
 # between these shipped defaults and your `mandrake.toml` (CLI flags still win over all layers),
@@ -542,6 +550,11 @@ softness = 0.5
 #   sun_intensity = 0.0               # directional sunlight boost on lit surfaces, 0.0..=3.0
 #   sun_shadow_strength = 0.0         # cast shadow darkening factor, 0.0..=1.0
 #   sun_softness = 1.0                # contact-hardening penumbra softness, 0.0..=3.0 (0 = fixed contact PCF)
+#
+# Optional swap-in `.256` landscape colormap & neutral shading overrides (when --lighting is not off):
+#   neutral_landscape_shading = false # desaturate mesh landscape_shading dark/light tint to grayscale
+#   landscape_tag = "abcd"            # map tables only: 4-char .256 tag ID replacing the landscape colormap
+#   landscape_file = "maps/abcd.256"  # map tables only (sidecar TOMLs): relative .256 file path (<= 32 MiB)
 # ---------------------------------------------------------------------------------------------
 [lighting]
 
@@ -1211,9 +1224,12 @@ flicker = 0.35
 # Per-map tables use `[water.map.<mesh tag>]` for Myth II and `[water.tfl.map.<mesh tag>]` for
 # TFL. Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
 # `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
-# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can also define `[water]`,
-# `[water.map.<mesh tag>]`, and `[water.tfl.map.<mesh tag>]`, layered between these shipped
-# defaults and your `mandrake.toml`.
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`), as well as embedded `text`
+# tags named `"mandrake.preset.toml"` inside active Myth II and TFL plugin archives, can also
+# define `[water]`, `[water.map.<mesh tag>]`, and `[water.tfl.map.<mesh tag>]` (including per-map
+# `landscape_tag = "abcd"` or sidecar `landscape_file = "maps/abcd.256"` to swap in an unpainted
+# riverbed `.256` colormap when enhanced water is active while keeping the stock water hue for
+# `color_mode = "map"`), layered between these shipped defaults and your `mandrake.toml`.
 # ---------------------------------------------------------------------------------------------
 [water]
 

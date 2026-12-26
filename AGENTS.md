@@ -28,10 +28,11 @@ Rules for builds and tests:
   and `MYTH3_DATA_DIR` unset.
 - When you add a test, keep it self-contained. If it needs input, use a small synthetic fixture
   inside the crate.
-- Integration tests for `mandrake-sim` and `mandrake-m3-sim` are one binary each:
-  `crates/mandrake-sim/tests/all/main.rs` and `crates/mandrake-m3-sim/tests/all/main.rs` (a new file
-  in `tests/all/` runs only if `main.rs` lists it with a `mod` line). `mandrake-tfl-sim` uses
-  standard per-file integration tests in `crates/mandrake-tfl-sim/tests/`.
+- Integration tests for `mandrake-sim`, `mandrake-m3-sim`, `mandrake-bot`, `mandrake-server`,
+  `mandrake-session`, `mandrake-dialogs`, `mandrake-launcher`, and `mandrake-client` are one binary
+  each at `crates/<crate>/tests/all/main.rs` (a new file in `tests/all/` runs only if `main.rs`
+  lists it with a `mod` line). `mandrake-tfl-sim` and smaller crates use standard per-file
+  integration tests in `crates/<crate>/tests/`.
 - Run the client with your data (see [README.md](README.md)), for example:
   `cargo run --release -p mandrake-client -- --archive "$MYTH2_DATA_DIR/tags/small install"`.
 
@@ -85,13 +86,16 @@ Every visual element comes from the game's own tags: `.256` collections, `mesh`,
 untextured placeholders. Filters, upscaling, fog, lighting and frame-rate work are allowed, as long
 as what they process is the game's art.
 
-There are three named exceptions:
+There are four named exceptions:
 
 - the **height fog's noise**, computed in the shader (`fog.wgsl`, `--fog on`);
 - the **enhanced water's generated waves and surface effects** (`--water enhanced`): the choppy
   FFT wind-wave cascades, the gusts, the shore swash, the shallow caustics, the channel flow
   advection, the stochastic surf/wake/whitecap foam, and the glint points;
-- a fixed **dither** of about half an 8-bit step on the water's output, against colour banding.
+- a fixed **dither** of about half an 8-bit step on the water's output, against colour banding;
+- the **enhanced fire's generated particles and distortion** (`--fire enhanced`): the HDR
+  fire/explosion embers and sparks, the heat-haze and blast-shockwave distortion, and Myth III's
+  volumetric fire and smoke.
 
 Anything else generated needs the same explicit decision.
 

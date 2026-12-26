@@ -216,7 +216,7 @@ written again is byte-identical even where the typed decode drops fields.
 
 ### Command types
 
-`CommandType` covers 0..18 by name; anything else is `CommandType::Unknown(u8)` with a
+`CommandType` covers `0..=20` by name; anything else is `CommandType::Unknown(u8)` with a
 `RawCommand` payload. The simulation acts on more codes than the enum names (21..27 below).
 Coordinates are signed 32-bit **world units, 512 per mesh cell** (`WORLD_UNITS_PER_CELL`), x =
 column, y = row, the same space as object positions. Unit lists are u16 unit identifiers.
@@ -240,8 +240,10 @@ column, y = row, the same space as object positions. Unit lists are u16 unit ide
 | 14 | ALLY | u16, 2 bytes, i16 team, i16 other team: toggles whether `team` treats `other_team` as an ally |
 | 15 | PRESET_SELECTION | u16 preset index, u16 count, ids |
 | 16 | SYNC_FORMATION | a list of i16 formation parameters (the player's formation definition) |
-| 17 | INVENTORY | u16 action, u16 count, ids |
-| 18 | INVENTORY_DROP | u16 unit id, u16 slot |
+| 17 | INVENTORY | i16 projectile definition, i16 slot, i16 count, ids (`InventoryCommand`: select carried inventory item) |
+| 18 | INVENTORY_DROP | i16 projectile definition, i16 slot, i16 count, ids (`InventoryDropCommand`: drop carried inventory item) |
+| 19 | INVENTORY_PREV | i16 projectile definition, i16 slot, i16 count, ids (`InventoryPrevCommand`: cycle to previous inventory item) |
+| 20 | INVENTORY_NEXT | i16 projectile definition, i16 slot, i16 count, ids (`InventoryNextCommand`: cycle to next inventory item) |
 | 21 | forced end | i16 kind: 2 rehost, 3 restart (`mandrake_sim::net_game::FORCED_ENDGAME`); network games only |
 | 22 | ADD_PLAYER | a player entry; queued by a saved game's restore |
 | 23 | pause | i16 paused, i16 0 (`mandrake_sim::net_game::PAUSE`) |
@@ -325,9 +327,11 @@ original game can play our films and vice versa:
 `mandrake_rec::writer::film_file(name, subgroup, data)` and `save_file` prefix the tag header.
 `Recorder::is_empty` tells whether anything but the header and initializers was recorded.
 
-`CommandPayload::encode` writes the payloads the local player creates (SYNC, GENERAL, MOVEMENT,
-TARGET, ATTACK_LOCATION, SYNC_FORMATION, and `Unknown` raw bytes); it returns `None` for the
-others, which only come from a film or the network and are written from `raw_payload`.
+`CommandPayload::encode` writes the payloads handled directly by the encoder (`Null` (empty),
+`Sync`, `General`, `Movement`, `Target`, `AttackLocation`, `SyncFormation`, `Inventory`,
+`InventoryDrop`, `InventoryPrev`, `InventoryNext`, and `Unknown` raw bytes); it returns `None` for
+the others, which come from a film, the network, or pre-encoded packets and are written from
+`raw_payload`.
 
 ### Which commands are recorded
 
@@ -358,9 +362,9 @@ The training map (`00tm`) is never recorded, and a film being replayed is not re
   (`mandrake_session::films::last_recording_subgroup`, `mandrake_rec::writer::random_subgroup`).
   `mandrake_session::films::write_recording` writes to a hidden `.<name>.writing` file and renames it
   over the old one, so a crash never leaves half a film; the Saved Films list skips such files.
-- **Client, network game** (`crates/mandrake-client/src/net_game.rs`, `recording::network_film`): the
+- **Client, network game** (`crates/mandrake-client/src/net/play.rs`, `recording::network_film`): the
   new-game data `mandrake_net` built (with our local player), every stamped command, no initializers.
-- **Dedicated server** (`crates/mandrake-server/src/game.rs`, `write_film`): the same, with the veterans
+- **Dedicated server** (`crates/mandrake-server/src/drivers/myth2.rs`, `write_film`): the same, with the veterans
   table the load found, into the configured films folder as `<n>-<unix seconds>.m2rec`, tag name
   "Server Game n".
 - **`mandrake_net::client::film`**: the film a headless network peer writes.

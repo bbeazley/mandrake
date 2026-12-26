@@ -26,25 +26,40 @@ port = 3453
 # Server observer & lobby name shown in Multiplayer -> Join Game.
 name = "Myth II Server"
 
-# Folder where a `.m2rec` film recording of every finished match is saved.
+# Folder where a `.m2rec` / `.tflrec` / `.m3rec` film recording of every finished
+# match is saved (alongside `<stem>.stats.json` match summaries for Myth II).
 films_dir = "films"
+
+# Optional private welcome message whispered to each human player joining the lobby.
+# lobby_message = "Welcome! Type .help for lobby commands."
 
 [game]
 # Four-character mesh tag ID for the initial lobby map ("85gi" = Gimble in the Wabe).
 # The first Mandrake player to join owns the lobby and can change maps, modes,
-# and plugins freely in Game Options.
+# and plugins freely in Game Options or via lobby chat (`.help`, `.mode`, `.map`, `.next`).
 #
-# Tip: in Myth II lobbies (Body Count, Last Man on the Hill, King of the Hill),
-# type `.bot <num> (easy/normal/hard)` in lobby chat — e.g. `.bot 3`, `.bot 3 hard`,
-# or `.bot hard 3` (or `!bot 3` from original Myth II 1.8.5), or `.bot 0` to clear.
+# Tip: in Myth II, TFL, and Myth III lobbies across all 13 non-co-op multiplayer modes
+# (0..=12), type `.bot <num> (easy/normal/hard) (team/ffa)` or `.bots` in lobby chat —
+# e.g. `.bot 3`, `.bot 3 hard`, `.bot 4 team` (or `!bot 3` from original clients), or
+# `.bot 0` to clear.
 map = "85gi"
 
-# Game type: 0 = Body Count, 1 = Capture the Flag, 2 = Last Man on the Hill,
-# 3 = Territories, 4 = Steal the Bacon, 8 = Hunting, 9 = King of the Hill.
+# Optional plugin archives active in the initial lobby (filename, header name, or stem
+# in `plugins/`; inherited by `[[game.rotation]]` entries unless overridden there).
+plugins = []
+
+# Game type (all 13 non-co-op modes 0..=12 support tactical AI bots):
+#   0 = Body Count, 1 = Steal the Bacon, 2 = Last Man on the Hill,
+#   3 = Scavenger Hunt, 4 = Flag Rally, 5 = Capture the Flag,
+#   6 = Balls on Parade, 7 = Territories, 8 = Captures,
+#   9 = King of the Hill, 10 = Stampede, 11 = Assassin, 12 = Hunting.
 game_type = 0
 
-# Match time limit in minutes.
+# Match time limit in minutes (1..=240).
 time_limit_minutes = 10
+
+# Optional pre-game planning / unit-trading timer in seconds (0..=600).
+# planning_time_seconds = 0
 
 # Maximum lobby seats (including the server's observer slot; up to 16).
 max_players = 16
@@ -52,15 +67,32 @@ max_players = 16
 # Cooperative campaign mode (disables bots when true).
 cooperative = false
 
+# Pre-game unit trading and veteran carry-over across rematches.
+# unit_trading = false
+# veterans = false
+
 # Optional join password (leave empty for an open LAN/local lobby).
 password = ""
+
+# Optional ordered map/mode rotation (auto-advances after each match in ownerless
+# autohost lobbies, or immediately via `.next` / `!next` in lobby chat):
+# [[game.rotation]]
+# map = "85gi"
+# game_type = 0
+# time_limit_minutes = 10
+#
+# [[game.rotation]]
+# map = "87lb"
+# game_type = 2
+# time_limit_minutes = 15
+# plugins = []
 
 [plugins]
 # Keep custom plugin HTTP downloads and peer M2PT uploads disabled by default.
 allow_downloads = false
 allow_peer_uploads = false
 
-# Optional: auto-register this dedicated host in a Myth II or Myth III metaserver room.
+# Optional: auto-register this dedicated host in a Myth II, TFL, or Myth III metaserver room.
 # [metaserver]
 # host = "metaserver.example.com:6321"
 # login = ""

@@ -63,10 +63,11 @@ The code expects a Myth III 1.3.1 install (retail data plus the FlyingFlip patch
     `m3_installed_plugins` and `M3PluginInfo`) layer above `ffPatch.tag` through
     `m3_tag_files_with_plugins` and `open_m3_tags_with_plugins` (`TagArchive::with_overrides`,
     where later files override earlier ones per `(group, id)`).
-  - By default in single-player (disabled in multiplayer games and film replays, or with
-    `--no-local`), loose tag files under `<myth3 dir>/local/`
-    (`read_loose_m3_tag`, `m3_local_archive`) overlay on top of base archives, `ffPatch.tag`, and
-    selected plugins.
+  - By default in single-player and saved-game restores (disabled in multiplayer games and pure film
+    replays, or with `--no-local`), loose tag files under `<myth3 dir>/local/` (`read_loose_m3_tag`,
+    `m3_local_archive`) overlay on top of base archives, `ffPatch.tag`, and selected plugins.
+    Multiplayer mapsets and host descriptions always read from a clean stock archive without `local/`
+    or CLI `--plugin` overrides.
   - `m3_entry_tags` and `m3_entry_tag_display_name` surface plugin map entries for menus and tools.
 - **Resolution order** (`mandrake_common::data_dirs::myth3_dir`):
   1. `--m3-data <dir>` (or `--archive .../tags/small.tag`) on the command line;
@@ -202,7 +203,7 @@ Each 1/30 s tick runs these stages in fixed order:
 | `ctx` | `M3SimCtx`: borrowed per-stage simulation context passed to subsystems |
 | `data` | `M3Data`: loaded tag archive, film, `M3MeshTag`, cached `skmd`/`skan`/unit/projectile/wind/formation definitions, `m3_dir`, `m3_films_dir`, `resolve_monster_group_sound` |
 | `rng` | `M3Rng`, `Draw` |
-| `setup` | `set_up_map`, `M3Object`, `M3Monster`, `InitializerSlot`, `ParticleClockState`, `flush_impassable_updates` |
+| `setup/` | Split across `mod.rs`, `grid.rs`, `datum_ids.rs`, `spawning.rs`, `map_load.rs`: `set_up_map`, `M3Object`, `M3Monster`, `InitializerSlot`, `ParticleClockState`, `flush_impassable_updates` |
 | `commands` | `M3PlayerCommand`, `SITE_SYNC_MISMATCH`, film & live command execution, SYNC verification |
 | `monsters/` | Split across `mod.rs`, `actions.rs`, `animation.rs`, `movement.rs`, `pathing.rs`, `update.rs`: monster actions, movement, pathing, skeletal animation stepping (`step_skan_animation`), wind/model animations (`ModelAnimationState`) |
 | `physics` | Terrain heights, impassable cells, `SceneryCollisionGrid`, `M3MeshEffect`, `m3_arctangent` |
@@ -215,7 +216,7 @@ Each 1/30 s tick runs these stages in fixed order:
 | `net_game` | Deterministic lockstep network game state (`NetGame`, `NetGate`, `CommandQueue`, `OutOfSync`, `M3ChatEvent`, `M3SketchEvent`) |
 | `scoring/` | All 14 Myth III multiplayer scoring modes (`modes.rs`), team setup (`team_setup.rs`), live rankings (`ranking.rs`), and pre-game unit trading (`unit_trading.rs`) |
 | `sniffing`, `statistics` | Tutorial input sniffing and per-player/team statistics |
-| `snapshot` | `M3SimSnapshot`, per-entity snapshots (including `M3FireCellSnapshot`), `M3CarnageReport`, `M3GameOutcome`, `M3SoundEvent`, `M3NarrationEvent`, `M3FadeState`, `M3CameraHint` |
+| `snapshot` | `M3SimSnapshot`, per-entity snapshots (including `M3MonsterSnapshot::owner_player` and `M3FireCellSnapshot`), `M3CarnageReport`, `M3GameOutcome`, `M3SoundEvent`, `M3NarrationEvent`, `M3FadeState`, `M3CameraHint` |
 
 ## Rendering: `mandrake-view::m3` and `mandrake-m3-render`
 
@@ -264,47 +265,59 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
 - **Dialogs (`mandrake_dialogs::m3::M3Dialogs`):** Implements `mandrake_session::FrontEnd` on a
   `1600x1200` canvas (`CANVAS`), rendering Myth III's `diba`/`bina`/`ditl` dialogs and `jpeg`
   backdrops across `main_menu`, `new_game`, `briefing`, `postgame`, `films`, `saved_games`,
-  `overlays`, `modals`, and multiplayer (`net`, `metaserver`, `lobby`, `options`, `unit_trading`).
-  Shift+Ctrl+click on New Game unlocks all and secret missions.
-- **Multiplayer, metaserver, & dedicated server:** Myth III deterministic lockstep multiplayer runs
-  over `mandrake_net::m3` + `mandrake_m3_sim::{net_game, scoring}` across all 14 scoring modes with
-  pre-game unit trading (`scoring/unit_trading.rs`), driven in the client by `m3/net.rs` and
-  `m3_menu_net.rs`, and hosted headlessly by `mandrake-server` (`game_kind = "myth3"`,
-  `mandrake_server::m3_game`, with optional `[metaserver]` auto-registration). Myth III metaserver
-  play uses `mandrake_net::metaserver` (`MYTH3` login identity, version `0x8c8` / build `4`,
-  `M331` game blobs, no-greeting game joins, `0x0016` reverse-connect proxy peers, and
-  `GamePlayerTeams` / `GameScorePacket` reporting), `m3/metaserver.rs` (`stli inms` host/room
-  discovery and sim scoring builders), `M3Dialogs::frame_with_metaserver` (`bina game` sign-in,
-  `nema` room lobby, `geid`/`fipl`/`stat`/`prog`/`okdi` modals), and `[net.m3.metaserver]`
-  persistence in `net_profile.toml` (with `mandrake.toml` fallback and `--metaserver-host` override).
+  `overlays`, `modals`, and multiplayer (`m3/net/{mod,modals,panels,setup,widgets}.rs` sharing
+  `LoginFieldsState`, `m3/metaserver/{mod,modals,room}.rs` sharing `GenericMetaserverController`,
+  `lobby`, `options`, `unit_trading`). Shift+Ctrl+click on New Game unlocks all and secret missions.
+- **Multiplayer, metaserver, dedicated server, & tactical bots:** Myth III deterministic lockstep
+  multiplayer runs over `mandrake_net::m3` + `mandrake_m3_sim::{net_game, scoring}` across all 14
+  scoring modes with pre-game unit trading (`scoring/unit_trading.rs`), driven in the client by
+  `m3/net.rs` and `m3/menu_net.rs`, and hosted headlessly by `mandrake-server` (`game_kind = "myth3"`,
+  `drivers/m3.rs`, `m3_game.rs`, with per-entry `[[game.rotation]]` `plugins`, `.m3rec` film
+  recording normalized by `stats::sidecar_path` alongside `.stats.json`, lobby `.bot`/`.bots`,
+  `.help`, `.mode`/`.modes`, `.map`/`.maps`, and `.next` commands, loopback `[control]`, and optional
+  `[metaserver]` auto-registration). `mandrake-bot` (`M3WorldView`) drives server-side and standalone
+  (`mandrake-bot --game myth3`) tactical AI bots across all 13 non-co-op multiplayer modes (`0..=12`,
+  including `Instant` vs `Targeted` special abilities and veteran carry-over across rematches), and
+  `mandrake-bot-arena --game myth3` runs multi-threaded Myth III benchmarks and parameter/policy
+  training (`<myth3 dir>/bots/<mesh>.bot.toml` and `.policy.toml`). Myth III metaserver play uses
+  `mandrake_net::metaserver` (`MYTH3` login identity, version `0x8c8` / build `4`, `M331` game blobs,
+  no-greeting game joins, `0x0016` reverse-connect proxy peers, and `GamePlayerTeams` /
+  `GameScorePacket` reporting via `mandrake_session::metaserver_scoring`:
+  `build_m3_game_player_teams` / `build_m3_game_score_packet`), `m3/metaserver.rs` (`stli inms`
+  host/room discovery), `M3Dialogs::frame_with_metaserver` (`bina game` sign-in, `nema` room lobby,
+  `geid`/`fipl`/`stat`/`prog`/`okdi` modals), and `[net.m3.metaserver]` persistence in
+  `net_profile.toml` (with `mandrake.toml` fallback and `--metaserver-host` override).
 - **Client game switch (`tfl_game::chosen_game`, `lib.rs`):** `--game myth3` (or `[game] game =
   "myth3"`), `--m3-data <dir>`, or `--archive .../tags/small.tag` routes startup directly into
   `m3::shell::run_m3` (`crates/mandrake-client/src/m3/shell.rs`).
-- **Client Myth III modules (`crates/mandrake-client/src/`):**
+- **Client Myth III modules (`crates/mandrake-client/src/m3/`):**
   - `m3/shell.rs` (`run_m3`, `run_m3_menu_window`, `run_m3_window`, `M3ShellApp` including
-    `game_tick()` reporting for the hang watchdog),
+    `game_tick()` reporting for the hang watchdog and `~` Menu Dev Console support in `M3Mode::Menu`),
   - `m3/game_scene.rs` (`M3WindowApp`, implements `GameScene` and `game_tick()` inside the shared
     `Shell`),
-  - `m3/dev_console_host.rs` (bridges the `~` settings console into Myth III scenes),
-  - `m3/input.rs` (keyboard/mouse routing), `m3/net.rs` (multiplayer endpoint & lockstep),
-    `m3/metaserver.rs` (`stli inms` metaserver config discovery and Myth III `GamePlayerTeams` /
-    `GameScorePacket` builders), `m3/replay_theater.rs` (`F10` Film Theater replay HUD), and
-    `m3/headless.rs` (headless screenshots & video capture),
+  - `m3/dev_console_host.rs` (bridges the `~` settings console into Myth III menu and in-game scenes),
+  - `m3/input.rs` (keyboard/mouse routing, including `modern_mouse_controls` and overhead minimap
+    move/attack orders), `m3/net.rs` (multiplayer endpoint & lockstep), `m3/metaserver.rs`
+    (`stli inms` metaserver config discovery and `mandrake_session::metaserver_scoring` builders),
+    `m3/replay_theater.rs` (`F10` Film Theater replay HUD), and `m3/headless.rs` (headless
+    screenshots & video capture),
   - `m3/scene.rs` (+ `scene/{assets,collect,passes,types}.rs`: map load, tick/interpolation loop,
-    camera, render pass orchestration),
+    camera, async streaming pump, render pass orchestration),
   - `m3/map.rs` (`M3Map`), `m3/skmd.rs` (skeletal mesh cache), `m3/textures.rs` (`txst`/`spri` GPU
     textures), `m3/effects.rs` (+ `effects/{dynamic,grsp,markers,projectiles,weather}.rs`),
     `m3/enhanced_fire/` (`mod.rs`, `contrail.rs`, `ground_fire.rs`, `lpgr.rs`, `warlock.rs`:
     `--fire enhanced` collection from `M3FireCellSnapshot`, LPGR, and contrails),
-    `m3/ragdoll.rs` (+ `ragdoll/{gibs,terrain}.rs`), `m3/picking.rs` (3D unit/ground
+    `m3/ragdoll.rs` (+ `ragdoll/{gibs,terrain}.rs`), `m3/picking.rs` (3D unit/ground/item
     picking), `m3/hud_sync.rs`, `m3/recording.rs` (live film recording & saved-game restore),
-  - `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`: in-game bars, overhead
-    map with drawing pen/eraser, unit sets, event banners, subtitles, screen fades),
-  - `m3_menu.rs` and `m3_menu_net.rs` (menu bridge between `Session`, `M3Dialogs`,
+  - `m3/hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`: in-game bars with
+    persisted `status_bar_visible` and owning player name on selected units in multiplayer/replays,
+    overhead map with move/attack orders and drawing pen/eraser, unit sets, event banners, subtitles,
+    screen fades),
+  - `m3/menu/` and `m3/menu_net.rs` (menu bridge between `Session`, `M3Dialogs`,
     `InterfacePresenter`, `M3MenuSound`, persistent `MetaserverConnection`, multiplayer lobby/unit
     trading/reverse-connect proxy peers, and pure-Rust QuickTime `.mov` cutscenes via
     `mandrake-mov`),
-  - `m3_audio.rs` (3D/ambient level audio over `SharedAudio` with `resolve_reverb_preset` auto EAX
+  - `m3/audio.rs` (3D/ambient level audio over `SharedAudio` with `resolve_reverb_preset` auto EAX
     reverb, plus `M3MenuSound` and MP3 decoding of `movies/*.mp3` via
     `mandrake_audio::decode_mp3_file`).
 
@@ -315,36 +328,41 @@ map, preset, and tag editor (`mandrake-ballistic [--game myth3|myth2] [--m3-data
 
 - **Shared Myth III 3D renderer:** reuses `mandrake-m3-render` (`M3ModelRenderer`, `M3DetailRenderer`,
   `M3WaterRenderer`, `M3ShadowMapRenderer`, `skmd_assets`, `textures`) inside `viewport.rs` and
-  `scene.rs` with live `GLLI` global lighting preview and 3D picking (`picking.rs`, `camera.rs`).
+  `scene/` (`scene/{mod,markers,grsp,m2_sprites,render}.rs`) with live `GLLI` global lighting
+  preview and 3D picking (`picking.rs`, `camera.rs`).
 - **Myth III Terrain, Colormap Painting & Lightmap Baking:** interactive terrain height, passability,
-  and texture editing (`mesh_edit.rs`, `mesh_editor.rs`, `mesh_header_editor.rs`), direct tile-based
-  **Colormap Painting** (`colormap_paint.rs`: `ColormapCanvas`, `ColormapBrushSettings`,
-  `ColormapBrushMode`, `DirtyTilePatch`), and **GLLI Lightmap Baking** (`lightmap_bake.rs`:
-  `GlliLightmapBaker`, `LightmapBakeOptions`, `BakedLightmap`, `collect_scenery_shadow_casters`,
-  `collect_baked_local_lights`).
+  and texture editing (`mesh_edit.rs`, `mesh_editor/{mod,commands,viewport_input,tools_sidebar,palette_sidebar}.rs`,
+  `mesh_header_editor.rs`), direct tile-based **Colormap Painting** (`colormap_paint.rs`:
+  `ColormapCanvas`, `ColormapBrushSettings`, `ColormapBrushMode`, `DirtyTilePatch`), and **GLLI
+  Lightmap Baking** (`lightmap_bake.rs`: `GlliLightmapBaker`, `LightmapBakeOptions`, `BakedLightmap`,
+  `collect_scenery_shadow_casters`, `collect_baked_local_lights`).
 - **Myth III Gameplay Tag Editors, Map Linter & Scripting:** dedicated **Gameplay Tag Editors**
-  (`gameplay_editors.rs`: `UnitEditorState`, `MonsterEditorState`, `ProjectileEditorState`,
-  `ProjectileGroupEditorState`, `LpgrEditorState`, `SceneryEditorState` with coalesced
-  `TagEditUndo`), **Map Linter** (`map_linter.rs`: `lint_mesh`, `LintReport`, `LintSeverity`,
-  `LintCategory`, `render_linter_panel`), marker & map-action editing (`map_actions/`, `map_script.rs`,
-  `overlays.rs`), asset & `txst` texture-stack editors (`tag_editors.rs`, `txst_editor.rs`), map
-  image importers (`importers.rs`), and undo/redo (`undo.rs`).
+  (`gameplay_editors/{mod,undo,widgets,unit,monster,projectile,prgr,lpgr,scenery}.rs`:
+  `UnitEditorState`, `MonsterEditorState`, `ProjectileEditorState`, `ProjectileGroupEditorState`,
+  `LpgrEditorState`, `SceneryEditorState` with coalesced `TagEditUndo`), **Map Linter**
+  (`map_linter.rs`: `lint_mesh`, `LintReport`, `LintSeverity`, `LintCategory`, `render_linter_panel`),
+  marker & map-action editing (`map_actions/`, `map_script.rs`, `overlays.rs`), asset & `txst`
+  texture-stack editors (`tag_editors.rs`, `txst_editor.rs`), map image importers (`importers.rs`),
+  and undo/redo (`undo.rs`).
 - **Myth II Studio & Preset Studio (`--game myth2`, `m2_studio/`, `app/m2_workspace/`, `m2_target.rs`):**
   - `m2_studio/catalog.rs`: Myth II foundation/plugin catalog browser (`M2Catalog`) and lossless
-    monolithic `.tag` plugin builder (`M2PluginProject`, preserving `SBMonoHeader` metadata and
-    Mac Roman names).
+    monolithic `.tag` plugin builder (`M2PluginProject`, preserving `SBMonoHeader` metadata, Mac
+    Roman names, and optional embedded `"mandrake.preset.toml"` `text` tags).
   - `m2_studio/tag_editor/{mod,model,ui}.rs`: lossless binary-preserving editors with undo/redo for
     `mesh` (markers and rotations), `mons`, `unit`, `proj`, `obje`, and `scen` tags.
   - `m2_studio/linter.rs`: Myth II map linter validating tag references and map-action marker IDs.
   - `m2_studio/scene/{mod,assets,render}.rs`: live 3D Myth II viewport reusing `mandrake-render`
     (`TerrainRenderer`, `ModelRenderer`, `BillboardRenderer` with camera-space depth sorting,
-    `SunShadowMap`, `WaterShading`, `GtaoPass`, `SceneUniforms`).
-  - `m2_studio/preset/{mod,launch,toml_io,toml_patch,validate}.rs` and
+    `SunShadowMap`, `WaterShading`, `GtaoPass`, `SceneUniforms`), including live 3D preview of
+    swap-in `.256` landscape colormaps (`lighting.landscape_tag` / `landscape_file`,
+    `water.landscape_tag` / `landscape_file` retaining `water_color_texture`) and
+    `neutral_landscape_shading`.
+  - `m2_studio/preset/{mod,launch,toml_io}.rs`, `mandrake_conf::{preset_sidecar, toml_patch}`, and
     `app/m2_workspace/{mod,catalog_panel,central_panel,preset_panel}.rs`: WYSIWYG `*.preset.toml`
-    authoring (including swap-in `.256` landscape colormaps via `landscape_tag` / `landscape_file`
-    and `neutral_landscape_shading`, plus embedding `"mandrake.preset.toml"` `text` tags directly
-    inside `.tag`/`.gor` plugins) with format-preserving sidecar patching, strict validator parity
-    with `mandrake --check-preset --strict`, and staged `mandrake --play` preview launching.
+    authoring (preserving multi-map sidecar edits across map switches, embedding
+    `"mandrake.preset.toml"` `text` tags inside `.tag` plugins, strict validator parity with
+    `mandrake --check-preset --strict`, and staged `mandrake --play` preview launching including
+    referenced `.256` `landscape_file` sidecars).
 - **Packaging & playtesting:** writes loose tags and builds distributable `.tag` plugins via
   `mandrake_tag::m3::writer` (`project.rs`) or `M2PluginProject`, and launches `mandrake` directly
   for playtesting (`launch.rs` and `m2_studio/preset/launch.rs`, using `mandrake_common::desktop`).
