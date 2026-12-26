@@ -11,7 +11,8 @@ use mandrake_m3_render::{
 };
 use mandrake_render::vertex::VertexLayout;
 use mandrake_render::{
-    BillboardRenderer, LandscapeTexture, RenderPipelineConfig, TerrainMesh, TerrainRenderer,
+    BillboardRenderer, GrowableGpuBuffer, LandscapeTexture, RenderPipelineConfig, TerrainMesh,
+    TerrainRenderer,
 };
 use mandrake_tag::m3::{M3SceneryTag, SkanTag, SkmdTag, TxstTag};
 use mandrake_tag::media::MediaDefinition;
@@ -136,6 +137,15 @@ struct CachedSceneryPart {
     anim_vb: Option<wgpu::Buffer>,
 }
 
+impl Drop for CachedSceneryPart {
+    fn drop(&mut self) {
+        self.static_vb.destroy();
+        if let Some(vb) = &self.anim_vb {
+            vb.destroy();
+        }
+    }
+}
+
 struct CachedScenerySkmd {
     parts: Vec<CachedSceneryPart>,
     skan: Option<SkanTag>,
@@ -175,6 +185,14 @@ struct PlacedSceneryModel {
     sway: Option<(TreeSwayInstance, wgpu::Buffer)>,
     occludes_sprites: bool,
     is_small_prop: bool,
+}
+
+impl Drop for PlacedSceneryModel {
+    fn drop(&mut self) {
+        if let Some((_, vb)) = &self.sway {
+            vb.destroy();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -347,6 +365,12 @@ struct M3WaterGpu {
     renderer: M3WaterRenderer,
     lowered_terrain_vb: wgpu::Buffer,
     reflection_pipeline: wgpu::RenderPipeline,
+}
+
+impl Drop for M3WaterGpu {
+    fn drop(&mut self) {
+        self.lowered_terrain_vb.destroy();
+    }
 }
 
 struct BatchSpec {
@@ -673,7 +697,7 @@ pub struct M3InM2Gpu {
     active_shadows_scratch: Vec<ShadowBounds>,
     copies_scratch: Vec<(PixelRect, u64, u32)>,
     upload_bytes_scratch: Vec<u8>,
-    upload_staging_buf: Option<(wgpu::Buffer, usize)>,
+    upload_staging_buf: GrowableGpuBuffer<u8>,
     m3_detail: M3DetailRenderer,
     m3_model_renderer: M3ModelRenderer,
     water: Option<M3WaterGpu>,
@@ -944,7 +968,11 @@ impl M3InM2Gpu {
             active_shadows_scratch: Vec::new(),
             copies_scratch: Vec::new(),
             upload_bytes_scratch: Vec::new(),
-            upload_staging_buf: None,
+            upload_staging_buf: GrowableGpuBuffer::new(
+                wgpu::BufferUsages::COPY_SRC,
+                65536,
+                "M3-in-M2 Landscape Updates",
+            ),
             m3_detail,
             m3_model_renderer,
             water,
@@ -1223,51 +1251,39 @@ impl M3InM2Gpu {
                 .push((*rect, buf_offset, padded_row as u32));
         }
 
-        if !self.copies_scratch.is_empty() && !self.upload_bytes_scratch.is_empty() {
-            let needed = self.upload_bytes_scratch.len();
-            let needs_realloc = self
+        if !self.copies_scratch.is_empty()
+            && !self.upload_bytes_scratch.is_empty()
+            && self
                 .upload_staging_buf
-                .as_ref()
-                .is_none_or(|(_, cap)| *cap < needed);
-            if needs_realloc {
-                let cap = needed.next_power_of_two().max(65536);
-                let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("M3-in-M2 Landscape Updates"),
-                    size: cap as u64,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                });
-                self.upload_staging_buf = Some((buf, cap));
-            }
-            if let Some((staging, _)) = &self.upload_staging_buf {
-                queue.write_buffer(staging, 0, &self.upload_bytes_scratch);
-                for &(rect, offset, bytes_per_row) in &self.copies_scratch {
-                    encoder.copy_buffer_to_texture(
-                        wgpu::TexelCopyBufferInfo {
-                            buffer: staging,
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset,
-                                bytes_per_row: Some(bytes_per_row),
-                                rows_per_image: Some(rect.height),
-                            },
+                .upload(device, queue, &self.upload_bytes_scratch)
+            && let Some(staging) = self.upload_staging_buf.buffer()
+        {
+            for &(rect, offset, bytes_per_row) in &self.copies_scratch {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset,
+                            bytes_per_row: Some(bytes_per_row),
+                            rows_per_image: Some(rect.height),
                         },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tex.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: rect.x,
-                                y: rect.y,
-                                z: 0,
-                            },
-                            aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: rect.x,
+                            y: rect.y,
+                            z: 0,
                         },
-                        wgpu::Extent3d {
-                            width: rect.width,
-                            height: rect.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: rect.width,
+                        height: rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
             }
         }
     }
@@ -1728,13 +1744,15 @@ impl M3InM2Gpu {
             fire.encode(
                 device,
                 encoder,
-                targets.color,
-                targets.color_texture,
-                targets.depth,
-                &terrain_renderer.uniform_bind_group,
-                billboard_buf,
-                billboards,
-                sprite_order,
+                &mandrake_render::fire::FireEncodeCtx {
+                    color_target: targets.color,
+                    color_texture: targets.color_texture,
+                    depth_target: targets.depth,
+                    scene_bind_group: &terrain_renderer.uniform_bind_group,
+                    billboard_buf,
+                    billboards,
+                    sprite_order,
+                },
                 |range, f| {
                     for_each_atlas_run(range, false, f);
                 },

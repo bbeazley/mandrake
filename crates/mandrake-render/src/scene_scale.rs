@@ -1,4 +1,4 @@
-const BLIT_SHADER: &str = r#"
+pub(crate) const BLIT_SHADER: &str = r#"
 @group(0) @binding(0) var t_scene: texture_2d<f32>;
 @group(0) @binding(1) var s_scene: sampler;
 

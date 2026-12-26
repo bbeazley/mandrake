@@ -156,16 +156,18 @@ impl WaterBindings {
 
 /// The reflection layer: display values (the format the reflections are drawn in), drawn and
 /// sampled.
-pub(super) fn reflection_layer_texture(
+pub(crate) fn reflection_layer_texture(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     (width, height): (u32, u32),
 ) -> wgpu::Texture {
+    let (width, height, _) =
+        crate::gpu_buf::clamp_extent_to_limits(&device.limits(), width, height, 1);
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Water Layer"),
         size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,

@@ -7,6 +7,12 @@ pub(super) struct Draw<'a> {
     pub(super) texture_bind_group: Option<&'a wgpu::BindGroup>,
 }
 
+struct IndexedWaterMesh<'a> {
+    vertices: &'a wgpu::Buffer,
+    index_buffer: &'a wgpu::Buffer,
+    indices: std::ops::Range<u32>,
+}
+
 pub(super) struct CachedSurfaceDraw {
     pub(super) uniform_bind_group: wgpu::BindGroup,
     pub(super) texture_bind_group: wgpu::BindGroup,
@@ -90,9 +96,11 @@ impl WaterShading {
             pass,
             bed_media,
             &draw,
-            lowered,
-            media_buf,
-            media_range,
+            IndexedWaterMesh {
+                vertices: lowered,
+                index_buffer: media_buf,
+                indices: media_range,
+            },
             detail,
         );
         let (dry_buf, dry_range) = self.near_dry_draw(mesh);
@@ -165,7 +173,17 @@ impl WaterShading {
             } else {
                 self.pipelines.low_bed_under()
             };
-            self.draw_with_detail(pass, bed_under, &draw, lowered, near_buf, near, detail);
+            self.draw_with_detail(
+                pass,
+                bed_under,
+                &draw,
+                IndexedWaterMesh {
+                    vertices: lowered,
+                    index_buffer: near_buf,
+                    indices: near,
+                },
+                detail,
+            );
             return;
         }
         if self.physical {
@@ -200,7 +218,17 @@ impl WaterShading {
         } else {
             self.pipelines.bed_under()
         };
-        self.draw_with_detail(pass, bed_under, &draw, lowered, near_buf, near, detail);
+        self.draw_with_detail(
+            pass,
+            bed_under,
+            &draw,
+            IndexedWaterMesh {
+                vertices: lowered,
+                index_buffer: near_buf,
+                indices: near,
+            },
+            detail,
+        );
     }
 
     /// Wet sand, in the opaque pass right after the lowered dry triangles: the terrain just above
@@ -336,21 +364,28 @@ impl WaterShading {
         index_buffer: &'a wgpu::Buffer,
         indices: std::ops::Range<u32>,
     ) {
-        self.draw_with_detail(pass, pipeline, draw, vertices, index_buffer, indices, None);
+        self.draw_with_detail(
+            pass,
+            pipeline,
+            draw,
+            IndexedWaterMesh {
+                vertices,
+                index_buffer,
+                indices,
+            },
+            None,
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_with_detail<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         pipeline: &'a wgpu::RenderPipeline,
         draw: &Draw<'a>,
-        vertices: &'a wgpu::Buffer,
-        index_buffer: &'a wgpu::Buffer,
-        indices: std::ops::Range<u32>,
+        mesh_bufs: IndexedWaterMesh<'a>,
         detail: Option<(&'a wgpu::BindGroup, &'a wgpu::Buffer)>,
     ) {
-        if draw.mesh.num_media_indices == 0 || indices.is_empty() {
+        if draw.mesh.num_media_indices == 0 || mesh_bufs.indices.is_empty() {
             return;
         }
         pass.set_pipeline(pipeline);
@@ -372,9 +407,9 @@ impl WaterShading {
         }
         let state = self.ripples.as_ref().map_or(0, |r| r.current());
         pass.set_bind_group(3, &self.bind_groups[state], &[]);
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(indices, 0, 0..1);
+        pass.set_vertex_buffer(0, mesh_bufs.vertices.slice(..));
+        pass.set_index_buffer(mesh_bufs.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(mesh_bufs.indices, 0, 0..1);
     }
 
     fn media_draw<'a>(&'a self, mesh: &'a TerrainMesh) -> (&'a wgpu::Buffer, std::ops::Range<u32>) {

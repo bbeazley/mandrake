@@ -198,10 +198,7 @@ fn camera_ring_axes(camera_yaw: f32) -> ([f32; 2], [f32; 2]) {
     (u_axis, v_axis)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_rotated_terrain_decal(
-    vertices: &mut Vec<M3SelectionVertex>,
-    mesh: &MeshTag,
+struct RotatedTerrainDecal {
     center_col: f32,
     center_row: f32,
     radius_cells: f32,
@@ -210,7 +207,23 @@ fn push_rotated_terrain_decal(
     height_bias: f32,
     color: [f32; 4],
     layer: u32,
+}
+
+fn push_rotated_terrain_decal(
+    vertices: &mut Vec<M3SelectionVertex>,
+    mesh: &MeshTag,
+    decal: RotatedTerrainDecal,
 ) {
+    let RotatedTerrainDecal {
+        center_col,
+        center_row,
+        radius_cells,
+        u_axis,
+        v_axis,
+        height_bias,
+        color,
+        layer,
+    } = decal;
     if !center_col.is_finite()
         || !center_row.is_finite()
         || !radius_cells.is_finite()
@@ -318,14 +331,16 @@ fn build_selection_ring_vertices_into(
         push_rotated_terrain_decal(
             vertices,
             mesh,
-            unit.cell_xy[0],
-            unit.cell_xy[1],
-            radius + GLOW_RING_RADIUS_PAD_CELLS,
-            glow_u,
-            glow_v,
-            GLOW_RING_HEIGHT_BIAS,
-            glow_color,
-            SEST_LAYER_GLOW_RING.min(max_layer),
+            RotatedTerrainDecal {
+                center_col: unit.cell_xy[0],
+                center_row: unit.cell_xy[1],
+                radius_cells: radius + GLOW_RING_RADIUS_PAD_CELLS,
+                u_axis: glow_u,
+                v_axis: glow_v,
+                height_bias: GLOW_RING_HEIGHT_BIAS,
+                color: glow_color,
+                layer: SEST_LAYER_GLOW_RING.min(max_layer),
+            },
         );
 
         let ring_layer = if unit.mana_fraction.is_some() {
@@ -359,21 +374,21 @@ fn build_selection_ring_vertices_into(
         push_rotated_terrain_decal(
             vertices,
             mesh,
-            unit.cell_xy[0],
-            unit.cell_xy[1],
-            radius,
-            cam_u,
-            cam_v,
-            SELECTION_RING_HEIGHT_BIAS,
-            ring_color,
-            ring_layer,
+            RotatedTerrainDecal {
+                center_col: unit.cell_xy[0],
+                center_row: unit.cell_xy[1],
+                radius_cells: radius,
+                u_axis: cam_u,
+                v_axis: cam_v,
+                height_bias: SELECTION_RING_HEIGHT_BIAS,
+                color: ring_color,
+                layer: ring_layer,
+            },
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_vertical_cylinder(
-    vertices: &mut Vec<M3SelectionVertex>,
+struct VerticalCylinder {
     center_world_x: f32,
     center_world_z: f32,
     cyl_radius: f32,
@@ -384,7 +399,21 @@ fn push_vertical_cylinder(
     v_top: f32,
     color: [f32; 4],
     layer: u32,
-) {
+}
+
+fn push_vertical_cylinder(vertices: &mut Vec<M3SelectionVertex>, cyl: VerticalCylinder) {
+    let VerticalCylinder {
+        center_world_x,
+        center_world_z,
+        cyl_radius,
+        y_bottom,
+        y_top,
+        u_offset,
+        v_bottom,
+        v_top,
+        color,
+        layer,
+    } = cyl;
     if !y_bottom.is_finite()
         || !y_top.is_finite()
         || !cyl_radius.is_finite()
@@ -441,10 +470,7 @@ fn mana_socket_offset() -> (f32, f32) {
     (u, v)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_column_pair(
-    vertices: &mut Vec<M3SelectionVertex>,
-    mesh: &MeshTag,
+struct ColumnPairSpec {
     half_w: f32,
     half_d: f32,
     socket_col: f32,
@@ -456,40 +482,46 @@ fn push_column_pair(
     fill_color: [f32; 4],
     outer_color: [f32; 4],
     anim: M3SelectionAnimState,
-) {
-    let world_x = half_w - socket_col;
-    let world_z = socket_row - half_d;
-    let base_y =
-        sample_surface_height(mesh, socket_col, socket_row, submerged) + SELECTION_RING_HEIGHT_BIAS;
-    let f = fraction.clamp(0.0, 1.0);
+}
+
+fn push_column_pair(vertices: &mut Vec<M3SelectionVertex>, mesh: &MeshTag, col: ColumnPairSpec) {
+    let world_x = col.half_w - col.socket_col;
+    let world_z = col.socket_row - col.half_d;
+    let base_y = sample_surface_height(mesh, col.socket_col, col.socket_row, col.submerged)
+        + SELECTION_RING_HEIGHT_BIAS;
+    let f = col.fraction.clamp(0.0, 1.0);
     if f > 0.0 {
         let v_top = (1.0 - 0.5 * f).clamp(0.5, 1.0);
         push_vertical_cylinder(
             vertices,
-            world_x,
-            world_z,
-            cyl_r,
-            base_y,
-            base_y + total_h * f,
-            anim.scroll_v,
-            0.0,
-            v_top,
-            fill_color,
-            SEST_LAYER_VITALITY_FILL,
+            VerticalCylinder {
+                center_world_x: world_x,
+                center_world_z: world_z,
+                cyl_radius: col.cyl_r,
+                y_bottom: base_y,
+                y_top: base_y + col.total_h * f,
+                u_offset: col.anim.scroll_v,
+                v_bottom: 0.0,
+                v_top,
+                color: col.fill_color,
+                layer: SEST_LAYER_VITALITY_FILL,
+            },
         );
     }
     push_vertical_cylinder(
         vertices,
-        world_x,
-        world_z,
-        cyl_r,
-        base_y,
-        base_y + total_h,
-        0.0,
-        anim.scroll_v,
-        1.0 + anim.scroll_v,
-        outer_color,
-        SEST_LAYER_VITALITY_OUTER,
+        VerticalCylinder {
+            center_world_x: world_x,
+            center_world_z: world_z,
+            cyl_radius: col.cyl_r,
+            y_bottom: base_y,
+            y_top: base_y + col.total_h,
+            u_offset: 0.0,
+            v_bottom: col.anim.scroll_v,
+            v_top: 1.0 + col.anim.scroll_v,
+            color: col.outer_color,
+            layer: SEST_LAYER_VITALITY_OUTER,
+        },
     );
 }
 
@@ -568,17 +600,19 @@ fn build_vitality_column_vertices_into(
         push_column_pair(
             vertices,
             mesh,
-            half_w,
-            half_d,
-            vit_col,
-            vit_row,
-            cyl_r,
-            total_h,
-            unit.submerged,
-            f,
-            vit_fill_color,
-            vit_outer_color,
-            anim,
+            ColumnPairSpec {
+                half_w,
+                half_d,
+                socket_col: vit_col,
+                socket_row: vit_row,
+                cyl_r,
+                total_h,
+                submerged: unit.submerged,
+                fraction: f,
+                fill_color: vit_fill_color,
+                outer_color: vit_outer_color,
+                anim,
+            },
         );
 
         if let Some(mana_fraction) = unit.mana_fraction
@@ -595,17 +629,19 @@ fn build_vitality_column_vertices_into(
             push_column_pair(
                 vertices,
                 mesh,
-                half_w,
-                half_d,
-                mana_col,
-                mana_row,
-                cyl_r,
-                total_h,
-                unit.submerged,
-                mana_fraction,
-                mana_color,
-                mana_color,
-                anim,
+                ColumnPairSpec {
+                    half_w,
+                    half_d,
+                    socket_col: mana_col,
+                    socket_row: mana_row,
+                    cyl_r,
+                    total_h,
+                    submerged: unit.submerged,
+                    fraction: mana_fraction,
+                    fill_color: mana_color,
+                    outer_color: mana_color,
+                    anim,
+                },
             );
         }
     }
@@ -615,9 +651,16 @@ pub struct M3SelectionRenderer {
     ring_pipeline: wgpu::RenderPipeline,
     column_pipeline: wgpu::RenderPipeline,
     texture_bind_group: wgpu::BindGroup,
+    texture: wgpu::Texture,
     layer_count: u32,
     ring_vb: DynamicVertexBuffer<M3SelectionVertex>,
     column_vb: DynamicVertexBuffer<M3SelectionVertex>,
+}
+
+impl Drop for M3SelectionRenderer {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
 }
 
 impl M3SelectionRenderer {
@@ -789,6 +832,7 @@ impl M3SelectionRenderer {
             ring_pipeline,
             column_pipeline,
             texture_bind_group,
+            texture,
             layer_count,
             ring_vb: DynamicVertexBuffer::new(),
             column_vb: DynamicVertexBuffer::new(),
@@ -1124,7 +1168,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("M3 selection WGSL parse failed: {e:?}"));
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
+            naga::valid::Capabilities::empty(),
         );
         validator
             .validate(&module)

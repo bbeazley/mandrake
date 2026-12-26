@@ -140,12 +140,6 @@ struct FsrTarget {
     rcas_bind_group: wgpu::BindGroup,
 }
 
-impl Drop for FsrTarget {
-    fn drop(&mut self) {
-        self.texture.destroy();
-    }
-}
-
 impl FsrPipelines {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -276,12 +270,6 @@ struct Layer {
     generation: u64,
 }
 
-impl Drop for Layer {
-    fn drop(&mut self) {
-        self.texture.destroy();
-    }
-}
-
 struct ScalerPipelines {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -306,6 +294,7 @@ pub struct InterfaceScaler {
     easu_params: wgpu::Buffer,
     rcas_params: wgpu::Buffer,
     fsr_target: std::sync::Mutex<Option<FsrTarget>>,
+    retired_textures: std::sync::Mutex<Vec<wgpu::Texture>>,
     last_params: std::sync::Mutex<Option<([u8; std::mem::size_of::<Params>()], u32)>>,
     device: wgpu::Device,
     layers_made: u64,
@@ -313,6 +302,27 @@ pub struct InterfaceScaler {
     layer: Option<Layer>,
     layer_cache: Option<LayerCache>,
     scroll_layer: Option<Layer>,
+}
+
+impl Drop for InterfaceScaler {
+    fn drop(&mut self) {
+        self.begin_frame();
+        if let Some(layer) = self.layer.take() {
+            layer.texture.destroy();
+        }
+        if let Some(layer) = self.scroll_layer.take() {
+            layer.texture.destroy();
+        }
+        if let Ok(slot) = self.fsr_target.get_mut()
+            && let Some(fsr) = slot.take()
+        {
+            fsr.texture.destroy();
+        }
+        self.params.destroy();
+        self.scroll_params.destroy();
+        self.easu_params.destroy();
+        self.rcas_params.destroy();
+    }
 }
 
 impl InterfaceScaler {
@@ -471,6 +481,7 @@ impl InterfaceScaler {
             easu_params: ring_buffer("FSR1 EASU Params"),
             rcas_params: ring_buffer("FSR1 RCAS Params"),
             fsr_target: std::sync::Mutex::new(None),
+            retired_textures: std::sync::Mutex::new(Vec::new()),
             last_params: std::sync::Mutex::new(None),
             device: device.clone(),
             layers_made: 0,
@@ -479,6 +490,32 @@ impl InterfaceScaler {
             layer_cache: None,
             scroll_layer: None,
         }
+    }
+
+    pub fn begin_frame(&mut self) {
+        let mut retired = self
+            .retired_textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for tex in retired.drain(..) {
+            tex.destroy();
+        }
+    }
+
+    fn retire_texture(&self, texture: wgpu::Texture) {
+        let mut retired = self
+            .retired_textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        retired.push(texture);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_texture_count(&self) -> usize {
+        self.retired_textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     fn next_offset(&self, counter: &AtomicU32) -> u32 {
@@ -532,13 +569,15 @@ impl InterfaceScaler {
             });
             self.layers_made += 1;
             self.layer_cache = None;
-            self.layer = Some(Layer {
+            if let Some(old) = self.layer.replace(Layer {
                 texture,
                 view,
                 bind_group,
                 size,
                 generation: self.layers_made,
-            });
+            }) {
+                self.retire_texture(old.texture);
+            }
         }
         &self.layer.as_ref().expect("layer just made").view
     }
@@ -766,8 +805,9 @@ impl InterfaceScaler {
         if fsr_target
             .as_ref()
             .is_none_or(|t| t.size != size || t.layer_generation != layer.generation)
+            && let Some(old) = fsr_target.replace(self.make_fsr_target(layer, size))
         {
-            *fsr_target = Some(self.make_fsr_target(layer, size));
+            self.retire_texture(old.texture);
         }
         let fsr = fsr_target.as_ref().expect("target just made");
         let flags = u32::from(self.format.is_srgb());
@@ -962,13 +1002,15 @@ impl InterfaceScaler {
                 },
             ],
         });
-        self.scroll_layer = Some(Layer {
+        if let Some(old) = self.scroll_layer.replace(Layer {
             texture,
             view,
             bind_group,
             size,
             generation: 0,
-        });
+        }) {
+            self.retire_texture(old.texture);
+        }
     }
 
     pub fn composite_scroll(

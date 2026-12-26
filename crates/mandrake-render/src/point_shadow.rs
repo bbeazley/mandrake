@@ -296,16 +296,19 @@ pub fn scene_uniform_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroup
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct SceneShadowBindings<'a> {
+    pub shadow_uniform_buffer: &'a wgpu::Buffer,
+    pub shadow_depth_view: &'a wgpu::TextureView,
+    pub shadow_comparison_sampler: &'a wgpu::Sampler,
+    pub sun_uniform_buffer: &'a wgpu::Buffer,
+    pub sun_depth_view: &'a wgpu::TextureView,
+}
+
 pub(crate) fn create_scene_uniform_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     scene_buffer: &wgpu::Buffer,
-    shadow_uniform_buffer: &wgpu::Buffer,
-    shadow_depth_view: &wgpu::TextureView,
-    shadow_comparison_sampler: &wgpu::Sampler,
-    sun_uniform_buffer: &wgpu::Buffer,
-    sun_depth_view: &wgpu::TextureView,
+    shadows: &SceneShadowBindings<'_>,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Scene Uniform Bind Group"),
@@ -317,23 +320,23 @@ pub(crate) fn create_scene_uniform_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: shadow_uniform_buffer.as_entire_binding(),
+                resource: shadows.shadow_uniform_buffer.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(shadow_depth_view),
+                resource: wgpu::BindingResource::TextureView(shadows.shadow_depth_view),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::Sampler(shadow_comparison_sampler),
+                resource: wgpu::BindingResource::Sampler(shadows.shadow_comparison_sampler),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: sun_uniform_buffer.as_entire_binding(),
+                resource: shadows.sun_uniform_buffer.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
-                resource: wgpu::BindingResource::TextureView(sun_depth_view),
+                resource: wgpu::BindingResource::TextureView(shadows.sun_depth_view),
             },
         ],
     })
@@ -1164,58 +1167,24 @@ impl PointLightShadowAtlas {
         billboards: &[BillboardInstance],
         billboard_range: core::ops::Range<u32>,
     ) {
-        self.render_myth2_tfl_with_bounds(
+        self.render_scene(
             device,
             queue,
             encoder,
             selected,
-            terrain_mesh,
-            opaque_models,
-            None,
-            billboard_renderer,
-            atlas,
-            team_atlas,
-            team_flag,
-            billboard_buf,
-            billboards,
-            billboard_range,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_myth2_tfl_with_bounds<'a>(
-        &'a self,
-        device: Option<&wgpu::Device>,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        selected: &SelectedPointShadows,
-        terrain_mesh: &'a TerrainMesh,
-        opaque_models: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
-        opaque_model_bounds: Option<&[([f32; 3], f32)]>,
-        billboard_renderer: &'a BillboardRenderer,
-        atlas: &'a TextureAtlas,
-        team_atlas: Option<&'a TextureAtlas>,
-        team_flag: u32,
-        billboard_buf: &'a wgpu::Buffer,
-        billboards: &[BillboardInstance],
-        billboard_range: core::ops::Range<u32>,
-    ) {
-        self.render_myth2_tfl_with_terrain_vertices(
-            device,
-            queue,
-            encoder,
-            selected,
-            terrain_mesh,
-            None,
-            opaque_models,
-            opaque_model_bounds,
-            billboard_renderer,
-            atlas,
-            team_atlas,
-            team_flag,
-            billboard_buf,
-            billboards,
-            billboard_range,
+            &crate::sun_shadow::Myth2ShadowScene {
+                terrain_mesh,
+                terrain_vertices: None,
+                opaque_models,
+                opaque_model_bounds: None,
+                billboard_renderer,
+                atlas,
+                team_atlas,
+                team_flag,
+                billboard_buf,
+                billboards,
+                billboard_range,
+            },
         );
     }
 
@@ -1238,6 +1207,46 @@ impl PointLightShadowAtlas {
         billboards: &[BillboardInstance],
         billboard_range: core::ops::Range<u32>,
     ) {
+        self.render_scene(
+            device,
+            queue,
+            encoder,
+            selected,
+            &crate::sun_shadow::Myth2ShadowScene {
+                terrain_mesh,
+                terrain_vertices,
+                opaque_models,
+                opaque_model_bounds,
+                billboard_renderer,
+                atlas,
+                team_atlas,
+                team_flag,
+                billboard_buf,
+                billboards,
+                billboard_range,
+            },
+        );
+    }
+
+    pub fn render_scene<'a>(
+        &'a self,
+        device: Option<&wgpu::Device>,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        selected: &SelectedPointShadows,
+        scene: &crate::sun_shadow::Myth2ShadowScene<'a>,
+    ) {
+        let terrain_mesh = scene.terrain_mesh;
+        let terrain_vertices = scene.terrain_vertices;
+        let opaque_models = scene.opaque_models;
+        let opaque_model_bounds = scene.opaque_model_bounds;
+        let billboard_renderer = scene.billboard_renderer;
+        let atlas = scene.atlas;
+        let team_atlas = scene.team_atlas;
+        let team_flag = scene.team_flag;
+        let billboard_buf = scene.billboard_buf;
+        let billboards = scene.billboards;
+        let billboard_range = scene.billboard_range.clone();
         if selected.count == 0 {
             self.upload_disabled(queue);
             return;
@@ -2061,21 +2070,24 @@ mod tests {
             let target =
                 crate::interface_scale::OffscreenTarget::new(&device, config.target_format, size);
             let mut encoder = device.create_command_encoder(&Default::default());
-            atlas.render_myth2_tfl_with_bounds(
+            atlas.render_scene(
                 Some(&device),
                 &queue,
                 &mut encoder,
                 &selected,
-                &terrain_mesh,
-                &opaque_models,
-                bounds,
-                &billboard_renderer,
-                &sprite_atlas,
-                None,
-                0,
-                &billboard_buf,
-                &[],
-                0..0,
+                &crate::sun_shadow::Myth2ShadowScene {
+                    terrain_mesh: &terrain_mesh,
+                    terrain_vertices: None,
+                    opaque_models: &opaque_models,
+                    opaque_model_bounds: bounds,
+                    billboard_renderer: &billboard_renderer,
+                    atlas: &sprite_atlas,
+                    team_atlas: None,
+                    team_flag: 0,
+                    billboard_buf: &billboard_buf,
+                    billboards: &[],
+                    billboard_range: 0..0,
+                },
             );
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

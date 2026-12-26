@@ -11,8 +11,8 @@ use mandrake_view::model::ModelVertex;
 use wgpu::util::DeviceExt;
 
 use crate::model::{
-    M3InstancedBatch, M3InstancedBundleCache, M3InstancedBundleSpec, M3ModelRenderer,
-    M3ModelUniforms,
+    M3InstancedBatch, M3InstancedBundleCache, M3InstancedBundleDraw, M3InstancedBundleSpec,
+    M3ModelRenderer, M3ModelUniforms,
 };
 
 #[repr(C)]
@@ -298,7 +298,9 @@ pub struct M3ShadowMapRenderer {
     receiver_pipeline: wgpu::RenderPipeline,
     opaque_model_receiver_pipeline: wgpu::RenderPipeline,
     alpha_model_receiver_pipeline: wgpu::RenderPipeline,
+    shadow_texture: wgpu::Texture,
     shadow_view: wgpu::TextureView,
+    occluder_texture: wgpu::Texture,
     occluder_view: wgpu::TextureView,
     uniform_buffer: wgpu::Buffer,
     caster_bind_group: wgpu::BindGroup,
@@ -313,6 +315,14 @@ pub struct M3ShadowMapRenderer {
     static_receiver_bundle: M3InstancedBundleCache,
     occluder_render_count: AtomicU64,
     occluder_skip_count: AtomicU64,
+}
+
+impl Drop for M3ShadowMapRenderer {
+    fn drop(&mut self) {
+        self.shadow_texture.destroy();
+        self.occluder_texture.destroy();
+        self.uniform_buffer.destroy();
+    }
 }
 
 impl M3ShadowMapRenderer {
@@ -731,7 +741,9 @@ impl M3ShadowMapRenderer {
             receiver_pipeline,
             opaque_model_receiver_pipeline,
             alpha_model_receiver_pipeline,
+            shadow_texture,
             shadow_view,
+            occluder_texture,
             occluder_view,
             uniform_buffer,
             caster_bind_group,
@@ -1099,10 +1111,12 @@ impl M3ShadowMapRenderer {
             device,
             pass,
             &spec,
-            scene_bind_group,
-            instance_buffer,
-            batch_epoch,
-            draws,
+            M3InstancedBundleDraw {
+                scene_bind_group,
+                instance_buffer,
+                batch_epoch,
+                batches: draws,
+            },
         );
     }
 }
@@ -1116,7 +1130,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{label} WGSL parse failed: {e:?}"));
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
+            naga::valid::Capabilities::empty(),
         );
         validator
             .validate(&module)

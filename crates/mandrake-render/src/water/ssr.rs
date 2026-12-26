@@ -168,6 +168,7 @@ pub(super) struct WaterSsr {
 
 impl Drop for WaterSsr {
     fn drop(&mut self) {
+        self.uniform_buffer.destroy();
         self._dummy_texture.destroy();
         self._refl_dummy_texture.destroy();
         if let Some((tex, _, _)) = &self.half_target {
@@ -338,7 +339,9 @@ impl WaterSsr {
             }
             return None;
         }
-        let half = ((full_w.max(1) / 2).max(1), (full_h.max(1) / 2).max(1));
+        let (clamped_w, clamped_h, _) =
+            crate::gpu_buf::clamp_extent_to_limits(&device.limits(), full_w, full_h, 1);
+        let half = ((clamped_w / 2).max(1), (clamped_h / 2).max(1));
         if let (Some((_, ssr_view, cur_ssr)), Some((_, refl_view, cur_refl))) =
             (&self.half_target, &self.refl_target)
             && *cur_ssr == half

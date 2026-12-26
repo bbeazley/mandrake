@@ -1,4 +1,4 @@
-mod bindings;
+pub(crate) mod bindings;
 mod category4;
 mod cells;
 mod draw;
@@ -23,8 +23,19 @@ use shelter::*;
 use ssr::*;
 use uniforms::*;
 
+#[cfg(test)]
+pub(crate) use category4::WaterCategory4;
 pub use pipelines::SharedWaterPipelines;
+#[cfg(test)]
+pub(crate) use pipelines::{
+    FS_BED_MEDIA_SHADER_SRC, FS_BED_UNDER_SHADER_SRC, FS_LOW_BED_UNDER_SHADER_SRC,
+    FS_LOW_SURFACE_SHADER_SRC, FS_NON_PHYSICAL_SHADER_SRC, FS_REFL_HALF_SHADER_SRC,
+    FS_SIMPLE_SHADER_SRC, FS_SURFACE_SHADER_SRC, FS_WET_SHADER_SRC, VS_BED_SHADER_SRC,
+    VS_LOW_SURFACE_SHADER_SRC, VS_SURFACE_SHADER_SRC,
+};
 pub use shelter::{FETCH_MAX, ShelterMap};
+#[cfg(test)]
+pub(crate) use ssr::SHADER_SRC as SSR_SHADER_SRC;
 
 use crate::media::{MediaSurface, MediaWobble};
 use crate::mesh::TerrainMesh;
@@ -48,6 +59,9 @@ pub struct WaterShading {
     dummy_layer_texture: Option<wgpu::Texture>,
     submerged_texture: Option<wgpu::Texture>,
     submerged_height_texture: Option<wgpu::Texture>,
+    still_ripple_texture: Option<wgpu::Texture>,
+    dummy_fft_texture: Option<wgpu::Texture>,
+    fetch_texture: Option<wgpu::Texture>,
     category4: Option<std::sync::Arc<CachedWaterCategory4>>,
     display_format: wgpu::TextureFormat,
     ripples: Option<Box<crate::water::ripples::RippleField>>,
@@ -85,6 +99,7 @@ pub struct WaterShading {
 
 impl Drop for WaterShading {
     fn drop(&mut self) {
+        self.uniform_buffer.destroy();
         if let Some(tex) = &self.layer {
             tex.destroy();
         }
@@ -95,6 +110,15 @@ impl Drop for WaterShading {
             tex.destroy();
         }
         if let Some(tex) = &self.submerged_height_texture {
+            tex.destroy();
+        }
+        if let Some(tex) = &self.still_ripple_texture {
+            tex.destroy();
+        }
+        if let Some(tex) = &self.dummy_fft_texture {
+            tex.destroy();
+        }
+        if let Some(tex) = &self.fetch_texture {
             tex.destroy();
         }
         self.sub_band_lut.destroy();
@@ -287,15 +311,16 @@ impl WaterShading {
         let floor_view = floor_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let ripples = if !low_quality && settings.ripples {
             crate::water::ripples::RippleField::new_with_shared(
-                device,
-                queue,
+                &crate::gpu_buf::GpuUploadCtx::new(device, queue),
                 &floor_view,
-                (w, h),
-                &info,
-                [uniforms.grid[0], uniforms.grid[1], cell_size],
-                settings.meters_per_cell,
-                settings.ripple_strength,
-                settings.ripple_damping,
+                &crate::water::ripples::RippleFieldConfig {
+                    grid_dims: (w, h),
+                    info: &info,
+                    grid: [uniforms.grid[0], uniforms.grid[1], cell_size],
+                    meters_per_cell: settings.meters_per_cell,
+                    strength: settings.ripple_strength,
+                    damping: settings.ripple_damping,
+                },
                 shared,
             )
             .map(Box::new)
@@ -306,21 +331,27 @@ impl WaterShading {
             let r = field.region();
             uniforms.ripple = [1.0, r[0], r[1], r[2]];
         }
-        let still = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Water Ripples Still"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let still = still.create_view(&wgpu::TextureViewDescriptor::default());
+        let (still_ripple_texture, ripple_views) = match &ripples {
+            Some(field) => (None, [field.views()[0].clone(), field.views()[1].clone()]),
+            None => {
+                let still_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Water Ripples Still"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let still = still_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                (Some(still_tex), [still.clone(), still])
+            }
+        };
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Water Uniforms"),
             size: std::mem::size_of::<WaterUniforms>() as u64,
@@ -342,7 +373,7 @@ impl WaterShading {
                 usize::from(mesh.cell_width).max(1) * usize::from(mesh.cell_height).max(1) * 4
             ],
         );
-        let (fft, fft_view) = if !low_quality && settings.wind_ripples {
+        let (fft, dummy_fft_texture, fft_view) = if !low_quality && settings.wind_ripples {
             let fft = Box::new(crate::water::fft::FftWaves::new_with_shared(
                 device,
                 crate::water::fft::FftSettings {
@@ -356,7 +387,7 @@ impl WaterShading {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
             });
-            (Some(fft), view)
+            (Some(fft), None, view)
         } else {
             let dummy = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Water Waves Unused"),
@@ -376,7 +407,7 @@ impl WaterShading {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
             });
-            (None, view)
+            (None, Some(dummy), view)
         };
         let wave_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Water Wave Sampler"),
@@ -406,14 +437,10 @@ impl WaterShading {
             .then(|| ShelterMap::new(&info, (w, h), settings.meters_per_cell));
         let coverage = coverage(&info, (w as usize, h as usize), mesh);
         let flow = flow_field(&info, (w as usize, h as usize), mesh);
-        let static_gba: Vec<[u8; 3]> = coverage
+        let initial: Vec<u8> = coverage
             .iter()
             .zip(&flow)
-            .map(|(&g, &[b, a])| [g, b, a])
-            .collect();
-        let initial: Vec<u8> = static_gba
-            .iter()
-            .flat_map(|&[g, b, a]| [255, g, b, a])
+            .flat_map(|(&g, &[b, a])| [255, g, b, a])
             .collect();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -434,6 +461,17 @@ impl WaterShading {
                 depth_or_array_layers: 1,
             },
         );
+        let (shelter_state, fetch_texture) = match shelter {
+            Some(map) => {
+                let static_gba: Vec<[u8; 3]> = coverage
+                    .iter()
+                    .zip(&flow)
+                    .map(|(&g, &[b, a])| [g, b, a])
+                    .collect();
+                (Some(Box::new(Shelter::new(fetch, map, static_gba))), None)
+            }
+            None => (None, Some(fetch)),
+        };
         let sub_band_usage = if cfg!(test) {
             wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
@@ -488,10 +526,7 @@ impl WaterShading {
             floor: floor_view.clone(),
             map_colors: map_colors_view,
             cell_light: cell_light_view,
-            ripple: match &ripples {
-                Some(field) => [field.views()[0].clone(), field.views()[1].clone()],
-                None => [still.clone(), still],
-            },
+            ripple: ripple_views,
             fft: fft_view,
             sampler: wave_sampler,
             fetch: fetch_view,
@@ -532,11 +567,14 @@ impl WaterShading {
             dummy_layer_texture,
             submerged_texture: Some(submerged),
             submerged_height_texture: Some(submerged_height),
+            still_ripple_texture,
+            dummy_fft_texture,
+            fetch_texture,
             category4,
             display_format,
             ripples,
             fft,
-            shelter: shelter.map(|map| Box::new(Shelter::new(fetch, map, static_gba))),
+            shelter: shelter_state,
             sub_band_lut,
             sub_band_key: None,
             min_wavelength: settings.ripple_min_wavelength,
@@ -703,14 +741,16 @@ impl WaterShading {
                 indices.extend_from_slice(&far_dry);
                 let total = indices.len() as u32;
                 let bytes: &[u8] = bytemuck::cast_slice(&indices);
-                let buffer = match self.full.take() {
+                match &mut self.full {
                     Some(existing) if existing.indices.size() >= bytes.len() as u64 => {
                         if !bytes.is_empty() {
                             queue.write_buffer(&existing.indices, 0, bytes);
                         }
-                        existing.indices
+                        existing.media = media;
+                        existing.near = near;
+                        existing.total = total;
                     }
-                    _ => {
+                    slot => {
                         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("Water Full Grid Indices"),
                             size: (indices.len().max(1) * 4) as u64,
@@ -720,15 +760,14 @@ impl WaterShading {
                         if !bytes.is_empty() {
                             queue.write_buffer(&buffer, 0, bytes);
                         }
-                        buffer
+                        *slot = Some(FullGrid {
+                            indices: buffer,
+                            media,
+                            near,
+                            total,
+                        });
                     }
-                };
-                self.full = Some(FullGrid {
-                    indices: buffer,
-                    media,
-                    near,
-                    total,
-                });
+                }
                 self.upload_surface_mesh(
                     device,
                     queue,
@@ -768,7 +807,9 @@ impl WaterShading {
                 if !bytes.is_empty() {
                     queue.write_buffer(&buffer, 0, bytes);
                 }
-                self.lowered = Some(buffer);
+                if let Some(old) = self.lowered.replace(buffer) {
+                    old.destroy();
+                }
             }
         }
     }
@@ -797,14 +838,15 @@ impl WaterShading {
         }
         let near = indices.len() as u32;
         let bytes: &[u8] = bytemuck::cast_slice(&indices);
-        let buffer = match self.water_indices.take() {
+        match &mut self.water_indices {
             Some(existing) if existing.indices.size() >= bytes.len() as u64 => {
                 if !bytes.is_empty() {
                     queue.write_buffer(&existing.indices, 0, bytes);
                 }
-                existing.indices
+                existing.media = media;
+                existing.near = near;
             }
-            _ => {
+            slot => {
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Water Detail Near Indices"),
                     size: (indices.len().max(1) * 4) as u64,
@@ -814,14 +856,13 @@ impl WaterShading {
                 if !bytes.is_empty() {
                     queue.write_buffer(&buffer, 0, bytes);
                 }
-                buffer
+                *slot = Some(WaterIndices {
+                    indices: buffer,
+                    media,
+                    near,
+                });
             }
-        };
-        self.water_indices = Some(WaterIndices {
-            indices: buffer,
-            media,
-            near,
-        });
+        }
         self.upload_surface_mesh(
             device,
             queue,
@@ -1359,8 +1400,10 @@ impl WaterShading {
         let Some(layer) = &self.layer else {
             return;
         };
+        let (width, height, _) =
+            crate::gpu_buf::clamp_extent_to_limits(&device.limits(), width, height, 1);
         let mut dirty = false;
-        if (layer.width(), layer.height()) != (width.max(1), height.max(1)) {
+        if (layer.width(), layer.height()) != (width, height) {
             let next_layer = reflection_layer_texture(device, self.display_format, (width, height));
             let next_submerged =
                 reflection_layer_texture(device, self.display_format, (width, height));
@@ -1521,10 +1564,22 @@ struct FullGrid {
     total: u32,
 }
 
+impl Drop for FullGrid {
+    fn drop(&mut self) {
+        self.indices.destroy();
+    }
+}
+
 struct WaterIndices {
     indices: wgpu::Buffer,
     media: u32,
     near: u32,
+}
+
+impl Drop for WaterIndices {
+    fn drop(&mut self) {
+        self.indices.destroy();
+    }
 }
 
 pub(super) struct SurfaceMesh {
@@ -1532,6 +1587,13 @@ pub(super) struct SurfaceMesh {
     pub(super) indices: wgpu::Buffer,
     pub(super) count: u32,
     pub(super) subdiv: u32,
+}
+
+impl Drop for SurfaceMesh {
+    fn drop(&mut self) {
+        self.vertices.destroy();
+        self.indices.destroy();
+    }
 }
 
 fn vertex_surface_flags(v: &TerrainVertex, (w, h): (u32, u32), info: &[[f32; 4]]) -> (bool, bool) {

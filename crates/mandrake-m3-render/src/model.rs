@@ -279,6 +279,12 @@ pub struct M3GpuStaticPart {
     pub alpha_tested: bool,
 }
 
+impl Drop for M3GpuStaticPart {
+    fn drop(&mut self) {
+        self.index_buffer.destroy();
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum M3DrawPipelineKind {
     Opaque,
@@ -366,6 +372,13 @@ pub(crate) struct M3InstancedBundleSpec<'a> {
     pub texture_for_opaque: bool,
 }
 
+pub(crate) struct M3InstancedBundleDraw<'a> {
+    pub scene_bind_group: &'a wgpu::BindGroup,
+    pub instance_buffer: &'a wgpu::Buffer,
+    pub batch_epoch: u64,
+    pub batches: Option<&'a [M3InstancedBatch<'a>]>,
+}
+
 pub(crate) struct M3InstancedBundleCache {
     cached: Mutex<Option<CachedM3InstancedBundle>>,
     builds: AtomicU64,
@@ -408,17 +421,19 @@ impl M3InstancedBundleCache {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_or_rebuild(
         &self,
         device: &wgpu::Device,
         pass: &mut wgpu::RenderPass<'_>,
         spec: &M3InstancedBundleSpec<'_>,
-        scene_bind_group: &wgpu::BindGroup,
-        instance_buffer: &wgpu::Buffer,
-        batch_epoch: u64,
-        batches: Option<&[M3InstancedBatch<'_>]>,
+        draw: M3InstancedBundleDraw<'_>,
     ) {
+        let M3InstancedBundleDraw {
+            scene_bind_group,
+            instance_buffer,
+            batch_epoch,
+            batches,
+        } = draw;
         let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         if batch_epoch != 0
             && let Some(cached) = guard.as_ref()
@@ -550,12 +565,41 @@ pub struct M3ModelRenderer {
     pub local_lights_buffer: wgpu::Buffer,
     pub light_bind_group: wgpu::BindGroup,
     pub default_texture_bind_group: wgpu::BindGroup,
+    default_env_tex: wgpu::Texture,
+    current_env_tex: Option<wgpu::Texture>,
+    default_mask_tex: wgpu::Texture,
     default_mask_view: wgpu::TextureView,
+    default_tex: wgpu::Texture,
     pub sampler: wgpu::Sampler,
     target_format: wgpu::TextureFormat,
     depth_format: Option<wgpu::TextureFormat>,
     pending_texture_alpha: Mutex<Vec<(wgpu::BindGroup, bool)>>,
+    owned_textures: Mutex<Vec<wgpu::Texture>>,
+    owned_pose_buffers: Mutex<Vec<wgpu::Buffer>>,
     static_bundle: M3InstancedBundleCache,
+}
+
+impl Drop for M3ModelRenderer {
+    fn drop(&mut self) {
+        self.light_buffer.destroy();
+        self.local_lights_buffer.destroy();
+        self.default_env_tex.destroy();
+        if let Some(tex) = &self.current_env_tex {
+            tex.destroy();
+        }
+        self.default_mask_tex.destroy();
+        self.default_tex.destroy();
+        if let Ok(mut textures) = self.owned_textures.lock() {
+            for tex in textures.drain(..) {
+                tex.destroy();
+            }
+        }
+        if let Ok(mut buffers) = self.owned_pose_buffers.lock() {
+            for buf in buffers.drain(..) {
+                buf.destroy();
+            }
+        }
+    }
 }
 
 impl M3ModelRenderer {
@@ -674,14 +718,8 @@ impl M3ModelRenderer {
             contents: bytemuck::bytes_of(&default_local_lights),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let default_env_view = Self::upload_rgba_texture_view(
-            device,
-            queue,
-            1,
-            1,
-            &[0, 0, 0, 255],
-            "M3 Default Envmap",
-        );
+        let (default_env_tex, default_env_view) =
+            Self::upload_rgba_texture(device, queue, 1, 1, &[0, 0, 0, 255], "M3 Default Envmap");
         let light_bind_group = Self::create_light_bind_group(
             device,
             &light_bind_group_layout,
@@ -691,7 +729,7 @@ impl M3ModelRenderer {
             &local_lights_buffer,
         );
 
-        let default_mask_view = Self::upload_rgba_texture_view(
+        let (default_mask_tex, default_mask_view) = Self::upload_rgba_texture(
             device,
             queue,
             1,
@@ -700,13 +738,11 @@ impl M3ModelRenderer {
             "M3 Default Material Mask",
         );
 
-        let default_texture_bind_group = Self::create_texture_bind_group_with(
-            device,
-            queue,
+        let (default_tex, default_texture_bind_group) = Self::create_texture_bind_group_with(
+            mandrake_render::GpuUploadCtx::new(device, queue),
             &texture_bind_group_layout,
             &sampler,
-            1,
-            1,
+            (1, 1),
             &[255, 255, 255, 255],
             &default_mask_view,
         );
@@ -882,11 +918,17 @@ impl M3ModelRenderer {
             local_lights_buffer,
             light_bind_group,
             default_texture_bind_group,
+            default_env_tex,
+            current_env_tex: None,
+            default_mask_tex,
             default_mask_view,
+            default_tex,
             sampler,
             target_format: config.target_format,
             depth_format: config.depth_format,
             pending_texture_alpha: Mutex::new(Vec::new()),
+            owned_textures: Mutex::new(Vec::new()),
+            owned_pose_buffers: Mutex::new(Vec::new()),
             static_bundle: M3InstancedBundleCache::new(),
         }
     }
@@ -909,8 +951,11 @@ impl M3ModelRenderer {
         height: u32,
         rgba: &[u8],
     ) {
-        let env_view =
-            Self::upload_rgba_texture_view(device, queue, width, height, rgba, "M3 Envmap");
+        let (env_tex, env_view) =
+            Self::upload_rgba_texture(device, queue, width, height, rgba, "M3 Envmap");
+        if let Some(old) = self.current_env_tex.replace(env_tex) {
+            old.destroy();
+        }
         self.light_bind_group = Self::create_light_bind_group(
             device,
             &self.light_bind_group_layout,
@@ -976,14 +1021,14 @@ impl M3ModelRenderer {
         })
     }
 
-    fn upload_rgba_texture_view(
+    fn upload_rgba_texture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
         rgba: &[u8],
         label: &str,
-    ) -> wgpu::TextureView {
+    ) -> (wgpu::Texture, wgpu::TextureView) {
         let fallback = [255u8, 255, 255, 255];
         let (w, h, pixels) = if validate_rgba_texture(device, width, height, rgba) {
             (width, height, rgba)
@@ -1030,23 +1075,27 @@ impl M3ModelRenderer {
                 },
             );
         }
-        texture.create_view(&wgpu::TextureViewDescriptor::default())
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create_texture_bind_group_with(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        ctx: mandrake_render::GpuUploadCtx<'_>,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         rgba: &[u8],
         mask_view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        let view =
-            Self::upload_rgba_texture_view(device, queue, width, height, rgba, "M3 Model Texture");
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
+        let (texture, view) = Self::upload_rgba_texture(
+            ctx.device,
+            ctx.queue,
+            width,
+            height,
+            rgba,
+            "M3 Model Texture",
+        );
+        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("M3 Model Texture Bind Group"),
             layout,
             entries: &[
@@ -1063,7 +1112,8 @@ impl M3ModelRenderer {
                     resource: wgpu::BindingResource::TextureView(mask_view),
                 },
             ],
-        })
+        });
+        (texture, bg)
     }
 
     pub fn create_texture_bind_group(
@@ -1077,6 +1127,39 @@ impl M3ModelRenderer {
         self.create_texture_bind_group_with_mask(device, queue, width, height, rgba, None)
     }
 
+    pub(crate) fn create_texture_bind_group_owned(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        mask: Option<(u32, u32, &[u8])>,
+    ) -> (wgpu::BindGroup, bool, Vec<wgpu::Texture>) {
+        let valid = validate_rgba_texture(device, width, height, rgba);
+        let alpha_tested = valid && rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 128);
+        let mut textures = Vec::with_capacity(if mask.is_some() { 2 } else { 1 });
+        let uploaded_mask_view = mask.map(|(mw, mh, mrgba)| {
+            let (mtex, mview) =
+                Self::upload_rgba_texture(device, queue, mw, mh, mrgba, "M3 Model Material Mask");
+            textures.push(mtex);
+            mview
+        });
+        let mask_view = uploaded_mask_view
+            .as_ref()
+            .unwrap_or(&self.default_mask_view);
+        let (tex, bg) = Self::create_texture_bind_group_with(
+            mandrake_render::GpuUploadCtx::new(device, queue),
+            &self.texture_bind_group_layout,
+            &self.sampler,
+            (width, height),
+            rgba,
+            mask_view,
+        );
+        textures.push(tex);
+        (bg, alpha_tested, textures)
+    }
+
     pub fn create_texture_bind_group_with_mask_and_alpha(
         &self,
         device: &wgpu::Device,
@@ -1086,22 +1169,11 @@ impl M3ModelRenderer {
         rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>,
     ) -> (wgpu::BindGroup, bool) {
-        let valid = validate_rgba_texture(device, width, height, rgba);
-        let alpha_tested = valid && rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 128);
-        let uploaded_mask = mask.map(|(mw, mh, mrgba)| {
-            Self::upload_rgba_texture_view(device, queue, mw, mh, mrgba, "M3 Model Material Mask")
-        });
-        let mask_view = uploaded_mask.as_ref().unwrap_or(&self.default_mask_view);
-        let bg = Self::create_texture_bind_group_with(
-            device,
-            queue,
-            &self.texture_bind_group_layout,
-            &self.sampler,
-            width,
-            height,
-            rgba,
-            mask_view,
-        );
+        let (bg, alpha_tested, textures) =
+            self.create_texture_bind_group_owned(device, queue, width, height, rgba, mask);
+        if let Ok(mut owned) = self.owned_textures.lock() {
+            owned.extend(textures);
+        }
         (bg, alpha_tested)
     }
 
@@ -1167,11 +1239,15 @@ impl M3ModelRenderer {
     }
 
     pub fn upload_vertices(&self, device: &wgpu::Device, vertices: &[ModelVertex]) -> wgpu::Buffer {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("M3 Model Pose Vertex Buffer"),
             contents: bytemuck::cast_slice(vertices),
             usage: wgpu::BufferUsages::VERTEX,
-        })
+        });
+        if let Ok(mut owned) = self.owned_pose_buffers.lock() {
+            owned.push(buf.clone());
+        }
+        buf
     }
 
     pub fn create_dynamic_vertex_buffer(
@@ -1179,12 +1255,16 @@ impl M3ModelRenderer {
         device: &wgpu::Device,
         capacity_bytes: usize,
     ) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("M3 Dynamic Pose Vertex Buffer"),
             size: capacity_bytes.max(std::mem::size_of::<ModelVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        })
+        });
+        if let Ok(mut owned) = self.owned_pose_buffers.lock() {
+            owned.push(buf.clone());
+        }
+        buf
     }
 
     pub fn update_dynamic_vertices(
@@ -1236,10 +1316,12 @@ impl M3ModelRenderer {
             device,
             pass,
             &spec,
-            scene_bind_group,
-            instance_buffer,
-            batch_epoch,
-            batches,
+            M3InstancedBundleDraw {
+                scene_bind_group,
+                instance_buffer,
+                batch_epoch,
+                batches,
+            },
         );
     }
 
@@ -1381,7 +1463,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("M3 model WGSL parse failed: {e:?}"));
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
+            naga::valid::Capabilities::empty(),
         );
         validator
             .validate(&module)

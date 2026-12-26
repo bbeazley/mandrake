@@ -134,8 +134,15 @@ fn build_ground_marker_vertices_into(
 pub struct M3GroundMarkerRenderer {
     pub pipeline: wgpu::RenderPipeline,
     pub texture_bind_group: wgpu::BindGroup,
+    texture: wgpu::Texture,
     layer_count: u32,
     vb: DynamicVertexBuffer<M3GroundMarkerVertex>,
+}
+
+impl Drop for M3GroundMarkerRenderer {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
 }
 
 impl M3GroundMarkerRenderer {
@@ -275,6 +282,7 @@ impl M3GroundMarkerRenderer {
         Some(Self {
             pipeline,
             texture_bind_group,
+            texture,
             layer_count,
             vb: DynamicVertexBuffer::new(),
         })

@@ -182,12 +182,16 @@ fn fixed_to_world(half_w: f32, half_d: f32, p: [i32; 3]) -> [f32; 3] {
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_segment_quad(
-    vertices: &mut Vec<M3LightningVertex>,
+#[derive(Clone, Copy)]
+struct LightningViewCtx {
     half_w: f32,
     half_d: f32,
     camera_pos: [f32; 3],
+}
+
+fn push_segment_quad(
+    vertices: &mut Vec<M3LightningVertex>,
+    view: LightningViewCtx,
     start: [i32; 3],
     end: [i32; 3],
     slot: M3LightningTextureSlot,
@@ -196,8 +200,8 @@ fn push_segment_quad(
     if alpha <= 0.0 {
         return;
     }
-    let start_w = fixed_to_world(half_w, half_d, start);
-    let end_w = fixed_to_world(half_w, half_d, end);
+    let start_w = fixed_to_world(view.half_w, view.half_d, start);
+    let end_w = fixed_to_world(view.half_w, view.half_d, end);
     let dir = [
         end_w[0] - start_w[0],
         end_w[1] - start_w[1],
@@ -214,9 +218,9 @@ fn push_segment_quad(
         (start_w[2] + end_w[2]) * 0.5,
     ];
     let to_cam = [
-        mid[0] - camera_pos[0],
-        mid[1] - camera_pos[1],
-        mid[2] - camera_pos[2],
+        mid[0] - view.camera_pos[0],
+        mid[1] - view.camera_pos[1],
+        mid[2] - view.camera_pos[2],
     ];
     let cross = [
         dir[1] * to_cam[2] - dir[2] * to_cam[1],
@@ -288,8 +292,11 @@ pub fn build_lightning_vertices_into(
     if bolts.is_empty() || mesh_dims.0 == 0 || mesh_dims.1 == 0 {
         return;
     }
-    let half_w = f32::from(mesh_dims.0) * 0.5;
-    let half_d = f32::from(mesh_dims.1) * 0.5;
+    let view = LightningViewCtx {
+        half_w: f32::from(mesh_dims.0) * 0.5,
+        half_d: f32::from(mesh_dims.1) * 0.5,
+        camera_pos,
+    };
 
     for bolt in bolts {
         let segments = i32::from(bolt.segments);
@@ -339,9 +346,7 @@ pub fn build_lightning_vertices_into(
                 let d = distance_3d_fixed(bolt.origin, p);
                 if tail < d && d < head {
                     if let Some(body_slot) = bolt.body_slot {
-                        push_segment_quad(
-                            vertices, half_w, half_d, camera_pos, previous, p, body_slot, alpha,
-                        );
+                        push_segment_quad(vertices, view, previous, p, body_slot, alpha);
                     }
                     if (rng.next_u16() >> 14) == 0 {
                         let half_len = distance_3d_fixed(p, previous) / 2;
@@ -370,16 +375,7 @@ pub fn build_lightning_vertices_into(
                                 at[2],
                             ];
                             if let Some(branch_slot) = bolt.branch_slot {
-                                push_segment_quad(
-                                    vertices,
-                                    half_w,
-                                    half_d,
-                                    camera_pos,
-                                    at,
-                                    next,
-                                    branch_slot,
-                                    alpha,
-                                );
+                                push_segment_quad(vertices, view, at, next, branch_slot, alpha);
                             }
                             facing = atan2_u16(next[0] - at[0], next[1] - at[1]);
                             at = next;
@@ -394,9 +390,7 @@ pub fn build_lightning_vertices_into(
                 && length < head
                 && let Some(body_slot) = bolt.body_slot
             {
-                push_segment_quad(
-                    vertices, half_w, half_d, camera_pos, previous, bolt.dest, body_slot, alpha,
-                );
+                push_segment_quad(vertices, view, previous, bolt.dest, body_slot, alpha);
             }
         }
     }
@@ -405,7 +399,14 @@ pub fn build_lightning_vertices_into(
 pub struct M3LightningRenderer {
     pub pipeline: wgpu::RenderPipeline,
     pub texture_bind_group: wgpu::BindGroup,
+    texture: wgpu::Texture,
     vb: DynamicVertexBuffer<M3LightningVertex>,
+}
+
+impl Drop for M3LightningRenderer {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
 }
 
 impl M3LightningRenderer {
@@ -541,6 +542,7 @@ impl M3LightningRenderer {
         Some(Self {
             pipeline,
             texture_bind_group,
+            texture,
             vb: DynamicVertexBuffer::new(),
         })
     }

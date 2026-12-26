@@ -122,6 +122,12 @@ struct OverlayPipelines {
     format: wgpu::TextureFormat,
 }
 
+struct OverlayPassTarget<'a> {
+    target: &'a wgpu::TextureView,
+    screen: (u32, u32),
+    load: wgpu::LoadOp<wgpu::Color>,
+}
+
 pub struct OverlayRenderer {
     pipeline: wgpu::RenderPipeline,
     image_layout: wgpu::BindGroupLayout,
@@ -134,10 +140,20 @@ pub struct OverlayRenderer {
     screen_slot: u32,
     last_screen: Option<([u32; 2], u32)>,
     instances: crate::gpu_buf::GrowableGpuBuffer<Instance>,
+    retired_buffers: Vec<wgpu::Buffer>,
     instance_cursor: usize,
     order_scratch: Vec<usize>,
     instances_scratch: Vec<Instance>,
     pub format: wgpu::TextureFormat,
+}
+
+impl Drop for OverlayRenderer {
+    fn drop(&mut self) {
+        for buf in self.retired_buffers.drain(..) {
+            buf.destroy();
+        }
+        self.screen_buffer.destroy();
+    }
 }
 
 impl OverlayRenderer {
@@ -315,11 +331,19 @@ impl OverlayRenderer {
                 wgpu::BufferUsages::VERTEX,
                 "Overlay Instances",
             ),
+            retired_buffers: Vec::new(),
             instance_cursor: 0,
             order_scratch: Vec::new(),
             instances_scratch: Vec::new(),
             format,
         }
+    }
+
+    pub fn begin_frame(&mut self) {
+        for buf in self.retired_buffers.drain(..) {
+            buf.destroy();
+        }
+        self.instance_cursor = 0;
     }
 
     pub fn create_image(
@@ -472,13 +496,14 @@ impl OverlayRenderer {
             return;
         }
         self.encode_pass(
-            device,
-            queue,
+            crate::gpu_buf::GpuUploadCtx::new(device, queue),
             encoder,
-            target,
-            screen,
+            OverlayPassTarget {
+                target,
+                screen,
+                load: wgpu::LoadOp::Load,
+            },
             draws,
-            wgpu::LoadOp::Load,
         );
     }
 
@@ -492,27 +517,30 @@ impl OverlayRenderer {
         draws: &[OverlayDraw<'_>],
     ) {
         self.encode_pass(
-            device,
-            queue,
+            crate::gpu_buf::GpuUploadCtx::new(device, queue),
             encoder,
-            target,
-            screen,
+            OverlayPassTarget {
+                target,
+                screen,
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            },
             draws,
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_pass(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        ctx: crate::gpu_buf::GpuUploadCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        screen: (u32, u32),
+        pass_target: OverlayPassTarget<'_>,
         draws: &[OverlayDraw<'_>],
-        load: wgpu::LoadOp<wgpu::Color>,
     ) {
+        let crate::gpu_buf::GpuUploadCtx { device, queue } = ctx;
+        let OverlayPassTarget {
+            target,
+            screen,
+            load,
+        } = pass_target;
         self.order_scratch.clear();
         self.order_scratch.extend(0..draws.len());
         self.order_scratch.sort_by_key(|&i| draws[i].layer);
@@ -539,26 +567,28 @@ impl OverlayRenderer {
         }
         let count = self.instances_scratch.len();
         let instance_slice = if count > 0 {
-            let ring_target = count.saturating_mul(4);
-            if ring_target > self.instances.capacity() {
-                if self
-                    .instances
-                    .ensure_capacity(device, ring_target)
-                    .is_some()
-                {
-                    self.instance_cursor = 0;
-                }
-            } else if self.instance_cursor.saturating_add(count) > self.instances.capacity() {
-                self.instance_cursor = 0;
-            }
-            let slice = self.instances.upload_at(
+            let mut slice = self.instances.upload_at_retiring(
                 device,
                 queue,
                 self.instance_cursor,
                 &self.instances_scratch,
+                &mut self.retired_buffers,
             );
             if slice.is_some() {
                 self.instance_cursor += count;
+            } else if self.instance_cursor > 0 {
+                // Only reached if a caller submits millions of draws across frames without
+                // calling `begin_frame()`, hitting `max_buffer_size`.
+                slice = self.instances.upload_at_retiring(
+                    device,
+                    queue,
+                    0,
+                    &self.instances_scratch,
+                    &mut self.retired_buffers,
+                );
+                if slice.is_some() {
+                    self.instance_cursor = count;
+                }
             }
             slice
         } else {
@@ -666,5 +696,110 @@ mod tests {
         ];
         v.sort_by_key(|d| d.0);
         assert_eq!(v.map(|d| d.1), [1, 0, 2]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn multi_pass_growth_neither_overwrites_offset_zero_nor_destroys_buffer_mid_encoder() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on<F: Future>(f: F) -> F::Output {
+            let mut f = pin!(f);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                match f.as_mut().poll(&mut cx) {
+                    Poll::Ready(v) => return v,
+                    Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Some(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = OverlayRenderer::new(&device, format);
+        assert_eq!(renderer.instances.capacity(), INITIAL_INSTANCE_CAPACITY);
+
+        let red = renderer.create_image(&device, &queue, 1, 1, &[240, 20, 20, 255]);
+        let blue = renderer.create_image(&device, &queue, 1, 1, &[20, 40, 240, 255]);
+
+        let target_a = crate::interface_scale::OffscreenTarget::new(&device, format, (32, 32));
+        let target_b = crate::interface_scale::OffscreenTarget::new(&device, format, (32, 32));
+
+        let pass_1_draws: Vec<OverlayDraw<'_>> = (0..200)
+            .map(|i| {
+                let mut d = OverlayDraw::at(OverlayLayer::Dialog, &red, 0, 0, 255);
+                d.dst = [(i % 16) * 2, (i / 16) * 2, 2, 2];
+                d
+            })
+            .collect();
+        let pass_2_draws: Vec<OverlayDraw<'_>> = (0..200)
+            .map(|i| {
+                let mut d = OverlayDraw::at(OverlayLayer::Dialog, &blue, 0, 0, 255);
+                d.dst = [(i % 16) * 2, (i / 16) * 2, 2, 2];
+                d
+            })
+            .collect();
+
+        renderer.begin_frame();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.encode_cleared(
+            &device,
+            &queue,
+            &mut encoder,
+            &target_a.view,
+            (32, 32),
+            &pass_1_draws,
+        );
+        assert_eq!(renderer.instance_cursor, 200);
+        assert!(renderer.retired_buffers.is_empty());
+
+        // Second pass on the SAME encoder exceeds INITIAL_INSTANCE_CAPACITY (200 + 200 > 256).
+        // Must grow into a new buffer at cursor 200..400 and keep the first buffer alive in
+        // `retired_buffers` until `begin_frame()`.
+        renderer.encode_cleared(
+            &device,
+            &queue,
+            &mut encoder,
+            &target_b.view,
+            (32, 32),
+            &pass_2_draws,
+        );
+        assert_eq!(renderer.instance_cursor, 400);
+        assert_eq!(renderer.retired_buffers.len(), 1);
+        assert!(renderer.instances.capacity() >= 400);
+
+        queue.submit([encoder.finish()]);
+        let err = block_on(scope.pop());
+        assert!(
+            err.is_none(),
+            "WebGPU validation error on multi-pass grow: {err:?}"
+        );
+
+        let pixels_a = target_a.read(&device, &queue);
+        let pixels_b = target_b.read(&device, &queue);
+        assert_eq!(&pixels_a[0..4], &[240, 20, 20, 255]);
+        assert_eq!(&pixels_b[0..4], &[20, 40, 240, 255]);
+
+        renderer.begin_frame();
+        assert_eq!(renderer.instance_cursor, 0);
+        assert!(renderer.retired_buffers.is_empty());
     }
 }

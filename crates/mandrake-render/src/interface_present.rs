@@ -13,7 +13,7 @@ use crate::screen_fade::ScreenFade;
 
 const BACKDROP_UNIFORM_SLOTS: u32 = 32;
 
-const BACKDROP_SHADER_SRC: &str = r#"
+pub(crate) const BACKDROP_SHADER_SRC: &str = r#"
 struct BackdropParams {
     uv_crop: vec4<f32>,
 };
@@ -65,6 +65,12 @@ struct BackdropGpu {
     format: wgpu::TextureFormat,
     texture: Option<BackdropTexture>,
     generation: u64,
+}
+
+impl Drop for BackdropGpu {
+    fn drop(&mut self) {
+        self.params.destroy();
+    }
 }
 
 impl BackdropGpu {
@@ -339,6 +345,8 @@ impl MenuCanvasGpu {
         menu: MenuCanvas<'_>,
         filter: InterfaceFilter,
     ) {
+        self.overlay.begin_frame();
+        self.scaler.begin_frame();
         let canvas = menu.size;
         let fit = CanvasFit::new(frame.size, canvas);
         if let Some(backdrop) = menu.backdrop {
@@ -454,6 +462,8 @@ impl InterfacePresenter {
         picture: InterfacePicture<'_>,
         filter: InterfaceFilter,
     ) {
+        self.overlay.begin_frame();
+        self.scaler.begin_frame();
         match picture {
             InterfacePicture::Menu(menu) => self.menu.draw(frame, menu, filter),
             InterfacePicture::Layers { layers, revision } => {
@@ -568,7 +578,10 @@ mod tests {
     }
 
     fn headless_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         let adapter =
             block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
         block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
@@ -806,5 +819,98 @@ mod tests {
             z_blended[1] > 80 && z_blended[1] < 120 && z_blended[2] > 110 && z_blended[2] < 150,
             "same cached overlay blends over zoomed green backdrop: {z_blended:?}"
         );
+    }
+
+    #[test]
+    fn draw_layers_defers_replaced_layer_and_fsr_textures_across_same_encoder() {
+        let Some((device, queue)) = headless_gpu() else {
+            return;
+        };
+        let size = (64, 64);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = crate::interface_scale::OffscreenTarget::new(&device, format, size);
+
+        let mut init_enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let init_frame = InterfaceFrame {
+            device: &device,
+            queue: &queue,
+            encoder: &mut init_enc,
+            target: &target.view,
+            format,
+            size,
+        };
+        let mut presenter = InterfacePresenter::new(&init_frame);
+
+        let layer_a = Bitmap32::new(16, 16, 0xffff_1010);
+        let layer_b = Bitmap32::new(12, 20, 0xff10_20f0);
+        let layers = [
+            InterfaceLayer {
+                bitmap: &layer_a,
+                dst: [0, 0, 32, 32],
+            },
+            InterfaceLayer {
+                bitmap: &layer_b,
+                dst: [32, 0, 24, 40],
+            },
+        ];
+
+        for (rev, filter, expected_retired) in [
+            (1u64, InterfaceFilter::Linear, 1usize),
+            (2u64, InterfaceFilter::Fsr1, 2usize),
+        ] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            target.clear(&mut encoder);
+            {
+                let mut frame = InterfaceFrame {
+                    device: &device,
+                    queue: &queue,
+                    encoder: &mut encoder,
+                    target: &target.view,
+                    format,
+                    size,
+                };
+                presenter.draw(
+                    &mut frame,
+                    InterfacePicture::Layers {
+                        layers: layers.to_vec(),
+                        revision: rev,
+                    },
+                    filter,
+                );
+            }
+            assert!(
+                presenter.scaler.retired_texture_count() >= expected_retired,
+                "expected >= {expected_retired} retired textures before submit for {filter:?}, got {}",
+                presenter.scaler.retired_texture_count()
+            );
+            queue.submit([encoder.finish()]);
+            let err = block_on(scope.pop());
+            assert!(
+                err.is_none(),
+                "WebGPU validation error compositing multi-size layers ({filter:?}): {err:?}"
+            );
+
+            let out = target.read(&device, &queue);
+            let px_at = |x: usize, y: usize| -> [u8; 4] {
+                let o = (y * 64 + x) * 4;
+                [out[o], out[o + 1], out[o + 2], out[o + 3]]
+            };
+            let left = px_at(8, 8);
+            let right = px_at(44, 16);
+            assert!(
+                left[0] > 200 && left[2] < 40,
+                "first layer red intact ({filter:?}): {left:?}"
+            );
+            assert!(
+                right[2] > 200 && right[0] < 40,
+                "second layer blue intact ({filter:?}): {right:?}"
+            );
+        }
+
+        presenter.scaler.begin_frame();
+        assert_eq!(presenter.scaler.retired_texture_count(), 0);
     }
 }

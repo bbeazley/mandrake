@@ -606,11 +606,13 @@ impl TerrainRenderer {
             device,
             &uniform_bind_group_layout,
             &uniform_buffer,
-            &default_point_shadows.uniform_buffer,
-            &default_point_shadows.depth_view,
-            &default_point_shadows.comparison_sampler,
-            &default_point_shadows.sun_uniform_buffer,
-            &default_point_shadows.depth_view,
+            &crate::point_shadow::SceneShadowBindings {
+                shadow_uniform_buffer: &default_point_shadows.uniform_buffer,
+                shadow_depth_view: &default_point_shadows.depth_view,
+                shadow_comparison_sampler: &default_point_shadows.comparison_sampler,
+                sun_uniform_buffer: &default_point_shadows.sun_uniform_buffer,
+                sun_depth_view: &default_point_shadows.depth_view,
+            },
         );
 
         let renderer = Self {
@@ -662,11 +664,13 @@ impl TerrainRenderer {
             device,
             &self.uniform_bind_group_layout,
             &self.uniform_buffer,
-            pt_buf,
-            pt_view,
-            pt_cmp,
-            sun_buf,
-            sun_view,
+            &crate::point_shadow::SceneShadowBindings {
+                shadow_uniform_buffer: pt_buf,
+                shadow_depth_view: pt_view,
+                shadow_comparison_sampler: pt_cmp,
+                sun_uniform_buffer: sun_buf,
+                sun_depth_view: sun_view,
+            },
         );
     }
 

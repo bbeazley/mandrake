@@ -353,13 +353,43 @@ pub(crate) mod shader_uniformity_tests {
         for (name, src) in &shaders {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}: {e:?}"));
-            let mut validator = naga::valid::Validator::new(
+            for (_, constant) in module.constants.iter() {
+                if let Some(const_name) = constant.name.as_deref() {
+                    assert!(
+                        matches!(module.types[constant.ty].inner, naga::TypeInner::Scalar(_)),
+                        "{name} declares non-scalar module constant `{const_name}`"
+                    );
+                }
+            }
+            let info = naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            );
-            validator
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e:?}"));
+            for srgb_override in [false, true] {
+                let mut constants = naga::back::PipelineConstants::default();
+                if srgb_override
+                    && module
+                        .overrides
+                        .iter()
+                        .any(|(_, o)| o.name.as_deref() == Some("SCENE_ENCODE_SRGB"))
+                {
+                    constants.insert("SCENE_ENCODE_SRGB".to_string(), 1.0);
+                }
+                let (post_mod, _) = naga::back::pipeline_constants::process_overrides(
+                    &module, &info, None, &constants,
+                )
+                .unwrap_or_else(|e| panic!("process_overrides failed for {name}: {e:?}"));
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::empty(),
+                )
+                .validate(&post_mod)
+                .unwrap_or_else(|e| {
+                    panic!("post-override WGSL validation failed for {name}: {e:?}")
+                });
+            }
             if *name != "m3_detail.wgsl" {
                 for ep in &module.entry_points {
                     if ep.stage == naga::ShaderStage::Fragment {

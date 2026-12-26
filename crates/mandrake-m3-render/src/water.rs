@@ -110,9 +110,21 @@ pub struct M3WaterRenderer {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub num_indices: u32,
+    textures: Vec<wgpu::Texture>,
     uniforms: M3WaterUniforms,
     water_vertices: Vec<M3WaterVertex>,
     vert_map: Vec<u32>,
+}
+
+impl Drop for M3WaterRenderer {
+    fn drop(&mut self) {
+        for tex in &self.textures {
+            tex.destroy();
+        }
+        self.uniform_buffer.destroy();
+        self.vertex_buffer.destroy();
+        self.index_buffer.destroy();
+    }
 }
 
 impl M3WaterRenderer {
@@ -125,14 +137,14 @@ impl M3WaterRenderer {
         )
     }
 
-    fn create_unorm_texture_view(
+    fn create_unorm_texture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         label: &str,
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> wgpu::TextureView {
+    ) -> (wgpu::Texture, wgpu::TextureView) {
         let fallback = [0u8, 0, 0, 255];
         let (w, h, pixels) = if validate_rgba_texture(device, width, height, rgba) {
             (width, height, rgba)
@@ -170,7 +182,8 @@ impl M3WaterRenderer {
             },
             size,
         );
-        texture.create_view(&wgpu::TextureViewDescriptor::default())
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
     }
 
     #[cfg(test)]
@@ -334,25 +347,30 @@ impl M3WaterRenderer {
         });
 
         let black = [0u8, 0, 0, 255];
-        let upload_layer = |slot: Option<&M3WaterTexture>, label: &str| {
-            if let Some(t) = slot {
-                Self::create_unorm_texture_view(device, queue, label, t.width, t.height, &t.rgba)
+        let mut owned_textures = Vec::with_capacity(4);
+        let mut upload_layer = |slot: Option<&M3WaterTexture>, label: &str| {
+            let (tex, view) = if let Some(t) = slot {
+                Self::create_unorm_texture(device, queue, label, t.width, t.height, &t.rgba)
             } else {
-                Self::create_unorm_texture_view(device, queue, label, 1, 1, &black)
-            }
+                Self::create_unorm_texture(device, queue, label, 1, 1, &black)
+            };
+            owned_textures.push(tex);
+            view
         };
         let v_base0 = upload_layer(textures[0].as_ref(), "M3 Water Base 0");
         let v_base1 = upload_layer(textures[1].as_ref(), "M3 Water Base 1");
         let v_spec0 = upload_layer(textures[2].as_ref(), "M3 Water Spec 0");
         let v_spec1_owned = textures[3].as_ref().map(|t| {
-            Self::create_unorm_texture_view(
+            let (tex, view) = Self::create_unorm_texture(
                 device,
                 queue,
                 "M3 Water Spec 1",
                 t.width,
                 t.height,
                 &t.rgba,
-            )
+            );
+            owned_textures.push(tex);
+            view
         });
         let v_spec1 = v_spec1_owned.as_ref().unwrap_or(&v_spec0);
 
@@ -498,6 +516,7 @@ impl M3WaterRenderer {
             vertex_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
+            textures: owned_textures,
             uniforms,
             water_vertices: vertices,
             vert_map,

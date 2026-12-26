@@ -148,6 +148,15 @@ impl Drop for RippleField {
 /// Pending disturbances kept between steps.
 const MAX_PENDING: usize = 4 * MAX_DISTURBANCES;
 
+pub struct RippleFieldConfig<'a> {
+    pub grid_dims: (u32, u32),
+    pub info: &'a [[f32; 4]],
+    pub grid: [f32; 3],
+    pub meters_per_cell: f32,
+    pub strength: f32,
+    pub damping: f32,
+}
+
 impl RippleField {
     /// The field over `info`'s water (`water::grid_info`: `w x h` vertices), or `None` without
     /// water. `floor` is the view of `water.wgsl`'s `t_floor`.
@@ -164,59 +173,42 @@ impl RippleField {
         damping: f32,
     ) -> Option<Self> {
         Self::new_inner(
-            device,
-            queue,
+            &crate::gpu_buf::GpuUploadCtx::new(device, queue),
             floor,
-            grid_dims,
-            info,
-            grid,
-            meters_per_cell,
-            strength,
-            damping,
+            &RippleFieldConfig {
+                grid_dims,
+                info,
+                grid,
+                meters_per_cell,
+                strength,
+                damping,
+            },
             None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_with_shared(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        ctx: &crate::gpu_buf::GpuUploadCtx<'_>,
         floor: &wgpu::TextureView,
-        grid_dims: (u32, u32),
-        info: &[[f32; 4]],
-        grid: [f32; 3],
-        meters_per_cell: f32,
-        strength: f32,
-        damping: f32,
+        cfg: &RippleFieldConfig<'_>,
         shared: &super::SharedWaterPipelines,
     ) -> Option<Self> {
-        Self::new_inner(
-            device,
-            queue,
-            floor,
-            grid_dims,
-            info,
-            grid,
-            meters_per_cell,
-            strength,
-            damping,
-            Some(shared),
-        )
+        Self::new_inner(ctx, floor, cfg, Some(shared))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new_inner(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        ctx: &crate::gpu_buf::GpuUploadCtx<'_>,
         floor: &wgpu::TextureView,
-        (w, h): (u32, u32),
-        info: &[[f32; 4]],
-        grid: [f32; 3],
-        meters_per_cell: f32,
-        strength: f32,
-        damping: f32,
+        cfg: &RippleFieldConfig<'_>,
         shared: Option<&super::SharedWaterPipelines>,
     ) -> Option<Self> {
+        let (device, queue) = (ctx.device, ctx.queue);
+        let (w, h) = cfg.grid_dims;
+        let info = cfg.info;
+        let grid = cfg.grid;
+        let meters_per_cell = cfg.meters_per_cell;
+        let strength = cfg.strength;
+        let damping = cfg.damping;
         let wet = |i: usize| info[i][2] > 0.5 && info[i][1] > info[i][0];
         let (mut c0, mut r0, mut c1, mut r1) = (u32::MAX, u32::MAX, 0u32, 0u32);
         for i in (0..(w * h) as usize).filter(|&i| wet(i)) {

@@ -288,13 +288,26 @@ pub fn decode_txst_part_with_mask(
     decode_txst_part_with_mask_from_bytes(&data, primary_color, secondary_color)
 }
 
+struct CachedTxstEntry {
+    pair: (wgpu::BindGroup, bool),
+    textures: Vec<wgpu::Texture>,
+}
+
+impl Drop for CachedTxstEntry {
+    fn drop(&mut self) {
+        for tex in &self.textures {
+            tex.destroy();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct TxstBindGroupCache {
     txst_color_flags: HashMap<FourCC, (bool, bool)>,
     skmd_color_flags: HashMap<FourCC, (bool, bool)>,
-    entries: HashMap<TxstBindGroupKey, Option<(wgpu::BindGroup, bool)>>,
+    entries: HashMap<TxstBindGroupKey, Option<CachedTxstEntry>>,
     in_flight: std::collections::HashSet<TxstBindGroupKey>,
-    in_flight_cutout: Option<(wgpu::BindGroup, bool)>,
+    in_flight_cutout: Option<CachedTxstEntry>,
     warned_missing_txst: std::collections::HashSet<FourCC>,
     warned_none_txst: bool,
 }
@@ -394,7 +407,21 @@ impl TxstBindGroupCache {
     }
 
     pub fn get(&self, key: &TxstBindGroupKey) -> Option<&(wgpu::BindGroup, bool)> {
-        self.entries.get(key).and_then(Option::as_ref)
+        self.entries
+            .get(key)
+            .and_then(Option::as_ref)
+            .map(|entry| &entry.pair)
+    }
+
+    pub fn remove(&mut self, key: &TxstBindGroupKey) -> bool {
+        self.in_flight.remove(key);
+        self.entries.remove(key).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.in_flight.clear();
+        self.in_flight_cutout = None;
     }
 
     pub fn insert_decoded(
@@ -426,14 +453,18 @@ impl TxstBindGroupCache {
                 .material_mask
                 .as_ref()
                 .map(|(mw, mh, mrgba)| (*mw, *mh, mrgba.as_slice()));
-            renderer.create_texture_bind_group_with_mask_and_alpha(
+            let (bg, alpha_tested, textures) = renderer.create_texture_bind_group_owned(
                 device,
                 queue,
                 part.width,
                 part.height,
                 &part.rgba,
                 mask_ref,
-            )
+            );
+            CachedTxstEntry {
+                pair: (bg, alpha_tested),
+                textures,
+            }
         });
         self.entries.insert(key, loaded);
         uploaded_bytes
@@ -461,27 +492,36 @@ impl TxstBindGroupCache {
         };
         let key = self.canonical_txst_key(archive, id, primary_color, secondary_color);
         if let Some(cached) = self.entries.get(&key) {
-            return cached.clone();
+            return cached.as_ref().map(|entry| entry.pair.clone());
         }
         if self.in_flight.contains(&key) {
             return Some(
                 self.in_flight_cutout
                     .get_or_insert_with(|| {
-                        renderer.create_texture_bind_group_with_mask_and_alpha(
-                            device,
-                            queue,
-                            1,
-                            1,
-                            &[0, 0, 0, 0],
-                            None,
-                        )
+                        let (bg, alpha_tested, textures) = renderer
+                            .create_texture_bind_group_owned(
+                                device,
+                                queue,
+                                1,
+                                1,
+                                &[0, 0, 0, 0],
+                                None,
+                            );
+                        CachedTxstEntry {
+                            pair: (bg, alpha_tested),
+                            textures,
+                        }
                     })
+                    .pair
                     .clone(),
             );
         }
         let decoded = decode_txst_part_with_mask(archive, id, key.1, key.2);
         self.insert_decoded(key, decoded, device, queue, renderer);
-        self.entries.get(&key).and_then(Option::as_ref).cloned()
+        self.entries
+            .get(&key)
+            .and_then(Option::as_ref)
+            .map(|entry| entry.pair.clone())
     }
 }
 
@@ -718,5 +758,9 @@ mod tests {
             )
             .expect("valid txst loads");
         assert!(!alpha_tested);
+        assert!(cache.remove(&(valid_id, None, None)));
+        assert!(!cache.contains_key(&(valid_id, None, None)));
+        cache.clear();
+        assert!(!cache.contains_key(&(missing_id, None, None)));
     }
 }

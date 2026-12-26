@@ -10,10 +10,10 @@ pub(super) struct Category4PipelineKey {
     pub(super) depth_format: Option<wgpu::TextureFormat>,
 }
 
-pub(super) struct WaterCategory4;
+pub(crate) struct WaterCategory4;
 
 impl WaterCategory4 {
-    pub(super) const SHADER_SRC: &'static str = concat!(
+    pub(crate) const SHADER_SRC: &'static str = concat!(
         include_str!("../../shaders/scene_uniforms.wgsl"),
         include_str!("../../shaders/filter_helpers.wgsl"),
         include_str!("../../shaders/billboard_atlas_single.wgsl"),

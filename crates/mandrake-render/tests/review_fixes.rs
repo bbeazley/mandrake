@@ -797,8 +797,10 @@ fn sharded_gpu_atlas_grows_without_reallocating_prior_shards_and_renders() {
         &initial,
         &images,
         &offsets,
-        max_dim,
-        max_shard_bytes,
+        mandrake_render::billboard::AtlasBudget {
+            max_dim,
+            max_shard_bytes,
+        },
     );
     let fresh = mandrake_render::billboard::create_atlas_from_images_with_offsets_with_budget(
         &device,

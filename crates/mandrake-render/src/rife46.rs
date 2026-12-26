@@ -766,12 +766,26 @@ struct ConvGpu {
     bias: wgpu::Buffer,
 }
 
+impl Drop for ConvGpu {
+    fn drop(&mut self) {
+        self.weights.destroy();
+        self.bias.destroy();
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct LastConvGpu {
     in_c: u32,
     in_c_pairs: u32,
     weights: wgpu::Buffer,
     bias: wgpu::Buffer,
+}
+
+impl Drop for LastConvGpu {
+    fn drop(&mut self) {
+        self.weights.destroy();
+        self.bias.destroy();
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -802,6 +816,24 @@ struct ScratchBuffers {
     extract_readback: wgpu::Buffer,
 }
 
+impl Drop for ScratchBuffers {
+    fn drop(&mut self) {
+        self.img0.destroy();
+        self.img1.destroy();
+        self.w0.destroy();
+        self.w1.destroy();
+        self.flow.destroy();
+        self.mask.destroy();
+        self.x_in.destroy();
+        self.conv0_0_out.destroy();
+        self.feat_a.destroy();
+        self.feat_b.destroy();
+        self.ps_out.destroy();
+        self.extract_gpu.destroy();
+        self.extract_readback.destroy();
+    }
+}
+
 pub struct Rife46Output {
     pub width: u32,
     pub height: u32,
@@ -827,6 +859,12 @@ pub struct Rife46Gpu {
     uniform_stride: u32,
     blocks: Vec<BlockGpu>,
     scratch: Option<ScratchBuffers>,
+}
+
+impl Drop for Rife46Gpu {
+    fn drop(&mut self) {
+        self.uniform_buf.destroy();
+    }
 }
 
 const MAX_UNIFORM_SLOTS: usize = 64;

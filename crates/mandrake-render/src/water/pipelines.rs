@@ -5,7 +5,7 @@ use super::*;
 pub(super) const SURFACE_DEPTH_BIAS: i32 = 64;
 pub(super) const BED_DEPTH_BIAS: i32 = 16;
 
-pub(super) const VS_BED_SHADER_SRC: &str = concat!(
+pub(crate) const VS_BED_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_header_scene.wgsl"),
     include_str!("../../shaders/water_header_vertex.wgsl"),
     include_str!("../../shaders/water_types.wgsl"),
@@ -13,7 +13,7 @@ pub(super) const VS_BED_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_vs_bed.wgsl"),
 );
 
-pub(super) const VS_SURFACE_SHADER_SRC: &str = concat!(
+pub(crate) const VS_SURFACE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_header_scene.wgsl"),
     include_str!("../../shaders/water_header_vertex.wgsl"),
     include_str!("../../shaders/water_header_noise.wgsl"),
@@ -23,12 +23,12 @@ pub(super) const VS_SURFACE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_vs_surface.wgsl"),
 );
 
-pub(super) const FS_SIMPLE_SHADER_SRC: &str = concat!(
+pub(crate) const FS_SIMPLE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_types.wgsl"),
     include_str!("../../shaders/water_simple.wgsl"),
 );
 
-pub(super) const FS_BED_MEDIA_SHADER_SRC: &str = concat!(
+pub(crate) const FS_BED_MEDIA_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/scene_uniforms.wgsl"),
     include_str!("../../shaders/filter_helpers.wgsl"),
     include_str!("../../shaders/terrain.wgsl"),
@@ -38,7 +38,7 @@ pub(super) const FS_BED_MEDIA_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_bed_media.wgsl"),
 );
 
-pub(super) const FS_BED_UNDER_SHADER_SRC: &str = concat!(
+pub(crate) const FS_BED_UNDER_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/scene_uniforms.wgsl"),
     include_str!("../../shaders/filter_helpers.wgsl"),
     include_str!("../../shaders/terrain.wgsl"),
@@ -55,7 +55,7 @@ pub(super) const FS_BED_UNDER_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_bed.wgsl"),
 );
 
-pub(super) const FS_SURFACE_SHADER_SRC: &str = concat!(
+pub(crate) const FS_SURFACE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/scene_uniforms.wgsl"),
     include_str!("../../shaders/water_header_sampler.wgsl"),
     include_str!("../../shaders/fog.wgsl"),
@@ -69,7 +69,7 @@ pub(super) const FS_SURFACE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_surface.wgsl"),
 );
 
-pub(super) const FS_WET_SHADER_SRC: &str = concat!(
+pub(crate) const FS_WET_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/scene_uniforms.wgsl"),
     include_str!("../../shaders/water_header_sampler.wgsl"),
     include_str!("../../shaders/fog.wgsl"),
@@ -84,7 +84,7 @@ pub(super) const FS_WET_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_wet.wgsl"),
 );
 
-pub(super) const FS_REFL_HALF_SHADER_SRC: &str = concat!(
+pub(crate) const FS_REFL_HALF_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_header_scene.wgsl"),
     include_str!("../../shaders/water_header_sun.wgsl"),
     include_str!("../../shaders/water_header_diffuse.wgsl"),
@@ -97,7 +97,7 @@ pub(super) const FS_REFL_HALF_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_refl_half.wgsl"),
 );
 
-pub(super) const FS_NON_PHYSICAL_SHADER_SRC: &str = concat!(
+pub(crate) const FS_NON_PHYSICAL_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/scene_uniforms.wgsl"),
     include_str!("../../shaders/filter_helpers.wgsl"),
     include_str!("../../shaders/terrain.wgsl"),
@@ -113,7 +113,7 @@ pub(super) const FS_NON_PHYSICAL_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_non_physical.wgsl"),
 );
 
-pub(super) const VS_LOW_SURFACE_SHADER_SRC: &str = concat!(
+pub(crate) const VS_LOW_SURFACE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_header_scene.wgsl"),
     include_str!("../../shaders/water_header_vertex.wgsl"),
     include_str!("../../shaders/water_types.wgsl"),
@@ -121,7 +121,7 @@ pub(super) const VS_LOW_SURFACE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_low_vs_surface.wgsl"),
 );
 
-pub(super) const FS_LOW_SURFACE_SHADER_SRC: &str = concat!(
+pub(crate) const FS_LOW_SURFACE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_header_scene.wgsl"),
     include_str!("../../shaders/water_header_sun.wgsl"),
     include_str!("../../shaders/water_header_sampler.wgsl"),
@@ -131,7 +131,7 @@ pub(super) const FS_LOW_SURFACE_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/water_low_surface.wgsl"),
 );
 
-pub(super) const FS_LOW_BED_UNDER_SHADER_SRC: &str = concat!(
+pub(crate) const FS_LOW_BED_UNDER_SHADER_SRC: &str = concat!(
     include_str!("../../shaders/scene_uniforms.wgsl"),
     include_str!("../../shaders/filter_helpers.wgsl"),
     include_str!("../../shaders/terrain.wgsl"),
@@ -326,6 +326,21 @@ pub(super) struct CachedWaterPipelines {
     wet: OnceLock<wgpu::RenderPipeline>,
 }
 
+pub(super) struct WaterPipelineDesc<'a> {
+    pub(super) label: &'a str,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) vs_module: &'a wgpu::ShaderModule,
+    pub(super) vertex: &'a str,
+    pub(super) fs_module: &'a wgpu::ShaderModule,
+    pub(super) fragment: &'a str,
+    pub(super) color_writes: wgpu::ColorWrites,
+    pub(super) constants: &'a [(&'a str, f64)],
+    pub(super) blend: wgpu::BlendState,
+    pub(super) write: bool,
+    pub(super) compare: wgpu::CompareFunction,
+    pub(super) detail: bool,
+}
+
 impl CachedWaterPipelines {
     fn new(
         shaders: Arc<SharedWaterShaders>,
@@ -415,22 +430,21 @@ impl CachedWaterPipelines {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_pipeline(
-        &self,
-        label: &str,
-        format: wgpu::TextureFormat,
-        vs_module: &wgpu::ShaderModule,
-        vertex: &str,
-        fs_module: &wgpu::ShaderModule,
-        fragment: &str,
-        color_writes: wgpu::ColorWrites,
-        constants: &[(&str, f64)],
-        blend: wgpu::BlendState,
-        write: bool,
-        compare: wgpu::CompareFunction,
-        detail: bool,
-    ) -> wgpu::RenderPipeline {
+    fn build_pipeline(&self, desc: WaterPipelineDesc<'_>) -> wgpu::RenderPipeline {
+        let WaterPipelineDesc {
+            label,
+            format,
+            vs_module,
+            vertex,
+            fs_module,
+            fragment,
+            color_writes,
+            constants,
+            blend,
+            write,
+            compare,
+            detail,
+        } = desc;
         let plain_buffers = [Some(TerrainVertex::desc())];
         let detail_buffers = [
             Some(TerrainVertex::desc()),
@@ -526,96 +540,96 @@ impl CachedWaterPipelines {
 
     pub(super) fn bed_media(&self) -> &wgpu::RenderPipeline {
         self.bed_media.get_or_init(|| {
-            self.build_pipeline(
-                "Water Bed Media Pipeline",
-                self.key.target_format,
-                self.shaders.vs_bed(),
-                "vs_bed",
-                self.shaders.fs_bed_media(),
-                "fs_bed_media",
-                wgpu::ColorWrites::ALL,
-                crate::scene_constants(self.key.target_format),
-                wgpu::BlendState::REPLACE,
-                true,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Bed Media Pipeline",
+                format: self.key.target_format,
+                vs_module: self.shaders.vs_bed(),
+                vertex: "vs_bed",
+                fs_module: self.shaders.fs_bed_media(),
+                fragment: "fs_bed_media",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: crate::scene_constants(self.key.target_format),
+                blend: wgpu::BlendState::REPLACE,
+                write: true,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
     pub(super) fn bed_media_detail(&self) -> &wgpu::RenderPipeline {
         self.bed_media_detail.get_or_init(|| {
-            self.build_pipeline(
-                "Water Bed Media Detail Pipeline",
-                self.key.target_format,
-                self.shaders.vs_bed(),
-                "vs_bed_detail",
-                self.shaders.fs_bed_media(),
-                "fs_bed_media_detail",
-                wgpu::ColorWrites::ALL,
-                crate::scene_constants(self.key.target_format),
-                wgpu::BlendState::REPLACE,
-                true,
-                wgpu::CompareFunction::Less,
-                true,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Bed Media Detail Pipeline",
+                format: self.key.target_format,
+                vs_module: self.shaders.vs_bed(),
+                vertex: "vs_bed_detail",
+                fs_module: self.shaders.fs_bed_media(),
+                fragment: "fs_bed_media_detail",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: crate::scene_constants(self.key.target_format),
+                blend: wgpu::BlendState::REPLACE,
+                write: true,
+                compare: wgpu::CompareFunction::Less,
+                detail: true,
+            })
         })
     }
 
     pub(super) fn bed_dry(&self) -> &wgpu::RenderPipeline {
         self.bed_dry.get_or_init(|| {
-            self.build_pipeline(
-                "Water Bed Dry Pipeline",
-                self.key.target_format,
-                self.shaders.vs_bed(),
-                "vs_bed",
-                self.shaders.fs_simple(),
-                "fs_bed_dry",
-                wgpu::ColorWrites::ALL,
-                &[],
-                wgpu::BlendState::REPLACE,
-                true,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Bed Dry Pipeline",
+                format: self.key.target_format,
+                vs_module: self.shaders.vs_bed(),
+                vertex: "vs_bed",
+                fs_module: self.shaders.fs_simple(),
+                fragment: "fs_bed_dry",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: &[],
+                blend: wgpu::BlendState::REPLACE,
+                write: true,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
     pub(super) fn keep(&self) -> &wgpu::RenderPipeline {
         self.keep.get_or_init(|| {
-            self.build_pipeline(
-                "Water Reflection Keep Pipeline",
-                self.key.display_format,
-                self.shaders.vs_surface(),
-                "vs_surface",
-                self.shaders.fs_non_physical(),
-                "fs_reflection_keep",
-                wgpu::ColorWrites::ALL,
-                &[],
-                Self::scale_blend(),
-                false,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Reflection Keep Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_surface(),
+                vertex: "vs_surface",
+                fs_module: self.shaders.fs_non_physical(),
+                fragment: "fs_reflection_keep",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: &[],
+                blend: Self::scale_blend(),
+                write: false,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
     pub(super) fn surface_under(&self) -> &wgpu::RenderPipeline {
         self.surface_under.get_or_init(|| {
-            self.build_pipeline(
-                "Water Surface Under Pipeline",
-                self.key.display_format,
-                self.shaders.vs_surface(),
-                "vs_surface",
-                self.shaders.fs_non_physical(),
-                "fs_surface_under",
-                wgpu::ColorWrites::ALL,
-                &[],
-                Self::under_blend(),
-                false,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Surface Under Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_surface(),
+                vertex: "vs_surface",
+                fs_module: self.shaders.fs_non_physical(),
+                fragment: "fs_surface_under",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: &[],
+                blend: Self::under_blend(),
+                write: false,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
@@ -626,23 +640,23 @@ impl CachedWaterPipelines {
                 dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             };
-            self.build_pipeline(
-                "Water Surface Pipeline",
-                self.key.display_format,
-                self.shaders.vs_surface(),
-                "vs_surface",
-                self.shaders.fs_surface(),
-                "fs_surface",
-                wgpu::ColorWrites::ALL,
-                &[],
-                wgpu::BlendState {
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Surface Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_surface(),
+                vertex: "vs_surface",
+                fs_module: self.shaders.fs_surface(),
+                fragment: "fs_surface",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: &[],
+                blend: wgpu::BlendState {
                     color: over_premul,
                     alpha: over_premul,
                 },
-                false,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+                write: false,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
@@ -653,20 +667,20 @@ impl CachedWaterPipelines {
             } else {
                 &[]
             };
-            self.build_pipeline(
-                "Water Bed Under Pipeline",
-                self.key.display_format,
-                self.shaders.vs_bed(),
-                "vs_bed",
-                self.shaders.fs_bed_under(),
-                "fs_bed_under",
-                wgpu::ColorWrites::ALL,
-                dither_consts,
-                Self::under_blend(),
-                false,
-                wgpu::CompareFunction::LessEqual,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Bed Under Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_bed(),
+                vertex: "vs_bed",
+                fs_module: self.shaders.fs_bed_under(),
+                fragment: "fs_bed_under",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: dither_consts,
+                blend: Self::under_blend(),
+                write: false,
+                compare: wgpu::CompareFunction::LessEqual,
+                detail: false,
+            })
         })
     }
 
@@ -677,77 +691,77 @@ impl CachedWaterPipelines {
             } else {
                 &[]
             };
-            self.build_pipeline(
-                "Water Bed Under Detail Pipeline",
-                self.key.display_format,
-                self.shaders.vs_bed(),
-                "vs_bed_detail",
-                self.shaders.fs_bed_under(),
-                "fs_bed_under_detail",
-                wgpu::ColorWrites::ALL,
-                dither_consts,
-                Self::under_blend(),
-                false,
-                wgpu::CompareFunction::LessEqual,
-                true,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Bed Under Detail Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_bed(),
+                vertex: "vs_bed_detail",
+                fs_module: self.shaders.fs_bed_under(),
+                fragment: "fs_bed_under_detail",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: dither_consts,
+                blend: Self::under_blend(),
+                write: false,
+                compare: wgpu::CompareFunction::LessEqual,
+                detail: true,
+            })
         })
     }
 
     pub(super) fn surface_depth(&self) -> &wgpu::RenderPipeline {
         self.surface_depth.get_or_init(|| {
-            self.build_pipeline(
-                "Water Surface Depth Pipeline",
-                self.key.target_format,
-                self.shaders.vs_surface(),
-                "vs_surface",
-                self.shaders.fs_simple(),
-                "fs_depth_only",
-                wgpu::ColorWrites::empty(),
-                &[],
-                wgpu::BlendState::REPLACE,
-                true,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Surface Depth Pipeline",
+                format: self.key.target_format,
+                vs_module: self.shaders.vs_surface(),
+                vertex: "vs_surface",
+                fs_module: self.shaders.fs_simple(),
+                fragment: "fs_depth_only",
+                color_writes: wgpu::ColorWrites::empty(),
+                constants: &[],
+                blend: wgpu::BlendState::REPLACE,
+                write: true,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
     pub(super) fn low_keep(&self) -> &wgpu::RenderPipeline {
         self.low_keep.get_or_init(|| {
-            self.build_pipeline(
-                "Water Low Reflection Keep Pipeline",
-                self.key.display_format,
-                self.shaders.vs_low_surface(),
-                "vs_low_surface",
-                self.shaders.fs_low_surface(),
-                "fs_low_keep",
-                wgpu::ColorWrites::ALL,
-                &[],
-                Self::scale_blend(),
-                false,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Low Reflection Keep Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_low_surface(),
+                vertex: "vs_low_surface",
+                fs_module: self.shaders.fs_low_surface(),
+                fragment: "fs_low_keep",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: &[],
+                blend: Self::scale_blend(),
+                write: false,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
     pub(super) fn low_surface(&self) -> &wgpu::RenderPipeline {
         self.low_surface.get_or_init(|| {
-            self.build_pipeline(
-                "Water Low Surface Pipeline",
-                self.key.display_format,
-                self.shaders.vs_low_surface(),
-                "vs_low_surface",
-                self.shaders.fs_low_surface(),
-                "fs_low_surface",
-                wgpu::ColorWrites::ALL,
-                &[],
-                Self::under_blend(),
-                false,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Low Surface Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_low_surface(),
+                vertex: "vs_low_surface",
+                fs_module: self.shaders.fs_low_surface(),
+                fragment: "fs_low_surface",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: &[],
+                blend: Self::under_blend(),
+                write: false,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
@@ -758,20 +772,20 @@ impl CachedWaterPipelines {
             } else {
                 &[]
             };
-            self.build_pipeline(
-                "Water Low Bed Under Pipeline",
-                self.key.display_format,
-                self.shaders.vs_bed(),
-                "vs_bed",
-                self.shaders.fs_low_bed_under(),
-                "fs_low_bed_under",
-                wgpu::ColorWrites::ALL,
-                dither_consts,
-                Self::under_blend(),
-                false,
-                wgpu::CompareFunction::LessEqual,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Low Bed Under Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_bed(),
+                vertex: "vs_bed",
+                fs_module: self.shaders.fs_low_bed_under(),
+                fragment: "fs_low_bed_under",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: dither_consts,
+                blend: Self::under_blend(),
+                write: false,
+                compare: wgpu::CompareFunction::LessEqual,
+                detail: false,
+            })
         })
     }
 
@@ -782,54 +796,54 @@ impl CachedWaterPipelines {
             } else {
                 &[]
             };
-            self.build_pipeline(
-                "Water Low Bed Under Detail Pipeline",
-                self.key.display_format,
-                self.shaders.vs_bed(),
-                "vs_bed_detail",
-                self.shaders.fs_low_bed_under(),
-                "fs_low_bed_under_detail",
-                wgpu::ColorWrites::ALL,
-                dither_consts,
-                Self::under_blend(),
-                false,
-                wgpu::CompareFunction::LessEqual,
-                true,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Low Bed Under Detail Pipeline",
+                format: self.key.display_format,
+                vs_module: self.shaders.vs_bed(),
+                vertex: "vs_bed_detail",
+                fs_module: self.shaders.fs_low_bed_under(),
+                fragment: "fs_low_bed_under_detail",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: dither_consts,
+                blend: Self::under_blend(),
+                write: false,
+                compare: wgpu::CompareFunction::LessEqual,
+                detail: true,
+            })
         })
     }
 
     pub(super) fn low_surface_depth(&self) -> &wgpu::RenderPipeline {
         self.low_surface_depth.get_or_init(|| {
-            self.build_pipeline(
-                "Water Low Surface Depth Pipeline",
-                self.key.target_format,
-                self.shaders.vs_low_surface(),
-                "vs_low_surface",
-                self.shaders.fs_simple(),
-                "fs_depth_only",
-                wgpu::ColorWrites::empty(),
-                &[],
-                wgpu::BlendState::REPLACE,
-                true,
-                wgpu::CompareFunction::Less,
-                false,
-            )
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Low Surface Depth Pipeline",
+                format: self.key.target_format,
+                vs_module: self.shaders.vs_low_surface(),
+                vertex: "vs_low_surface",
+                fs_module: self.shaders.fs_simple(),
+                fragment: "fs_depth_only",
+                color_writes: wgpu::ColorWrites::empty(),
+                constants: &[],
+                blend: wgpu::BlendState::REPLACE,
+                write: true,
+                compare: wgpu::CompareFunction::Less,
+                detail: false,
+            })
         })
     }
 
     pub(super) fn wet(&self) -> &wgpu::RenderPipeline {
         self.wet.get_or_init(|| {
-            self.build_pipeline(
-                "Water Wet Sand Pipeline",
-                self.key.target_format,
-                self.shaders.vs_bed(),
-                "vs_bed",
-                self.shaders.fs_wet(),
-                "fs_wet",
-                wgpu::ColorWrites::ALL,
-                crate::scene_constants(self.key.target_format),
-                wgpu::BlendState {
+            self.build_pipeline(WaterPipelineDesc {
+                label: "Water Wet Sand Pipeline",
+                format: self.key.target_format,
+                vs_module: self.shaders.vs_bed(),
+                vertex: "vs_bed",
+                fs_module: self.shaders.fs_wet(),
+                fragment: "fs_wet",
+                color_writes: wgpu::ColorWrites::ALL,
+                constants: crate::scene_constants(self.key.target_format),
+                blend: wgpu::BlendState {
                     color: wgpu::BlendComponent {
                         src_factor: wgpu::BlendFactor::One,
                         dst_factor: wgpu::BlendFactor::SrcAlpha,
@@ -841,10 +855,10 @@ impl CachedWaterPipelines {
                         operation: wgpu::BlendOperation::Add,
                     },
                 },
-                false,
-                wgpu::CompareFunction::LessEqual,
-                false,
-            )
+                write: false,
+                compare: wgpu::CompareFunction::LessEqual,
+                detail: false,
+            })
         })
     }
 

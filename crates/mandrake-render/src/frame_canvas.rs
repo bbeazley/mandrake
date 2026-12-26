@@ -27,7 +27,7 @@ impl PresentParams {
     }
 }
 
-const SHADER: &str = r#"
+pub(crate) const SHADER: &str = r#"
 struct PresentParams {
     sdr_white_scale: f32,
     hdr_scrgb: u32,
@@ -65,6 +65,7 @@ pub struct FrameCanvas {
 impl Drop for FrameCanvas {
     fn drop(&mut self) {
         self.texture.destroy();
+        self.params_buffer.destroy();
     }
 }
 
@@ -158,11 +159,13 @@ impl FrameCanvas {
         params_buffer: &wgpu::Buffer,
         (width, height): (u32, u32),
     ) -> (wgpu::Texture, wgpu::BindGroup) {
+        let (width, height, _) =
+            crate::gpu_buf::clamp_extent_to_limits(&device.limits(), width, height, 1);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Frame Canvas"),
             size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -198,10 +201,12 @@ impl FrameCanvas {
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        if (self.texture.width(), self.texture.height()) != (size.0.max(1), size.1.max(1)) {
+        let (width, height, _) =
+            crate::gpu_buf::clamp_extent_to_limits(&device.limits(), size.0, size.1, 1);
+        if (self.texture.width(), self.texture.height()) != (width, height) {
             self.texture.destroy();
             (self.texture, self.bind_group) =
-                Self::target(device, &self.layout, &self.params_buffer, size);
+                Self::target(device, &self.layout, &self.params_buffer, (width, height));
         }
     }
 
@@ -229,5 +234,70 @@ impl FrameCanvas {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut f = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn constrained_device(max_dim_2d: u32) -> Option<wgpu::Device> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let mut limits =
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        limits.max_texture_dimension_2d = max_dim_2d.min(adapter.limits().max_texture_dimension_2d);
+        let (device, _) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("frame_canvas_clamp_test_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .ok()?;
+        Some(device)
+    }
+
+    #[test]
+    fn frame_canvas_and_water_layer_clamp_extents_to_device_limits() {
+        let Some(device) = constrained_device(2048) else {
+            return;
+        };
+        let cap = device.limits().max_texture_dimension_2d;
+        let mut canvas = FrameCanvas::new(
+            &device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            (cap.saturating_add(1024), 0),
+            None,
+        );
+        assert_eq!(canvas.texture().width(), cap);
+        assert_eq!(canvas.texture().height(), 1);
+
+        canvas.resize(&device, (cap.saturating_add(4096), 0));
+        assert_eq!(canvas.texture().width(), cap);
+        assert_eq!(canvas.texture().height(), 1);
+
+        let water_layer = crate::water::bindings::reflection_layer_texture(
+            &device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            (cap.saturating_add(2048), 0),
+        );
+        assert_eq!(water_layer.width(), cap);
+        assert_eq!(water_layer.height(), 1);
+        water_layer.destroy();
     }
 }

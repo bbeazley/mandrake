@@ -96,6 +96,32 @@ pub fn next_grown_capacity(
     Some((cap, aligned_bytes))
 }
 
+#[derive(Clone, Copy)]
+pub struct GpuUploadCtx<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+}
+
+impl<'a> GpuUploadCtx<'a> {
+    pub const fn new(device: &'a wgpu::Device, queue: &'a wgpu::Queue) -> Self {
+        Self { device, queue }
+    }
+}
+
+pub struct ScenePassCtx<'a, 'p> {
+    pub pass: &'p mut wgpu::RenderPass<'a>,
+    pub scene_bind_group: &'a wgpu::BindGroup,
+}
+
+impl<'a, 'p> ScenePassCtx<'a, 'p> {
+    pub fn new(pass: &'p mut wgpu::RenderPass<'a>, scene_bind_group: &'a wgpu::BindGroup) -> Self {
+        Self {
+            pass,
+            scene_bind_group,
+        }
+    }
+}
+
 pub struct GrowableGpuBuffer<T: Pod> {
     buffer: Option<wgpu::Buffer>,
     capacity: usize,
@@ -224,12 +250,49 @@ impl<T: Pod> GrowableGpuBuffer<T> {
         self.ensure_capacity_with_config(device, required, self.label, self.min_capacity)
     }
 
+    pub fn ensure_capacity_retiring(
+        &mut self,
+        device: &wgpu::Device,
+        required: usize,
+        retired: &mut Vec<wgpu::Buffer>,
+    ) -> Option<&wgpu::Buffer> {
+        self.ensure_capacity_with_config_retiring(
+            device,
+            required,
+            self.label,
+            self.min_capacity,
+            retired,
+        )
+    }
+
     pub fn ensure_capacity_with_config(
         &mut self,
         device: &wgpu::Device,
         required: usize,
         label: &str,
         min_capacity: usize,
+    ) -> Option<&wgpu::Buffer> {
+        let mut retired = Vec::new();
+        let out = self.ensure_capacity_with_config_retiring(
+            device,
+            required,
+            label,
+            min_capacity,
+            &mut retired,
+        );
+        for old in retired {
+            old.destroy();
+        }
+        out
+    }
+
+    pub fn ensure_capacity_with_config_retiring(
+        &mut self,
+        device: &wgpu::Device,
+        required: usize,
+        label: &str,
+        min_capacity: usize,
+        retired: &mut Vec<wgpu::Buffer>,
     ) -> Option<&wgpu::Buffer> {
         let needed = required.max(1);
         if self.buffer.is_none() || needed > self.capacity {
@@ -247,7 +310,7 @@ impl<T: Pod> GrowableGpuBuffer<T> {
                 mapped_at_creation: false,
             });
             if let Some(old) = self.buffer.replace(next) {
-                old.destroy();
+                retired.push(old);
             }
             self.capacity = new_cap;
         }
@@ -327,6 +390,22 @@ impl<T: Pod> GrowableGpuBuffer<T> {
         elem_offset: usize,
         data: &[T],
     ) -> Option<Range<u64>> {
+        let mut retired = Vec::new();
+        let out = self.upload_at_retiring(device, queue, elem_offset, data, &mut retired);
+        for old in retired {
+            old.destroy();
+        }
+        out
+    }
+
+    pub fn upload_at_retiring(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        elem_offset: usize,
+        data: &[T],
+        retired: &mut Vec<wgpu::Buffer>,
+    ) -> Option<Range<u64>> {
         if data.is_empty() {
             return None;
         }
@@ -334,7 +413,7 @@ impl<T: Pod> GrowableGpuBuffer<T> {
         let start_bytes = Self::byte_offset_for(elem_offset)?;
         let len_bytes = Self::byte_offset_for(data.len())?;
         let end_bytes = start_bytes.checked_add(len_bytes)?;
-        let buf = self.ensure_capacity(device, end_elems)?;
+        let buf = self.ensure_capacity_retiring(device, end_elems, retired)?;
         let bytes = bytemuck::cast_slice(data);
         if !Self::write_bytes_aligned(queue, buf, start_bytes, bytes) {
             return None;

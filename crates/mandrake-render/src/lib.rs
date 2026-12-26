@@ -38,8 +38,9 @@ pub use frame_canvas::{CANVAS_FORMAT, FrameCanvas};
 #[cfg(not(target_arch = "wasm32"))]
 pub use gpu_buf::OffscreenReadbackError;
 pub use gpu_buf::{
-    GrowableGpuBuffer, OffscreenTarget, checked_rgba_len, clamp_extent_to_limits,
-    clamp_rgba_image_to_limit, fit_dimensions_to_limit, next_grown_capacity, validate_rgba_texture,
+    GpuUploadCtx, GrowableGpuBuffer, OffscreenTarget, ScenePassCtx, checked_rgba_len,
+    clamp_extent_to_limits, clamp_rgba_image_to_limit, fit_dimensions_to_limit,
+    next_grown_capacity, validate_rgba_texture,
 };
 pub use gtao::{
     AO_RADIUS_MAX, AO_RADIUS_MIN, AO_STRENGTH_MAX, AO_STRENGTH_MIN, AoQuality, DEFAULT_AO_RADIUS,
@@ -67,7 +68,7 @@ pub use reflection_edge::ReflectionEdge;
 pub use scene_scale::{SceneScaleTarget, is_native_scale, scaled_dimensions};
 pub use screen_fade::ScreenFade;
 pub use sun_shadow::{
-    DEFAULT_SUN_SOFTNESS, SUN_PCSS_MAX_RADIUS_TEXELS, SUN_PCSS_MAX_WORLD_RADIUS,
+    DEFAULT_SUN_SOFTNESS, Myth2ShadowScene, SUN_PCSS_MAX_RADIUS_TEXELS, SUN_PCSS_MAX_WORLD_RADIUS,
     SUN_PCSS_PENUMBRA_PER_UNIT, SUN_SHADOW_BASE_BIAS, SUN_SHADOW_HALF_EXTENT, SUN_SHADOW_MAP_SIZE,
     SUN_SHADOW_PCF_RADIUS_TEXELS, SUN_SHADOW_SLOPE_BIAS, SunShadowBounds, SunShadowConfig,
     SunShadowFrustum, SunShadowMap, SunShadowUniforms, camera_horizontal_right_xz,
@@ -171,5 +172,241 @@ mod tests {
         assert_ne!(uniforms.view_proj[0][0], 0.0);
         assert_ne!(uniforms.view_proj[1][1], 0.0);
         assert_ne!(uniforms.view_proj[2][2], 0.0);
+    }
+
+    fn validate_wgsl_strict(
+        name: &str,
+        src: &str,
+        caps: naga::valid::Capabilities,
+        overrides: &[(&str, f64)],
+    ) {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name} WGSL parse failed: {e:?}"));
+        for (_, c) in module.constants.iter() {
+            if let Some(cname) = &c.name {
+                assert!(
+                    matches!(module.types[c.ty].inner, naga::TypeInner::Scalar(_)),
+                    "{name} has non-scalar module-scope const `{cname}`: {:?}",
+                    module.types[c.ty].inner
+                );
+            }
+        }
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} WGSL strict validation failed: {e:?}"));
+
+        let default_constants = naga::back::PipelineConstants::default();
+        let (default_mod, _) = naga::back::pipeline_constants::process_overrides(
+            &module,
+            &info,
+            None,
+            &default_constants,
+        )
+        .unwrap_or_else(|e| panic!("{name} default process_overrides failed: {e:?}"));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&default_mod)
+            .unwrap_or_else(|e| panic!("{name} post-default-override validation failed: {e:?}"));
+
+        if !overrides.is_empty() {
+            let mut active = naga::back::PipelineConstants::default();
+            for &(k, v) in overrides {
+                active.insert(k.to_string(), v);
+            }
+            let (override_mod, _) =
+                naga::back::pipeline_constants::process_overrides(&module, &info, None, &active)
+                    .unwrap_or_else(|e| panic!("{name} active process_overrides failed: {e:?}"));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+                .validate(&override_mod)
+                .unwrap_or_else(|e| panic!("{name} post-active-override validation failed: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn all_mandrake_render_shaders_pass_strict_naga_validation() {
+        let empty = naga::valid::Capabilities::empty();
+        let fp16_unpack = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        let srgb: &[(&str, f64)] = &[("SCENE_ENCODE_SRGB", 1.0)];
+        let billboard_overrides: &[(&str, f64)] = &[
+            ("SCENE_ENCODE_SRGB", 1.0),
+            ("SKIP_FIRE_BILLBOARDS", 1.0),
+            ("SPRITE_HEIGHT_FOG_AFTER", 1.0),
+        ];
+        let water_bed_overrides: &[(&str, f64)] =
+            &[("SCENE_ENCODE_SRGB", 1.0), ("WATER_DITHER_LEVELS", 1023.0)];
+        let water_cat4_overrides: &[(&str, f64)] = &[
+            ("SCENE_ENCODE_SRGB", 1.0),
+            ("WATER_SRGB", 1.0),
+            ("SKIP_FIRE_BILLBOARDS", 1.0),
+            ("SPRITE_HEIGHT_FOG_AFTER", 1.0),
+        ];
+        let fire_post_overrides: &[(&str, f64)] = &[("FIRE_ENCODE_SRGB", 1.0)];
+
+        type ShaderSpec<'a> = (
+            &'a str,
+            &'a str,
+            naga::valid::Capabilities,
+            &'a [(&'a str, f64)],
+        );
+        let shaders: &[ShaderSpec<'_>] = &[
+            ("screen_fade", screen_fade::SHADER, empty, &[]),
+            ("screen_fade_color", screen_fade::COLOR_SHADER, empty, &[]),
+            ("frame_canvas", frame_canvas::SHADER, empty, &[]),
+            ("overlay", OverlayRenderer::SHADER_SRC, empty, &[]),
+            (
+                "interface_backdrop",
+                interface_present::BACKDROP_SHADER_SRC,
+                empty,
+                &[],
+            ),
+            ("interface_scale", InterfaceScaler::SHADER_SRC, empty, &[]),
+            (
+                "interface_fsr1",
+                InterfaceScaler::FSR1_SHADER_SRC,
+                empty,
+                &[],
+            ),
+            ("scene_scale_blit", scene_scale::BLIT_SHADER, empty, &[]),
+            ("rife46", rife46::RIFE46_SHADER_SRC, fp16_unpack, &[]),
+            ("terrain", TerrainRenderer::TERRAIN_SHADER_SRC, empty, srgb),
+            ("occluder", TerrainRenderer::OCCLUDER_SHADER_SRC, empty, &[]),
+            ("media_scatter", mesh::MEDIA_SCATTER_SHADER_SRC, empty, &[]),
+            ("model", ModelRenderer::MODEL_SHADER_SRC, empty, srgb),
+            (
+                "billboard_single",
+                BillboardRenderer::BILLBOARD_SHADER_SRC,
+                empty,
+                billboard_overrides,
+            ),
+            (
+                "billboard_multi",
+                BillboardRenderer::BILLBOARD_MULTI_SHADER_SRC,
+                empty,
+                billboard_overrides,
+            ),
+            ("reflection_edge", ReflectionEdge::SHADER_SRC, empty, &[]),
+            ("gtao_raw", GtaoPass::GTAO_SHADER_SRC, empty, &[]),
+            ("gtao_blur", GtaoPass::GTAO_BLUR_SHADER_SRC, empty, &[]),
+            ("gtao_apply", GtaoPass::GTAO_APPLY_SHADER_SRC, empty, srgb),
+            (
+                "fire_sprite",
+                fire::FireShading::FIRE_SPRITE_SHADER_SRC,
+                empty,
+                billboard_overrides,
+            ),
+            (
+                "fire_sprite_multi",
+                fire::FireShading::FIRE_SPRITE_MULTI_SHADER_SRC,
+                empty,
+                billboard_overrides,
+            ),
+            (
+                "fire_embers",
+                fire::FireShading::FIRE_EMBERS_SHADER_SRC,
+                empty,
+                srgb,
+            ),
+            (
+                "fire_distort",
+                fire::FireShading::FIRE_DISTORT_SHADER_SRC,
+                empty,
+                srgb,
+            ),
+            (
+                "fire_post",
+                fire::FireShading::FIRE_POST_SHADER_SRC,
+                empty,
+                fire_post_overrides,
+            ),
+            (
+                "point_shadow_depth_single",
+                PointLightShadowAtlas::DEPTH_SINGLE_SHADER_SRC,
+                empty,
+                &[],
+            ),
+            (
+                "point_shadow_depth_multi",
+                PointLightShadowAtlas::DEPTH_MULTI_SHADER_SRC,
+                empty,
+                &[],
+            ),
+            (
+                "water_combined",
+                water::WaterShading::SHADER_SRC,
+                empty,
+                water_bed_overrides,
+            ),
+            (
+                "water_refl_half_combined",
+                water::WaterShading::REFL_HALF_SHADER_SRC,
+                empty,
+                srgb,
+            ),
+            ("water_fft", water::fft::SHADER_SRC, empty, &[]),
+            ("water_ripples", water::ripples::SHADER_SRC, empty, &[]),
+            ("water_ssr", water::SSR_SHADER_SRC, empty, &[]),
+            (
+                "water_category4",
+                water::WaterCategory4::SHADER_SRC,
+                empty,
+                water_cat4_overrides,
+            ),
+            ("water_vs_bed", water::VS_BED_SHADER_SRC, empty, &[]),
+            ("water_vs_surface", water::VS_SURFACE_SHADER_SRC, empty, &[]),
+            ("water_fs_simple", water::FS_SIMPLE_SHADER_SRC, empty, &[]),
+            (
+                "water_fs_bed_media",
+                water::FS_BED_MEDIA_SHADER_SRC,
+                empty,
+                srgb,
+            ),
+            (
+                "water_fs_bed_under",
+                water::FS_BED_UNDER_SHADER_SRC,
+                empty,
+                water_bed_overrides,
+            ),
+            (
+                "water_fs_surface",
+                water::FS_SURFACE_SHADER_SRC,
+                empty,
+                srgb,
+            ),
+            ("water_fs_wet", water::FS_WET_SHADER_SRC, empty, srgb),
+            (
+                "water_fs_refl_half",
+                water::FS_REFL_HALF_SHADER_SRC,
+                empty,
+                srgb,
+            ),
+            (
+                "water_fs_non_physical",
+                water::FS_NON_PHYSICAL_SHADER_SRC,
+                empty,
+                srgb,
+            ),
+            (
+                "water_vs_low_surface",
+                water::VS_LOW_SURFACE_SHADER_SRC,
+                empty,
+                &[],
+            ),
+            (
+                "water_fs_low_surface",
+                water::FS_LOW_SURFACE_SHADER_SRC,
+                empty,
+                srgb,
+            ),
+            (
+                "water_fs_low_bed_under",
+                water::FS_LOW_BED_UNDER_SHADER_SRC,
+                empty,
+                water_bed_overrides,
+            ),
+        ];
+
+        assert_eq!(shaders.len(), 44);
+        for &(name, src, caps, overrides) in shaders {
+            validate_wgsl_strict(name, src, caps, overrides);
+        }
     }
 }

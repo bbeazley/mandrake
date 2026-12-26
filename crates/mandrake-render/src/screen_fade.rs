@@ -1,4 +1,4 @@
-const SHADER: &str = "
+pub(crate) const SHADER: &str = "
 @vertex
 fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let x = f32(i32(i & 1u) * 4 - 1);
@@ -12,7 +12,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 ";
 
-const COLOR_SHADER: &str = "
+pub(crate) const COLOR_SHADER: &str = "
 struct FadeColor {
     color: vec4<f32>,
 };
