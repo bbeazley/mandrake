@@ -13,7 +13,7 @@ use ureq::unversioned::transport::{
     ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
 };
 
-use crate::bagrada_api::http::SsrfSafeResolver;
+use crate::net_http::SsrfSafeResolver;
 use crate::updater::CURRENT_VERSION;
 
 pub const MAX_WS_PAYLOAD_BYTES: usize = 256 * 1024;

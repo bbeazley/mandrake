@@ -1,20 +1,23 @@
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use mandrake_common::plugin_registry::{
-    is_disallowed_ssrf_ip, is_loopback_host, parse_http_url, validate_resolved_addrs,
+    is_disallowed_ssrf_ip, is_loopback_host, normalize_host, parse_http_url,
 };
 use serde_json::{Value, json};
 
 use crate::bagrada_api::key_store::{DeviceKey, normalize_title_slug};
 use crate::bagrada_api::types::{
     ApiSession, ApprovedTitle, DEFAULT_BAGRADA_RANK_SERVER_BASE, LinkPollOutcome, LinkStart,
-    StatusInstance,
+    MAX_INBOUND_CHAT_CHARS, MAX_INBOUND_NAME_CHARS, StatusInstance, sanitize_inbound_str,
 };
-use crate::updater::{CURRENT_VERSION, read_bounded_response};
+use crate::net_http::{build_ssrf_safe_agent, read_bounded_response};
+use crate::updater::CURRENT_VERSION;
 
 pub const MAX_ACCOUNT_API_BYTES: u64 = 512 * 1024;
+pub const DEFAULT_VERIFY_FALLBACK_URL: &str = "https://bagrada.net/link";
+const DEFAULT_BAGRADA_HOST: &str = "bagrada.net";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const RECV_BODY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -85,7 +88,8 @@ pub fn extract_api_error_message(body: &[u8]) -> Option<String> {
     let obj = val.as_object()?;
     for key in ["message", "error"] {
         if let Some(s) = obj.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
+            let clean = sanitize_inbound_str(s, MAX_INBOUND_CHAT_CHARS);
+            let trimmed = clean.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_owned());
             }
@@ -139,54 +143,140 @@ pub fn normalize_rank_server_base_url(raw: &str) -> Result<(String, bool), Accou
     Ok((clean, loopback))
 }
 
-#[derive(Debug)]
-pub(crate) struct SsrfSafeResolver {
-    inner: ureq::unversioned::resolver::DefaultResolver,
-    allow_loopback: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedVerifyUrl {
+    pub url: String,
+    pub host: String,
+    pub display_authority: String,
+    pub is_default_host: bool,
 }
 
-impl SsrfSafeResolver {
-    pub(crate) fn new(allow_loopback: bool) -> Self {
-        Self {
-            inner: ureq::unversioned::resolver::DefaultResolver::default(),
-            allow_loopback,
+impl ValidatedVerifyUrl {
+    pub fn button_label(&self) -> String {
+        if self.is_default_host {
+            "Open bagrada.net/link".to_owned()
+        } else {
+            format!("Open Link ({})", self.display_authority)
+        }
+    }
+
+    pub fn hover_tooltip(&self) -> String {
+        if self.is_default_host {
+            format!("Open {} in your browser", self.url)
+        } else {
+            format!(
+                "Open verification link on {}: {}",
+                self.display_authority, self.url
+            )
         }
     }
 }
 
-impl ureq::unversioned::resolver::Resolver for SsrfSafeResolver {
-    fn resolve(
-        &self,
-        uri: &ureq::http::Uri,
-        config: &ureq::config::Config,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let addrs = self.inner.resolve(uri, config, timeout)?;
-        let slice: Vec<SocketAddr> = addrs.iter().copied().collect();
-        if let Err(reason) = validate_resolved_addrs(&slice, self.allow_loopback) {
-            return Err(ureq::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            )));
-        }
-        Ok(addrs)
+pub fn verify_host_matches_rank_server(verify_host: &str, rank_host: &str) -> bool {
+    let vh = normalize_host(verify_host);
+    let rh = normalize_host(rank_host);
+    if vh.is_empty() || rh.is_empty() {
+        return false;
     }
+    if vh == rh {
+        return true;
+    }
+    if rh.parse::<IpAddr>().is_ok() || rh == "localhost" {
+        return false;
+    }
+    vh.strip_suffix(&rh)
+        .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+}
+
+pub fn validate_link_verify_url(
+    raw_verify_url: &str,
+    configured_base_url: &str,
+) -> Result<ValidatedVerifyUrl, String> {
+    let (clean_base, base_is_loopback) =
+        normalize_rank_server_base_url(configured_base_url).map_err(|e| e.to_string())?;
+    let base_parsed =
+        parse_http_url(&clean_base).map_err(|e| format!("Invalid Bagrada rank-server URL: {e}"))?;
+
+    let candidate = {
+        let trimmed = raw_verify_url.trim();
+        if trimmed.is_empty() {
+            if base_parsed.host == DEFAULT_BAGRADA_HOST {
+                DEFAULT_VERIFY_FALLBACK_URL
+            } else {
+                return Err(format!(
+                    "Rank server `{}` did not return a device verification URL.",
+                    base_parsed.host
+                ));
+            }
+        } else {
+            trimmed
+        }
+    };
+
+    let parsed_verify =
+        parse_http_url(candidate).map_err(|e| format!("Refused invalid verification URL: {e}"))?;
+
+    match parsed_verify.scheme.as_str() {
+        "https" => {}
+        "http" if base_is_loopback && is_loopback_host(&parsed_verify.host) => {}
+        _ => {
+            return Err(
+                "Refused insecure http:// verification URL (https:// is required).".to_owned(),
+            );
+        }
+    }
+
+    if !base_is_loopback
+        && let Ok(ip) = parsed_verify.host.parse::<IpAddr>()
+        && is_disallowed_ssrf_ip(ip)
+    {
+        return Err(format!(
+            "Refused verification URL pointing to private or reserved IP `{ip}`."
+        ));
+    }
+
+    if !verify_host_matches_rank_server(&parsed_verify.host, &base_parsed.host) {
+        return Err(format!(
+            "Refused verification URL host `{}` (must match or be a subdomain of configured rank server `{}`).",
+            parsed_verify.host, base_parsed.host
+        ));
+    }
+
+    let default_port = if parsed_verify.scheme == "https" {
+        443
+    } else {
+        80
+    };
+    let host_part = if parsed_verify.host.contains(':') {
+        format!("[{}]", parsed_verify.host)
+    } else {
+        parsed_verify.host.clone()
+    };
+    let display_authority = if parsed_verify.port == default_port {
+        host_part
+    } else {
+        format!("{host_part}:{}", parsed_verify.port)
+    };
+    let is_default_host = parsed_verify.scheme == "https"
+        && parsed_verify.host == DEFAULT_BAGRADA_HOST
+        && parsed_verify.port == 443;
+
+    Ok(ValidatedVerifyUrl {
+        url: candidate.to_owned(),
+        host: parsed_verify.host,
+        display_authority,
+        is_default_host,
+    })
 }
 
 fn build_account_agent(allow_loopback_http: bool) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .https_only(!allow_loopback_http)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_recv_response(Some(RECV_RESPONSE_TIMEOUT))
-        .timeout_recv_body(Some(RECV_BODY_TIMEOUT))
-        .user_agent(format!("mandrake-launcher/{CURRENT_VERSION}"))
-        .build();
-    ureq::Agent::with_parts(
-        config,
-        ureq::unversioned::transport::DefaultConnector::default(),
-        SsrfSafeResolver::new(allow_loopback_http),
+    let ua = format!("mandrake-launcher/{CURRENT_VERSION}");
+    build_ssrf_safe_agent(
+        allow_loopback_http,
+        CONNECT_TIMEOUT,
+        RECV_RESPONSE_TIMEOUT,
+        RECV_BODY_TIMEOUT,
+        &ua,
     )
 }
 
@@ -253,11 +343,7 @@ impl AccountClient {
         device_name: &str,
     ) -> Result<LinkStart, AccountApiError> {
         let title = normalize_title_slug(raw_title).map_err(AccountApiError::InvalidUrl)?;
-        let clean_name: String = device_name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
+        let clean_name = sanitize_inbound_str(device_name, 64);
         let effective_name = if clean_name.trim().is_empty() {
             "Mandrake Launcher"
         } else {
@@ -284,12 +370,15 @@ impl AccountClient {
         if status != 200 {
             return Err(AccountApiError::from_status(status, &body));
         }
-        let parsed = LinkStart::parse_json(&body).map_err(AccountApiError::Decode)?;
+        let mut parsed = LinkStart::parse_json(&body).map_err(AccountApiError::Decode)?;
         if parsed.device_code.trim().is_empty() || parsed.user_code.trim().is_empty() {
             return Err(AccountApiError::Decode(
                 "Bagrada link/start response was missing device_code or user_code.".to_owned(),
             ));
         }
+        let validated = validate_link_verify_url(&parsed.verify_url, &self.base_url)
+            .map_err(AccountApiError::InvalidUrl)?;
+        parsed.verify_url = validated.url;
         Ok(parsed)
     }
 
@@ -347,8 +436,8 @@ impl AccountClient {
                         let title = obj
                             .get("title")
                             .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
+                            .map(|s| sanitize_inbound_str(s, MAX_INBOUND_NAME_CHARS))
+                            .unwrap_or_default();
                         Ok(LinkPollOutcome::Linked {
                             device_key: key,
                             user_id,
@@ -363,7 +452,8 @@ impl AccountClient {
                         Ok(LinkPollOutcome::Refused(msg))
                     }
                     other => Err(AccountApiError::Decode(format!(
-                        "Unexpected link/poll status `{other}`."
+                        "Unexpected link/poll status `{}`.",
+                        sanitize_inbound_str(other, MAX_INBOUND_NAME_CHARS)
                     ))),
                 }
             }
@@ -406,7 +496,7 @@ impl AccountClient {
 pub fn default_device_install_name() -> String {
     for var in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(val) = std::env::var(var) {
-            let clean: String = val.chars().filter(|c| !c.is_control()).take(40).collect();
+            let clean = sanitize_inbound_str(&val, 40);
             let trimmed = clean.trim();
             if !trimmed.is_empty() {
                 return format!("Mandrake ({trimmed})");

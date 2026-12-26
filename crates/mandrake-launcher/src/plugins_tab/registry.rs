@@ -14,7 +14,6 @@ use mandrake_common::plugin_fetch_io::{
 use mandrake_common::plugin_registry::{
     DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES, MAX_REGISTRY_MANIFEST_BYTES, PluginRegistryEntry,
     PluginRegistryManifest, is_protected_stock_archive_name, target_filename_for_entry,
-    validate_resolved_addrs,
 };
 use mandrake_conf::plugin_settings::{
     PluginsSettings, parse_plugin_registry_manifest, read_plugins_settings_file,
@@ -27,55 +26,19 @@ use mandrake_tag::plugin_catalog::{
 use super::widgets::pill_badge;
 use super::{PluginsTabNotice, PluginsTabState};
 use crate::format_bytes;
+use crate::net_http::build_ssrf_safe_agent;
 use crate::theme::LauncherPalette;
 
 const EMPTY_LAUNCHER_REGISTRY_ERR: &str =
     "Enter a curated plugin registry URL or place plugin-registry.toml in your config folder.";
 
-#[derive(Debug)]
-struct SsrfSafeResolver {
-    inner: ureq::unversioned::resolver::DefaultResolver,
-    allow_loopback: bool,
-}
-
-impl ureq::unversioned::resolver::Resolver for SsrfSafeResolver {
-    fn resolve(
-        &self,
-        uri: &ureq::http::Uri,
-        config: &ureq::config::Config,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let addrs = self.inner.resolve(uri, config, timeout)?;
-        let slice: Vec<std::net::SocketAddr> = addrs.iter().copied().collect();
-        if let Err(reason) = validate_resolved_addrs(&slice, self.allow_loopback) {
-            return Err(ureq::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            )));
-        }
-        Ok(addrs)
-    }
-}
-
 fn build_agent(policy: &FetchUrlPolicy, body_timeout_secs: u64) -> ureq::Agent {
-    let allow_insecure = policy.allow_insecure_loopback_http;
-    let config = ureq::Agent::config_builder()
-        .https_only(!allow_insecure)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(body_timeout_secs)))
-        .user_agent("mandrake-launcher-plugin-fetch")
-        .build();
-    let resolver = SsrfSafeResolver {
-        inner: ureq::unversioned::resolver::DefaultResolver::default(),
-        allow_loopback: allow_insecure,
-    };
-    ureq::Agent::with_parts(
-        config,
-        ureq::unversioned::transport::DefaultConnector::default(),
-        resolver,
+    build_ssrf_safe_agent(
+        policy.allow_insecure_loopback_http,
+        Duration::from_secs(10),
+        Duration::from_secs(15),
+        Duration::from_secs(body_timeout_secs),
+        "mandrake-launcher-plugin-fetch",
     )
 }
 
@@ -194,7 +157,7 @@ pub(super) fn download_and_install_entry_with_policy(
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<VerifiedPluginInstall>, String> {
     let target_opt = validate_entry_before_download(entry, max_bytes, policy)?;
-    let plugins_dir = game_dir.join("plugins");
+    let plugins_dir = mandrake_common::resolve_ci_dir_or_join(game_dir, "plugins");
     let (part_guard, part_file) = StagingPartFile::create(&plugins_dir, "launcher-fetch")?;
 
     let agent = build_agent(policy, 300);

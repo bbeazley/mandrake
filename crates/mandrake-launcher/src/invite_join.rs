@@ -1,16 +1,17 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use mandrake_common::invite_url::parse_host_and_optional_port;
 use mandrake_common::plugin_registry::{
-    RegistryError, is_disallowed_ssrf_ip, is_loopback_host, normalize_host, validate_resolved_addrs,
+    RegistryError, is_disallowed_ssrf_ip, is_loopback_host, normalize_host,
 };
 use mandrake_conf::{
     InviteTarget, InviteUrlError, MAX_INVITE_URL_LEN, format_authority, format_host_port,
     parse_room_api_error_message, parse_room_api_json, validate_invite_host, validate_room_code,
 };
 
-use crate::updater::{CURRENT_VERSION, read_bounded_response};
+use crate::net_http::{build_ssrf_safe_agent, read_bounded_response};
+use crate::updater::CURRENT_VERSION;
 
 pub const MAX_ROOM_API_BYTES: u64 = 16 * 1024;
 
@@ -180,49 +181,14 @@ pub fn build_room_resolve_url(
     ))
 }
 
-#[derive(Debug)]
-struct SsrfSafeResolver {
-    inner: ureq::unversioned::resolver::DefaultResolver,
-    allow_loopback: bool,
-}
-
-impl ureq::unversioned::resolver::Resolver for SsrfSafeResolver {
-    fn resolve(
-        &self,
-        uri: &ureq::http::Uri,
-        config: &ureq::config::Config,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let addrs = self.inner.resolve(uri, config, timeout)?;
-        let slice: Vec<SocketAddr> = addrs.iter().copied().collect();
-        if let Err(reason) = validate_resolved_addrs(&slice, self.allow_loopback) {
-            return Err(ureq::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            )));
-        }
-        Ok(addrs)
-    }
-}
-
 fn build_invite_agent(allow_loopback_http: bool) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .https_only(!allow_loopback_http)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(10)))
-        .user_agent(format!("mandrake-launcher/{CURRENT_VERSION}"))
-        .build();
-    let resolver = SsrfSafeResolver {
-        inner: ureq::unversioned::resolver::DefaultResolver::default(),
-        allow_loopback: allow_loopback_http,
-    };
-    ureq::Agent::with_parts(
-        config,
-        ureq::unversioned::transport::DefaultConnector::default(),
-        resolver,
+    let ua = format!("mandrake-launcher/{CURRENT_VERSION}");
+    build_ssrf_safe_agent(
+        allow_loopback_http,
+        Duration::from_secs(10),
+        Duration::from_secs(15),
+        Duration::from_secs(10),
+        &ua,
     )
 }
 

@@ -10,10 +10,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
+use mandrake_common::desktop::{open_in_os, pick_open_files};
+use mandrake_common::fs_ci::resolve_ci_dir_or_join;
 use mandrake_conf::plugins::PluginProfilesConfig;
 use mandrake_tag::plugin_catalog::{
     M3PluginCatalog, Myth2PluginInfo, Myth2PluginKind, TflPluginCatalog, scan_m3_plugins,
-    scan_myth2_plugins, scan_tfl_plugins,
+    scan_myth2_plugins_with_enhancements, scan_tfl_plugins_with_enhancements,
 };
 use mandrake_tag::tfl::Game;
 
@@ -21,7 +23,6 @@ use self::widgets::{contains_ci, find_ci_index, suggest_profile_clone_name};
 use crate::folders::{GlobalGameFolders, game_label, game_short_label};
 pub use crate::format_bytes;
 use crate::mod_install::{GameInstallDirs, InstallOutcome, InstallPreviewModal};
-use crate::os_integration::{open_in_os, pick_open_files};
 use crate::presets_sync::{
     InstalledPluginRef, PresetIndex, PresetSyncReport, resolve_presets_base_url,
     sync_plugin_presets,
@@ -193,6 +194,7 @@ struct Myth2Cache {
 struct TflCache {
     tfl_dir: PathBuf,
     myth2_dir: Option<PathBuf>,
+    config_dir: PathBuf,
     catalog: Arc<TflPluginCatalog>,
 }
 
@@ -212,6 +214,7 @@ struct PendingTflScan {
     generation: u64,
     tfl_dir: PathBuf,
     myth2_dir: Option<PathBuf>,
+    config_dir: PathBuf,
     rx: Receiver<TflPluginCatalog>,
 }
 
@@ -393,6 +396,7 @@ impl PluginsTabState {
                         self.tfl_cache = Some(TflCache {
                             tfl_dir: scan.tfl_dir,
                             myth2_dir: scan.myth2_dir,
+                            config_dir: scan.config_dir,
                             catalog: Arc::new(scanned),
                         });
                     }
@@ -626,7 +630,12 @@ impl PluginsTabState {
             std::thread::spawn(move || {
                 let dl_dir = scan_cfg.join("downloads");
                 let downloads = dl_dir.is_dir().then_some(dl_dir);
-                let scanned = scan_myth2_plugins(&scan_dir, downloads.as_deref());
+                let enh_dir = scan_cfg.join("enhancements");
+                let scanned = scan_myth2_plugins_with_enhancements(
+                    &scan_dir,
+                    downloads.as_deref(),
+                    Some(&enh_dir),
+                );
                 let local_count = mandrake_tag::m2_local_loose_tag_count(&scan_dir);
                 let _ = tx.send((scanned, local_count));
                 repaint_ctx.request_repaint();
@@ -659,6 +668,7 @@ impl PluginsTabState {
         &mut self,
         tfl_dir: Option<&Path>,
         myth2_dir: Option<&Path>,
+        config_dir: &Path,
         ctx: &egui::Context,
     ) -> (Option<Arc<TflPluginCatalog>>, bool) {
         let Some(dir) = tfl_dir else {
@@ -668,22 +678,29 @@ impl PluginsTabState {
         if let Some(cache) = &self.tfl_cache
             && cache.tfl_dir == dir
             && cache.myth2_dir == m2_owned
+            && cache.config_dir == config_dir
         {
             return (Some(Arc::clone(&cache.catalog)), false);
         }
-        let already_scanning = self
-            .tfl_scan
-            .as_ref()
-            .is_some_and(|s| s.tfl_dir == dir && s.myth2_dir == m2_owned);
+        let already_scanning = self.tfl_scan.as_ref().is_some_and(|s| {
+            s.tfl_dir == dir && s.myth2_dir == m2_owned && s.config_dir == config_dir
+        });
         if !already_scanning {
             let generation = self.scan_gen;
             let tfl_owned = dir.to_path_buf();
+            let config_dir_owned = config_dir.to_path_buf();
             let scan_tfl = tfl_owned.clone();
             let scan_m2 = m2_owned.clone();
+            let scan_cfg = config_dir_owned.clone();
             let repaint_ctx = ctx.clone();
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
-                let scanned = scan_tfl_plugins(&scan_tfl, scan_m2.as_deref());
+                let enh_dir = scan_cfg.join("enhancements");
+                let scanned = scan_tfl_plugins_with_enhancements(
+                    &scan_tfl,
+                    scan_m2.as_deref(),
+                    Some(&enh_dir),
+                );
                 let _ = tx.send(scanned);
                 repaint_ctx.request_repaint();
             });
@@ -691,6 +708,7 @@ impl PluginsTabState {
                 generation,
                 tfl_dir: tfl_owned,
                 myth2_dir: m2_owned,
+                config_dir: config_dir_owned,
                 rx,
             });
         }
@@ -739,8 +757,10 @@ impl PluginsTabState {
     ) -> Arc<PresetIndex> {
         let myth2_plugins_dir = folders
             .effective_dir(Game::Myth2)
-            .map(|d| d.join("plugins"));
-        let tfl_plugins_dir = folders.effective_dir(Game::Tfl).map(|d| d.join("plugins"));
+            .map(|d| resolve_ci_dir_or_join(d, "plugins"));
+        let tfl_plugins_dir = folders
+            .effective_dir(Game::Tfl)
+            .map(|d| resolve_ci_dir_or_join(d, "plugins"));
 
         if let Some(cache) = &self.preset_index
             && cache.config_dir == config_dir
@@ -821,7 +841,9 @@ impl PluginsTabState {
         let cached_tfl = tfl_dir.as_deref().and_then(|dir| {
             self.tfl_cache
                 .as_ref()
-                .filter(|c| c.tfl_dir == dir && c.myth2_dir == myth2_dir)
+                .filter(|c| {
+                    c.tfl_dir == dir && c.myth2_dir == myth2_dir && c.config_dir == config_dir
+                })
                 .map(|c| Arc::clone(&c.catalog))
         });
 
@@ -833,13 +855,15 @@ impl PluginsTabState {
 
         std::thread::spawn(move || {
             let mut installed = Vec::new();
+            let enh_dir = config_dir_owned.join("enhancements");
 
             if let Some(plugins) = cached_myth2 {
                 installed.extend(plugins.iter().map(InstalledPluginRef::from_myth2));
             } else if let Some(dir) = &myth2_dir {
                 let dl_dir = config_dir_owned.join("downloads");
                 let downloads = dl_dir.is_dir().then_some(dl_dir);
-                let scanned = scan_myth2_plugins(dir, downloads.as_deref());
+                let scanned =
+                    scan_myth2_plugins_with_enhancements(dir, downloads.as_deref(), Some(&enh_dir));
                 installed.extend(scanned.iter().map(InstalledPluginRef::from_myth2));
             }
 
@@ -857,7 +881,8 @@ impl PluginsTabState {
                         .map(InstalledPluginRef::from_tfl_gor),
                 );
             } else if let Some(dir) = &tfl_dir {
-                let scanned = scan_tfl_plugins(dir, myth2_dir.as_deref());
+                let scanned =
+                    scan_tfl_plugins_with_enhancements(dir, myth2_dir.as_deref(), Some(&enh_dir));
                 installed.extend(
                     scanned
                         .enhancement_packs
@@ -1120,7 +1145,7 @@ impl PluginsTabState {
                 .clicked()
                 && let Some(dir) = game_dir
             {
-                let plugins_dir = dir.join("plugins");
+                let plugins_dir = resolve_ci_dir_or_join(dir, "plugins");
                 if let Err(err) = std::fs::create_dir_all(&plugins_dir) {
                     notice.error = Some(format!("Cannot open plugins folder: {err}"));
                 } else if let Err(err) = open_in_os(&plugins_dir) {
@@ -1134,7 +1159,7 @@ impl PluginsTabState {
                     .clicked()
                 && let Some(dir) = game_dir
             {
-                let tags_dir = dir.join("tags");
+                let tags_dir = resolve_ci_dir_or_join(dir, "tags");
                 if let Err(err) = open_in_os(&tags_dir) {
                     notice.error = Some(err);
                 }
@@ -1932,6 +1957,108 @@ mod tests {
         assert_eq!(
             m3_notice.open_in_ballistic,
             Some((Game::Myth3, m3_plugin_path))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugins_tab_discovers_config_dir_enhancements_in_myth2_and_tfl_catalogs() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        use mandrake_common::FourCC;
+        use mandrake_tag::tag_files::TYPE_ADDON;
+        use mandrake_tag::{
+            MonolithTag, SBMonoHeader, SBTagHeader, encode_c_string, write_monolith,
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-plugins-config-enhancements-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("cfg");
+        let enh_dir = cfg_dir.join("enhancements");
+        let m2_dir = dir.join("myth2");
+        let tfl_dir = dir.join("tfl");
+        std::fs::create_dir_all(&enh_dir).unwrap();
+        std::fs::create_dir_all(m2_dir.join("Plugins")).unwrap();
+        std::fs::create_dir_all(tfl_dir.join("tags")).unwrap();
+
+        let header = SBMonoHeader {
+            r#type: TYPE_ADDON,
+            version: 1,
+            name: encode_c_string("Shared Config Detail Pack"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: 0x7788_9900u32.to_be_bytes(),
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let dmap_tag = MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string("detail"),
+                tag_type: FourCC(*b"dmap"),
+                tag_id: FourCC(*b"dt01"),
+                tag_data_offset: 0,
+                tag_data_size: 4,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data: vec![0; 4],
+        };
+        let pack_bytes = write_monolith(&header, &[], &[dmap_tag]).unwrap();
+        std::fs::write(enh_dir.join("Shared Config Detail Pack"), &pack_bytes).unwrap();
+
+        let mut folders = GlobalGameFolders::load(&cfg_dir);
+        folders.set_dir(&cfg_dir, Game::Myth2, &m2_dir).unwrap();
+        folders.set_dir(&cfg_dir, Game::Tfl, &tfl_dir).unwrap();
+
+        let (mut tab, _) = PluginsTabState::load(&cfg_dir);
+        let ctx = egui::Context::default();
+
+        let _ = tab.ensure_myth2_catalog(Some(&m2_dir), &cfg_dir, &ctx);
+        let _ = tab.ensure_tfl_catalog(Some(&tfl_dir), Some(&m2_dir), &cfg_dir, &ctx);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (tab.myth2_scan.is_some() || tab.tfl_scan.is_some()) && Instant::now() < deadline {
+            let _ = tab.poll_background(&ctx, Game::Myth2, &folders);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (m2_plugins, m2_scanning) = tab.ensure_myth2_catalog(Some(&m2_dir), &cfg_dir, &ctx);
+        assert!(!m2_scanning);
+        assert!(
+            m2_plugins
+                .expect("m2 catalog")
+                .iter()
+                .any(|p| p.plugin_name == "Shared Config Detail Pack"),
+            "Myth II catalog must include <config_dir>/enhancements packs"
+        );
+
+        let (tfl_cat, tfl_scanning) =
+            tab.ensure_tfl_catalog(Some(&tfl_dir), Some(&m2_dir), &cfg_dir, &ctx);
+        assert!(!tfl_scanning);
+        assert!(
+            tfl_cat
+                .expect("tfl catalog")
+                .enhancement_packs
+                .iter()
+                .any(|p| p.plugin_name == "Shared Config Detail Pack"),
+            "TFL catalog must include <config_dir>/enhancements packs"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

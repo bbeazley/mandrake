@@ -1,22 +1,43 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mandrake_tag::plugin_catalog::{Myth2PluginInfo, TflEnhancementEntry, TflGorEntry};
+use mandrake_common::FourCC;
+use mandrake_common::fs_ci::{find_ci_child_dir, resolve_ci_dir_or_join};
+use mandrake_common::plugin_registry::{
+    ParsedUrl, is_disallowed_ssrf_ip, is_loopback_host, parse_http_url,
+};
+pub use mandrake_conf::preset_sidecar::{
+    EMBEDDED_PRESET_TAG_NAME, non_numeric_stem, plugin_name_matches,
+};
+use mandrake_conf::preset_sidecar::{
+    MAX_PRESET_FILE_BYTES, PresetOrigin, SCHEMA_VERSION, normalize_preset_line_endings,
+    parse_preset_file_with_origin,
+};
+use mandrake_tag::archive::{ArchiveFormat, TagArchive};
+use mandrake_tag::plugin_catalog::{
+    Myth2PluginInfo, TFL_STOCK_GOR_FILES, TflEnhancementEntry, TflGorEntry,
+};
+use mandrake_tag::tag_files::plugin_name as archive_plugin_name;
 use mandrake_tag::tfl::Game;
 
+use crate::net_http::{
+    build_ssrf_safe_agent, call_get_with_validated_redirects, read_bounded_response,
+};
 use crate::updater::{
-    CURRENT_VERSION, is_loopback_http_url, is_valid_sha256_hex, read_bounded_response,
-    sha256_file_hex, sha256_hex, verify_sha256_hex,
+    CURRENT_VERSION, is_valid_sha256_hex, sha256_file_hex, sha256_hex, verify_sha256_hex,
 };
 
 pub const DEFAULT_PRESETS_BASE_URL: &str = "https://bbeazley.github.io/mandrake-presets";
 pub const PRESETS_URL_ENV: &str = "MANDRAKE_PRESETS_URL";
 pub const SUPPORTED_INDEX_FORMAT_VERSION: u64 = 1;
-pub const SUPPORTED_PRESET_SCHEMA_VERSION: u64 = 1;
+pub const SUPPORTED_PRESET_SCHEMA_VERSION: u64 = SCHEMA_VERSION as u64;
 pub const MAX_INDEX_JSON_BYTES: u64 = 2 * 1024 * 1024;
-pub const MAX_PRESET_TOML_BYTES: u64 = 256 * 1024;
+pub const MAX_PRESET_TOML_BYTES: u64 = MAX_PRESET_FILE_BYTES as u64;
+const MAX_PRESETS_REDIRECTS: usize = 5;
 
 const MANIFEST_FORMAT_VERSION: u64 = 1;
 const MANIFEST_FILE_NAME: &str = "manifest.json";
@@ -212,34 +233,65 @@ pub fn normalize_base_url(raw: &str) -> String {
 
 pub fn validate_presets_base_url(raw: &str) -> Result<String, String> {
     let normalized = normalize_base_url(raw);
-    if normalized.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if normalized.contains('?') || normalized.contains('#') {
         return Err(format!(
-            "Invalid presets URL `{normalized}`: contains control characters or whitespace."
+            "Invalid presets URL `{normalized}`: base URL must not include a query string or fragment."
         ));
     }
-    let uri: ureq::http::Uri = normalized
-        .parse()
-        .map_err(|_| format!("Invalid presets URL `{normalized}`."))?;
-    let scheme = uri
-        .scheme_str()
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| format!("Invalid presets URL `{normalized}`: missing scheme."))?;
-    let authority = uri
-        .authority()
-        .ok_or_else(|| format!("Invalid presets URL `{normalized}`: missing host."))?;
-    if authority.as_str().contains('@') || authority.host().is_empty() {
-        return Err(format!(
-            "Invalid presets URL `{normalized}`: invalid host or userinfo."
-        ));
-    }
-    match scheme.as_str() {
-        "https" => Ok(normalized),
-        "http" if is_loopback_http_url(&normalized) => Ok(normalized),
+    let parsed = parse_http_url(&normalized)
+        .map_err(|e| format!("Invalid presets URL `{normalized}`: {e}"))?;
+    let loopback = is_loopback_host(&parsed.host);
+    match parsed.scheme.as_str() {
+        "https" => {
+            if loopback {
+                return Err(format!(
+                    "Refused loopback HTTPS presets URL `{normalized}` (use http:// for local loopback testing)."
+                ));
+            }
+            if let Ok(ip) = parsed.host.parse::<IpAddr>()
+                && is_disallowed_ssrf_ip(ip)
+            {
+                return Err(format!(
+                    "Refused presets URL `{normalized}` pointing to private or reserved IP `{ip}`."
+                ));
+            }
+            Ok(normalized)
+        }
+        "http" if loopback => Ok(normalized),
         "http" => Err(format!(
             "Refused insecure non-loopback presets URL `{normalized}` (HTTPS is required)."
         )),
         _ => Err(format!(
             "Unsupported scheme in presets URL `{normalized}` (expected https://)."
+        )),
+    }
+}
+
+fn validate_presets_fetch_url(url: &str, allow_loopback_http: bool) -> Result<ParsedUrl, String> {
+    let parsed =
+        parse_http_url(url).map_err(|e| format!("Invalid presets fetch URL `{url}`: {e}"))?;
+    let loopback = is_loopback_host(&parsed.host);
+    match parsed.scheme.as_str() {
+        "https" => {
+            if loopback && !allow_loopback_http {
+                return Err(format!(
+                    "Refused redirect to loopback host `{}`.",
+                    parsed.host
+                ));
+            }
+            if let Ok(ip) = parsed.host.parse::<IpAddr>()
+                && !(allow_loopback_http && ip.is_loopback())
+                && is_disallowed_ssrf_ip(ip)
+            {
+                return Err(format!(
+                    "Refused presets fetch URL pointing to private or reserved IP `{ip}`."
+                ));
+            }
+            Ok(parsed)
+        }
+        "http" if allow_loopback_http && loopback => Ok(parsed),
+        _ => Err(format!(
+            "Refused insecure non-loopback presets URL `{url}` (HTTPS is required)."
         )),
     }
 }
@@ -253,44 +305,6 @@ pub fn resolve_presets_base_url() -> Result<String, String> {
 
 pub fn synced_presets_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("presets").join("synced")
-}
-
-pub fn non_numeric_stem(name: &str) -> Option<&str> {
-    let trimmed = name.trim();
-    let (stem, ext) = trimmed.rsplit_once('.')?;
-    if stem.is_empty() || ext.is_empty() {
-        return None;
-    }
-    ext.chars().any(|c| c.is_ascii_alphabetic()).then_some(stem)
-}
-
-pub fn plugin_name_matches(rule_name: &str, active_name: &str) -> bool {
-    let rule = rule_name.trim();
-    let active = active_name.trim();
-    if rule.is_empty() || active.is_empty() {
-        return false;
-    }
-    if rule.eq_ignore_ascii_case(active) {
-        return true;
-    }
-    let rule_stem = non_numeric_stem(rule);
-    let active_stem = non_numeric_stem(active);
-    if let Some(rs) = rule_stem
-        && rs.eq_ignore_ascii_case(active)
-    {
-        return true;
-    }
-    if let Some(as_) = active_stem
-        && rule.eq_ignore_ascii_case(as_)
-    {
-        return true;
-    }
-    if let (Some(rs), Some(as_)) = (rule_stem, active_stem)
-        && rs.eq_ignore_ascii_case(as_)
-    {
-        return true;
-    }
-    false
 }
 
 pub fn parse_checksum_u32(raw: &str) -> Option<u32> {
@@ -615,16 +629,14 @@ fn save_synced_manifest(synced_dir: &Path, manifest: &SyncedManifest) -> Result<
 }
 
 fn build_presets_agent(allow_loopback_http: bool) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .https_only(!allow_loopback_http)
-        .http_status_as_error(false)
-        .max_redirects(5)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(20)))
-        .user_agent(format!("mandrake-launcher/{CURRENT_VERSION}"))
-        .build()
-        .into()
+    let ua = format!("mandrake-launcher/{CURRENT_VERSION}");
+    build_ssrf_safe_agent(
+        allow_loopback_http,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(20),
+        &ua,
+    )
 }
 
 fn entry_matches_installed(
@@ -754,12 +766,19 @@ pub fn sync_plugin_presets(
     base_url: &str,
 ) -> Result<PresetSyncReport, String> {
     let base = validate_presets_base_url(base_url)?;
-    let agent = build_presets_agent(is_loopback_http_url(&base));
+    let base_parsed =
+        parse_http_url(&base).map_err(|e| format!("Invalid presets URL `{base}`: {e}"))?;
+    let allow_loopback = base_parsed.scheme == "http" && is_loopback_host(&base_parsed.host);
+    let agent = build_presets_agent(allow_loopback);
 
     let index_url = format!("{base}/index.json");
-    let mut index_resp = agent.get(&index_url).call().map_err(|e| {
-        format!("Could not reach plugin presets server (offline or unreachable): {e}")
-    })?;
+    let mut index_resp =
+        call_get_with_validated_redirects(&agent, &index_url, MAX_PRESETS_REDIRECTS, &[], |u| {
+            validate_presets_fetch_url(u, allow_loopback)
+        })
+        .map_err(|e| {
+            format!("Could not reach plugin presets server (offline or unreachable): {e}")
+        })?;
     let index_status = index_resp.status().as_u16();
     let index_bytes = read_bounded_response(&mut index_resp, MAX_INDEX_JSON_BYTES)?;
     if index_status != 200 {
@@ -866,10 +885,14 @@ pub fn sync_plugin_presets(
 
         let preset_url = format!("{base}/{}", entry.path);
         let download_res = (|| -> Result<Vec<u8>, String> {
-            let mut resp = agent
-                .get(&preset_url)
-                .call()
-                .map_err(|e| format!("Failed to download preset `{}`: {e}", entry.id))?;
+            let mut resp = call_get_with_validated_redirects(
+                &agent,
+                &preset_url,
+                MAX_PRESETS_REDIRECTS,
+                &[],
+                |u| validate_presets_fetch_url(u, allow_loopback),
+            )
+            .map_err(|e| format!("Failed to download preset `{}`: {e}", entry.id))?;
             let status = resp.status().as_u16();
             let body = read_bounded_response(&mut resp, MAX_PRESET_TOML_BYTES)?;
             if status != 200 {
@@ -958,11 +981,19 @@ pub fn sync_plugin_presets(
 }
 
 #[derive(Clone, Debug)]
-struct ParsedPresetFile {
+struct EmbeddedArchiveOwner {
+    plugin_name: String,
+    file_name: String,
+    checksum: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedPresetEntry {
     source: PresetSource,
     path: PathBuf,
     dir_game_scope: Option<Game>,
     filename_stem: Option<String>,
+    embedded_owner: Option<EmbeddedArchiveOwner>,
     declared_game: Option<Game>,
     has_tfl_tables: bool,
     plugins: Vec<String>,
@@ -971,7 +1002,7 @@ struct ParsedPresetFile {
     notes: Option<String>,
 }
 
-impl ParsedPresetFile {
+impl ParsedPresetEntry {
     fn has_explicit_scope(&self) -> bool {
         !self.plugins.is_empty() || !self.checksums.is_empty()
     }
@@ -979,6 +1010,9 @@ impl ParsedPresetFile {
     fn matches_game(&self, game: Game) -> bool {
         if let Some(dir_game) = self.dir_game_scope
             && dir_game != game
+            && !(dir_game == Game::Myth2
+                && game == Game::Tfl
+                && (self.has_tfl_tables || self.declared_game == Some(Game::Tfl)))
         {
             return false;
         }
@@ -988,6 +1022,31 @@ impl ParsedPresetFile {
             Some(_) => false,
             None => true,
         }
+    }
+
+    fn matches_embedded_owner(
+        owner: &EmbeddedArchiveOwner,
+        plugin_name: &str,
+        file_name: Option<&str>,
+        checksum: Option<u32>,
+    ) -> bool {
+        if let (Some(a), Some(b)) = (owner.checksum, checksum)
+            && a == b
+        {
+            return true;
+        }
+        if plugin_name_matches(&owner.plugin_name, plugin_name)
+            || plugin_name_matches(&owner.file_name, plugin_name)
+        {
+            return true;
+        }
+        if let Some(fname) = file_name
+            && (plugin_name_matches(&owner.plugin_name, fname)
+                || plugin_name_matches(&owner.file_name, fname))
+        {
+            return true;
+        }
+        false
     }
 
     fn matches_plugin(
@@ -1001,9 +1060,23 @@ impl ParsedPresetFile {
             return false;
         }
 
+        if let Some(owner) = &self.embedded_owner
+            && !Self::matches_embedded_owner(owner, plugin_name, file_name, checksum)
+        {
+            return false;
+        }
+
         if self.has_explicit_scope() {
             if let Some(cs) = checksum
                 && self.checksums.contains(&cs)
+            {
+                return true;
+            }
+            if let Some(owner) = &self.embedded_owner
+                && checksum.is_none()
+                && owner
+                    .checksum
+                    .is_some_and(|ocs| self.checksums.contains(&ocs))
             {
                 return true;
             }
@@ -1011,6 +1084,10 @@ impl ParsedPresetFile {
                 plugin_name_matches(rule, plugin_name)
                     || file_name.is_some_and(|fname| plugin_name_matches(rule, fname))
             });
+        }
+
+        if self.embedded_owner.is_some() {
+            return true;
         }
 
         if let Some(stem) = &self.filename_stem {
@@ -1031,22 +1108,30 @@ impl ParsedPresetFile {
     }
 }
 
-fn parse_local_preset_file(
-    path: &Path,
+struct PresetEntryContext {
     source: PresetSource,
+    path: PathBuf,
     dir_game_scope: Option<Game>,
     filename_stem: Option<String>,
-) -> Option<ParsedPresetFile> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_PRESET_TOML_BYTES {
+    embedded_owner: Option<EmbeddedArchiveOwner>,
+}
+
+fn parse_preset_toml_str(
+    text: &str,
+    source_label: &str,
+    origin: PresetOrigin<'_>,
+    ctx: PresetEntryContext,
+) -> Option<ParsedPresetEntry> {
+    if text.len() > MAX_PRESET_FILE_BYTES {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
     let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
     let table = doc.as_table();
 
     if let Some(sv_item) = table.get("schema_version")
-        && sv_item.as_integer().is_none_or(|sv| sv < 1)
+        && sv_item
+            .as_integer()
+            .is_none_or(|sv| sv < 1 || sv > SCHEMA_VERSION)
     {
         return None;
     }
@@ -1055,6 +1140,14 @@ fn parse_local_preset_file(
         Some(game_item) => Some(game_item.as_str().and_then(parse_game_str)?),
         None => None,
     };
+
+    if let Some(cs_item) = table.get("checksums") {
+        let arr = cs_item.as_array()?;
+        for item in arr.iter() {
+            let raw = item.as_str()?;
+            parse_checksum_u32(raw)?;
+        }
+    }
 
     let has_tfl_tables = table.get("tfl").is_some()
         || ["lighting", "fog", "water", "projectile_lighting"]
@@ -1067,22 +1160,7 @@ fn parse_local_preset_file(
                     .is_some()
             });
 
-    let mut plugins = Vec::new();
-    if let Some(p) = table
-        .get("plugin")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        plugins.push(p.to_owned());
-    }
-    if let Some(arr) = table.get("plugins").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                plugins.push(p.to_owned());
-            }
-        }
-    }
+    let (parsed, _diags) = parse_preset_file_with_origin(text, source_label, origin);
 
     let mut checksums = Vec::new();
     if let Some(arr) = table.get("checksums").and_then(|v| v.as_array()) {
@@ -1093,30 +1171,46 @@ fn parse_local_preset_file(
         }
     }
 
-    let meta_table = table.get("meta").and_then(|v| v.as_table());
-    let author = non_empty_trimmed(
-        meta_table
-            .and_then(|m| m.get("author"))
-            .and_then(|v| v.as_str()),
-    );
-    let notes = non_empty_trimmed(
-        meta_table
-            .and_then(|m| m.get("notes"))
-            .and_then(|v| v.as_str()),
-    );
-
-    Some(ParsedPresetFile {
-        source,
-        path: path.to_path_buf(),
-        dir_game_scope,
-        filename_stem,
+    Some(ParsedPresetEntry {
+        source: ctx.source,
+        path: ctx.path,
+        dir_game_scope: ctx.dir_game_scope,
+        filename_stem: ctx.filename_stem,
+        embedded_owner: ctx.embedded_owner,
         declared_game,
         has_tfl_tables,
-        plugins,
+        plugins: parsed.plugin_names,
         checksums,
-        author,
-        notes,
+        author: parsed.meta.author,
+        notes: parsed.meta.notes,
     })
+}
+
+fn parse_local_preset_file(
+    path: &Path,
+    source: PresetSource,
+    dir_game_scope: Option<Game>,
+    filename_stem: Option<String>,
+) -> Option<ParsedPresetEntry> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PRESET_TOML_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let normalized = normalize_preset_line_endings(&text);
+    let label = path.to_string_lossy();
+    parse_preset_toml_str(
+        &normalized,
+        &label,
+        PresetOrigin::Filesystem(path.parent()),
+        PresetEntryContext {
+            source,
+            path: path.to_path_buf(),
+            dir_game_scope,
+            filename_stem,
+            embedded_owner: None,
+        },
+    )
 }
 
 fn sorted_toml_files(dir: &Path) -> Vec<(String, PathBuf)> {
@@ -1136,11 +1230,158 @@ fn sorted_toml_files(dir: &Path) -> Vec<(String, PathBuf)> {
     files
 }
 
+fn is_candidate_archive_file(file_name: &str, tfl_tags_root_only: bool) -> bool {
+    if file_name.is_empty()
+        || file_name == ".DS_Store"
+        || file_name.starts_with("._")
+        || file_name.eq_ignore_ascii_case("Thumbs.db")
+        || file_name.eq_ignore_ascii_case("desktop.ini")
+    {
+        return false;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".toml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".part")
+        || lower.ends_with(".etag")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".md")
+        || lower.ends_with(".zip")
+    {
+        return false;
+    }
+    if tfl_tags_root_only {
+        if !lower.ends_with(".gor") {
+            return false;
+        }
+        if TFL_STOCK_GOR_FILES
+            .iter()
+            .any(|stock| stock.eq_ignore_ascii_case(file_name))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_embedded_presets_in_archive(
+    path: &Path,
+    dir_game_scope: Option<Game>,
+    out: &mut Vec<ParsedPresetEntry>,
+) {
+    let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let Ok(archive) = TagArchive::from_reader(Box::new(file)) else {
+        return;
+    };
+    if !matches!(
+        archive.format(),
+        ArchiveFormat::Myth2Monolith | ArchiveFormat::TflGor
+    ) {
+        return;
+    }
+    let hdr = archive.header();
+    let raw_checksum = u32::from_be_bytes(hdr.checksum);
+    if archive.format() == ArchiveFormat::Myth2Monolith && raw_checksum == u32::MAX {
+        return;
+    }
+    let checksum = (raw_checksum != 0 && raw_checksum != u32::MAX).then_some(raw_checksum);
+    let header_name = hdr.name_as_str().trim().to_owned();
+    let plugin_name = if !header_name.is_empty() {
+        header_name
+    } else {
+        archive_plugin_name(path).unwrap_or_else(|| file_name.clone())
+    };
+    let scope = match archive.format() {
+        ArchiveFormat::TflGor => Some(Game::Tfl),
+        ArchiveFormat::Myth2Monolith => dir_game_scope,
+        ArchiveFormat::TflLoose => return,
+    };
+
+    let text_group = FourCC(*b"text");
+    for entry in archive.list_tags() {
+        if entry.tag_type != text_group
+            || !entry
+                .name
+                .trim()
+                .eq_ignore_ascii_case(EMBEDDED_PRESET_TAG_NAME)
+        {
+            continue;
+        }
+        if entry.header.tag_data_size < 0 || (entry.size as usize) > MAX_PRESET_FILE_BYTES {
+            continue;
+        }
+        let Ok(raw) = archive.get_tag_data(entry) else {
+            continue;
+        };
+        if raw.len() > MAX_PRESET_FILE_BYTES {
+            continue;
+        }
+        let sliced = mandrake_tag::mesh_links::text_bytes(&raw);
+        let decoded = match std::str::from_utf8(&sliced) {
+            Ok(utf8) => Cow::Borrowed(utf8),
+            Err(_) => Cow::Owned(mandrake_common::mac_roman::decode(&sliced)),
+        };
+        let normalized = normalize_preset_line_endings(&decoded);
+        let source_label = format!("{}:text:{}", file_name, entry.tag_id);
+        let owner = EmbeddedArchiveOwner {
+            plugin_name: plugin_name.clone(),
+            file_name: file_name.clone(),
+            checksum,
+        };
+        if let Some(parsed) = parse_preset_toml_str(
+            &normalized,
+            &source_label,
+            PresetOrigin::EmbeddedTag,
+            PresetEntryContext {
+                source: PresetSource::Bundled,
+                path: path.to_path_buf(),
+                dir_game_scope: scope,
+                filename_stem: None,
+                embedded_owner: Some(owner),
+            },
+        ) {
+            out.push(parsed);
+        }
+    }
+}
+
+fn scan_embedded_presets_in_dir(
+    dir: &Path,
+    dir_game_scope: Option<Game>,
+    tfl_tags_root_only: bool,
+    seen_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<ParsedPresetEntry>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            is_candidate_archive_file(&name, tfl_tags_root_only)
+                .then(|| (name.to_ascii_lowercase(), e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, path) in files {
+        if seen_paths.insert(path.clone()) {
+            scan_embedded_presets_in_archive(&path, dir_game_scope, out);
+        }
+    }
+}
+
 fn scan_subdir_presets(
     dir: &Path,
     source: PresetSource,
     dir_game_scope: Option<Game>,
-    out: &mut Vec<ParsedPresetFile>,
+    out: &mut Vec<ParsedPresetEntry>,
 ) {
     for (_, path) in sorted_toml_files(dir) {
         if let Some(parsed) = parse_local_preset_file(&path, source, dir_game_scope, None)
@@ -1151,7 +1392,30 @@ fn scan_subdir_presets(
     }
 }
 
-fn scan_bundled_plugins_dir(plugins_dir: &Path, game: Game, out: &mut Vec<ParsedPresetFile>) {
+fn scan_bundled_plugins_dir(
+    plugins_dir: &Path,
+    game: Game,
+    seen_archive_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<ParsedPresetEntry>,
+) {
+    scan_embedded_presets_in_dir(plugins_dir, Some(game), false, seen_archive_paths, out);
+
+    if game == Game::Tfl
+        && let Some(tfl_root) = plugins_dir.parent()
+    {
+        let tags_dir = resolve_ci_dir_or_join(tfl_root, "tags");
+        scan_embedded_presets_in_dir(&tags_dir, Some(Game::Tfl), true, seen_archive_paths, out);
+        if let Some(tags_plugins_dir) = find_ci_child_dir(&tags_dir, "plugins") {
+            scan_embedded_presets_in_dir(
+                &tags_plugins_dir,
+                Some(Game::Tfl),
+                false,
+                seen_archive_paths,
+                out,
+            );
+        }
+    }
+
     let files = sorted_toml_files(plugins_dir);
     for suffix in [".lighting.toml", ".preset.toml"] {
         for (lower, path) in &files {
@@ -1185,7 +1449,7 @@ fn scan_bundled_plugins_dir(plugins_dir: &Path, game: Game, out: &mut Vec<Parsed
 
 #[derive(Clone, Debug, Default)]
 pub struct PresetIndex {
-    entries: Vec<ParsedPresetFile>,
+    entries: Vec<ParsedPresetEntry>,
 }
 
 impl PresetIndex {
@@ -1195,6 +1459,7 @@ impl PresetIndex {
         tfl_plugins_dir: Option<&Path>,
     ) -> Self {
         let mut entries = Vec::new();
+        let mut seen_archive_paths = HashSet::new();
 
         scan_subdir_presets(
             &synced_presets_dir(config_dir),
@@ -1203,11 +1468,26 @@ impl PresetIndex {
             &mut entries,
         );
 
+        scan_embedded_presets_in_dir(
+            &config_dir.join("enhancements"),
+            None,
+            false,
+            &mut seen_archive_paths,
+            &mut entries,
+        );
+        scan_embedded_presets_in_dir(
+            &config_dir.join("downloads"),
+            Some(Game::Myth2),
+            false,
+            &mut seen_archive_paths,
+            &mut entries,
+        );
+
         if let Some(dir) = myth2_plugins_dir {
-            scan_bundled_plugins_dir(dir, Game::Myth2, &mut entries);
+            scan_bundled_plugins_dir(dir, Game::Myth2, &mut seen_archive_paths, &mut entries);
         }
         if let Some(dir) = tfl_plugins_dir {
-            scan_bundled_plugins_dir(dir, Game::Tfl, &mut entries);
+            scan_bundled_plugins_dir(dir, Game::Tfl, &mut seen_archive_paths, &mut entries);
         }
 
         scan_subdir_presets(
@@ -1233,13 +1513,13 @@ impl PresetIndex {
         file_name: Option<&str>,
         checksum: Option<u32>,
     ) -> Option<LocalPresetInfo> {
-        let mut best: Option<&ParsedPresetFile> = None;
+        let mut best: Option<&ParsedPresetEntry> = None;
         for entry in &self.entries {
             if entry.matches_plugin(game, plugin_name, file_name, checksum) {
                 best = Some(entry);
             }
         }
-        best.map(ParsedPresetFile::to_info)
+        best.map(ParsedPresetEntry::to_info)
     }
 }
 
@@ -1924,6 +2204,12 @@ notes = "Custom local tweak"
         for bad in [
             "http://example.invalid/presets",
             "http://192.168.1.10/presets",
+            "https://192.168.1.10/presets",
+            "https://10.0.0.5/presets",
+            "https://169.254.169.254/presets",
+            "https://127.0.0.1:8443/presets",
+            "https://[fe80::1]/presets",
+            "https://example.invalid/presets?foo=1",
             "ftp://example.invalid/presets",
             userinfo_url.as_str(),
         ] {
@@ -1937,6 +2223,134 @@ notes = "Custom local tweak"
         let err = sync_plugin_presets(&dir, &[], "http://example.invalid/presets")
             .expect_err("non-loopback http must be rejected");
         assert!(err.contains("HTTPS is required"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_index_scans_embedded_mandrake_preset_toml_in_myth2_and_tfl_archives() {
+        use mandrake_tag::tfl::gor::{GorTagEntry, write_gor};
+        use mandrake_tag::{
+            MonolithTag, SBMonoHeader, SBTagHeader, encode_c_string, write_monolith,
+        };
+
+        let dir = fresh_temp_dir("embedded-archive-presets");
+        let cfg = dir.join("config");
+        let m2_plugins = dir.join("myth2").join("plugins");
+        let tfl_root = dir.join("tfl");
+        let tfl_plugins = tfl_root.join("plugins");
+        let tfl_tags_plugins = tfl_root.join("tags").join("plugins");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&m2_plugins).unwrap();
+        fs::create_dir_all(&tfl_plugins).unwrap();
+        fs::create_dir_all(&tfl_tags_plugins).unwrap();
+
+        let m2_preset_toml = br#"schema_version = 1
+[meta]
+author = "Embedded Myth II Author"
+notes = "Bundled inside monolith"
+
+[lighting.map.em01]
+darkness = 0.8
+"#;
+        let m2_header = SBMonoHeader {
+            r#type: 1,
+            version: 1,
+            name: encode_c_string("Embedded Myth II Campaign"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: 0x2233_4455u32.to_be_bytes(),
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let m2_tag = MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string(EMBEDDED_PRESET_TAG_NAME),
+                tag_type: FourCC(*b"text"),
+                tag_id: FourCC(*b"m2pr"),
+                tag_data_offset: 0,
+                tag_data_size: m2_preset_toml.len() as i32,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data: m2_preset_toml.to_vec(),
+        };
+        let m2_bytes = write_monolith(&m2_header, &[], &[m2_tag]).expect("write m2 monolith");
+        let m2_archive_path = m2_plugins.join("Embedded_M2");
+        fs::write(&m2_archive_path, &m2_bytes).unwrap();
+
+        let tfl_preset_toml = br#"schema_version = 1
+game = "tfl"
+[meta]
+author = "Embedded TFL Author"
+notes = "Bundled inside .gor"
+
+[lighting.tfl.map.tf01]
+darkness = 0.75
+"#;
+        let gor_bytes = write_gor(
+            "Embedded TFL Pack",
+            0,
+            Some(0x6677_8899),
+            &[GorTagEntry::new(
+                EMBEDDED_PRESET_TAG_NAME,
+                FourCC(*b"text"),
+                FourCC(*b"tfpr"),
+                1,
+                tfl_preset_toml.to_vec(),
+            )],
+        )
+        .expect("write tfl gor");
+        let gor_path = tfl_tags_plugins.join("EMBEDDED_TFL.GOR");
+        fs::write(&gor_path, &gor_bytes).unwrap();
+
+        let idx = PresetIndex::scan(&cfg, Some(&m2_plugins), Some(&tfl_plugins));
+
+        let m2_info = idx
+            .lookup(
+                Game::Myth2,
+                "Embedded Myth II Campaign",
+                Some("Embedded_M2"),
+                Some(0x2233_4455),
+            )
+            .expect("find embedded m2 preset");
+        assert_eq!(m2_info.source, PresetSource::Bundled);
+        assert_eq!(m2_info.author.as_deref(), Some("Embedded Myth II Author"));
+        assert_eq!(m2_info.notes.as_deref(), Some("Bundled inside monolith"));
+        assert_eq!(m2_info.path, m2_archive_path);
+
+        assert!(
+            idx.lookup(
+                Game::Myth2,
+                "Unrelated Plugin",
+                Some("Other"),
+                Some(0x9999_0000)
+            )
+            .is_none(),
+            "unscoped embedded preset must only match its owning archive"
+        );
+
+        let tfl_info = idx
+            .lookup(
+                Game::Tfl,
+                "Embedded TFL Pack",
+                Some("EMBEDDED_TFL.GOR"),
+                None,
+            )
+            .expect("find embedded tfl gor preset");
+        assert_eq!(tfl_info.source, PresetSource::Bundled);
+        assert_eq!(tfl_info.author.as_deref(), Some("Embedded TFL Author"));
+        assert_eq!(tfl_info.path, gor_path);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

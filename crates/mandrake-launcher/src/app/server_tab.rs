@@ -146,6 +146,17 @@ impl LauncherApp {
                                 palette.canvas_bg,
                                 palette.card_border,
                             ),
+                            ServerProcessState::Starting {
+                                pid, game, port, ..
+                            } => (
+                                format!(
+                                    "◌ Starting on port {port} ({}, PID {pid})...",
+                                    game_short_label(*game)
+                                ),
+                                palette.accent_text,
+                                palette.info_banner_bg,
+                                palette.info_banner_border,
+                            ),
                             ServerProcessState::Running {
                                 pid, game, port, ..
                             } => (
@@ -209,9 +220,14 @@ impl LauncherApp {
                         }
                     }
 
-                    let join_check = match self.server_process.running_info() {
-                        Some((game, _, _)) => self.can_play_game(game),
-                        None => Err("Start the server first to join it.".to_owned()),
+                    let join_check = match self.server_process.state() {
+                        ServerProcessState::Running { game, .. } => self.can_play_game(*game),
+                        ServerProcessState::Starting { port, .. } => Err(format!(
+                            "Server is still starting up — Join Server enables once port {port} is listening."
+                        )),
+                        ServerProcessState::Stopped | ServerProcessState::Exited { .. } => {
+                            Err("Start the server first to join it.".to_owned())
+                        }
                     };
                     let join_enabled = join_check.is_ok();
                     let (join_fill, join_text) = if join_enabled {
@@ -740,10 +756,13 @@ impl LauncherApp {
 
         ui.add_space(10.0);
 
-        let log_lines = self.server_process.log_lines();
         let current_rev = self.server_process.log_rev();
-        let _new_lines = current_rev != self.server_log_last_rev;
-        self.server_log_last_rev = current_rev;
+        if current_rev != self.server_log_last_rev {
+            self.cached_server_logs = self.server_process.log_lines();
+            self.server_log_last_rev = current_rev;
+        }
+        let has_logs = !self.cached_server_logs.is_empty();
+        let log_count = self.cached_server_logs.len();
 
         let mut clear_log = false;
         let mut copy_log = false;
@@ -762,22 +781,22 @@ impl LauncherApp {
                             .strong()
                             .color(palette.heading_text),
                     );
-                    if !log_lines.is_empty() {
+                    if has_logs {
                         ui.label(
-                            RichText::new(format!("({} lines)", log_lines.len()))
+                            RichText::new(format!("({log_count} lines)"))
                                 .small()
                                 .color(palette.muted_text),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(!log_lines.is_empty(), egui::Button::new("Clear"))
+                            .add_enabled(has_logs, egui::Button::new("Clear"))
                             .clicked()
                         {
                             clear_log = true;
                         }
                         if ui
-                            .add_enabled(!log_lines.is_empty(), egui::Button::new("Copy"))
+                            .add_enabled(has_logs, egui::Button::new("Copy"))
                             .clicked()
                         {
                             copy_log = true;
@@ -800,7 +819,7 @@ impl LauncherApp {
                             .stick_to_bottom(true)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                if log_lines.is_empty() {
+                                if self.cached_server_logs.is_empty() {
                                     ui.label(
                                         RichText::new(
                                             "Server output will appear here when started.",
@@ -809,7 +828,7 @@ impl LauncherApp {
                                         .color(palette.muted_text),
                                     );
                                 } else {
-                                    let joined = log_lines.join("\n");
+                                    let joined = self.cached_server_logs.join("\n");
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(joined)
@@ -826,8 +845,10 @@ impl LauncherApp {
 
         if clear_log {
             self.server_process.clear_logs();
+            self.cached_server_logs.clear();
+            self.server_log_last_rev = self.server_process.log_rev();
         } else if copy_log {
-            ui.ctx().copy_text(log_lines.join("\n"));
+            ui.ctx().copy_text(self.cached_server_logs.join("\n"));
             self.status_notice = Some("Copied server log to clipboard.".to_owned());
         }
     }

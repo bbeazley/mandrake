@@ -8,7 +8,7 @@ use mandrake_m3_in_m2::{
     VirtualPluginKind, discover_m3_assets_strict, import_m3_mp_assets,
 };
 
-use crate::user_dirs::DEFAULT_CONF_NAME;
+use mandrake_common::user_dirs::DEFAULT_CONF_NAME;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum M3InM2BaseKind {

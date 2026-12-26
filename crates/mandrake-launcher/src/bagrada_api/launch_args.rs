@@ -1,5 +1,7 @@
 use std::ffi::OsString;
 
+use crate::bagrada_api::types::{MAX_INBOUND_NAME_CHARS, sanitize_inbound_str};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetaserverLaunchIntent<'a> {
     EnterRoom {
@@ -15,17 +17,19 @@ pub enum MetaserverLaunchIntent<'a> {
     },
 }
 
+pub fn sanitize_metaserver_game_arg(raw: &str) -> Option<String> {
+    let stripped = sanitize_inbound_str(raw, MAX_INBOUND_NAME_CHARS);
+    let trimmed = stripped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 pub fn build_metaserver_room_args(room_id: i16) -> Vec<OsString> {
-    vec![
-        OsString::from("--metaserver-room"),
-        OsString::from(room_id.to_string()),
-    ]
+    vec![OsString::from(format!("--metaserver-room={room_id}"))]
 }
 
 pub fn build_metaserver_host_args(room_id: i16) -> Vec<OsString> {
     vec![
-        OsString::from("--metaserver-room"),
-        OsString::from(room_id.to_string()),
+        OsString::from(format!("--metaserver-room={room_id}")),
         OsString::from("--metaserver-host-game"),
     ]
 }
@@ -37,12 +41,12 @@ pub fn build_metaserver_join_args(
 ) -> Vec<OsString> {
     let mut args = build_metaserver_room_args(room_id);
     if let Some(uid) = host_user_id.filter(|&id| id > 0) {
-        args.push(OsString::from("--metaserver-join-host"));
-        args.push(OsString::from(uid.to_string()));
+        args.push(OsString::from(format!("--metaserver-join-host={uid}")));
     }
-    if let Some(name) = game_name.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push(OsString::from("--metaserver-join-game"));
-        args.push(OsString::from(name));
+    if let Some(clean_name) = game_name.and_then(sanitize_metaserver_game_arg) {
+        args.push(OsString::from(format!(
+            "--metaserver-join-game={clean_name}"
+        )));
     }
     args
 }

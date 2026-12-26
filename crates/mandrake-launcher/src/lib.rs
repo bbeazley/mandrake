@@ -8,7 +8,7 @@ pub mod launch;
 pub mod launcher_state;
 pub mod m3_in_m2;
 pub mod mod_install;
-pub mod os_integration;
+pub mod net_http;
 pub mod per_map;
 pub mod plugins_tab;
 pub mod png_out;
@@ -17,11 +17,8 @@ pub mod presets_sync;
 pub mod server_host;
 pub mod tfl_sprite_cache;
 pub mod theme;
-pub mod toml_patch;
 pub mod updater;
 pub mod uri_register;
-pub mod user_dirs;
-pub mod zip_extract;
 
 use std::path::PathBuf;
 
@@ -121,7 +118,7 @@ pub fn run() -> Result<(), String> {
     let cli = parse_cli(std::env::args())?;
     let config_dir = cli
         .config_dir
-        .or_else(user_dirs::resolve_config_dir)
+        .or_else(|| mandrake_common::user_dirs::resolve_app_config_dir(None))
         .ok_or_else(|| "Cannot determine configuration directory".to_owned())?;
 
     let initial_scale_pct = clamp_launcher_scale_pct(

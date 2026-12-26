@@ -246,8 +246,7 @@ pub fn build_join_server_session_args(port: u16, password: &str) -> Vec<OsString
         OsString::from(format!("127.0.0.1:{port}")),
     ];
     if !password.is_empty() {
-        args.push(OsString::from("--net-password"));
-        args.push(OsString::from(password));
+        args.push(OsString::from(format!("--net-password={password}")));
     }
     args
 }
@@ -507,10 +506,20 @@ mod tests {
             vec![
                 OsString::from("--join-lobby"),
                 OsString::from("127.0.0.1:4000"),
-                OsString::from("--net-password"),
-                OsString::from("secret pw"),
+                OsString::from("--net-password=secret pw"),
             ]
         );
+
+        for hyphen_pw in ["-secret", "--headless", "--net-host=0.0.0.0:3453"] {
+            assert_eq!(
+                build_join_server_session_args(4000, hyphen_pw),
+                vec![
+                    OsString::from("--join-lobby"),
+                    OsString::from("127.0.0.1:4000"),
+                    OsString::from(format!("--net-password={hyphen_pw}")),
+                ]
+            );
+        }
 
         let persistent_extra = "--vsync on";
         let cmd = build_launch_command(&LaunchSpec {
@@ -533,14 +542,13 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            &argv[argv.len() - 6..],
+            &argv[argv.len() - 5..],
             &[
                 "--vsync",
                 "on",
                 "--join-lobby",
                 "127.0.0.1:4000",
-                "--net-password",
-                "secret pw",
+                "--net-password=secret pw",
             ]
         );
     }

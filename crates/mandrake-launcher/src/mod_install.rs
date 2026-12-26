@@ -16,10 +16,12 @@ use mandrake_tag::tag_files::{REQUIRED_PATCHES, TYPE_PATCH, TYPE_PLUGIN};
 use mandrake_tag::tfl::Game;
 use mandrake_tag::tfl::gor::{read_gor_directory, read_gor_header};
 
-use crate::folders::game_short_label;
-use crate::zip_extract::{
+use mandrake_common::fs_ci::{find_ci_child, resolve_ci_dir_or_join};
+use mandrake_common::zip::{
     ZipArchiveReader, is_windows_reserved_name, is_zip_magic, normalize_windows_name,
 };
+
+use crate::folders::game_short_label;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 static INSTALL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -424,7 +426,9 @@ fn inspect_single_file(
             file_size,
             target_game: Game::Myth3,
             kind: ModInstallKind::ProtectedPatch,
-            target_path: dirs.myth3.map(|d| d.join("plugins").join(file_name)),
+            target_path: dirs
+                .myth3
+                .map(|d| resolve_ci_dir_or_join(d, "plugins").join(file_name)),
             status: InstallItemStatus::Blocked(format!(
                 "Refused: `{file_name}` is a protected Myth III patch."
             )),
@@ -448,7 +452,9 @@ fn inspect_single_file(
                 Game::Myth2
             },
             kind: ModInstallKind::ProtectedPatch,
-            target_path: dirs.myth2.map(|d| d.join("plugins").join(file_name)),
+            target_path: dirs
+                .myth2
+                .map(|d| resolve_ci_dir_or_join(d, "plugins").join(file_name)),
             status: InstallItemStatus::Blocked(format!(
                 "Refused: `{file_name}` is a protected required patch and cannot be overwritten."
             )),
@@ -524,7 +530,7 @@ fn inspect_single_file(
                 selected,
             }));
         }
-        let target_dir = dirs.myth3.map(|d| d.join("plugins"));
+        let target_dir = dirs.myth3.map(|d| resolve_ci_dir_or_join(d, "plugins"));
         let (target_path, status) =
             resolve_target_status(Game::Myth3, target_dir.as_deref(), file_name, seen_targets);
         let selected = status.is_installable();
@@ -552,7 +558,9 @@ fn inspect_single_file(
         (Game::Myth2, ModInstallKind::Myth2(m2_kind))
     };
 
-    let target_dir = dirs.dir_for(target_game).map(|d| d.join("plugins"));
+    let target_dir = dirs
+        .dir_for(target_game)
+        .map(|d| resolve_ci_dir_or_join(d, "plugins"));
     let (target_path, status) =
         resolve_target_status(target_game, target_dir.as_deref(), file_name, seen_targets);
     let selected = status.is_installable();
@@ -571,40 +579,9 @@ fn inspect_single_file(
     }))
 }
 
-fn resolve_ci_child_dir(parent: &Path, name: &str) -> PathBuf {
-    // Scan read_dir instead of checking parent.join(name) directly so
-    // case-insensitive filesystems preserve the existing on-disk casing.
-    let Ok(entries) = fs::read_dir(parent) else {
-        return parent.join(name);
-    };
-    let mut matches = Vec::new();
-    for entry in entries.flatten() {
-        let entry_name = entry.file_name();
-        let Some(entry_str) = entry_name.to_str() else {
-            continue;
-        };
-        if !entry_str.eq_ignore_ascii_case(name) {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if entry_str == name {
-            return path;
-        }
-        matches.push(path);
-    }
-    matches.sort();
-    matches
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| parent.join(name))
-}
-
 fn resolve_tfl_plugins_dir(tfl_dir: &Path) -> PathBuf {
-    let tags_dir = resolve_ci_child_dir(tfl_dir, "tags");
-    resolve_ci_child_dir(&tags_dir, "plugins")
+    let tags_dir = resolve_ci_dir_or_join(tfl_dir, "tags");
+    resolve_ci_dir_or_join(&tags_dir, "plugins")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -637,7 +614,7 @@ fn inspect_tfl_gor_file(
             kind: ModInstallKind::ProtectedPatch,
             target_path: dirs
                 .tfl
-                .map(|d| resolve_ci_child_dir(d, "tags").join(file_name)),
+                .map(|d| resolve_ci_dir_or_join(d, "tags").join(file_name)),
             status: InstallItemStatus::Blocked(format!(
                 "Refused: `{file_name}` is a protected stock TFL archive."
             )),
@@ -717,7 +694,7 @@ fn resolve_target_status_with_missing_msg(
         );
     }
 
-    let (target_path, status) = if let Some(ci_match) = existing_ci_match(dir, file_name) {
+    let (target_path, status) = if let Some(ci_match) = find_ci_child(dir, file_name) {
         (ci_match, InstallItemStatus::OverwriteExisting)
     } else if default_path.exists() {
         (default_path, InstallItemStatus::OverwriteExisting)
@@ -820,22 +797,6 @@ fn is_unsafe_target_file_name(file_name: &str) -> bool {
         || file_name.contains(':')
         || file_name.contains('\0')
         || is_windows_reserved_name(file_name)
-}
-
-fn existing_ci_match(dir: &Path, file_name: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut first_ci_match = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == file_name {
-            return Some(entry.path());
-        }
-        if first_ci_match.is_none() && name_str.eq_ignore_ascii_case(file_name) {
-            first_ci_match = Some(entry.path());
-        }
-    }
-    first_ci_match
 }
 
 pub fn is_myth2_required_patch_name(name: &str) -> bool {
@@ -941,13 +902,113 @@ fn atomic_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use flate2::write::DeflateEncoder;
+    use flate2::{Compression, Crc};
+    use std::io::Write;
+
     use mandrake_common::FourCC;
+    use mandrake_common::zip::{METHOD_DEFLATE, METHOD_STORED};
     use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
     use mandrake_tag::tag_files::{TYPE_ADDON, TYPE_PATCH, TYPE_PLUGIN};
     use mandrake_tag::tfl::gor::GorHeader;
 
     use super::*;
-    use crate::zip_extract::test_zip_builder::{ZipSpecEntry, build_zip};
+
+    struct ZipSpecEntry<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        method: u16,
+    }
+
+    impl<'a> ZipSpecEntry<'a> {
+        fn stored(name: &'a str, data: &'a [u8]) -> Self {
+            Self {
+                name,
+                data,
+                method: METHOD_STORED,
+            }
+        }
+
+        fn deflated(name: &'a str, data: &'a [u8]) -> Self {
+            Self {
+                name,
+                data,
+                method: METHOD_DEFLATE,
+            }
+        }
+    }
+
+    fn build_zip(entries: &[ZipSpecEntry<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for entry in entries {
+            let local_offset = out.len() as u32;
+            let mut crc = Crc::new();
+            crc.update(entry.data);
+            let crc_sum = crc.sum();
+
+            let compressed = match entry.method {
+                METHOD_DEFLATE => {
+                    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                    enc.write_all(entry.data).unwrap();
+                    enc.finish().unwrap()
+                }
+                _ => entry.data.to_vec(),
+            };
+            let uncomp_len = entry.data.len() as u32;
+            let comp_len = compressed.len() as u32;
+            let name_bytes = entry.name.as_bytes();
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&entry.method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc_sum.to_le_bytes());
+            out.extend_from_slice(&comp_len.to_le_bytes());
+            out.extend_from_slice(&uncomp_len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&compressed);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&entry.method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc_sum.to_le_bytes());
+            cd.extend_from_slice(&comp_len.to_le_bytes());
+            cd.extend_from_slice(&uncomp_len.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+
+        let count = entries.len() as u16;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
 
     struct TempDir(PathBuf);
 
@@ -1707,33 +1768,30 @@ mod tests {
     }
 
     #[test]
-    fn resolve_ci_child_dir_preserves_on_disk_casing_and_prefers_exact_match() {
-        let tmp = TempDir::new("resolve-ci-child");
+    fn install_preserves_existing_uppercase_plugins_dir_casing() {
+        let tmp = TempDir::new("uppercase-plugins-dir");
+        let m2_dir = tmp.0.join("Myth II");
+        let upper_plugins = m2_dir.join("Plugins");
+        fs::create_dir_all(&upper_plugins).unwrap();
 
-        let missing_parent = tmp.0.join("missing");
+        let src = tmp.0.join("NewMapset");
+        let monolith = build_monolith_bytes(TYPE_PLUGIN, "New Mapset", true, &[]);
+        fs::write(&src, &monolith).unwrap();
+
+        let dirs = GameInstallDirs {
+            myth2: Some(&m2_dir),
+            tfl: None,
+            myth3: None,
+            mandrake_config: None,
+        };
+        let modal = InstallPreviewModal::inspect_sources(&[src], Game::Myth2, dirs);
+        assert_eq!(modal.items.len(), 1);
         assert_eq!(
-            resolve_ci_child_dir(&missing_parent, "tags"),
-            missing_parent.join("tags")
+            modal.items[0].target_path,
+            Some(upper_plugins.join("NewMapset"))
         );
-
-        let empty_parent = tmp.0.join("empty");
-        fs::create_dir_all(&empty_parent).unwrap();
-        assert_eq!(
-            resolve_ci_child_dir(&empty_parent, "tags"),
-            empty_parent.join("tags")
-        );
-
-        let mixed_parent = tmp.0.join("mixed");
-        let mixed_child = mixed_parent.join("Tags");
-        fs::create_dir_all(&mixed_child).unwrap();
-        assert_eq!(resolve_ci_child_dir(&mixed_parent, "tags"), mixed_child);
-
-        let both_parent = tmp.0.join("both");
-        let upper = both_parent.join("Tags");
-        let lower = both_parent.join("tags");
-        fs::create_dir_all(&upper).unwrap();
-        if fs::create_dir(&lower).is_ok() {
-            assert_eq!(resolve_ci_child_dir(&both_parent, "tags"), lower);
-        }
+        let outcome = modal.execute_install();
+        assert!(outcome.errors.is_empty());
+        assert!(upper_plugins.join("NewMapset").is_file());
     }
 }

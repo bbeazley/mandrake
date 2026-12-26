@@ -1185,7 +1185,7 @@ impl LauncherApp {
     }
 
     pub(super) fn start_update_install(&mut self, ctx: Option<&egui::Context>) {
-        if self.running_rx.is_some() {
+        if self.running_rx.is_some() || self.server_process.is_running() {
             return;
         }
         let Some(modal) = self.update_modal.as_mut() else {
@@ -1265,6 +1265,7 @@ impl LauncherApp {
             return;
         };
 
+        self.server_process.stop();
         match relaunch_launcher_with_overrides(
             &launcher_exe,
             is_macos_bundle,

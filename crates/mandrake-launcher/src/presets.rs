@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
 
+use mandrake_conf::preferences::{
+    read_preferences, sync_configured_water_maps_after_per_map, write_preferences,
+};
+use mandrake_conf::toml_patch::write_replacing;
 pub use mandrake_conf::{
     MODERNRETRO_TEMPLATE_TOML, ORIGINAL_TEMPLATE_TOML, PreferencesState, PresetId, ShippedPreset,
     custom_preset_filename, parse_custom_preset_filename, validate_custom_name,
@@ -9,9 +13,6 @@ use crate::controls::{
     ControlsConfig, ControlsSet, read_controls_set, write_controls_profile, write_controls_set,
 };
 use crate::per_map::{PerMapError, extract_per_map_toml, merge_per_map_toml};
-use crate::toml_patch::{
-    read_preferences, sync_configured_water_maps_after_per_map, write_preferences, write_replacing,
-};
 
 const CUSTOM_PREFIX: &str = "mandrake.";
 const CUSTOM_SUFFIX: &str = ".toml";
@@ -272,7 +273,63 @@ impl PresetStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toml_patch::{AoPref, FirePref, ReverbPref};
+    use mandrake_conf::{AoPref, FirePref, MenuArtPref, ReverbPref};
+
+    #[test]
+    fn sound_3d_reverb_fire_menu_art_and_m3_ragdolls_toml_round_trip() {
+        let base = read_preferences("").expect("empty");
+        assert!(base.sound_3d);
+        assert!(!base.hrtf);
+        assert_eq!(base.reverb, ReverbPref::Auto);
+        assert_eq!(base.fire, FirePref::Off);
+        assert_eq!(base.ao, AoPref::Off);
+        assert_eq!(base.resolution_scale_pct, 100);
+        assert!(!base.m3_ragdolls);
+
+        let initial = "\
+# Player header
+[display]
+sampling = \"software\"
+ao = \"low\" # inline ao note
+fire = \"off\" # inline fire note
+
+[interface]
+fullscreen = true
+menu_art = \"Expansive Interface 1024x768\" # custom interface
+
+[display.m3]
+# Keep Myth III comment
+ragdolls = false # inline ragdoll note
+
+[sound]
+# Keep volume comment
+volume = 0.85 # inline volume note
+sound_3d = true # inline 3d note
+hrtf = false # inline hrtf note
+reverb = \"auto\" # inline reverb note
+";
+
+        let mut prefs = read_preferences(initial).expect("read initial");
+        assert_eq!(
+            prefs.menu_art,
+            MenuArtPref::Plugin("Expansive Interface 1024x768".to_owned())
+        );
+        prefs.sound_3d = false;
+        prefs.hrtf = true;
+        prefs.reverb = ReverbPref::On;
+        prefs.ao = AoPref::High;
+        prefs.fire = FirePref::Enhanced;
+        prefs.m3_ragdolls = true;
+        prefs.resolution_scale_pct = 125;
+
+        let patched = write_preferences(initial, &prefs).expect("patch prefs");
+        assert!(patched.contains("# Player header"));
+        assert!(patched.contains("# Keep volume comment"));
+        assert!(patched.contains("# Keep Myth III comment"));
+        assert!(patched.contains("menu_art = \"Expansive Interface 1024x768\" # custom interface"));
+        assert!(patched.contains("ragdolls = true # inline ragdoll note"));
+        assert_eq!(read_preferences(&patched).expect("read back"), prefs);
+    }
 
     #[test]
     fn preset_store_round_trips_unified_audio_fire_and_scale_prefs() {

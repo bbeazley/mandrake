@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use mandrake_conf::toml_patch::{Value, remove_file_keys, set_file_values};
 use mandrake_tag::tfl::Game;
 
 use crate::bagrada_api::{
@@ -9,8 +10,8 @@ use crate::bagrada_api::{
 use crate::folders::game_cli_name;
 use crate::presets::PresetId;
 use crate::theme::LauncherTheme;
-use crate::toml_patch::{Value, remove_file_keys, set_file_values};
-use crate::user_dirs::LAUNCHER_STATE_NAME;
+
+pub const LAUNCHER_STATE_NAME: &str = "launcher.toml";
 
 pub const LAUNCHER_SCALE_MIN_PCT: u16 = 75;
 pub const LAUNCHER_SCALE_MAX_PCT: u16 = 200;

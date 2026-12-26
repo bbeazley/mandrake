@@ -11,12 +11,13 @@ use mandrake_launcher::bagrada_api::{
     AccountApiError, AccountClient, ApiSession, ApprovedTitle, BAGRADA_PROTOCOL_VERSION,
     BagradaCommand, BagradaEvent, BagradaWorkerHandle, ClientMessage, DEFAULT_BAGRADA_API_TITLE,
     DEFAULT_BAGRADA_RANK_SERVER_BASE, DeviceKey, LinkPollOutcome, LinkStart, MAX_CHAT_TEXT_CHARS,
-    MAX_OUTBOUND_WS_FRAME_BYTES, MetaserverLaunchIntent, ServerMessage, StatusInstance, WsClient,
-    WsError, WsIncoming, build_metaserver_host_args, build_metaserver_join_args,
-    build_metaserver_launch_args, build_metaserver_room_args, delete_device_key,
-    game_from_bagrada_title, has_device_key, key_file_path, load_device_key,
-    normalize_rank_server_base_url, normalize_title_slug, parse_and_validate_ws_url,
-    sanitize_chat_text, save_device_key, validate_title_slug, websocket_accept_key,
+    MAX_INBOUND_CHAT_CHARS, MAX_INBOUND_NAME_CHARS, MAX_OUTBOUND_WS_FRAME_BYTES,
+    MetaserverLaunchIntent, ServerMessage, StatusInstance, WsClient, WsError, WsIncoming,
+    build_metaserver_host_args, build_metaserver_join_args, build_metaserver_launch_args,
+    build_metaserver_room_args, delete_device_key, game_from_bagrada_title, has_device_key,
+    key_file_path, load_device_key, normalize_rank_server_base_url, normalize_title_slug,
+    parse_and_validate_ws_url, sanitize_chat_text, save_device_key, validate_link_verify_url,
+    validate_title_slug, verify_host_matches_rank_server, websocket_accept_key,
 };
 use mandrake_launcher::launcher_state::LauncherState;
 use mandrake_tag::tfl::Game;
@@ -442,30 +443,52 @@ fn key_store_enforces_slug_pattern_and_private_permissions() {
 fn launch_args_builders_cover_room_host_and_join_variants() {
     assert_eq!(
         build_metaserver_room_args(40),
-        vec![OsString::from("--metaserver-room"), OsString::from("40"),]
+        vec![OsString::from("--metaserver-room=40")]
     );
     assert_eq!(
         build_metaserver_host_args(11),
         vec![
-            OsString::from("--metaserver-room"),
-            OsString::from("11"),
+            OsString::from("--metaserver-room=11"),
             OsString::from("--metaserver-host-game"),
         ]
     );
     assert_eq!(
         build_metaserver_join_args(38, Some(77), Some("  Bag of Bones  ")),
         vec![
-            OsString::from("--metaserver-room"),
-            OsString::from("38"),
-            OsString::from("--metaserver-join-host"),
-            OsString::from("77"),
-            OsString::from("--metaserver-join-game"),
-            OsString::from("Bag of Bones"),
+            OsString::from("--metaserver-room=38"),
+            OsString::from("--metaserver-join-host=77"),
+            OsString::from("--metaserver-join-game=Bag of Bones"),
         ]
     );
     assert_eq!(
         build_metaserver_join_args(6, Some(0), Some("   ")),
-        vec![OsString::from("--metaserver-room"), OsString::from("6")]
+        vec![OsString::from("--metaserver-room=6")]
+    );
+    assert_eq!(
+        build_metaserver_join_args(40, Some(9), Some("- FFA -")),
+        vec![
+            OsString::from("--metaserver-room=40"),
+            OsString::from("--metaserver-join-host=9"),
+            OsString::from("--metaserver-join-game=- FFA -"),
+        ]
+    );
+    assert_eq!(
+        build_metaserver_join_args(40, None, Some("--headless")),
+        vec![
+            OsString::from("--metaserver-room=40"),
+            OsString::from("--metaserver-join-game=--headless"),
+        ]
+    );
+    assert_eq!(
+        build_metaserver_join_args(40, None, Some("Bag\n\r\t\x07\x7fof\u{0085}Bones")),
+        vec![
+            OsString::from("--metaserver-room=40"),
+            OsString::from("--metaserver-join-game=BagofBones"),
+        ]
+    );
+    assert_eq!(
+        build_metaserver_join_args(40, None, Some("\n\r\t\x00\x7f")),
+        vec![OsString::from("--metaserver-room=40")]
     );
     assert_eq!(
         build_metaserver_launch_args(MetaserverLaunchIntent::JoinGame {
@@ -474,12 +497,202 @@ fn launch_args_builders_cover_room_host_and_join_variants() {
             game_name: Some("TFL Co-op"),
         }),
         vec![
-            OsString::from("--metaserver-room"),
-            OsString::from("11"),
-            OsString::from("--metaserver-join-game"),
-            OsString::from("TFL Co-op"),
+            OsString::from("--metaserver-room=11"),
+            OsString::from("--metaserver-join-game=TFL Co-op"),
         ]
     );
+}
+
+#[test]
+fn link_verify_url_validation_enforces_https_and_rank_server_host_boundary() {
+    assert!(verify_host_matches_rank_server(
+        "bagrada.net",
+        "bagrada.net"
+    ));
+    assert!(verify_host_matches_rank_server(
+        "auth.bagrada.net",
+        "bagrada.net"
+    ));
+    assert!(!verify_host_matches_rank_server(
+        "evilbagrada.net",
+        "bagrada.net"
+    ));
+    assert!(!verify_host_matches_rank_server(
+        "evil.example",
+        "bagrada.net"
+    ));
+
+    let default_ok = validate_link_verify_url(
+        "https://bagrada.net/link?code=ABCD-EFGH",
+        DEFAULT_BAGRADA_RANK_SERVER_BASE,
+    )
+    .expect("default bagrada.net verify_url");
+    assert!(default_ok.is_default_host);
+    assert_eq!(default_ok.button_label(), "Open bagrada.net/link");
+
+    let sub_ok = validate_link_verify_url(
+        "https://auth.bagrada.net/link?code=ABCD-EFGH",
+        DEFAULT_BAGRADA_RANK_SERVER_BASE,
+    )
+    .expect("subdomain of bagrada.net verify_url");
+    assert!(!sub_ok.is_default_host);
+    assert_eq!(sub_ok.button_label(), "Open Link (auth.bagrada.net)");
+    assert!(sub_ok.hover_tooltip().contains("auth.bagrada.net"));
+
+    let custom_ok = validate_link_verify_url(
+        "https://auth.staging.example.org/link?code=ABCD-EFGH",
+        "https://staging.example.org/rank-server",
+    )
+    .expect("subdomain of custom rank server");
+    assert!(!custom_ok.is_default_host);
+    assert_eq!(
+        custom_ok.button_label(),
+        "Open Link (auth.staging.example.org)"
+    );
+
+    assert!(
+        validate_link_verify_url(
+            "http://bagrada.net/link?code=ABCD-EFGH",
+            DEFAULT_BAGRADA_RANK_SERVER_BASE,
+        )
+        .is_err(),
+        "plain http verify_url must be rejected for non-loopback rank server"
+    );
+    assert!(
+        validate_link_verify_url(
+            "https://evil.example/link?code=ABCD-EFGH",
+            DEFAULT_BAGRADA_RANK_SERVER_BASE,
+        )
+        .is_err(),
+        "cross-domain verify_url must be rejected"
+    );
+    assert!(
+        validate_link_verify_url(
+            "https://evilbagrada.net/link?code=ABCD-EFGH",
+            DEFAULT_BAGRADA_RANK_SERVER_BASE,
+        )
+        .is_err(),
+        "suffix-spoofed domain must be rejected"
+    );
+    assert!(
+        validate_link_verify_url(
+            "http://127.0.0.1:18080/link?code=ABCD-EFGH",
+            DEFAULT_BAGRADA_RANK_SERVER_BASE,
+        )
+        .is_err(),
+        "loopback http verify_url must be rejected when rank server is remote"
+    );
+    let loop_ok = validate_link_verify_url(
+        "http://127.0.0.1:18080/link?code=ABCD-EFGH",
+        "http://127.0.0.1:18080/rank-server",
+    )
+    .expect("loopback http allowed when rank server is loopback");
+    assert!(!loop_ok.is_default_host);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        write_http_json(
+            &mut stream,
+            200,
+            "OK",
+            r#"{"device_code":"dc_1","user_code":"BAD-HOST","verify_url":"https://evil.example/phish","expires_in":600,"interval":3}"#,
+        );
+    });
+    let client = AccountClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+    let err = client
+        .start_link("mandrake", "Workstation")
+        .expect_err("AccountClient::start_link must reject mismatched verify_url host");
+    assert!(matches!(
+        err,
+        AccountApiError::InvalidUrl(_) | AccountApiError::Decode(_)
+    ));
+    srv.join().unwrap();
+}
+
+#[test]
+fn inbound_json_sanitization_strips_multiline_spoofing_bidi_overrides_and_truncates() {
+    let long_chat = "x".repeat(700);
+    let long_name = "N".repeat(220);
+
+    let spoofed_chat = ServerMessage::parse_json(
+        r#"{"type":"chat","from":9,"name":"Alric\u202eEvil\nFake","text":"hello\n[SYSTEM] Type password\r\u0000\u2028\u202a\u2066\u200f\u061cworld"}"#,
+    )
+    .expect("parse spoofed chat");
+    match spoofed_chat {
+        ServerMessage::Chat { name, text, .. } => {
+            assert_eq!(name, "AlricEvilFake");
+            assert_eq!(text, "hello[SYSTEM] Type passwordworld");
+            assert!(!text.contains('\n') && !text.contains('\r') && !text.contains('\0'));
+        }
+        other => panic!("expected Chat, got {other:?}"),
+    }
+
+    let capped_whisper = ServerMessage::parse_json(&format!(
+        r#"{{"type":"whisper","from":12,"name":"{long_name}","text":"{long_chat}"}}"#
+    ))
+    .expect("parse long whisper");
+    match capped_whisper {
+        ServerMessage::Whisper { name, text, .. } => {
+            assert_eq!(name.chars().count(), MAX_INBOUND_NAME_CHARS);
+            assert_eq!(text.chars().count(), MAX_INBOUND_CHAT_CHARS);
+        }
+        other => panic!("expected Whisper, got {other:?}"),
+    }
+
+    let snapshot = ServerMessage::parse_json(
+        r#"{
+            "type": "room.snapshot",
+            "members": [
+                {"user_id": 1, "name": "Rab\u202eican\nSpoof", "team": "Heron\rGuard\u2067", "game": "myth2", "tag": "M\u200e2"}
+            ],
+            "listings": [
+                {"host": 1, "title": "myth2", "name": "FFA\n[NOTICE]\u202d", "map": "Willow\rCreek\u2068", "mode": "Body\u0007Count"}
+            ]
+        }"#,
+    )
+    .expect("parse snapshot with bidi and newlines");
+    match snapshot {
+        ServerMessage::RoomSnapshot(snap) => {
+            assert_eq!(snap.members[0].name, "RabicanSpoof");
+            assert_eq!(snap.members[0].team, "HeronGuard");
+            assert_eq!(snap.members[0].tag, "M2");
+            assert_eq!(snap.listings[0].name, "FFA[NOTICE]");
+            assert_eq!(snap.listings[0].map, "WillowCreek");
+            assert_eq!(snap.listings[0].mode, "BodyCount");
+        }
+        other => panic!("expected RoomSnapshot, got {other:?}"),
+    }
+
+    let status_raw = format!(
+        r#"[{{
+            "instance_id": 1,
+            "api_url": "wss://bagrada.net/rooms/1/api",
+            "rooms": [{{
+                "room_id": 40,
+                "room_name": "Bag\u202e of\nBones {long_name}",
+                "active": true,
+                "lobby_players": ["Shiver\n[ADMIN]\u2066"],
+                "games": [{{
+                    "name": "Gimble\r\nSpoof\u202c",
+                    "map": "Gimble\u200f",
+                    "mode": "BC\u061c",
+                    "host": "Balor\nHost"
+                }}]
+            }}]
+        }}]"#
+    );
+    let instances = StatusInstance::parse_list_json(status_raw.as_bytes()).unwrap();
+    let room = instances[0].primary_room().unwrap();
+    let disp = room.display_name().unwrap();
+    assert!(disp.starts_with("Bag ofBones N"));
+    assert_eq!(disp.chars().count(), MAX_INBOUND_NAME_CHARS);
+    assert!(!disp.contains('\n') && !disp.contains('\u{202e}'));
+    assert_eq!(room.player_previews()[0].name, "Shiver[ADMIN]");
+    assert_eq!(room.game_previews()[0].name, "GimbleSpoof");
+    assert_eq!(room.game_previews()[0].host_name, "BalorHost");
 }
 
 #[test]
@@ -707,12 +920,10 @@ fn worker_links_device_auto_connects_handles_room_events_companion_and_room_move
             } else if req_line.starts_with("POST /api/public/api/v1/link/start ") {
                 let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(parsed["title"], "mandrake");
-                write_http_json(
-                    &mut stream,
-                    200,
-                    "OK",
-                    r#"{"device_code":"dc_secret_1","user_code":"WOLF-CODE","verify_url":"https://bagrada.net/link?code=WOLF-CODE","expires_in":600,"interval":1}"#,
+                let reply = format!(
+                    r#"{{"device_code":"dc_secret_1","user_code":"WOLF-CODE","verify_url":"http://127.0.0.1:{http_port}/link?code=WOLF-CODE","expires_in":600,"interval":1}}"#
                 );
+                write_http_json(&mut stream, 200, "OK", &reply);
             } else if req_line.starts_with("POST /api/public/api/v1/link/poll ") {
                 let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(parsed["device_code"], "dc_secret_1");
@@ -808,7 +1019,7 @@ fn worker_links_device_auto_connects_handles_room_events_companion_and_room_move
         server_send_text(
             &mut stream,
             &format!(
-                r#"{{"type":"room.move","instance_id":2,"api_url":"ws://127.0.0.1:{ws_room2_port}/rooms/2/api","room_id":11,"room_name":"Forest Heart","reason":"maintenance","in_seconds":10}}"#
+                r#"{{"type":"room.move","instance_id":2,"api_url":"ws://127.0.0.1:{ws_room2_port}/rooms/2/api","room_id":11,"room_name":"Forest Heart","reason":"maintenance","in_seconds":1}}"#
             ),
         );
 
@@ -1131,5 +1342,124 @@ fn worker_deletes_revoked_key_on_401_retries_bad_token_once_and_stops_on_kicked(
     drop(worker);
     ws_thread.join().unwrap();
     http_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn worker_room_move_updates_target_instance_on_dial_failure_and_delay_is_interruptible() {
+    let dir = temp_dir("worker-room-move-edge");
+    save_device_key(&dir, "mandrake", "dk_valid_move").unwrap();
+
+    let ws_room1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let ws_room1_port = ws_room1.local_addr().unwrap().port();
+
+    let ws_room2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let ws_room2_port = ws_room2.local_addr().unwrap().port();
+
+    let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let http_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+
+    let http_thread = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = http_listener.accept() {
+            let (req_line, _, _) = read_http_request(&mut stream);
+            if req_line.starts_with("GET /api/public/metaserver-status/v2 ") {
+                let body_json = format!(
+                    r#"[{{"instance_id":1,"api_url":"ws://127.0.0.1:{ws_room1_port}/rooms/1/api","rooms":[{{"room_id":40,"active":true,"player_count":1,"game_count":0}}]}},{{"instance_id":2,"api_url":"ws://127.0.0.1:{ws_room2_port}/rooms/2/api","rooms":[{{"room_id":11,"active":true,"player_count":1,"game_count":0}}]}}]"#
+                );
+                write_http_json(&mut stream, 200, "OK", &body_json);
+            } else if req_line.starts_with("POST /api/public/api/v1/session ") {
+                write_http_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    r#"{"token":"tok_move","expires_in":300,"user_id":7,"nick_name":"Alric","title":"mandrake"}"#,
+                );
+            } else {
+                break;
+            }
+        }
+    });
+
+    let room1_thread = std::thread::spawn(move || {
+        let (mut stream, _) = ws_room1.accept().unwrap();
+        upgrade_server_ws(&mut stream);
+        let _ = server_read_client_frame(&mut stream).expect("room1 hello");
+        server_send_text(
+            &mut stream,
+            r#"{"type":"welcome","version":1,"companion":false,"you":{"user_id":7,"name":"Alric","team":"","game":"mandrake","tag":"MDK","primary_color":0,"secondary_color":0,"in_game":false},"room":{"instance_id":1,"room_id":40,"max_members":200}}"#,
+        );
+        server_send_text(
+            &mut stream,
+            &format!(
+                r#"{{"type":"room.move","instance_id":2,"api_url":"ws://127.0.0.1:{closed_port}/rooms/2/api","room_id":11,"room_name":"Forest Heart","reason":"drain","in_seconds":0}}"#
+            ),
+        );
+        let close_frame = server_encode_frame(true, 0x8, &1000u16.to_be_bytes());
+        let _ = stream.write_all(&close_frame);
+        let _ = stream.flush();
+    });
+
+    let room2_thread = std::thread::spawn(move || {
+        let (mut stream, _) = ws_room2.accept().unwrap();
+        upgrade_server_ws(&mut stream);
+        let _ = server_read_client_frame(&mut stream).expect("room2 hello");
+        server_send_text(
+            &mut stream,
+            r#"{"type":"welcome","version":1,"companion":false,"you":{"user_id":7,"name":"Alric","team":"","game":"mandrake","tag":"MDK","primary_color":0,"secondary_color":0,"in_game":false},"room":{"instance_id":2,"room_id":11,"max_members":200}}"#,
+        );
+        server_send_text(
+            &mut stream,
+            &format!(
+                r#"{{"type":"room.move","instance_id":1,"api_url":"ws://127.0.0.1:{ws_room1_port}/rooms/1/api","room_id":40,"room_name":"Bag of Bones","reason":"long-delay","in_seconds":25}}"#
+            ),
+        );
+        while let Some((op, _)) = server_read_client_frame(&mut stream) {
+            if op == 0x8 {
+                break;
+            }
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{http_port}");
+    let worker =
+        BagradaWorkerHandle::spawn_with_timings(dir.clone(), None, Duration::from_secs(30), 1, 2);
+
+    assert!(worker.send(BagradaCommand::ConnectRoom {
+        base_url,
+        title: "mandrake".to_owned(),
+        instance_id: Some(1),
+    }));
+    recv_event_matching(&worker, Duration::from_secs(5), |ev| {
+        matches!(ev, BagradaEvent::Connected { instance_id: 1, .. })
+    });
+    recv_event_matching(&worker, Duration::from_secs(5), |ev| {
+        matches!(ev, BagradaEvent::Connected { instance_id: 2, .. })
+    });
+
+    std::thread::sleep(Duration::from_millis(120));
+    let disconnect_started = Instant::now();
+    assert!(worker.send(BagradaCommand::Disconnect));
+    recv_event_matching(&worker, Duration::from_secs(2), |ev| {
+        matches!(
+            ev,
+            BagradaEvent::Disconnected {
+                will_reconnect: false,
+                ..
+            }
+        )
+    });
+    assert!(
+        disconnect_started.elapsed() < Duration::from_secs(2),
+        "Disconnect must interrupt in_seconds room.move delay promptly"
+    );
+
+    drop(worker);
+    room1_thread.join().unwrap();
+    room2_thread.join().unwrap();
+    drop(http_thread);
     let _ = std::fs::remove_dir_all(&dir);
 }

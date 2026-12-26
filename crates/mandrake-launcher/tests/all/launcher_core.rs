@@ -2,6 +2,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mandrake_common::user_dirs::{
+    APP_DIR, DEFAULT_CONF_NAME, LEGACY_APP_DIR, config_base_from, config_dir_from_conf_path,
+    expand_path_value, os_app_config_dir, resolve_portable_or_os_config_dir_with,
+};
+use mandrake_conf::preferences::{
+    compute_configured_water_maps, extract_display_water_maps, parse_resolution_scale_str,
+    read_preferences, read_resolution_scale, shipped_water_map_ids, write_preferences,
+    write_resolution_scale,
+};
 use mandrake_conf::{
     AoPref, CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref,
     MenuArtPref, PreferencesPreset, PreferencesState, ReverbPref, SamplingPref, SpriteFilterPref,
@@ -30,14 +39,6 @@ use mandrake_launcher::presets::{
     PresetId, PresetStore, ShippedPreset, parse_custom_preset_filename, validate_custom_name,
 };
 use mandrake_launcher::theme::{LauncherPalette, LauncherTheme};
-use mandrake_launcher::toml_patch::{
-    compute_configured_water_maps, extract_display_water_maps, parse_resolution_scale_str,
-    read_preferences, read_resolution_scale, shipped_water_map_ids, write_preferences,
-    write_resolution_scale,
-};
-use mandrake_launcher::user_dirs::{
-    APP_DIR, DEFAULT_CONF_NAME, config_base_from, expand_game_folder, os_config_dir,
-};
 use mandrake_launcher::{initial_viewport_size, parse_cli};
 use mandrake_tag::tfl::Game;
 
@@ -483,7 +484,7 @@ fn launcher_state_and_binary_resolution_and_user_dirs() {
     };
     assert_eq!(APP_DIR, "mandrake");
     assert_eq!(
-        os_config_dir().and_then(|p| p.file_name().map(|n| n.to_os_string())),
+        os_app_config_dir().and_then(|p| p.file_name().map(|n| n.to_os_string())),
         Some(OsString::from("mandrake"))
     );
     assert_eq!(
@@ -504,12 +505,26 @@ fn launcher_state_and_binary_resolution_and_user_dirs() {
         Some(PathBuf::from("C:\\Users\\u\\AppData\\Roaming").join("mandrake"))
     );
     assert_eq!(
-        expand_game_folder(
+        expand_path_value(
             "~/Myth 2",
             Some(Path::new("/cfg")),
             Some(Path::new("/users/u"))
         ),
         PathBuf::from("/users/u/Myth 2")
+    );
+
+    let portable = dir.join("portable");
+    let os_dir = dir.join("os_config").join(APP_DIR);
+    std::fs::create_dir_all(&portable).unwrap();
+    std::fs::create_dir_all(&os_dir).unwrap();
+    assert_eq!(
+        resolve_portable_or_os_config_dir_with(Some(portable.clone()), Some(os_dir), true),
+        Some(portable.clone())
+    );
+    let client_shipped_conf = portable.join("shipped").join("mandrake.modernretro.toml");
+    assert_eq!(
+        config_dir_from_conf_path(&client_shipped_conf),
+        Some(portable)
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1246,7 +1261,7 @@ name = \"Player\"
 #[test]
 fn launcher_upgrade_migrates_legacy_config_presets_and_game_folders() {
     let base = temp_dir("legacy-upgrade");
-    let legacy = base.join(mandrake_launcher::user_dirs::LEGACY_APP_DIR);
+    let legacy = base.join(LEGACY_APP_DIR);
     let current = base.join(APP_DIR);
     let m3_dir = base.join("Myth III");
     std::fs::create_dir_all(m3_dir.join("tags")).unwrap();

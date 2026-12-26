@@ -17,6 +17,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_BACKOFF_SECS: u64 = 2;
 const MAX_BACKOFF_SECS: u64 = 60;
+pub const MAX_ROOM_MOVE_DELAY_SECS: u64 = 30;
 
 #[derive(Clone, Debug)]
 pub enum BagradaCommand {
@@ -241,6 +242,13 @@ enum HandshakeResult {
         message: String,
     },
     TransportFailed(String),
+}
+
+enum RoomMoveOutcome {
+    Moved(WsClient, WelcomePayload),
+    Stayed,
+    SwitchInstance(i32),
+    Abort(NextAction),
 }
 
 fn select_target_instance(
@@ -952,8 +960,14 @@ impl WorkerRuntime {
                                 }
                             }
                             ServerMessage::RoomMove(mv) => {
-                                match self.perform_room_move(&client, &slug, &device_key, &mv) {
-                                    Ok(Some((new_ws, new_welcome))) => {
+                                match self.perform_room_move(
+                                    &client,
+                                    &slug,
+                                    &device_key,
+                                    &mv,
+                                    &mut target_instance,
+                                ) {
+                                    RoomMoveOutcome::Moved(new_ws, new_welcome) => {
                                         let _ = ws.close();
                                         ws = new_ws;
                                         target_instance = Some(new_welcome.room.instance_id);
@@ -965,10 +979,16 @@ impl WorkerRuntime {
                                             companion: new_welcome.companion,
                                         });
                                     }
-                                    Ok(None) => {}
-                                    Err(()) => {
+                                    RoomMoveOutcome::Stayed => {}
+                                    RoomMoveOutcome::SwitchInstance(instance_id) => {
                                         let _ = ws.close();
-                                        return NextAction::Idle;
+                                        target_instance = Some(instance_id);
+                                        backoff_secs = self.initial_backoff_secs;
+                                        continue 'connect_loop;
+                                    }
+                                    RoomMoveOutcome::Abort(next) => {
+                                        let _ = ws.close();
+                                        return next;
                                     }
                                 }
                             }
@@ -995,13 +1015,60 @@ impl WorkerRuntime {
         }
     }
 
+    fn wait_room_move_delay(&mut self, wait_secs: u64) -> Option<RoomMoveOutcome> {
+        if wait_secs == 0 {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.cmd_rx.recv_timeout(remaining) {
+                Ok(BagradaCommand::Shutdown) => {
+                    return Some(RoomMoveOutcome::Abort(NextAction::Exit));
+                }
+                Ok(BagradaCommand::Disconnect) => {
+                    self.emit(BagradaEvent::Disconnected {
+                        reason: None,
+                        will_reconnect: false,
+                    });
+                    return Some(RoomMoveOutcome::Abort(NextAction::Idle));
+                }
+                Ok(BagradaCommand::RefreshStatus { base_url, quiet }) => {
+                    self.handle_refresh_status(&base_url, quiet);
+                }
+                Ok(BagradaCommand::SwitchInstance { instance_id }) => {
+                    return Some(RoomMoveOutcome::SwitchInstance(instance_id));
+                }
+                Ok(
+                    other @ (BagradaCommand::ConnectRoom { .. } | BagradaCommand::StartLink { .. }),
+                ) => {
+                    return Some(RoomMoveOutcome::Abort(NextAction::Command(other)));
+                }
+                Ok(
+                    BagradaCommand::CancelLink
+                    | BagradaCommand::SendChat { .. }
+                    | BagradaCommand::SendWhisper { .. },
+                ) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Some(RoomMoveOutcome::Abort(NextAction::Exit));
+                }
+                Err(RecvTimeoutError::Timeout) => return None,
+            }
+        }
+    }
+
     fn perform_room_move(
-        &self,
+        &mut self,
         client: &AccountClient,
         slug: &str,
         device_key: &DeviceKey,
         mv: &RoomMovePayload,
-    ) -> Result<Option<(WsClient, WelcomePayload)>, ()> {
+        target_instance: &mut Option<i32>,
+    ) -> RoomMoveOutcome {
         let dest_label = if mv.room_name.trim().is_empty() {
             format!("Room {}", mv.room_id)
         } else {
@@ -1012,8 +1079,14 @@ impl WorkerRuntime {
         } else {
             mv.reason.trim()
         };
+        let delay_secs = mv.in_seconds.min(MAX_ROOM_MOVE_DELAY_SECS);
+        let delay_note = if delay_secs > 0 {
+            format!(" in {delay_secs}s")
+        } else {
+            String::new()
+        };
         self.emit(BagradaEvent::NoticeReceived {
-            text: format!("Moving room connection to {dest_label} ({reason_label})..."),
+            text: format!("Moving room connection to {dest_label} ({reason_label}){delay_note}..."),
         });
 
         if let Err(err) = parse_and_validate_ws_url(mv.api_url.trim(), client.allows_loopback()) {
@@ -1021,18 +1094,28 @@ impl WorkerRuntime {
                 code: "room_move_failed".to_owned(),
                 message: format!("Could not move to new room: {err}"),
             });
-            return Ok(None);
+            return RoomMoveOutcome::Stayed;
+        }
+
+        if mv.instance_id > 0 {
+            *target_instance = Some(mv.instance_id);
+        }
+
+        if let Some(interrupted) = self.wait_room_move_delay(delay_secs) {
+            return interrupted;
         }
 
         let fresh_session = match client.new_session(device_key) {
             Ok(s) => s,
             Err(err) => {
-                let msg = self.handle_session_token_error(slug, err)?;
+                let Ok(msg) = self.handle_session_token_error(slug, err) else {
+                    return RoomMoveOutcome::Abort(NextAction::Idle);
+                };
                 self.emit(BagradaEvent::ServerError {
                     code: "room_move_failed".to_owned(),
                     message: msg,
                 });
-                return Ok(None);
+                return RoomMoveOutcome::Stayed;
             }
         };
 
@@ -1041,27 +1124,27 @@ impl WorkerRuntime {
             client.allows_loopback(),
             &fresh_session.token,
         ) {
-            HandshakeResult::Welcomed { ws, welcome } => Ok(Some((ws, welcome))),
+            HandshakeResult::Welcomed { ws, welcome } => RoomMoveOutcome::Moved(ws, welcome),
             HandshakeResult::ServerRejected { code, message } => {
                 if is_terminal_ws_error_code(&code) {
                     self.emit(BagradaEvent::Disconnected {
                         reason: Some(format!("{code}: {message}")),
                         will_reconnect: false,
                     });
-                    return Err(());
+                    return RoomMoveOutcome::Abort(NextAction::Idle);
                 }
                 self.emit(BagradaEvent::ServerError {
                     code: "room_move_failed".to_owned(),
                     message: format!("Room move rejected ({code}): {message}"),
                 });
-                Ok(None)
+                RoomMoveOutcome::Stayed
             }
             HandshakeResult::TransportFailed(err) => {
                 self.emit(BagradaEvent::ServerError {
                     code: "room_move_failed".to_owned(),
                     message: format!("Could not move to new room: {err}"),
                 });
-                Ok(None)
+                RoomMoveOutcome::Stayed
             }
         }
     }

@@ -1,10 +1,11 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mandrake_common::desktop::{write_replacing, write_replacing_private};
 use mandrake_tag::tfl::Game;
@@ -30,6 +31,8 @@ pub const DEFAULT_MYTH3_NAME: &str = "Myth III Server";
 pub const DEFAULT_TIME_LIMIT_MINUTES: i32 = 10;
 pub const DEFAULT_MAX_PLAYERS: i16 = 16;
 pub const LOG_RING_CAPACITY: usize = 500;
+pub const MAX_LOG_LINE_BYTES: usize = 4 * 1024;
+pub const MAX_LOG_RING_BYTES: usize = 256 * 1024;
 
 pub const SERVER_GAME_TYPES: [(i16, &str); 7] = [
     (0, "Body Count"),
@@ -436,6 +439,13 @@ fn toml_quote(s: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerProcessState {
     Stopped,
+    Starting {
+        pid: u32,
+        game: Game,
+        port: u16,
+        password: String,
+        started_at: Instant,
+    },
     Running {
         pid: u32,
         game: Game,
@@ -450,41 +460,144 @@ pub enum ServerProcessState {
     },
 }
 
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn decode_bounded_line(bytes: &[u8]) -> String {
+    let trimmed = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let mut s = String::from_utf8_lossy(trimmed).into_owned();
+    truncate_utf8_bytes(&mut s, MAX_LOG_LINE_BYTES);
+    s
+}
+
+pub(crate) fn read_bounded_lines<R: Read>(
+    mut reader: R,
+    max_line_bytes: usize,
+    mut on_line: impl FnMut(String),
+) {
+    let cap = max_line_bytes.max(1);
+    let mut chunk = [0u8; 4096];
+    let mut line_buf: Vec<u8> = Vec::with_capacity(cap.min(4096));
+    let mut discarding_until_newline = false;
+
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            if discarding_until_newline {
+                if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                    discarding_until_newline = false;
+                    slice = &slice[nl_pos + 1..];
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                let before_nl = &slice[..nl_pos];
+                let room = cap.saturating_sub(line_buf.len());
+                if before_nl.len() <= room {
+                    line_buf.extend_from_slice(before_nl);
+                } else {
+                    line_buf.extend_from_slice(&before_nl[..room]);
+                }
+                on_line(decode_bounded_line(&line_buf));
+                line_buf.clear();
+                slice = &slice[nl_pos + 1..];
+            } else {
+                let room = cap.saturating_sub(line_buf.len());
+                if slice.len() < room {
+                    line_buf.extend_from_slice(slice);
+                    break;
+                }
+                line_buf.extend_from_slice(&slice[..room]);
+                on_line(decode_bounded_line(&line_buf));
+                line_buf.clear();
+                discarding_until_newline = true;
+                slice = &slice[room..];
+            }
+        }
+    }
+
+    if !discarding_until_newline && !line_buf.is_empty() {
+        on_line(decode_bounded_line(&line_buf));
+    }
+}
+
+fn line_signals_server_ready(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("listening on port") || lower.contains("lobby: listening on")
+}
+
+struct LogRing {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+}
+
 struct SharedLogBuffer {
-    lines: Mutex<VecDeque<String>>,
+    ring: Mutex<LogRing>,
     revision: AtomicU64,
 }
 
 impl SharedLogBuffer {
     fn new() -> Self {
         Self {
-            lines: Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY)),
+            ring: Mutex::new(LogRing {
+                lines: VecDeque::with_capacity(LOG_RING_CAPACITY),
+                total_bytes: 0,
+            }),
             revision: AtomicU64::new(0),
         }
     }
 
-    fn push(&self, line: String) {
-        if let Ok(mut guard) = self.lines.lock() {
-            if guard.len() >= LOG_RING_CAPACITY {
-                guard.pop_front();
+    fn push(&self, mut line: String) {
+        truncate_utf8_bytes(&mut line, MAX_LOG_LINE_BYTES);
+        if let Ok(mut guard) = self.ring.lock() {
+            while guard.lines.len() >= LOG_RING_CAPACITY
+                || (guard.total_bytes + line.len() > MAX_LOG_RING_BYTES && !guard.lines.is_empty())
+            {
+                if let Some(removed) = guard.lines.pop_front() {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
+                }
             }
-            guard.push_back(line);
+            guard.total_bytes += line.len();
+            guard.lines.push_back(line);
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
     fn clear(&self) {
-        if let Ok(mut guard) = self.lines.lock() {
-            guard.clear();
+        if let Ok(mut guard) = self.ring.lock() {
+            guard.lines.clear();
+            guard.total_bytes = 0;
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> Vec<String> {
-        self.lines
+        self.ring
             .lock()
-            .map(|guard| guard.iter().cloned().collect())
+            .map(|guard| guard.lines.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.ring.lock().map_or(0, |guard| guard.total_bytes)
     }
 
     fn revision(&self) -> u64 {
@@ -496,6 +609,8 @@ pub struct ManagedServerProcess {
     state: ServerProcessState,
     child: Option<Child>,
     logs: Arc<SharedLogBuffer>,
+    ready_flag: Arc<AtomicBool>,
+    stop_ready_check: Arc<AtomicBool>,
 }
 
 impl Default for ManagedServerProcess {
@@ -510,6 +625,8 @@ impl ManagedServerProcess {
             state: ServerProcessState::Stopped,
             child: None,
             logs: Arc::new(SharedLogBuffer::new()),
+            ready_flag: Arc::new(AtomicBool::new(false)),
+            stop_ready_check: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -518,7 +635,14 @@ impl ManagedServerProcess {
     }
 
     pub fn is_running(&self) -> bool {
-        matches!(self.state, ServerProcessState::Running { .. })
+        matches!(
+            self.state,
+            ServerProcessState::Starting { .. } | ServerProcessState::Running { .. }
+        )
+    }
+
+    pub fn is_starting(&self) -> bool {
+        matches!(self.state, ServerProcessState::Starting { .. })
     }
 
     pub fn running_info(&self) -> Option<(Game, u16, &str)> {
@@ -575,46 +699,80 @@ impl ManagedServerProcess {
             .map_err(|e| format!("Failed to start {}: {e}", server_bin.display()))?;
         let pid = child.id();
 
+        let ready_flag = Arc::new(AtomicBool::new(false));
+        let stop_ready_check = Arc::new(AtomicBool::new(false));
+        self.ready_flag = Arc::clone(&ready_flag);
+        self.stop_ready_check = Arc::clone(&stop_ready_check);
+
         self.logs.push(format!(
-            "[launcher] Started {} server (PID {pid}) on port {port} using {}",
+            "[launcher] Starting {} server (PID {pid}) on port {port} using {}",
             game_short_label(game),
             config_path.display()
         ));
 
         if let Some(stdout) = child.stdout.take() {
             let logs = Arc::clone(&self.logs);
+            let ready = Arc::clone(&ready_flag);
             let repaint_ctx = ctx.cloned();
             let _ = std::thread::Builder::new()
                 .name("mandrake-server-stdout".to_owned())
                 .spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
+                    read_bounded_lines(stdout, MAX_LOG_LINE_BYTES, |line| {
+                        if line_signals_server_ready(&line) {
+                            ready.store(true, Ordering::Release);
+                        }
                         logs.push(line);
                         if let Some(c) = &repaint_ctx {
                             c.request_repaint();
                         }
-                    }
+                    });
                 });
         }
 
         if let Some(stderr) = child.stderr.take() {
             let logs = Arc::clone(&self.logs);
+            let ready = Arc::clone(&ready_flag);
             let repaint_ctx = ctx.cloned();
             let _ = std::thread::Builder::new()
                 .name("mandrake-server-stderr".to_owned())
                 .spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
+                    read_bounded_lines(stderr, MAX_LOG_LINE_BYTES, |line| {
+                        if line_signals_server_ready(&line) {
+                            ready.store(true, Ordering::Release);
+                        }
                         logs.push(line);
                         if let Some(c) = &repaint_ctx {
                             c.request_repaint();
                         }
+                    });
+                });
+        }
+
+        {
+            let ready = Arc::clone(&ready_flag);
+            let stop = Arc::clone(&stop_ready_check);
+            let repaint_ctx = ctx.cloned();
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let _ = std::thread::Builder::new()
+                .name("mandrake-server-ready-check".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    while !stop.load(Ordering::Acquire) && !ready.load(Ordering::Acquire) {
+                        if TcpStream::connect_timeout(&addr, Duration::from_millis(25)).is_ok() {
+                            if !ready.swap(true, Ordering::AcqRel)
+                                && let Some(c) = &repaint_ctx
+                            {
+                                c.request_repaint();
+                            }
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(60));
                     }
                 });
         }
 
         self.child = Some(child);
-        self.state = ServerProcessState::Running {
+        self.state = ServerProcessState::Starting {
             pid,
             game,
             port,
@@ -630,6 +788,7 @@ impl ManagedServerProcess {
         };
         match child.try_wait() {
             Ok(Some(status)) => {
+                self.stop_ready_check.store(true, Ordering::Release);
                 self.child = None;
                 let code = status.code();
                 #[cfg(unix)]
@@ -653,8 +812,27 @@ impl ManagedServerProcess {
                     message,
                 };
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if self.ready_flag.load(Ordering::Acquire)
+                    && let ServerProcessState::Starting {
+                        pid,
+                        game,
+                        port,
+                        password,
+                        started_at,
+                    } = &self.state
+                {
+                    self.state = ServerProcessState::Running {
+                        pid: *pid,
+                        game: *game,
+                        port: *port,
+                        password: password.clone(),
+                        started_at: *started_at,
+                    };
+                }
+            }
             Err(err) => {
+                self.stop_ready_check.store(true, Ordering::Release);
                 self.child = None;
                 let message = format!("status error: {err}");
                 self.logs
@@ -676,9 +854,33 @@ impl ManagedServerProcess {
     }
 
     fn stop_quiet(&mut self) -> bool {
+        self.stop_ready_check.store(true, Ordering::Release);
         let Some(mut child) = self.child.take() else {
             return false;
         };
+        if let Ok(Some(_)) = child.try_wait() {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            let pid_str = child.id().to_string();
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
         let _ = child.kill();
         let _ = child.wait();
         true
@@ -906,18 +1108,55 @@ mod tests {
         assert_eq!(cfg.map, DEFAULT_TFL_MAP);
     }
 
+    #[test]
+    fn bounded_line_reader_and_log_ring_cap_single_lines_and_total_bytes() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[b'A'; MAX_LOG_LINE_BYTES + 2500]);
+        payload.extend_from_slice(b"\nsecond line\r\n");
+        payload.extend_from_slice(&[b'B'; 100]);
+
+        let mut lines = Vec::new();
+        read_bounded_lines(payload.as_slice(), MAX_LOG_LINE_BYTES, |line| {
+            lines.push(line);
+        });
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].len(), MAX_LOG_LINE_BYTES);
+        assert!(lines[0].bytes().all(|b| b == b'A'));
+        assert_eq!(lines[1], "second line");
+        assert_eq!(lines[2].len(), 100);
+
+        let buf = SharedLogBuffer::new();
+        for i in 0..120 {
+            let line = format!("{i:04}:{}", "X".repeat(MAX_LOG_LINE_BYTES));
+            buf.push(line);
+        }
+        let snap = buf.snapshot();
+        assert!(snap.iter().all(|l| l.len() <= MAX_LOG_LINE_BYTES));
+        assert!(buf.total_bytes() <= MAX_LOG_RING_BYTES);
+        assert_eq!(snap.len(), MAX_LOG_RING_BYTES / MAX_LOG_LINE_BYTES);
+    }
+
     #[cfg(unix)]
     #[test]
-    fn managed_server_process_captures_output_and_stops_cleanly() {
+    fn managed_server_process_transitions_starting_to_running_and_stops_with_sigterm() {
         let dir = unique_temp_dir("managed-proc");
+        let term_marker = dir.join("sigterm.txt");
         let script = dir.join("fake-server.sh");
         std::fs::write(
             &script,
-            "#!/bin/sh\necho \"listening on 3453\"\necho \"warn line\" >&2\nsleep 30\n",
+            format!(
+                "#!/bin/sh\ntrap 'echo caught > \"{}\"; exit 0' TERM\nsleep 0.15\necho \"mandrake-server: listening on port 3453\"\necho \"warn line\" >&2\nwhile :; do sleep 0.05; done\n",
+                term_marker.display()
+            ),
         )
         .expect("write fake server script");
         let config_path = dir.join("server.toml");
         std::fs::write(&config_path, "").expect("write dummy config");
+
+        let unused_port = {
+            let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
 
         let mut proc = ManagedServerProcess::new();
         assert!(!proc.is_running());
@@ -926,29 +1165,65 @@ mod tests {
             Path::new("/bin/sh"),
             &script,
             Game::Myth2,
-            3453,
+            unused_port,
             "pw".to_owned(),
             None,
         )
         .expect("start fake server");
         assert!(proc.is_running());
-        assert_eq!(proc.running_info(), Some((Game::Myth2, 3453, "pw")));
+        assert!(proc.is_starting());
+        assert_eq!(proc.running_info(), None);
 
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
+            proc.poll();
             let joined = proc.log_lines().join("\n");
-            if joined.contains("listening on 3453") && joined.contains("warn line") {
+            if proc.running_info().is_some()
+                && joined.contains("listening on port 3453")
+                && joined.contains("warn line")
+            {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(proc.running_info(), Some((Game::Myth2, unused_port, "pw")));
         let logs = proc.log_lines().join("\n");
-        assert!(logs.contains("listening on 3453"), "logs: {logs}");
+        assert!(logs.contains("listening on port 3453"), "logs: {logs}");
         assert!(logs.contains("warn line"), "logs: {logs}");
 
         proc.stop();
         assert!(!proc.is_running());
         assert_eq!(proc.state(), &ServerProcessState::Stopped);
+        assert!(
+            term_marker.is_file(),
+            "expected SIGTERM trap handler to run before SIGKILL fallback"
+        );
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tcp_port = listener.local_addr().unwrap().port();
+        let quiet_script = dir.join("quiet-server.sh");
+        std::fs::write(&quiet_script, "#!/bin/sh\nsleep 30\n").unwrap();
+        proc.start(
+            Path::new("/bin/sh"),
+            &quiet_script,
+            Game::Tfl,
+            tcp_port,
+            String::new(),
+            None,
+        )
+        .unwrap();
+        assert!(proc.is_starting());
+        let tcp_ready_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < tcp_ready_deadline {
+            proc.poll();
+            if proc.running_info().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(proc.running_info(), Some((Game::Tfl, tcp_port, "")));
+        drop(listener);
+        proc.stop();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

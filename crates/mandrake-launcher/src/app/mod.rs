@@ -17,7 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
+use mandrake_common::desktop::{open_in_os, open_url, pick_folder, pick_open_files};
 use mandrake_common::report::{PendingCrashReport, RedactionContext};
+use mandrake_conf::toml_patch::{
+    MetaserverHostOverrides, NET_PROFILE_NAME, read_metaserver_host_overrides_from_dir,
+    validate_metaserver_host_override, write_metaserver_host_overrides_file,
+};
 use mandrake_conf::{
     AoPref, CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref,
     MenuArtPref, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
@@ -54,7 +59,6 @@ use crate::m3_in_m2::{
     M3InM2AssetStatus, M3InM2StatusSeverity, import_m3_mp_assets_to_dir, read_experimental_m3_maps,
     write_experimental_m3_maps,
 };
-use crate::os_integration::{open_in_os, open_url, pick_folder, pick_open_files};
 use crate::per_map::{
     AppendBlockResult, MapCatalogCache, MapEntry, PerMapBlockKind, PerMapError, PerMapGame,
     append_map_block, shipped_per_map_defaults, validate_per_map_toml,
@@ -67,10 +71,6 @@ use crate::tfl_sprite_cache::{
     TflCacheJobKind, TflCacheNotice, TflCacheState, TflSpriteCacheManager, format_status_summary,
 };
 use crate::theme::{LauncherPalette, LauncherTheme, dark_visuals, light_visuals};
-use crate::toml_patch::{
-    MetaserverHostOverrides, NET_PROFILE_NAME, read_metaserver_host_overrides_from_dir,
-    validate_metaserver_host_override, write_metaserver_host_overrides_file,
-};
 use crate::updater::{
     CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL, InstallLocation, InstallOutcome, ReleaseInfo,
     ReleaseTarget, check_can_self_update_current, download_verify_and_install,
@@ -322,6 +322,7 @@ pub struct LauncherApp {
     server_show_password: bool,
     server_show_meta_password: bool,
     server_log_last_rev: u64,
+    cached_server_logs: Vec<String>,
     server_films_picker_rx: Option<Receiver<Option<PathBuf>>>,
     tfl_sprite_cache: TflSpriteCacheManager,
     experimental_m3_maps: bool,
@@ -474,6 +475,7 @@ impl LauncherApp {
             server_show_password: false,
             server_show_meta_password: false,
             server_log_last_rev: 0,
+            cached_server_logs: Vec::new(),
             server_films_picker_rx: None,
             tfl_sprite_cache: TflSpriteCacheManager::new(),
             experimental_m3_maps,

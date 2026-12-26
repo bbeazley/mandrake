@@ -16,38 +16,16 @@ pub use mandrake_conf::myth2_input_prefs::{
     Myth2InputPrefs, Myth2InputSet, parse_myth2_input_prefs,
 };
 
-fn find_child_case_insensitive(dir: &Path, wanted: &str, want_dir: bool) -> Option<PathBuf> {
-    let matches_kind = |path: &Path| (want_dir && path.is_dir()) || (!want_dir && path.is_file());
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut fallback = None;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().eq_ignore_ascii_case(wanted) {
-                let path = entry.path();
-                if matches_kind(&path) {
-                    if name == wanted {
-                        return Some(path);
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(path);
-                    }
-                }
-            }
-        }
-        return fallback;
-    }
-    let direct = dir.join(wanted);
-    matches_kind(&direct).then_some(direct)
-}
+use mandrake_common::fs_ci::{find_ci_child_dir, find_ci_child_file};
 
 pub fn find_myth2_preferences_dir(myth2_dir: Option<&Path>) -> Option<PathBuf> {
     let root = myth2_dir?;
-    find_child_case_insensitive(root, "preferences", true)
+    find_ci_child_dir(root, "preferences")
 }
 
 pub fn find_myth2_input_prefs_path(myth2_dir: Option<&Path>) -> Option<PathBuf> {
     let prefs_dir = find_myth2_preferences_dir(myth2_dir)?;
-    find_child_case_insensitive(&prefs_dir, "input", false)
+    find_ci_child_file(&prefs_dir, "input")
 }
 
 pub fn load_myth2_input_prefs_file(path: &Path) -> Result<Myth2InputPrefs, String> {

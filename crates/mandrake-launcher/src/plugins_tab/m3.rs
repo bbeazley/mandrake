@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use egui::{CornerRadius, Margin, RichText, Stroke};
+use mandrake_common::desktop::open_in_os;
 use mandrake_conf::plugins::M3PluginProfile;
 use mandrake_tag::plugin_catalog::{M3PluginCatalog, M3PluginCatalogEntry};
 use mandrake_tag::tfl::Game;
@@ -14,7 +15,6 @@ use super::{
 };
 use crate::folders::GlobalGameFolders;
 use crate::format_bytes;
-use crate::os_integration::open_in_os;
 use crate::theme::LauncherPalette;
 
 fn m3_plugin_order_index(enabled_list: &[String], entry: &M3PluginCatalogEntry) -> Option<usize> {

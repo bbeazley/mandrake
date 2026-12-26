@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use mandrake_common::desktop::{pick_open_image_file, pick_save_file};
 use mandrake_common::report::{
     MAX_CONTACT_BYTES, MAX_DESCRIPTION_BYTES, PendingCrashReport, RedactionContext, ReportKind,
     ReportSubmission, read_pending_report, resolve_report_endpoint_with_config,
@@ -17,7 +18,6 @@ use crate::bug_report::{
     unix_timestamp_secs, upload_report, user_screenshot_dirs,
 };
 use crate::format_bytes;
-use crate::os_integration::{pick_open_image_file, pick_save_file};
 use crate::theme::LauncherPalette;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

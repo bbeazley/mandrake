@@ -1,12 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use mandrake_tag::tfl::Game;
-pub use mandrake_tag::tfl::game::FolderValidation;
-
-use crate::toml_patch::{
+use mandrake_common::user_dirs::{DEFAULT_CONF_NAME, home_dir};
+use mandrake_conf::toml_patch::{
     ConfiguredGamePaths, Value, read_game_paths, remove_file_keys, set_file_values,
 };
-use crate::user_dirs::DEFAULT_CONF_NAME;
+use mandrake_tag::tfl::Game;
+pub use mandrake_tag::tfl::game::FolderValidation;
 
 pub fn game_label(game: Game) -> &'static str {
     match game {
@@ -53,21 +52,21 @@ pub fn auto_detect_game_dir(game: Game) -> Option<PathBuf> {
     match game {
         Game::Myth2 => {
             candidates.push(mandrake_common::data_dirs::myth2_dir());
-            if let Some(home) = crate::user_dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 candidates.push(home.join("Myth II"));
                 candidates.push(home.join("Games").join("Myth II"));
             }
         }
         Game::Tfl => {
             candidates.push(mandrake_common::data_dirs::tfl_dir());
-            if let Some(home) = crate::user_dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 candidates.push(home.join("Myth_TFL"));
                 candidates.push(home.join("Games").join("Myth_TFL"));
             }
         }
         Game::Myth3 => {
             candidates.push(mandrake_common::data_dirs::myth3_dir());
-            if let Some(home) = crate::user_dirs::home_dir() {
+            if let Some(home) = home_dir() {
                 candidates.push(home.join("Myth III - The Wolf Age"));
                 candidates.push(home.join("Games").join("Myth III - The Wolf Age"));
             }
@@ -125,8 +124,9 @@ impl GlobalGameFolders {
 
     pub fn load(config_dir: &Path) -> Self {
         let base_conf = config_dir.join(DEFAULT_CONF_NAME);
+        let home = home_dir();
         let configured = std::fs::read_to_string(&base_conf)
-            .map(|text| read_game_paths(&text, Some(config_dir)))
+            .map(|text| read_game_paths(&text, Some(config_dir), home.as_deref()))
             .unwrap_or_default();
         let mut folders = Self {
             configured,

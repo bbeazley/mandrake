@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use egui::{CornerRadius, Margin, RichText, Stroke};
+use mandrake_common::desktop::open_in_os;
 use mandrake_conf::plugins::{EnhancementMode, TflPluginProfile};
 use mandrake_tag::plugin_catalog::{
     TflEnhancementEntry, TflEnhancementSource, TflGorEntry, TflPluginCatalog,
@@ -18,7 +19,6 @@ use super::{
 };
 use crate::folders::GlobalGameFolders;
 use crate::format_bytes;
-use crate::os_integration::open_in_os;
 use crate::presets_sync::PresetIndex;
 use crate::theme::LauncherPalette;
 
@@ -34,7 +34,7 @@ impl PluginsTabState {
         let tfl_dir = folders.effective_dir(Game::Tfl).map(Path::to_path_buf);
         let m2_dir = folders.effective_dir(Game::Myth2).map(Path::to_path_buf);
         let (catalog_arc, scanning) =
-            self.ensure_tfl_catalog(tfl_dir.as_deref(), m2_dir.as_deref(), ui.ctx());
+            self.ensure_tfl_catalog(tfl_dir.as_deref(), m2_dir.as_deref(), config_dir, ui.ctx());
         let preset_index = self.ensure_preset_index(config_dir, folders, ui.ctx());
         let empty_catalog = TflPluginCatalog::default();
         let catalog = catalog_arc.as_deref().unwrap_or(&empty_catalog);

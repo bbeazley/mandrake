@@ -875,6 +875,7 @@ impl LauncherApp {
         }
 
         let game_running = self.running_rx.is_some();
+        let server_running = self.server_process.is_running();
         let missing_binaries = self.missing_bundled_binaries();
         let mut close_modal = false;
         let mut hide_only = false;
@@ -1004,10 +1005,38 @@ impl LauncherApp {
                         }
 
                         render_release_notes_box(ui, &release.body, &palette);
+
+                        let reinstall_block_reason = if game_running {
+                            Some("Close the running game before reinstalling.")
+                        } else if server_running {
+                            Some("Stop the running dedicated server before installing an update.")
+                        } else {
+                            None
+                        };
+
+                        if can_reinstall_target
+                            && let Some(reason) = reinstall_block_reason
+                        {
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style())
+                                .fill(palette.warn_banner_bg)
+                                .stroke(Stroke::new(1.0, palette.warn_banner_border))
+                                .inner_margin(Margin::same(8))
+                                .corner_radius(CornerRadius::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(reason)
+                                            .small()
+                                            .color(palette.warn_banner_text),
+                                    );
+                                });
+                        }
+
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             if can_reinstall_target {
-                                let can_click = !game_running;
+                                let can_click = reinstall_block_reason.is_none();
                                 if has_missing_binaries {
                                     let (fill, text_color) = if can_click {
                                         (palette.play_enabled_bg, palette.play_enabled_text)
@@ -1024,20 +1053,17 @@ impl LauncherApp {
                                     )
                                     .fill(fill);
                                     let resp = ui.add_enabled(can_click, btn);
-                                    if game_running {
-                                        resp.clone().on_disabled_hover_text(
-                                            "Close the running game before reinstalling.",
-                                        );
+                                    if let Some(reason) = reinstall_block_reason {
+                                        resp.clone().on_disabled_hover_text(reason);
                                     }
                                     if resp.clicked() {
                                         trigger_install = true;
                                     }
                                 } else {
-                                    let resp = ui.add_enabled(can_click, egui::Button::new("Reinstall"));
-                                    if game_running {
-                                        resp.clone().on_disabled_hover_text(
-                                            "Close the running game before reinstalling.",
-                                        );
+                                    let resp = ui
+                                        .add_enabled(can_click, egui::Button::new("Reinstall"));
+                                    if let Some(reason) = reinstall_block_reason {
+                                        resp.clone().on_disabled_hover_text(reason);
                                     }
                                     if resp.clicked() {
                                         trigger_install = true;
@@ -1112,6 +1138,11 @@ impl LauncherApp {
                             Some(reason.clone())
                         } else if game_running {
                             Some("Close the running game before installing an update.".to_owned())
+                        } else if server_running {
+                            Some(
+                                "Stop the running dedicated server before installing an update."
+                                    .to_owned(),
+                            )
                         } else {
                             None
                         };

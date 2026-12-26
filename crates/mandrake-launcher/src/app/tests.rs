@@ -1274,7 +1274,7 @@ fn import_myth2_controls_auto_detects_preselects_active_imports_persists_and_pre
 
 #[test]
 fn metaserver_host_override_loads_edits_clears_validates_and_preserves_credentials() {
-    use crate::toml_patch::read_metaserver_host_overrides;
+    use mandrake_conf::toml_patch::read_metaserver_host_overrides;
 
     let dir = std::env::temp_dir().join(format!(
         "mandrake-launcher-metaserver-host-override-{}",
@@ -2717,14 +2717,11 @@ fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_compan
             .cli_args
             .clone();
         assert!(
-            cli_args.windows(6).any(|w| w
+            cli_args.windows(3).any(|w| w
                 == [
-                    "--metaserver-room",
-                    "40",
-                    "--metaserver-join-host",
-                    "12",
-                    "--metaserver-join-game",
-                    "TFL Bagrada Co-op"
+                    "--metaserver-room=40",
+                    "--metaserver-join-host=12",
+                    "--metaserver-join-game=TFL Bagrada Co-op"
                 ]),
             "expected metaserver join flags in {cli_args:?}"
         );
@@ -3232,7 +3229,11 @@ fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_e
     write_required_myth2_patches(&m2_dir, &dng2);
 
     let fake_server = dir.join("fake-server.sh");
-    std::fs::write(&fake_server, "#!/bin/sh\nsleep 30\n").expect("write fake server");
+    std::fs::write(
+        &fake_server,
+        "#!/bin/sh\nif [ \"$1\" = \"ready\" ]; then echo \"mandrake-server: listening on port 3477\"; fi\nsleep 30\n",
+    )
+    .expect("write fake server");
     let fake_mandrake = dir.join("fake-mandrake.sh");
     std::fs::write(&fake_mandrake, "#!/bin/sh\nexit 0\n").expect("write fake mandrake");
 
@@ -3250,12 +3251,77 @@ fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_e
             &fake_server,
             Game::Myth2,
             3477,
-            "arena-pw".to_owned(),
+            "--arena-pw".to_owned(),
             None,
         )
-        .expect("start fake server");
+        .expect("start fake server in Starting state");
+    assert!(app.server_process.is_starting());
 
     let ctx = egui::Context::default();
+    app.join_running_server(&ctx);
+    assert!(
+        app.active_launch.is_none(),
+        "join_running_server must not launch while server is still Starting"
+    );
+
+    LauncherApp::configure_style(&ctx);
+    let mut starting_texts = Vec::new();
+    for _ in 0..2 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(980.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.render_server_tab(ui);
+            });
+        });
+        starting_texts.clear();
+        for clipped in &output.shapes {
+            collect_shape_texts(&clipped.shape, &mut starting_texts);
+        }
+        output.textures_delta.clear();
+    }
+    assert!(
+        starting_texts
+            .iter()
+            .any(|t| t.contains("Starting on port 3477")),
+        "expected Starting badge on server tab: {starting_texts:?}"
+    );
+    app.server_process.stop();
+
+    let ready_server = dir.join("ready-server.sh");
+    std::fs::write(
+        &ready_server,
+        "#!/bin/sh\necho \"mandrake-server: listening on port 3477\"\nsleep 30\n",
+    )
+    .expect("write ready server");
+    app.server_process
+        .start(
+            Path::new("/bin/sh"),
+            &ready_server,
+            Game::Myth2,
+            3477,
+            "--arena-pw".to_owned(),
+            None,
+        )
+        .expect("start ready server");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        app.server_process.poll();
+        if app.server_process.running_info().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        app.server_process.running_info().is_some(),
+        "expected server to transition from Starting to Running on stdout readiness line"
+    );
+
     app.join_running_server(&ctx);
 
     assert_eq!(app.state.game, Game::Myth2);
@@ -3273,16 +3339,170 @@ fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_e
     assert!(
         active
             .cli_args
-            .windows(2)
-            .any(|w| w == ["--net-password", "arena-pw"]),
-        "expected --net-password arena-pw in {:?}",
+            .iter()
+            .any(|a| a == "--net-password=--arena-pw"),
+        "expected single --net-password=--arena-pw token in {:?}",
         active.cli_args
     );
 
     if let Some(rx) = app.running_rx.take() {
         let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
     }
-    app.server_process.stop();
+    app.active_launch = None;
+
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::Available {
+            release: sample_release_info(),
+            install_check: Ok(InstallLocation {
+                install_root: dir.join("install"),
+                launcher_exe: dir.join("install/mandrake-launcher"),
+                is_macos_bundle: false,
+            }),
+        },
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.start_update_install(None);
+    assert!(
+        matches!(
+            app.update_modal.as_ref().map(|m| &m.phase),
+            Some(UpdatePhase::Available { .. })
+        ),
+        "update install must be blocked while dedicated server is running"
+    );
+    let mut modal_texts = Vec::new();
+    for _ in 0..2 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(980.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.render_update_modal(ui.ctx());
+        });
+        modal_texts.clear();
+        for clipped in &output.shapes {
+            collect_shape_texts(&clipped.shape, &mut modal_texts);
+        }
+        output.textures_delta.clear();
+    }
+    assert!(
+        modal_texts.iter().any(|t| {
+            t.contains("Stop the running dedicated server before installing an update.")
+        }),
+        "expected server-running blocker explanation in update modal: {modal_texts:?}"
+    );
+
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::Installed {
+            release: sample_release_info(),
+            outcome: InstallOutcome {
+                launcher_exe: dir.join("nonexistent-mandrake-launcher-relaunch"),
+                is_macos_bundle: false,
+                updated_files: vec!["mandrake-launcher".to_owned()],
+            },
+        },
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.trigger_relaunch_after_update(&ctx);
+    assert!(
+        !app.server_process.is_running(),
+        "trigger_relaunch_after_update must stop a running dedicated server before relaunching"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bagrada_account_card_displays_custom_verify_host_and_blocks_mismatched_verify_url() {
+    use crate::bagrada_api::{BagradaEvent, LinkStart};
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-bagrada-verify-ui-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    app.state.bagrada_api_base = "https://staging.example.org/rank-server".to_owned();
+    app.bagrada.account_card_collapsed = false;
+    app.apply_bagrada_event(BagradaEvent::LinkStarted {
+        title: "mandrake".to_owned(),
+        prompt: LinkStart {
+            device_code: "dc_1".to_owned(),
+            user_code: "STAG-CODE".to_owned(),
+            verify_url: "https://auth.staging.example.org/link?code=STAG-CODE".to_owned(),
+            expires_in: 600,
+            interval: 3,
+        },
+    });
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let render_card = |app: &mut LauncherApp| -> Vec<String> {
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(980.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_bagrada_account_card(ui);
+                });
+            });
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+            output.textures_delta.clear();
+        }
+        texts
+    };
+
+    let custom_texts = render_card(&mut app);
+    assert!(
+        custom_texts
+            .iter()
+            .any(|t| t == "Open Link (auth.staging.example.org)"),
+        "expected non-default verify host in link button label: {custom_texts:?}"
+    );
+
+    app.apply_bagrada_event(BagradaEvent::LinkStarted {
+        title: "mandrake".to_owned(),
+        prompt: LinkStart {
+            device_code: "dc_2".to_owned(),
+            user_code: "EVIL-CODE".to_owned(),
+            verify_url: "https://evil.example/phish?code=EVIL-CODE".to_owned(),
+            expires_in: 600,
+            interval: 3,
+        },
+    });
+    let blocked_texts = render_card(&mut app);
+    assert!(
+        blocked_texts.iter().any(|t| t == "Open Verification Link"),
+        "expected disabled fallback link button when verify_url is rejected: {blocked_texts:?}"
+    );
+    assert!(
+        blocked_texts
+            .iter()
+            .any(|t| { t.contains("must match or be a subdomain of configured rank server") }),
+        "expected host mismatch warning text: {blocked_texts:?}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

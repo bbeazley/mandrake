@@ -8,16 +8,47 @@ pub const DEFAULT_BAGRADA_API_TITLE: &str = "mandrake";
 pub const BAGRADA_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_OUTBOUND_WS_FRAME_BYTES: usize = 4096;
 pub const MAX_CHAT_TEXT_CHARS: usize = 255;
+pub const MAX_INBOUND_CHAT_CHARS: usize = 512;
+pub const MAX_INBOUND_NAME_CHARS: usize = 128;
 
-fn obj_str(obj: &Map<String, Value>, key: &str) -> String {
+pub const fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub fn sanitize_inbound_str(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control() && !is_bidi_control(c) && !matches!(c, '\u{2028}' | '\u{2029}')
+        })
+        .take(max_chars)
+        .collect()
+}
+
+fn obj_raw_str(obj: &Map<String, Value>, key: &str) -> String {
     obj.get(key)
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned()
 }
 
-fn obj_opt_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
+fn obj_raw_opt_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
     obj.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn obj_clean_str(obj: &Map<String, Value>, key: &str, max_chars: usize) -> String {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(|s| sanitize_inbound_str(s, max_chars))
+        .unwrap_or_default()
+}
+
+fn obj_clean_opt_str(obj: &Map<String, Value>, key: &str, max_chars: usize) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(|s| sanitize_inbound_str(s, max_chars))
 }
 
 fn obj_u64(obj: &Map<String, Value>, key: &str) -> u64 {
@@ -65,11 +96,11 @@ impl ApprovedTitle {
     pub fn from_json_value(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
         Some(Self {
-            slug: obj_str(obj, "slug"),
-            name: obj_str(obj, "name"),
-            tag: obj_str(obj, "tag"),
-            website: obj_str(obj, "website"),
-            description: obj_str(obj, "description"),
+            slug: obj_clean_str(obj, "slug", MAX_INBOUND_NAME_CHARS),
+            name: obj_clean_str(obj, "name", MAX_INBOUND_NAME_CHARS),
+            tag: obj_clean_str(obj, "tag", MAX_INBOUND_NAME_CHARS),
+            website: obj_clean_str(obj, "website", MAX_INBOUND_CHAT_CHARS),
+            description: obj_clean_str(obj, "description", MAX_INBOUND_CHAT_CHARS),
         })
     }
 
@@ -100,9 +131,9 @@ impl LinkStart {
             .as_object()
             .ok_or_else(|| "Invalid link/start JSON: expected object.".to_owned())?;
         Ok(Self {
-            device_code: obj_str(obj, "device_code"),
-            user_code: obj_str(obj, "user_code"),
-            verify_url: obj_str(obj, "verify_url"),
+            device_code: obj_raw_str(obj, "device_code"),
+            user_code: obj_clean_str(obj, "user_code", MAX_INBOUND_NAME_CHARS),
+            verify_url: obj_raw_str(obj, "verify_url"),
             expires_in: obj_u64(obj, "expires_in"),
             interval: obj_u64(obj, "interval"),
         })
@@ -173,11 +204,11 @@ impl ApiSession {
             .as_object()
             .ok_or_else(|| "Invalid session JSON: expected object.".to_owned())?;
         Ok(Self {
-            token: obj_str(obj, "token"),
+            token: obj_raw_str(obj, "token"),
             expires_in: obj_u64(obj, "expires_in"),
             user_id: obj_u64(obj, "user_id"),
-            nick_name: obj_str(obj, "nick_name"),
-            title: obj_str(obj, "title"),
+            nick_name: obj_clean_str(obj, "nick_name", MAX_INBOUND_NAME_CHARS),
+            title: obj_clean_str(obj, "title", MAX_INBOUND_NAME_CHARS),
         })
     }
 }
@@ -213,8 +244,8 @@ impl StatusInstance {
             .unwrap_or_default();
         Some(Self {
             instance_id: obj_i32(obj, "instance_id"),
-            api_url: obj_opt_str(obj, "api_url"),
-            host: obj_opt_str(obj, "host"),
+            api_url: obj_raw_opt_str(obj, "api_url"),
+            host: obj_clean_opt_str(obj, "host", MAX_INBOUND_NAME_CHARS),
             port: obj_u16_opt(obj, "port"),
             rooms,
         })
@@ -286,12 +317,18 @@ pub struct StatusGamePreview {
     pub joinable: Option<bool>,
 }
 
-fn json_str_field<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+fn json_clean_str_field(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+    max_chars: usize,
+) -> Option<String> {
     for key in keys {
-        if let Some(s) = obj.get(*key).and_then(Value::as_str).map(str::trim)
-            && !s.is_empty()
-        {
-            return Some(s);
+        if let Some(raw) = obj.get(*key).and_then(Value::as_str) {
+            let clean = sanitize_inbound_str(raw, max_chars);
+            let trimmed = clean.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
         }
     }
     None
@@ -343,8 +380,8 @@ impl StatusRoom {
         let obj = v.as_object()?;
         Some(Self {
             room_id: obj_i32(obj, "room_id"),
-            room_name: obj_opt_str(obj, "room_name"),
-            name: obj_opt_str(obj, "name"),
+            room_name: obj_clean_opt_str(obj, "room_name", MAX_INBOUND_NAME_CHARS),
+            name: obj_clean_opt_str(obj, "name", MAX_INBOUND_NAME_CHARS),
             active: obj_bool(obj, "active"),
             port: obj_u16_opt(obj, "port"),
             player_count: obj_u32(obj, "player_count"),
@@ -383,7 +420,8 @@ impl StatusRoom {
         for item in &self.lobby_players {
             match item {
                 Value::String(s) => {
-                    let trimmed = s.trim();
+                    let clean = sanitize_inbound_str(s, MAX_INBOUND_NAME_CHARS);
+                    let trimmed = clean.trim();
                     if !trimmed.is_empty() {
                         out.push(StatusPlayerPreview {
                             name: trimmed.to_owned(),
@@ -392,25 +430,31 @@ impl StatusRoom {
                     }
                 }
                 Value::Object(obj) => {
-                    let Some(name) =
-                        json_str_field(obj, &["name", "nick_name", "login", "player_name"])
-                    else {
+                    let Some(name) = json_clean_str_field(
+                        obj,
+                        &["name", "nick_name", "login", "player_name"],
+                        MAX_INBOUND_NAME_CHARS,
+                    ) else {
                         continue;
                     };
                     let user_id = json_u64_field(obj, &["user_id", "id", "player_id"]);
-                    let team = json_str_field(obj, &["team", "team_name"])
-                        .unwrap_or("")
-                        .to_owned();
-                    let game = json_str_field(obj, &["game", "title", "client_type"])
-                        .unwrap_or("")
-                        .to_owned();
-                    let tag = json_str_field(obj, &["tag"]).unwrap_or("").to_owned();
+                    let team =
+                        json_clean_str_field(obj, &["team", "team_name"], MAX_INBOUND_NAME_CHARS)
+                            .unwrap_or_default();
+                    let game = json_clean_str_field(
+                        obj,
+                        &["game", "title", "client_type"],
+                        MAX_INBOUND_NAME_CHARS,
+                    )
+                    .unwrap_or_default();
+                    let tag = json_clean_str_field(obj, &["tag"], MAX_INBOUND_NAME_CHARS)
+                        .unwrap_or_default();
                     let primary_color =
                         json_color_field(obj, &["primary_color", "coat_color", "color"]);
                     let in_game = obj.get("in_game").and_then(Value::as_bool).unwrap_or(false);
                     out.push(StatusPlayerPreview {
                         user_id,
-                        name: name.to_owned(),
+                        name,
                         team,
                         tag,
                         game,
@@ -429,7 +473,8 @@ impl StatusRoom {
         for item in &self.games {
             match item {
                 Value::String(s) => {
-                    let trimmed = s.trim();
+                    let clean = sanitize_inbound_str(s, MAX_INBOUND_NAME_CHARS);
+                    let trimmed = clean.trim();
                     if !trimmed.is_empty() {
                         out.push(StatusGamePreview {
                             name: trimmed.to_owned(),
@@ -438,35 +483,49 @@ impl StatusRoom {
                     }
                 }
                 Value::Object(obj) => {
-                    let Some(name) = json_str_field(obj, &["name", "game_name"]) else {
+                    let Some(name) =
+                        json_clean_str_field(obj, &["name", "game_name"], MAX_INBOUND_NAME_CHARS)
+                    else {
                         continue;
                     };
-                    let map = json_str_field(obj, &["map", "map_name", "mesh_name"])
-                        .unwrap_or("")
-                        .to_owned();
-                    let mode =
-                        json_str_field(obj, &["mode", "scoring_name", "scoring", "game_type"])
-                            .unwrap_or("")
-                            .to_owned();
-                    let title = json_str_field(obj, &["title", "game", "client_type"])
-                        .unwrap_or("")
-                        .to_owned();
+                    let map = json_clean_str_field(
+                        obj,
+                        &["map", "map_name", "mesh_name"],
+                        MAX_INBOUND_NAME_CHARS,
+                    )
+                    .unwrap_or_default();
+                    let mode = json_clean_str_field(
+                        obj,
+                        &["mode", "scoring_name", "scoring", "game_type"],
+                        MAX_INBOUND_NAME_CHARS,
+                    )
+                    .unwrap_or_default();
+                    let title = json_clean_str_field(
+                        obj,
+                        &["title", "game", "client_type"],
+                        MAX_INBOUND_NAME_CHARS,
+                    )
+                    .unwrap_or_default();
                     let host_user_id = json_u64_field(
                         obj,
                         &["host", "host_user_id", "creating_player_id", "host_id"],
                     )
                     .and_then(|n| u32::try_from(n).ok())
                     .filter(|&n| n > 0);
-                    let mut host_name =
-                        json_str_field(obj, &["host_name", "creator_name", "host_nick"])
-                            .unwrap_or("")
-                            .to_owned();
+                    let mut host_name = json_clean_str_field(
+                        obj,
+                        &["host_name", "creator_name", "host_nick"],
+                        MAX_INBOUND_NAME_CHARS,
+                    )
+                    .unwrap_or_default();
                     if host_name.is_empty()
-                        && let Some(h) = obj.get("host").and_then(Value::as_str).map(str::trim)
-                        && !h.is_empty()
-                        && h.parse::<u64>().is_err()
+                        && let Some(raw_h) = obj.get("host").and_then(Value::as_str)
                     {
-                        host_name = h.to_owned();
+                        let clean_h = sanitize_inbound_str(raw_h, MAX_INBOUND_NAME_CHARS);
+                        let trimmed_h = clean_h.trim();
+                        if !trimmed_h.is_empty() && trimmed_h.parse::<u64>().is_err() {
+                            host_name = trimmed_h.to_owned();
+                        }
                     }
                     let players = json_u64_field(obj, &["players", "player_count"])
                         .and_then(|n| u32::try_from(n).ok())
@@ -487,7 +546,7 @@ impl StatusRoom {
                         host_user_id,
                         host_name,
                         title,
-                        name: name.to_owned(),
+                        name,
                         map,
                         mode,
                         players,
@@ -523,10 +582,10 @@ impl RoomMember {
         };
         Self {
             user_id: obj_u64(obj, "user_id"),
-            name: obj_str(obj, "name"),
-            team: obj_str(obj, "team"),
-            game: obj_str(obj, "game"),
-            tag: obj_str(obj, "tag"),
+            name: obj_clean_str(obj, "name", MAX_INBOUND_NAME_CHARS),
+            team: obj_clean_str(obj, "team", MAX_INBOUND_NAME_CHARS),
+            game: obj_clean_str(obj, "game", MAX_INBOUND_NAME_CHARS),
+            tag: obj_clean_str(obj, "tag", MAX_INBOUND_NAME_CHARS),
             primary_color: obj_u32(obj, "primary_color"),
             secondary_color: obj_u32(obj, "secondary_color"),
             in_game: obj_bool(obj, "in_game"),
@@ -558,15 +617,15 @@ impl RoomListing {
         };
         Self {
             host: obj_u64(obj, "host"),
-            title: obj_str(obj, "title"),
-            name: obj_str(obj, "name"),
-            map: obj_str(obj, "map"),
-            mode: obj_str(obj, "mode"),
+            title: obj_clean_str(obj, "title", MAX_INBOUND_NAME_CHARS),
+            name: obj_clean_str(obj, "name", MAX_INBOUND_NAME_CHARS),
+            map: obj_clean_str(obj, "map", MAX_INBOUND_NAME_CHARS),
+            mode: obj_clean_str(obj, "mode", MAX_INBOUND_NAME_CHARS),
             players: obj_u32(obj, "players"),
             max_players: obj_u32(obj, "max_players"),
             in_progress: obj_bool(obj, "in_progress"),
             joinable: obj_bool(obj, "joinable"),
-            compat: obj_str(obj, "compat"),
+            compat: obj_clean_str(obj, "compat", MAX_INBOUND_NAME_CHARS),
             attributes: obj.get("attributes").cloned(),
             connect: obj.get("connect").cloned(),
         }
@@ -680,7 +739,7 @@ impl ServerMessage {
         let obj = val
             .as_object()
             .ok_or_else(|| "Expected JSON object for WebSocket message.".to_owned())?;
-        let msg_type = obj_str(obj, "type");
+        let msg_type = obj_clean_str(obj, "type", MAX_INBOUND_NAME_CHARS);
         let parsed = match msg_type.as_str() {
             "welcome" => Self::Welcome(WelcomePayload {
                 version: obj_u32(obj, "version"),
@@ -724,16 +783,16 @@ impl ServerMessage {
             },
             "chat" => Self::Chat {
                 from: obj_u64(obj, "from"),
-                name: obj_str(obj, "name"),
-                text: obj_str(obj, "text"),
+                name: obj_clean_str(obj, "name", MAX_INBOUND_NAME_CHARS),
+                text: obj_clean_str(obj, "text", MAX_INBOUND_CHAT_CHARS),
             },
             "whisper" => Self::Whisper {
                 from: obj_u64(obj, "from"),
-                name: obj_str(obj, "name"),
-                text: obj_str(obj, "text"),
+                name: obj_clean_str(obj, "name", MAX_INBOUND_NAME_CHARS),
+                text: obj_clean_str(obj, "text", MAX_INBOUND_CHAT_CHARS),
             },
             "notice" => Self::Notice {
-                text: obj_str(obj, "text"),
+                text: obj_clean_str(obj, "text", MAX_INBOUND_CHAT_CHARS),
             },
             "listing.put" => Self::ListingPut {
                 listing: RoomListing::from_json_value(obj.get("listing")),
@@ -743,15 +802,15 @@ impl ServerMessage {
             },
             "room.move" => Self::RoomMove(RoomMovePayload {
                 instance_id: obj_i32(obj, "instance_id"),
-                api_url: obj_str(obj, "api_url"),
+                api_url: obj_raw_str(obj, "api_url"),
                 room_id: obj_i32(obj, "room_id"),
-                room_name: obj_str(obj, "room_name"),
-                reason: obj_str(obj, "reason"),
+                room_name: obj_clean_str(obj, "room_name", MAX_INBOUND_NAME_CHARS),
+                reason: obj_clean_str(obj, "reason", MAX_INBOUND_CHAT_CHARS),
                 in_seconds: obj_u64(obj, "in_seconds"),
             }),
             "error" => Self::Error(ServerErrorPayload {
-                code: obj_str(obj, "code"),
-                message: obj_str(obj, "message"),
+                code: obj_clean_str(obj, "code", MAX_INBOUND_NAME_CHARS),
+                message: obj_clean_str(obj, "message", MAX_INBOUND_CHAT_CHARS),
                 id: obj.get("id").cloned(),
                 version: obj.get("version").and_then(Value::as_u64),
             }),
@@ -795,7 +854,14 @@ impl fmt::Debug for ClientMessage {
 
 pub fn sanitize_chat_text(raw: &str) -> String {
     raw.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|&c| !is_bidi_control(c))
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(MAX_CHAT_TEXT_CHARS)
         .collect()
 }
