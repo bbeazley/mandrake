@@ -14,8 +14,7 @@ use crate::project::PluginProject;
 use crate::theme::BallisticPalette;
 use crate::txst_editor::{TxstEditorState, TxstUiAction};
 
-#[path = "gameplay_editors.rs"]
-pub mod gameplay_editors;
+pub use crate::gameplay_editors;
 
 pub use gameplay_editors::{
     EditableTagBuffer, LpgrEditorState, MonsterEditorState, ProjectileEditorState,

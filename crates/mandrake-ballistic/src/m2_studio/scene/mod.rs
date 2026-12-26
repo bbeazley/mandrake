@@ -2,6 +2,7 @@ mod assets;
 mod render;
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use mandrake_common::FourCC;
@@ -11,6 +12,8 @@ use mandrake_render::{
     RenderPipelineConfig, SunShadowMap, TerrainMesh, TerrainRenderer, TextureAtlas,
     TranslucentBatch, create_atlas_from_images_with_offsets,
 };
+use mandrake_tag::LandscapeShading;
+use mandrake_tag::collection::TerrainTexture;
 use mandrake_tag::mesh::{MarkerEntry, MarkerPaletteEntry, MeshTag};
 use mandrake_tag::model_hit::model_world_matrix;
 use mandrake_view::billboard::{BillboardInstance, SpritePassOrder, SpritePassScratch};
@@ -31,8 +34,12 @@ use crate::overlays::{
 use crate::picking::pick_marker_ray;
 
 use assets::{
-    build_markers_and_assets, build_water_shading, load_landscape, resolve_bytes,
-    resolve_media_surface,
+    ActiveLandscapeKey, build_effective_landscape, build_markers_and_assets, build_water_shading,
+    load_stock_landscape, resolve_bytes, resolve_media_surface,
+};
+pub use assets::{
+    decode_landscape_dot256_strict, extract_dot256_payload, neutral_rgb16,
+    neutralize_landscape_shading,
 };
 
 pub(super) const FLAMING_PROJECTILE_FLAG: u32 = 0x1_0000;
@@ -99,6 +106,10 @@ pub(super) struct SpriteBillboards {
 
 pub struct M2ViewportScene {
     pub(super) mesh: MeshTag,
+    pub(super) base_landscape_shading: LandscapeShading,
+    pub(super) stock_landscape: Option<TerrainTexture>,
+    active_landscape_key: ActiveLandscapeKey,
+    pub(super) user_config_dir: Option<PathBuf>,
     pub(super) ground_low: f32,
     pub(super) ground_high: f32,
     pub(super) terrain_renderer: TerrainRenderer,
@@ -113,6 +124,7 @@ pub struct M2ViewportScene {
     pub(super) water: Option<mandrake_render::water::WaterShading>,
     pub(super) landscape_texels: Option<LandscapeTexels>,
     pub(super) landscape_rgba: Option<Vec<u8>>,
+    pub(super) water_map_rgba: Option<Vec<u8>>,
     pub(super) landscape_tex: Option<LandscapeTexture>,
     pub(super) untextured_tex: LandscapeTexture,
     pub(super) model_meshes: Vec<ModelMesh>,
@@ -150,7 +162,7 @@ impl M2ViewportScene {
         mesh_id: FourCC,
         preset: &M2PresetState,
     ) -> Result<Self> {
-        Self::build_with_water_pipelines(device, queue, catalog, project, mesh_id, preset, None)
+        Self::build_with_options(device, queue, catalog, project, None, mesh_id, preset, None)
     }
 
     pub fn build_with_water_pipelines(
@@ -162,12 +174,41 @@ impl M2ViewportScene {
         preset: &M2PresetState,
         water_pipelines: Option<mandrake_render::water::SharedWaterPipelines>,
     ) -> Result<Self> {
+        Self::build_with_options(
+            device,
+            queue,
+            catalog,
+            project,
+            None,
+            mesh_id,
+            preset,
+            water_pipelines,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_options(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        catalog: Option<&M2Catalog>,
+        project: &M2PluginProject,
+        user_config_dir: Option<&Path>,
+        mesh_id: FourCC,
+        preset: &M2PresetState,
+        water_pipelines: Option<mandrake_render::water::SharedWaterPipelines>,
+    ) -> Result<Self> {
         let mesh_key = TagKey::new(FourCC(*b"mesh"), mesh_id);
         let raw_mesh = resolve_bytes(catalog, project, mesh_key)
             .with_context(|| format!("Myth II mesh '{mesh_id}' not found"))?;
         let mut mesh = MeshTag::from_bytes(&raw_mesh)
             .map_err(|e| anyhow::anyhow!("Failed to parse Myth II mesh '{mesh_id}': {e}"))?;
         mesh.mesh_id = mesh_id;
+        let base_landscape_shading = mesh.landscape_shading;
+
+        let active_landscape_key = ActiveLandscapeKey::from_preset(preset);
+        if active_landscape_key.neutral_shading {
+            neutralize_landscape_shading(&mut mesh.landscape_shading);
+        }
 
         let scene_config = RenderPipelineConfig {
             width: 512,
@@ -202,13 +243,28 @@ impl M2ViewportScene {
         let media_surface = resolve_media_surface(catalog, project, &mesh);
         let terrain_mesh = TerrainMesh::from_mesh_tag(device, &mesh, 1.0, media_surface, None);
 
-        let (landscape_texels, landscape_rgba, landscape_tex) =
-            load_landscape(catalog, project, &mesh, device, queue, &terrain_renderer);
+        let stock_landscape = load_stock_landscape(catalog, project, &mesh);
+        let effective_ls = build_effective_landscape(
+            catalog,
+            project,
+            user_config_dir,
+            preset,
+            &active_landscape_key,
+            &mesh,
+            stock_landscape.as_ref(),
+            device,
+            queue,
+            &terrain_renderer,
+        );
         let untextured_tex =
             terrain_renderer.create_landscape_texture(device, queue, 1, 1, &[214, 214, 218, 255]);
 
         let water_pipelines = water_pipelines
             .unwrap_or_else(|| mandrake_render::water::SharedWaterPipelines::new(device));
+        let water_rgba_ref = effective_ls
+            .water_map_rgba
+            .as_deref()
+            .or(effective_ls.rgba.as_deref());
         let water = if preset.water_enabled
             && terrain_mesh.num_media_indices > 0
             && let Some(surface) = media_surface
@@ -221,8 +277,8 @@ impl M2ViewportScene {
                 &mesh,
                 &terrain_mesh,
                 surface,
-                landscape_texels.as_ref(),
-                landscape_rgba.as_deref(),
+                effective_ls.texels.as_ref(),
+                water_rgba_ref,
                 preset,
                 &water_pipelines,
             ))
@@ -268,7 +324,7 @@ impl M2ViewportScene {
             scenery_sprites: counts.scenery_sprites,
             local_lights: sample_lights.len(),
             has_water: has_water_surface,
-            has_colormap: landscape_tex.is_some(),
+            has_colormap: effective_ls.gpu.is_some(),
         };
 
         let clear_color = wgpu::Color {
@@ -280,6 +336,10 @@ impl M2ViewportScene {
 
         Ok(Self {
             mesh,
+            base_landscape_shading,
+            stock_landscape,
+            active_landscape_key,
+            user_config_dir: user_config_dir.map(Path::to_path_buf),
             ground_low,
             ground_high,
             terrain_renderer,
@@ -292,9 +352,10 @@ impl M2ViewportScene {
             media_surface,
             water_pipelines,
             water,
-            landscape_texels,
-            landscape_rgba,
-            landscape_tex,
+            landscape_texels: effective_ls.texels,
+            landscape_rgba: effective_ls.rgba,
+            water_map_rgba: effective_ls.water_map_rgba,
+            landscape_tex: effective_ls.gpu,
             untextured_tex,
             model_meshes,
             placed_models,
@@ -331,6 +392,24 @@ impl M2ViewportScene {
         self.stats
     }
 
+    pub fn landscape_rgba(&self) -> Option<&[u8]> {
+        self.landscape_rgba.as_deref()
+    }
+
+    pub fn water_landscape_rgba(&self) -> Option<&[u8]> {
+        self.water_map_rgba
+            .as_deref()
+            .or(self.landscape_rgba.as_deref())
+    }
+
+    pub fn is_water_landscape_swapped(&self) -> bool {
+        self.water_map_rgba.is_some()
+    }
+
+    pub fn is_neutral_landscape_shading_active(&self) -> bool {
+        self.active_landscape_key.neutral_shading
+    }
+
     pub fn half_extents(&self) -> (f32, f32) {
         (
             f32::from(self.mesh.cell_width) * 0.5,
@@ -352,6 +431,58 @@ impl M2ViewportScene {
         queue: &wgpu::Queue,
         next: &M2PresetState,
     ) {
+        let empty_project = M2PluginProject::new_empty();
+        let cfg_dir = self.user_config_dir.clone();
+        self.sync_preset_with_context(
+            device,
+            queue,
+            None,
+            &empty_project,
+            cfg_dir.as_deref(),
+            next,
+        );
+    }
+
+    pub fn sync_preset_with_context(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        catalog: Option<&M2Catalog>,
+        project: &M2PluginProject,
+        user_config_dir: Option<&Path>,
+        next: &M2PresetState,
+    ) {
+        if user_config_dir.is_some() {
+            self.user_config_dir = user_config_dir.map(Path::to_path_buf);
+        }
+        let eff_cfg_dir = user_config_dir.or(self.user_config_dir.as_deref());
+        let next_key = ActiveLandscapeKey::from_preset(next);
+        let landscape_changed = next_key != self.active_landscape_key;
+        if landscape_changed {
+            self.mesh.landscape_shading = self.base_landscape_shading;
+            if next_key.neutral_shading {
+                neutralize_landscape_shading(&mut self.mesh.landscape_shading);
+            }
+            let effective_ls = build_effective_landscape(
+                catalog,
+                project,
+                eff_cfg_dir,
+                next,
+                &next_key,
+                &self.mesh,
+                self.stock_landscape.as_ref(),
+                device,
+                queue,
+                &self.terrain_renderer,
+            );
+            self.landscape_texels = effective_ls.texels;
+            self.landscape_rgba = effective_ls.rgba;
+            self.water_map_rgba = effective_ls.water_map_rgba;
+            self.landscape_tex = effective_ls.gpu;
+            self.stats.has_colormap = self.landscape_tex.is_some();
+            self.active_landscape_key = next_key;
+        }
+
         self.preset = next.clone();
         let can_water = self.terrain_mesh.num_media_indices > 0 && self.media_surface.is_some();
         if !next.water_enabled || !can_water {
@@ -362,6 +493,10 @@ impl M2ViewportScene {
                 None => true,
                 Some(w) => w.requires_rebuild_for(&next.water, 1.0),
             };
+            let water_rgba = self
+                .water_map_rgba
+                .as_deref()
+                .or(self.landscape_rgba.as_deref());
             if needs_rebuild {
                 self.water = Some(build_water_shading(
                     device,
@@ -372,22 +507,33 @@ impl M2ViewportScene {
                     &self.terrain_mesh,
                     self.media_surface.expect("checked"),
                     self.landscape_texels.as_ref(),
-                    self.landscape_rgba.as_deref(),
+                    water_rgba,
                     next,
                     &self.water_pipelines,
                 ));
                 self.last_water_tick = -1;
-            } else if let Some(water) = self.water.as_mut() {
-                let mut water_settings = next.water;
-                if water_settings.light_direction.is_none()
-                    && next.sun_enabled
-                    && (next.sun_intensity > 0.0 || next.sun_shadow_strength > 0.0)
+            } else {
+                if landscape_changed
+                    && let (Some(texels), Some(rgba), Some(water)) = (
+                        self.landscape_texels.as_ref(),
+                        water_rgba,
+                        self.water.as_mut(),
+                    )
                 {
-                    water_settings.light_direction =
-                        Some(light_from_angles(next.sun_elevation, next.sun_azimuth));
-                    water_settings.sun_aligned_light = true;
+                    water.set_landscape(queue, &self.mesh, texels, rgba);
                 }
-                let _ = water.update_settings(queue, &self.mesh, 1.0, &water_settings);
+                if let Some(water) = self.water.as_mut() {
+                    let mut water_settings = next.water;
+                    if water_settings.light_direction.is_none()
+                        && next.sun_enabled
+                        && (next.sun_intensity > 0.0 || next.sun_shadow_strength > 0.0)
+                    {
+                        water_settings.light_direction =
+                            Some(light_from_angles(next.sun_elevation, next.sun_azimuth));
+                        water_settings.sun_aligned_light = true;
+                    }
+                    let _ = water.update_settings(queue, &self.mesh, 1.0, &water_settings);
+                }
             }
             self.water_waves_pending = 1;
         }

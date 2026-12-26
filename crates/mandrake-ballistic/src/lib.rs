@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod colormap_paint;
 pub mod data_dir;
 pub mod defaults;
+pub mod gameplay_editors;
 pub mod importers;
 pub mod launch;
 pub mod lightmap_bake;
@@ -16,7 +17,6 @@ pub mod map_script;
 pub mod mesh_edit;
 pub mod mesh_editor;
 pub mod mesh_header_editor;
-pub mod os_dialog;
 pub mod overlays;
 pub mod picking;
 pub mod project;
@@ -160,15 +160,8 @@ pub fn run() -> anyhow::Result<()> {
             if let Some(game) = game_override {
                 app.set_editor_game(game);
             }
-            if let Some(path) = m2_plugin
-                && let Ok(proj) = crate::m2_studio::catalog::M2PluginProject::open_file(&path)
-            {
-                app.m2_studio_mut().plugin_project = proj;
-                app.m2_studio_mut().plugin_revision =
-                    app.m2_studio().plugin_revision.wrapping_add(1);
-                if let Some(map_id) = app.m2_studio().selected_map {
-                    app.open_m2_map(map_id);
-                }
+            if let Some(path) = m2_plugin {
+                app.open_m2_plugin_path(&path);
             }
             app.apply_active_theme(&cc.egui_ctx);
             Ok(Box::new(app))

@@ -140,9 +140,10 @@ impl BallisticApp {
             return;
         };
 
-        self.viewport.ensure_m2_mesh_loaded(
+        self.viewport.ensure_m2_mesh_loaded_with_config_dir(
             self.m2_studio.catalog.as_ref(),
             &self.m2_studio.plugin_project,
+            self.config_dir.as_deref(),
             mesh_id,
             self.m2_studio.plugin_revision,
             &self.m2_studio.preset,

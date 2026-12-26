@@ -4,41 +4,16 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use mandrake_common::FourCC;
 use mandrake_common::desktop::write_replacing;
+use mandrake_conf::preset_sidecar::{
+    ALL_WATER_KEYS, parse_checksum_hex, parse_fourcc_mac_roman, parse_preset_doc,
+    patch_preset_table, preset_table_keys, remove_preset_table, rename_preset_header_ci,
+};
 use mandrake_view::water::{WaterColorMode, WaterSettings};
 
 use super::{
-    M2PresetFogMode, M2PresetState, PRESET_SCHEMA_VERSION, PresetValidationReport,
-    validate_preset_toml_strict,
+    M2PresetFogMode, M2PresetState, PRESET_SCHEMA_VERSION, PresetValidationReport, key_repr,
+    toml_string, validate_preset_toml_strict,
 };
-
-pub fn toml_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-pub fn key_repr(key: &str) -> String {
-    let bare = !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if bare {
-        key.to_owned()
-    } else {
-        toml_string(key)
-    }
-}
 
 impl M2PresetState {
     pub fn to_preset_toml(&self) -> String {
@@ -246,7 +221,7 @@ impl M2PresetState {
     }
 
     fn patch_preserved_toml(&self, base_src: &str) -> Option<String> {
-        let doc = super::toml_patch::parse_doc(base_src)?;
+        let doc = parse_preset_doc(base_src)?;
         let game = self.normalized_game();
 
         let mut root_sets: Vec<(&str, String)> =
@@ -284,7 +259,7 @@ impl M2PresetState {
             root_sets.push(("checksums", format!("[{}]", elems.join(", "))));
         }
 
-        let mut text = super::toml_patch::patch_table(base_src, &[], &root_sets, &root_removes)?;
+        let mut text = patch_preset_table(base_src, &[], &root_sets, &root_removes)?;
 
         let mut meta_sets: Vec<(&str, String)> = vec![("author", toml_string(self.author.trim()))];
         let mut meta_removes: Vec<&str> = Vec::new();
@@ -299,7 +274,7 @@ impl M2PresetState {
                 meta_sets.push((k, toml_string(val)));
             }
         }
-        text = super::toml_patch::patch_table(&text, &["meta"], &meta_sets, &meta_removes)?;
+        text = patch_preset_table(&text, &["meta"], &meta_sets, &meta_removes)?;
 
         self.patch_map_sections_into_text(&text)
     }
@@ -310,9 +285,9 @@ impl M2PresetState {
         let is_tfl = self.normalized_game() == "tfl";
 
         let mut text = if is_tfl {
-            super::toml_patch::remove_table(input, &["tfl", "map", &lighting_key], true)?
+            remove_preset_table(input, &["tfl", "map", &lighting_key], true)?
         } else {
-            super::toml_patch::remove_table(input, &["map", &lighting_key], true)?
+            remove_preset_table(input, &["map", &lighting_key], true)?
         };
 
         let lighting_prefix: &[&str] = if is_tfl {
@@ -332,7 +307,7 @@ impl M2PresetState {
             || has_lighting_landscape
             || self.neutral_landscape_shading.is_some();
         if wants_lighting {
-            text = super::toml_patch::rename_header_ci(&text, lighting_prefix, &lighting_key)?;
+            text = rename_preset_header_ci(&text, lighting_prefix, &lighting_key)?;
             let mut l_sets: Vec<(&str, String)> = Vec::new();
             let mut l_removes: Vec<&str> = Vec::new();
             if let Some(tag) = self.lighting_landscape_tag.as_deref() {
@@ -396,9 +371,9 @@ impl M2PresetState {
                     "sun_softness",
                 ]);
             }
-            text = super::toml_patch::patch_table(&text, &lighting_path, &l_sets, &l_removes)?;
+            text = patch_preset_table(&text, &lighting_path, &l_sets, &l_removes)?;
         } else {
-            text = super::toml_patch::remove_table(&text, &lighting_path, true)?;
+            text = remove_preset_table(&text, &lighting_path, true)?;
         }
 
         let fog_path: Vec<&str> = if is_tfl {
@@ -425,9 +400,9 @@ impl M2PresetState {
                 ("coverage", fmt4(self.fog_coverage.clamp(0.0, 1.0))),
                 ("softness", fmt4(self.fog_softness.clamp(0.01, 1.0))),
             ]);
-            text = super::toml_patch::patch_table(&text, &fog_path, &f_sets, &f_removes)?;
+            text = patch_preset_table(&text, &fog_path, &f_sets, &f_removes)?;
         } else {
-            text = super::toml_patch::remove_table(&text, &fog_path, false)?;
+            text = remove_preset_table(&text, &fog_path, false)?;
         }
 
         let water_path: Vec<&str> = if is_tfl {
@@ -438,8 +413,8 @@ impl M2PresetState {
         let has_water_landscape =
             self.water_landscape_tag.is_some() || self.water_landscape_file.is_some();
         if self.water_enabled || has_water_landscape {
-            let cur_doc = super::toml_patch::parse_doc(&text)?;
-            let existing_keys = super::toml_patch::table_keys(&cur_doc, &water_path);
+            let cur_doc = parse_preset_doc(&text)?;
+            let existing_keys = preset_table_keys(&cur_doc, &water_path);
             let (mut w_sets, mut w_removes) = if self.water_enabled {
                 water_patch_entries(&self.water, existing_keys.as_deref())
             } else {
@@ -454,9 +429,9 @@ impl M2PresetState {
             } else {
                 w_removes.extend(["landscape_tag", "landscape_file"]);
             }
-            text = super::toml_patch::patch_table(&text, &water_path, &w_sets, &w_removes)?;
+            text = patch_preset_table(&text, &water_path, &w_sets, &w_removes)?;
         } else {
-            text = super::toml_patch::remove_table(&text, &water_path, false)?;
+            text = remove_preset_table(&text, &water_path, false)?;
         }
 
         Some(text)
@@ -530,7 +505,7 @@ impl M2PresetState {
         }
         if let Some(arr) = root.get("checksums").and_then(|i| i.as_array()) {
             for v in arr.iter() {
-                if let Some(ck) = v.as_str().and_then(parse_hex_checksum) {
+                if let Some(ck) = v.as_str().and_then(parse_checksum_hex) {
                     state.checksums.push(ck);
                 }
             }
@@ -796,83 +771,6 @@ impl M2PresetState {
         Ok((state, report))
     }
 }
-
-const ALL_WATER_KEYS: &[&str] = &[
-    "physical",
-    "color_mode",
-    "water_color",
-    "color_scale",
-    "color_radius",
-    "pure_absorption",
-    "dissolved_absorption",
-    "turbidity",
-    "turbidity_absorption",
-    "backscatter_ratio",
-    "scatter_tint",
-    "subsurface_scattering",
-    "caustics",
-    "caustics_strength",
-    "absorption",
-    "shallow_tint",
-    "deep_max",
-    "surface_opacity",
-    "shore_fade",
-    "surface_fade",
-    "reflection_min",
-    "fresnel_power",
-    "wave_depth",
-    "normal_strength",
-    "swell",
-    "specular",
-    "shininess",
-    "sheen_tint",
-    "light_direction",
-    "light_fallback",
-    "light_fit_min_r2",
-    "meters_per_cell",
-    "refraction",
-    "refraction_strength",
-    "ripples",
-    "ripple_strength",
-    "ripple_damping",
-    "wind_ripples",
-    "ripple_wind_scale",
-    "ripple_calm",
-    "ripple_min_wavelength",
-    "ripple_max_wavelength",
-    "choppiness",
-    "swell_height",
-    "swell_wavelength",
-    "swell_steepness",
-    "shore_waves",
-    "gusts",
-    "gust_scale",
-    "gust_strength",
-    "gust_speed",
-    "shelter",
-    "flow",
-    "flow_speed",
-    "river_bed",
-    "bed_blur",
-    "reflection_strength",
-    "reflection_distortion",
-    "reflection_blur",
-    "ssr",
-    "ssr_strength",
-    "glint_sparkle",
-    "glint_facet",
-    "glint_lifetime",
-    "glint_size",
-    "shore_swash",
-    "min_depth",
-    "foam",
-    "foam_strength",
-    "wet_sand",
-    "wet_height",
-    "wet_darken",
-    "wet_specular",
-    "wet_distance",
-];
 
 fn water_field_repr(w: &WaterSettings, key: &str) -> Option<String> {
     match key {
@@ -1342,13 +1240,7 @@ fn lookup_map_case_insensitive<'a>(
 }
 
 fn first_map_tag_in_doc(root: &dyn toml_edit::TableLike) -> Option<FourCC> {
-    let parse_tag = |tag: &str| {
-        (tag.len() == 4 && tag.is_ascii()).then(|| {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(tag.as_bytes());
-            FourCC(b)
-        })
-    };
+    let parse_tag = |tag: &str| parse_fourcc_mac_roman(tag).ok();
     for section in ["fog", "water", "lighting"] {
         if let Some(sec) = root.get(section).and_then(|i| i.as_table_like()) {
             if let Some(maps) = sec.get("map").and_then(|i| i.as_table_like())
@@ -1382,25 +1274,16 @@ fn first_map_tag_in_doc(root: &dyn toml_edit::TableLike) -> Option<FourCC> {
     None
 }
 
-fn parse_hex_checksum(raw: &str) -> Option<u32> {
-    let s = raw.trim();
-    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
-    if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u32::from_str_radix(hex, 16).ok()
-}
-
-pub(super) fn toml_number(item: &toml_edit::Item) -> Option<f64> {
+fn toml_number(item: &toml_edit::Item) -> Option<f64> {
     item.as_float()
         .or_else(|| item.as_integer().map(|v| v as f64))
 }
 
-pub(super) fn finite_toml_number(item: &toml_edit::Item) -> Option<f64> {
+fn finite_toml_number(item: &toml_edit::Item) -> Option<f64> {
     toml_number(item).filter(|&v| v.is_finite() && (v as f32).is_finite())
 }
 
-pub(super) fn toml_triple(item: &toml_edit::Item) -> Option<[f32; 3]> {
+fn toml_triple(item: &toml_edit::Item) -> Option<[f32; 3]> {
     let arr = item.as_array()?;
     if arr.len() != 3 {
         return None;
@@ -1421,7 +1304,7 @@ pub(super) fn toml_triple(item: &toml_edit::Item) -> Option<[f32; 3]> {
     }
 }
 
-pub(super) fn toml_rgb(item: &toml_edit::Item) -> Option<[f32; 3]> {
+fn toml_rgb(item: &toml_edit::Item) -> Option<[f32; 3]> {
     let c = toml_triple(item)?;
     c.iter().all(|v| (0.0..=1.0).contains(v)).then_some(c)
 }

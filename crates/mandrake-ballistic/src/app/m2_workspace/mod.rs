@@ -11,8 +11,9 @@ use mandrake_common::FourCC;
 use mandrake_tag::MeshTag;
 
 use super::{
-    BallisticApp, ModalDialog, PendingAction, PickerRequest, RunningMandrake, badge,
-    discover_myth2_dir, pick_open_file, pick_save_file, run_mandrake_blocking,
+    BallisticApp, M2LandscapePickTarget, ModalDialog, PendingAction, PickerRequest,
+    RunningMandrake, badge, discover_myth2_dir, pick_open_file, pick_save_file,
+    run_mandrake_blocking,
 };
 use crate::catalog::TagKey;
 use crate::m2_studio::catalog::{M2Catalog, M2PluginProject, M2TagOrigin};
@@ -185,14 +186,65 @@ impl BallisticApp {
         }
     }
 
+    pub(super) fn sync_m2_viewport_preset(&mut self) {
+        self.viewport.sync_m2_preset_with_context(
+            self.m2_studio.catalog.as_ref(),
+            &self.m2_studio.plugin_project,
+            self.config_dir.as_deref(),
+            &self.m2_studio.preset,
+        );
+    }
+
     pub fn open_m2_map(&mut self, mesh_id: FourCC) {
         self.m2_studio.selected_map = Some(mesh_id);
         self.m2_studio.active_tab = None;
 
         if self.m2_studio.preset.mesh_id != mesh_id {
-            let preserve_settings = !self.m2_studio.preset.dirty;
+            let has_active_doc = self.m2_studio.preset.preserved_base_doc.is_some()
+                || self.m2_studio.preset.loaded_path.is_some()
+                || self.m2_studio.preset.dirty;
             let default_plugin = self.default_plugin_name_for_map(mesh_id);
-            if preserve_settings {
+            if has_active_doc {
+                let prev_path = self.m2_studio.preset.loaded_path.clone();
+                let prev_dirty = self.m2_studio.preset.dirty;
+                let prev_night_brightness = self.m2_studio.preset.night_brightness;
+                let prev_ao_quality = self.m2_studio.preset.ao_quality;
+                let prev_ao_radius = self.m2_studio.preset.ao_radius;
+                let prev_ao_strength = self.m2_studio.preset.ao_strength;
+                let prev_dyn_lights = self.m2_studio.preset.dynamic_point_lights;
+                let base_toml = if prev_dirty {
+                    self.m2_studio.preset.to_preset_toml()
+                } else {
+                    self.m2_studio
+                        .preset
+                        .preserved_base_doc
+                        .clone()
+                        .unwrap_or_else(|| self.m2_studio.preset.to_preset_toml())
+                };
+                let source = prev_path.as_ref().map_or_else(
+                    || "<studio-preview>".to_owned(),
+                    |p| p.display().to_string(),
+                );
+                if let Ok((mut rehydrated, report)) =
+                    M2PresetState::from_preset_toml(&base_toml, &source, Some(mesh_id))
+                {
+                    rehydrated.loaded_path = prev_path;
+                    rehydrated.dirty = prev_dirty;
+                    rehydrated.night_brightness = prev_night_brightness;
+                    rehydrated.ao_quality = prev_ao_quality;
+                    rehydrated.ao_radius = prev_ao_radius;
+                    rehydrated.ao_strength = prev_ao_strength;
+                    rehydrated.dynamic_point_lights = prev_dyn_lights;
+                    self.m2_studio.preset = rehydrated;
+                    self.m2_studio.preset_report = Some(report);
+                } else {
+                    self.m2_studio.preset.mesh_id = mesh_id;
+                    if self.m2_studio.preset.plugin.trim().is_empty() {
+                        self.m2_studio.preset.plugin = default_plugin;
+                    }
+                    self.m2_studio.preset_report = Some(self.m2_studio.preset.validate());
+                }
+            } else {
                 let author = self.m2_studio.preset.author.clone();
                 let mut next = M2PresetState::new_for_map(mesh_id, &default_plugin);
                 next.author = author;
@@ -200,18 +252,14 @@ impl BallisticApp {
                     next.checksums = vec![ck];
                 }
                 self.m2_studio.preset = next;
-            } else {
-                self.m2_studio.preset.mesh_id = mesh_id;
-                if self.m2_studio.preset.plugin.trim().is_empty() {
-                    self.m2_studio.preset.plugin = default_plugin;
-                }
+                self.m2_studio.preset_report = Some(self.m2_studio.preset.validate());
             }
-            self.m2_studio.preset_report = Some(self.m2_studio.preset.validate());
         }
 
-        self.viewport.ensure_m2_mesh_loaded(
+        self.viewport.ensure_m2_mesh_loaded_with_config_dir(
             self.m2_studio.catalog.as_ref(),
             &self.m2_studio.plugin_project,
+            self.config_dir.as_deref(),
             mesh_id,
             self.m2_studio.plugin_revision,
             &self.m2_studio.preset,
@@ -434,9 +482,10 @@ impl BallisticApp {
             tab.summary_lines = summary_lines;
         }
         if let Some(mesh_id) = self.m2_studio.selected_map {
-            self.viewport.ensure_m2_mesh_loaded(
+            self.viewport.ensure_m2_mesh_loaded_with_config_dir(
                 self.m2_studio.catalog.as_ref(),
                 &self.m2_studio.plugin_project,
+                self.config_dir.as_deref(),
                 mesh_id,
                 self.m2_studio.plugin_revision,
                 &self.m2_studio.preset,
@@ -471,13 +520,12 @@ impl BallisticApp {
         true
     }
 
-    pub(super) fn reset_m2_plugin_project(&mut self) {
+    pub fn reset_m2_plugin_project(&mut self) {
         self.m2_studio.plugin_project = M2PluginProject::new_empty();
         self.m2_studio.plugin_revision = self.m2_studio.plugin_revision.wrapping_add(1);
         self.m2_studio.open_tabs.clear();
         self.m2_studio.active_tab = None;
         self.m2_studio.tag_editors.clear();
-        self.m2_studio.preset.dirty = false;
         if let Some(map_id) = self.m2_studio.selected_map {
             let map_exists = self
                 .m2_studio
@@ -492,6 +540,290 @@ impl BallisticApp {
             }
         }
         self.status_message = "Created new untitled Myth II plugin project".to_owned();
+    }
+
+    pub fn open_m2_plugin_path(&mut self, path: &Path) {
+        self.open_m2_plugin_path_with_options(path, false);
+    }
+
+    pub fn open_m2_plugin_path_with_options(&mut self, path: &Path, discard_unsaved_preset: bool) {
+        match M2PluginProject::open_file(path) {
+            Ok(proj) => {
+                let cnt = proj.tags.len();
+                let pname = proj.name.clone();
+                let embedded_res = proj.read_embedded_preset_toml();
+                let first_proj_map = proj.entry_tags.first().map(|e| e.tag_id).or_else(|| {
+                    proj.tags
+                        .iter()
+                        .find(|t| t.header.tag_type == FourCC(*b"mesh"))
+                        .map(|t| t.header.tag_id)
+                });
+                let target_map = first_proj_map.or(self.m2_studio.selected_map);
+
+                self.m2_studio.plugin_project = proj;
+                self.m2_studio.plugin_revision = self.m2_studio.plugin_revision.wrapping_add(1);
+                self.m2_studio.open_tabs.clear();
+                self.m2_studio.active_tab = None;
+                self.m2_studio.tag_editors.clear();
+                if discard_unsaved_preset {
+                    self.m2_studio.preset.dirty = false;
+                }
+                self.error_banner = None;
+
+                match embedded_res {
+                    Ok(Some((_tag_id, toml_text))) => {
+                        if self.m2_studio.preset.dirty {
+                            self.modal = Some(ModalDialog::ConfirmLoadEmbeddedPreset {
+                                plugin_name: pname.clone(),
+                                toml_text,
+                            });
+                            self.status_message = format!(
+                                "Opened Myth II plugin '{}' ({cnt} tags) from {} (embedded preset available)",
+                                pname,
+                                path.display()
+                            );
+                        } else {
+                            self.apply_embedded_preset_toml_for_mesh(
+                                &toml_text, &pname, target_map,
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        self.status_message = format!(
+                            "Opened Myth II plugin '{}' ({cnt} tags) from {}",
+                            pname,
+                            path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.error_banner = Some(format!(
+                            "Opened Myth II plugin '{pname}', but embedded preset failed: {err}"
+                        ));
+                    }
+                }
+
+                if let Some(map_id) = target_map {
+                    self.open_m2_map(map_id);
+                }
+            }
+            Err(err) => {
+                self.error_banner = Some(format!("Failed opening Myth II .tag: {err}"));
+            }
+        }
+    }
+
+    pub fn is_embedded_preset_confirm_open(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(ModalDialog::ConfirmLoadEmbeddedPreset { .. })
+        )
+    }
+
+    pub fn confirm_pending_embedded_preset(&mut self, accept: bool) -> bool {
+        let Some(ModalDialog::ConfirmLoadEmbeddedPreset {
+            plugin_name,
+            toml_text,
+        }) = self.modal.take()
+        else {
+            return false;
+        };
+        if accept {
+            self.apply_embedded_preset_toml(&toml_text, &plugin_name);
+        }
+        true
+    }
+
+    pub(super) fn apply_embedded_preset_toml(&mut self, toml_text: &str, plugin_name: &str) {
+        let target_map = self.m2_studio.selected_map;
+        self.apply_embedded_preset_toml_for_mesh(toml_text, plugin_name, target_map);
+        self.sync_m2_viewport_preset();
+    }
+
+    fn apply_embedded_preset_toml_for_mesh(
+        &mut self,
+        toml_text: &str,
+        plugin_name: &str,
+        target_map: Option<FourCC>,
+    ) {
+        let source = format!("{plugin_name}:{}", mandrake_conf::EMBEDDED_PRESET_TAG_NAME);
+        match M2PresetState::from_preset_toml(toml_text, &source, target_map) {
+            Ok((mut loaded, report)) => {
+                loaded.loaded_path = None;
+                loaded.dirty = false;
+                let errs = report.error_count();
+                let warns = report.warning_count();
+                self.m2_studio.preset = loaded;
+                self.m2_studio.preset_report = Some(report);
+                self.error_banner = None;
+                self.status_message = format!(
+                    "Loaded embedded '{}' from '{}' ({errs}E/{warns}W)",
+                    mandrake_conf::EMBEDDED_PRESET_TAG_NAME,
+                    plugin_name
+                );
+            }
+            Err(err) => {
+                self.error_banner = Some(format!(
+                    "Failed parsing embedded '{}' in '{}': {err}",
+                    mandrake_conf::EMBEDDED_PRESET_TAG_NAME,
+                    plugin_name
+                ));
+            }
+        }
+    }
+
+    pub fn load_embedded_preset_from_active_plugin(&mut self) {
+        let pname = self.m2_studio.plugin_project.name.clone();
+        match self.m2_studio.plugin_project.read_embedded_preset_toml() {
+            Ok(Some((_tag_id, toml_text))) => {
+                self.apply_embedded_preset_toml(&toml_text, &pname);
+            }
+            Ok(None) => {
+                self.error_banner = Some(format!(
+                    "Active plugin '{}' has no embedded '{}' text tag",
+                    pname,
+                    mandrake_conf::EMBEDDED_PRESET_TAG_NAME
+                ));
+            }
+            Err(err) => {
+                self.error_banner = Some(format!("Failed reading embedded preset: {err}"));
+            }
+        }
+    }
+
+    pub fn embed_m2_preset_in_plugin(&mut self) -> Result<FourCC, String> {
+        if self.m2_studio.preset.uses_landscape_file() {
+            let msg = "Embedded plugin presets cannot use `landscape_file`; switch to `landscape_tag` before embedding in a .tag plugin.".to_owned();
+            self.error_banner = Some(msg.clone());
+            return Err(msg);
+        }
+        let toml = self.m2_studio.preset.to_preset_toml();
+        match self.m2_studio.plugin_project.embed_preset_toml(&toml) {
+            Ok(tag_id) => {
+                self.m2_studio.plugin_revision = self.m2_studio.plugin_revision.wrapping_add(1);
+                let key = TagKey::new(FourCC(*b"text"), tag_id);
+                if let Some(tab) = self.m2_studio.open_tabs.iter_mut().find(|t| t.key == key) {
+                    tab.origin = M2TagOrigin::Project;
+                    tab.byte_len = toml.len();
+                    tab.summary_lines = inspect_m2_summary(key.group, key.id, toml.as_bytes());
+                }
+                self.error_banner = None;
+                self.status_message = format!(
+                    "Embedded '{}' into active plugin (text:{})",
+                    mandrake_conf::EMBEDDED_PRESET_TAG_NAME,
+                    crate::m2_studio::tag_editor::decode_fourcc_mac_roman(tag_id)
+                );
+                Ok(tag_id)
+            }
+            Err(err) => {
+                let msg = format!("Cannot embed preset in plugin: {err}");
+                self.error_banner = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    pub(crate) fn trigger_pick_m2_landscape_file(
+        &mut self,
+        ctx: &egui::Context,
+        target: M2LandscapePickTarget,
+    ) {
+        let Some(base_dir) = self
+            .m2_studio
+            .preset
+            .loaded_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| self.config_dir.as_ref().map(|d| d.join("presets")))
+        else {
+            self.error_banner = Some(
+                "Export the preset sidecar first (or configure a Mandrake config directory) so `landscape_file` has a base folder."
+                    .to_owned(),
+            );
+            return;
+        };
+        let _ = std::fs::create_dir_all(&base_dir);
+        let prompt = match target {
+            M2LandscapePickTarget::Lighting => "Select Lighting Landscape Sidecar (.256)",
+            M2LandscapePickTarget::Water => "Select Water Riverbed Sidecar (.256)",
+        };
+        self.spawn_picker(ctx, move || {
+            let picked = pick_open_file(prompt, Some(&base_dir), "Myth II Landscape (.256)", "256");
+            PickerRequest::PickM2LandscapeFile {
+                target,
+                base_dir,
+                path: picked,
+            }
+        });
+    }
+
+    pub(super) fn apply_picked_m2_landscape_file(
+        &mut self,
+        target: M2LandscapePickTarget,
+        base_dir: &Path,
+        picked: &Path,
+    ) {
+        let res = (|| -> Result<String, String> {
+            let canonical_base = std::fs::canonicalize(base_dir).map_err(|e| {
+                format!(
+                    "cannot canonicalize preset directory {}: {e}",
+                    base_dir.display()
+                )
+            })?;
+            let canonical_picked = std::fs::canonicalize(picked)
+                .map_err(|e| format!("cannot resolve landscape file {}: {e}", picked.display()))?;
+            let rel = canonical_picked
+                .strip_prefix(&canonical_base)
+                .map_err(|_| {
+                    format!(
+                        "Selected `.256` must be inside preset directory {}",
+                        canonical_base.display()
+                    )
+                })?;
+            let mut segments = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    std::path::Component::Normal(os) => {
+                        let s = os
+                            .to_str()
+                            .ok_or_else(|| "Selected `.256` path must be valid UTF-8".to_owned())?;
+                        segments.push(s);
+                    }
+                    _ => {
+                        return Err(
+                            "Selected `.256` path contains unsupported path components".to_owned()
+                        );
+                    }
+                }
+            }
+            let rel_str = segments.join("/");
+            mandrake_conf::validate_landscape_rel_path(&rel_str)?;
+            Ok(rel_str)
+        })();
+
+        match res {
+            Ok(rel_str) => {
+                match target {
+                    M2LandscapePickTarget::Lighting => {
+                        self.m2_studio.preset.lighting_landscape_file = Some(rel_str.clone());
+                        self.m2_studio.preset.lighting_landscape_tag = None;
+                    }
+                    M2LandscapePickTarget::Water => {
+                        self.m2_studio.preset.water_landscape_file = Some(rel_str.clone());
+                        self.m2_studio.preset.water_landscape_tag = None;
+                    }
+                }
+                self.m2_studio.preset.dirty = true;
+                self.m2_studio.preset_report = Some(self.m2_studio.preset.validate());
+                self.sync_m2_viewport_preset();
+                self.error_banner = None;
+                self.status_message = format!("Selected landscape sidecar `{rel_str}`");
+            }
+            Err(err) => {
+                self.error_banner = Some(err);
+            }
+        }
     }
 
     pub(super) fn active_m2_tag_editor_info(&self) -> Option<(TagKey, bool)> {
@@ -529,7 +861,11 @@ impl BallisticApp {
         }
     }
 
-    pub(super) fn trigger_open_m2_plugin(&mut self, ctx: &egui::Context) {
+    pub(super) fn trigger_open_m2_plugin_with_discard(
+        &mut self,
+        ctx: &egui::Context,
+        discard_unsaved_preset: bool,
+    ) {
         let start = self
             .m2_studio
             .plugin_project
@@ -538,13 +874,14 @@ impl BallisticApp {
             .and_then(Path::parent)
             .map(Path::to_path_buf)
             .or_else(|| self.myth2_dir.as_ref().map(|d| d.join("plugins")));
-        self.spawn_picker(ctx, move || {
-            PickerRequest::OpenM2Plugin(pick_open_file(
+        self.spawn_picker(ctx, move || PickerRequest::OpenM2Plugin {
+            path: pick_open_file(
                 "Open Myth II Plugin (.tag)",
                 start.as_deref(),
                 "Myth II Plugin",
                 "tag",
-            ))
+            ),
+            discard_unsaved_preset,
         });
     }
 

@@ -661,8 +661,22 @@ impl MeshViewport {
         revision: u64,
         preset: &M2PresetState,
     ) {
+        self.ensure_m2_mesh_loaded_with_config_dir(
+            catalog, project, None, mesh_id, revision, preset,
+        );
+    }
+
+    pub fn ensure_m2_mesh_loaded_with_config_dir(
+        &mut self,
+        catalog: Option<&M2Catalog>,
+        project: &M2PluginProject,
+        user_config_dir: Option<&Path>,
+        mesh_id: FourCC,
+        revision: u64,
+        preset: &M2PresetState,
+    ) {
         if self.m2_active_key == Some((mesh_id, revision)) && self.m2_scene.is_some() {
-            self.sync_m2_preset(preset);
+            self.sync_m2_preset_with_context(catalog, project, user_config_dir, preset);
             return;
         }
         let Some(state) = self.wgpu_state.as_ref() else {
@@ -675,11 +689,12 @@ impl MeshViewport {
             .m2_water_pipelines
             .get_or_insert_with(|| mandrake_render::water::SharedWaterPipelines::new(&state.device))
             .clone();
-        match M2ViewportScene::build_with_water_pipelines(
+        match M2ViewportScene::build_with_options(
             &state.device,
             &state.queue,
             catalog,
             project,
+            user_config_dir,
             mesh_id,
             preset,
             Some(shared_water),
@@ -715,6 +730,29 @@ impl MeshViewport {
         };
         if scene.preset() != preset {
             scene.sync_preset(&state.device, &state.queue, preset);
+            self.viewport_dirty = true;
+        }
+    }
+
+    pub fn sync_m2_preset_with_context(
+        &mut self,
+        catalog: Option<&M2Catalog>,
+        project: &M2PluginProject,
+        user_config_dir: Option<&Path>,
+        preset: &M2PresetState,
+    ) {
+        let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.m2_scene.as_mut()) else {
+            return;
+        };
+        if scene.preset() != preset {
+            scene.sync_preset_with_context(
+                &state.device,
+                &state.queue,
+                catalog,
+                project,
+                user_config_dir,
+                preset,
+            );
             self.viewport_dirty = true;
         }
     }

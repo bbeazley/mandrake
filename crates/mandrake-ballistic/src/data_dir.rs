@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use mandrake_common::user_dirs::{
-    APP_DIR, DEFAULT_CONF_NAME, expand_path_value, home_dir, migrate_legacy_config_once,
-    os_config_base,
+    APP_DIR, DEFAULT_CONF_NAME, home_dir, migrate_legacy_config_once, os_config_base,
 };
 use mandrake_tag::m3::{
     M3_PATCH_ARCHIVE, is_m3_data_dir, m3_ballistic_plugin, m3_installed_plugins,
@@ -85,16 +84,7 @@ fn has_patch_file(dir: &Path) -> bool {
 
 pub fn read_myth3_dir_from_toml(toml_path: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(toml_path).ok()?;
-    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
-    let raw = doc.get("game")?.get("myth3_data")?.as_str()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    Some(expand_path_value(
-        raw,
-        toml_path.parent(),
-        home_dir().as_deref(),
-    ))
+    mandrake_conf::read_game_paths(&text, toml_path.parent(), home_dir().as_deref()).myth3_data
 }
 
 fn candidate_toml_paths() -> Vec<PathBuf> {

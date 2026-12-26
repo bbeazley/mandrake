@@ -75,6 +75,7 @@ impl BallisticApp {
             PendingAction::M2NewPlugin | PendingAction::M2OpenPlugin => {
                 self.has_unsaved_m2_changes()
             }
+            PendingAction::M2LoadEmbeddedPreset => self.m2_studio.preset.dirty,
             PendingAction::M2CloseTagTab(key) => {
                 self.m2_studio.tag_editors.get(key).is_some_and(|e| e.dirty)
             }
@@ -156,7 +157,10 @@ impl BallisticApp {
                 self.reset_m2_plugin_project();
             }
             PendingAction::M2OpenPlugin => {
-                self.trigger_open_m2_plugin(ctx);
+                self.trigger_open_m2_plugin_with_discard(ctx, false);
+            }
+            PendingAction::M2LoadEmbeddedPreset => {
+                self.load_embedded_preset_from_active_plugin();
             }
             PendingAction::M2CloseTagTab(key) => {
                 self.close_m2_tag_tab_immediately(key);
@@ -1163,39 +1167,11 @@ impl BallisticApp {
                         }
                     }
                 }
-                Ok(PickerRequest::OpenM2Plugin(Some(path))) => {
-                    match crate::m2_studio::catalog::M2PluginProject::open_file(&path) {
-                        Ok(proj) => {
-                            let cnt = proj.tags.len();
-                            let pname = proj.name.clone();
-                            let first_proj_map =
-                                proj.entry_tags.first().map(|e| e.tag_id).or_else(|| {
-                                    proj.tags
-                                        .iter()
-                                        .find(|t| t.header.tag_type == FourCC(*b"mesh"))
-                                        .map(|t| t.header.tag_id)
-                                });
-                            self.m2_studio.plugin_project = proj;
-                            self.m2_studio.plugin_revision =
-                                self.m2_studio.plugin_revision.wrapping_add(1);
-                            self.m2_studio.open_tabs.clear();
-                            self.m2_studio.active_tab = None;
-                            self.m2_studio.tag_editors.clear();
-                            self.m2_studio.preset.dirty = false;
-                            self.error_banner = None;
-                            self.status_message = format!(
-                                "Opened Myth II plugin '{}' ({cnt} tags) from {}",
-                                pname,
-                                path.display()
-                            );
-                            if let Some(map_id) = first_proj_map.or(self.m2_studio.selected_map) {
-                                self.open_m2_map(map_id);
-                            }
-                        }
-                        Err(err) => {
-                            self.error_banner = Some(format!("Failed opening Myth II .tag: {err}"));
-                        }
-                    }
+                Ok(PickerRequest::OpenM2Plugin {
+                    path: Some(path),
+                    discard_unsaved_preset,
+                }) => {
+                    self.open_m2_plugin_path_with_options(&path, discard_unsaved_preset);
                 }
                 Ok(PickerRequest::SaveM2Plugin {
                     path: Some(path),
@@ -1228,7 +1204,7 @@ impl BallisticApp {
                             let warns = report.warning_count();
                             self.m2_studio.preset = loaded;
                             self.m2_studio.preset_report = Some(report);
-                            self.viewport.sync_m2_preset(&self.m2_studio.preset);
+                            self.sync_m2_viewport_preset();
                             self.error_banner = None;
                             self.status_message = format!(
                                 "Loaded preset {} ({errs} error(s), {warns} warning(s))",
@@ -1248,6 +1224,7 @@ impl BallisticApp {
                         let errs = report.error_count();
                         let warns = report.warning_count();
                         self.m2_studio.preset_report = Some(report);
+                        self.sync_m2_viewport_preset();
                         self.error_banner = None;
                         self.status_message =
                             format!("Exported preset to {} ({errs}E/{warns}W)", path.display());
@@ -1259,6 +1236,13 @@ impl BallisticApp {
                         self.error_banner = Some(format!("Failed exporting preset: {err}"));
                     }
                 },
+                Ok(PickerRequest::PickM2LandscapeFile {
+                    target,
+                    base_dir,
+                    path: Some(path),
+                }) => {
+                    self.apply_picked_m2_landscape_file(target, &base_dir, &path);
+                }
                 Ok(_) => {}
                 Err(mpsc::TryRecvError::Empty) => {
                     self.picker_rx = Some(rx);

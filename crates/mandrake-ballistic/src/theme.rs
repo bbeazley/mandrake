@@ -2,9 +2,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Color32, Stroke};
 use mandrake_common::desktop::write_replacing;
-use mandrake_common::user_dirs::{
-    APP_DIR, migrate_legacy_config_once, os_config_base, resolve_portable_or_os_config_dir,
-};
+use mandrake_common::user_dirs::{APP_DIR, resolve_app_config_dir};
 
 use crate::catalog::TagOrigin;
 
@@ -272,11 +270,7 @@ pub fn resolve_config_dir() -> Option<PathBuf> {
                 .join(APP_DIR),
         );
     }
-    let os_dir = os_config_base().map(|base| {
-        migrate_legacy_config_once(&base);
-        base.join(APP_DIR)
-    });
-    resolve_portable_or_os_config_dir(os_dir, true)
+    resolve_app_config_dir(None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

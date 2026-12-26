@@ -1,7 +1,5 @@
 mod launch;
 mod toml_io;
-mod toml_patch;
-mod validate;
 
 use std::path::PathBuf;
 
@@ -10,16 +8,16 @@ use mandrake_render::AoQuality;
 use mandrake_view::water::WaterSettings;
 
 pub use launch::{
-    StagedM2PreviewConfig, build_m2_play_command, stage_m2_preview_config_dir,
-    stage_m2_preview_into_dir,
+    StagedM2PreviewConfig, build_m2_play_command, load_preset_landscape_sidecar_bytes,
+    resolve_preset_landscape_sidecar_path, stage_m2_preview_config_dir, stage_m2_preview_into_dir,
 };
-pub use toml_io::{key_repr, toml_string};
-pub use validate::{
-    PresetDiagnostic, PresetSeverity, PresetValidationReport, validate_preset_toml_strict,
+pub use mandrake_conf::preset_sidecar::{
+    EMBEDDED_PRESET_TAG_NAME, MAX_LANDSCAPE_SIDECAR_BYTES, MAX_PRESET_FILE_BYTES,
+    PresetCheckResult as PresetValidationReport, PresetDiagnostic, PresetSeverity,
+    SCHEMA_VERSION as PRESET_SCHEMA_VERSION, parse_fourcc_mac_roman, validate_landscape_rel_path,
+    validate_preset_toml_strict,
 };
-
-pub const PRESET_SCHEMA_VERSION: i64 = 1;
-pub const MAX_PRESET_FILE_BYTES: usize = 256 * 1024;
+pub use mandrake_conf::toml_patch::{key_repr, toml_string};
 
 pub const NIGHT_BRIGHTNESS_MIN: i16 = -50;
 pub const NIGHT_BRIGHTNESS_MAX: i16 = 100;
@@ -245,6 +243,16 @@ impl M2PresetState {
         self.neutral_landscape_shading
             .or(self.default_neutral_landscape_shading)
             .unwrap_or(false)
+    }
+
+    pub fn uses_landscape_file(&self) -> bool {
+        self.lighting_landscape_file
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .water_landscape_file
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
     }
 
     pub fn apply_night_brightness_tint(&self) -> [f32; 3] {

@@ -771,6 +771,118 @@ impl M2PluginProject {
             .ok_or_else(|| anyhow!("Plugin has no destination path yet"))?;
         self.save_as(&path)
     }
+
+    pub const DEFAULT_EMBEDDED_PRESET_TAG_ID: FourCC = FourCC(*b"mprs");
+
+    pub fn find_embedded_preset_tag(&self) -> Option<&MonolithTag> {
+        self.tags.iter().find(|t| {
+            t.header.tag_type == FourCC(*b"text")
+                && t.header
+                    .name_as_str()
+                    .trim()
+                    .eq_ignore_ascii_case(mandrake_conf::EMBEDDED_PRESET_TAG_NAME)
+        })
+    }
+
+    pub fn read_embedded_preset_toml(&self) -> Result<Option<(FourCC, String)>> {
+        let Some(tag) = self.find_embedded_preset_tag() else {
+            return Ok(None);
+        };
+        if tag.data.len() > mandrake_conf::MAX_PRESET_FILE_BYTES {
+            anyhow::bail!(
+                "Embedded preset `{}` exceeds maximum size of {} bytes ({} bytes)",
+                mandrake_conf::EMBEDDED_PRESET_TAG_NAME,
+                mandrake_conf::MAX_PRESET_FILE_BYTES,
+                tag.data.len()
+            );
+        }
+        let sliced = mandrake_tag::mesh_links::text_bytes(&tag.data);
+        let decoded = match std::str::from_utf8(&sliced) {
+            Ok(utf8) => std::borrow::Cow::Borrowed(utf8),
+            Err(_) => std::borrow::Cow::Owned(mandrake_common::mac_roman::decode(&sliced)),
+        };
+        let normalized = mandrake_conf::normalize_preset_line_endings(&decoded).into_owned();
+        Ok(Some((tag.header.tag_id, normalized)))
+    }
+
+    pub fn embed_preset_toml(&mut self, toml_text: &str) -> Result<FourCC> {
+        if toml_text.len() > mandrake_conf::MAX_PRESET_FILE_BYTES {
+            anyhow::bail!(
+                "Preset exceeds maximum size of {} bytes ({} bytes)",
+                mandrake_conf::MAX_PRESET_FILE_BYTES,
+                toml_text.len()
+            );
+        }
+        let (_parsed, file_diags) = mandrake_conf::parse_preset_file_with_origin(
+            toml_text,
+            mandrake_conf::EMBEDDED_PRESET_TAG_NAME,
+            mandrake_conf::PresetOrigin::EmbeddedTag,
+        );
+        let uses_landscape_file = file_diags
+            .common
+            .iter()
+            .chain(&file_diags.lighting)
+            .chain(&file_diags.fog)
+            .chain(&file_diags.water)
+            .chain(&file_diags.projectile_lighting)
+            .any(|d| {
+                d.message
+                    .contains("landscape_file is not supported in embedded plugin presets")
+            });
+        if uses_landscape_file {
+            anyhow::bail!(
+                "Embedded plugin presets cannot use `landscape_file`; use `landscape_tag` instead"
+            );
+        }
+        let report = mandrake_conf::validate_preset_toml_strict(
+            toml_text,
+            mandrake_conf::EMBEDDED_PRESET_TAG_NAME,
+        );
+        if report.error_count() > 0 {
+            let first = report
+                .diagnostics
+                .iter()
+                .find(|d| d.is_error())
+                .map_or("invalid preset", |d| d.message.as_str());
+            anyhow::bail!("Preset has strict validation error(s): {first}");
+        }
+
+        let header = if let Some(existing) = self.find_embedded_preset_tag() {
+            SBTagHeader {
+                name: encode_mac_roman_c_string(mandrake_conf::EMBEDDED_PRESET_TAG_NAME),
+                ..existing.header.clone()
+            }
+        } else {
+            let mut chosen = Self::DEFAULT_EMBEDDED_PRESET_TAG_ID;
+            if self.contains(TagKey::new(FourCC(*b"text"), chosen)) {
+                for n in 0u8..100 {
+                    let cand = FourCC([b'm', b'p', b'0' + (n / 10), b'0' + (n % 10)]);
+                    if !self.contains(TagKey::new(FourCC(*b"text"), cand)) {
+                        chosen = cand;
+                        break;
+                    }
+                }
+            }
+            SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_mac_roman_c_string(mandrake_conf::EMBEDDED_PRESET_TAG_NAME),
+                tag_type: FourCC(*b"text"),
+                tag_id: chosen,
+                tag_data_offset: 0,
+                tag_data_size: toml_text.len() as i32,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            }
+        };
+        let tag_id = header.tag_id;
+        self.upsert_tag(header, toml_text.as_bytes().to_vec());
+        Ok(tag_id)
+    }
 }
 
 pub fn make_m2_entry_tag(

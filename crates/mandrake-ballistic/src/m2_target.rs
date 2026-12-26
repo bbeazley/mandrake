@@ -58,24 +58,25 @@ pub fn resolve_m3_maps_dir(config_dir: Option<&Path>) -> PathBuf {
 }
 
 pub fn validate_myth2_dir(dir: Option<&Path>) -> bool {
-    let Some(dir) = dir else {
-        return false;
-    };
-    !engine_tag_files(dir, &[]).paths.is_empty()
+    mandrake_tag::tfl::Game::Myth2
+        .validate_game_dir(dir)
+        .is_valid()
 }
 
 pub fn read_myth2_dir_from_toml(toml_path: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(toml_path).ok()?;
-    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
-    let raw = doc.get("game")?.get("data")?.as_str()?.trim();
-    if raw.is_empty() {
-        return None;
+    let home = home_dir();
+    if let Some(dir) =
+        mandrake_conf::read_game_paths(&text, toml_path.parent(), home.as_deref()).myth2_data
+    {
+        return Some(dir);
     }
-    Some(expand_path_value(
-        raw,
-        toml_path.parent(),
-        home_dir().as_deref(),
-    ))
+    let doc = toml_edit::Document::parse(text).ok()?;
+    let legacy = mandrake_conf::table_at(&doc, &["game"])?
+        .get("data")?
+        .as_str()?
+        .trim();
+    (!legacy.is_empty()).then(|| expand_path_value(legacy, toml_path.parent(), home.as_deref()))
 }
 
 fn candidate_mandrake_toml_paths() -> Vec<PathBuf> {

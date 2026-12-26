@@ -2497,3 +2497,665 @@ intensity = 1.1
         );
     }
 }
+
+fn wrap_loose_tag_file(group: [u8; 4], id: [u8; 4], name: &str, payload: &[u8]) -> Vec<u8> {
+    let hdr = SBTagHeader {
+        identifier: 0,
+        flags: 0,
+        tag_type_idx: 0,
+        name: encode_c_string(name),
+        tag_type: FourCC(group),
+        tag_id: FourCC(id),
+        tag_data_offset: SBTagHeader::SIZE as i32,
+        tag_data_size: payload.len() as i32,
+        user_data: 0,
+        version: 1,
+        destination: 0,
+        owner_index: 0,
+        signature: SBTagHeader::SIGNATURE,
+    };
+    let mut out = Vec::with_capacity(SBTagHeader::SIZE + payload.len());
+    hdr.write(&mut out).expect("write loose SBTagHeader");
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn viewport_scene_applies_landscape_swaps_neutral_shading_water_riverbed_and_live_sync() {
+    let Some((device, queue)) = headless_device_queue() else {
+        return;
+    };
+    let tmp = TempDir::new("viewport_landscape_swaps");
+    let cat = build_synthetic_m2_dir(tmp.path(), &[]);
+    let cfg_dir = tmp.path().join("cfg");
+    let preset_dir = tmp.path().join("pack_presets");
+    fs::create_dir_all(preset_dir.join("colormaps")).expect("create colormaps dir");
+
+    let mut proj = M2PluginProject::new_empty();
+    let mut tinted_mesh_raw = make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT));
+    tinted_mesh_raw[0x5c..0x5e].copy_from_slice(&60_000u16.to_be_bytes());
+    tinted_mesh_raw[0x5e..0x60].copy_from_slice(&12_000u16.to_be_bytes());
+    tinted_mesh_raw[0x60..0x62].copy_from_slice(&4_000u16.to_be_bytes());
+    tinted_mesh_raw[0x64..0x66].copy_from_slice(&65_535u16.to_be_bytes());
+    tinted_mesh_raw[0x66..0x68].copy_from_slice(&28_000u16.to_be_bytes());
+    tinted_mesh_raw[0x68..0x6a].copy_from_slice(&8_000u16.to_be_bytes());
+    tinted_mesh_raw[0x1f0..0x1f2].copy_from_slice(&20_000u16.to_be_bytes());
+    tinted_mesh_raw[0x1f8..0x1fc].copy_from_slice(&0.35f32.to_bits().to_be_bytes());
+    let tinted_mesh = make_mesh_monolith_tag(*b"swpm", "Swap Map", tinted_mesh_raw);
+    proj.upsert_tag(tinted_mesh.header, tinted_mesh.data);
+
+    let unlit_tag = make_monolith_tag(
+        *b".256",
+        *b"ul01",
+        "Unlit Colormap",
+        make_synthetic_landscape_dot256([140, 140, 140]),
+    );
+    let waterbed_tag = make_monolith_tag(
+        *b".256",
+        *b"wb01",
+        "Waterbed Colormap",
+        make_synthetic_landscape_dot256([30, 90, 220]),
+    );
+    proj.upsert_tag(unlit_tag.header, unlit_tag.data);
+    proj.upsert_tag(waterbed_tag.header, waterbed_tag.data);
+
+    fs::write(
+        preset_dir.join("colormaps").join("unlit_raw.256"),
+        make_synthetic_landscape_dot256([190, 70, 210]),
+    )
+    .expect("write raw sidecar .256");
+    let loose_bed = wrap_loose_tag_file(
+        *b".256",
+        *b"bd01",
+        "Loose Riverbed",
+        &make_synthetic_landscape_dot256([20, 210, 165]),
+    );
+    fs::write(
+        preset_dir.join("colormaps").join("riverbed_loose.256"),
+        loose_bed,
+    )
+    .expect("write loose sidecar .256");
+    let mut wrong_dims = make_synthetic_landscape_dot256([250, 10, 10]);
+    wrong_dims[0x60..0x64].copy_from_slice(&4u32.to_be_bytes());
+    fs::write(
+        preset_dir.join("colormaps").join("wrong_dims.256"),
+        wrong_dims,
+    )
+    .expect("write mismatched .256");
+
+    let mut preset = M2PresetState::new_for_map(FourCC(*b"swpm"), "Swap Pack");
+    preset.loaded_path = Some(preset_dir.join("swap.preset.toml"));
+
+    let mut scene = M2ViewportScene::build_with_options(
+        &device,
+        &queue,
+        Some(&cat),
+        &proj,
+        Some(&cfg_dir),
+        FourCC(*b"swpm"),
+        &preset,
+        None,
+    )
+    .expect("build swap map scene");
+    assert!(!scene.is_neutral_landscape_shading_active());
+    assert!(!scene.is_water_landscape_swapped());
+    let stock_rgba = scene.landscape_rgba().expect("stock rgba").to_vec();
+    assert_eq!(scene.water_landscape_rgba(), Some(stock_rgba.as_slice()));
+    let orig_fog = scene.mesh().landscape_shading.fog;
+    assert_ne!(
+        scene.mesh().landscape_shading.dark_color[0],
+        scene.mesh().landscape_shading.dark_color[1]
+    );
+
+    preset.lighting_landscape_tag = Some("ul01".to_owned());
+    preset.default_neutral_landscape_shading = Some(true);
+    preset.neutral_landscape_shading = None;
+    scene.sync_preset_with_context(&device, &queue, Some(&cat), &proj, Some(&cfg_dir), &preset);
+    assert!(scene.is_neutral_landscape_shading_active());
+    let neut_dark = scene.mesh().landscape_shading.dark_color;
+    let neut_light = scene.mesh().landscape_shading.light_color;
+    assert_eq!(neut_dark[0], neut_dark[1]);
+    assert_eq!(neut_dark[1], neut_dark[2]);
+    assert_eq!(neut_light[0], neut_light[1]);
+    assert_eq!(neut_light[1], neut_light[2]);
+    assert_eq!(scene.mesh().landscape_shading.fog, orig_fog);
+    let ul01_rgba = scene.landscape_rgba().expect("ul01 rgba").to_vec();
+    assert_ne!(ul01_rgba, stock_rgba);
+    assert_eq!(ul01_rgba[0], ul01_rgba[1]);
+    assert_eq!(ul01_rgba[1], ul01_rgba[2]);
+
+    preset.neutral_landscape_shading = Some(false);
+    scene.sync_preset_with_context(&device, &queue, Some(&cat), &proj, Some(&cfg_dir), &preset);
+    assert!(!scene.is_neutral_landscape_shading_active());
+    assert_ne!(
+        scene.mesh().landscape_shading.dark_color[0],
+        scene.mesh().landscape_shading.dark_color[1]
+    );
+
+    preset.neutral_landscape_shading = Some(true);
+    scene.sync_preset_with_context(&device, &queue, Some(&cat), &proj, Some(&cfg_dir), &preset);
+    assert!(scene.is_neutral_landscape_shading_active());
+
+    preset.water_enabled = true;
+    preset.water_landscape_tag = Some("wb01".to_owned());
+    scene.sync_preset_with_context(&device, &queue, Some(&cat), &proj, Some(&cfg_dir), &preset);
+    assert!(scene.is_water_landscape_swapped());
+    let wb01_rgba = scene.landscape_rgba().expect("wb01 rgba").to_vec();
+    let preserved_water_rgba = scene
+        .water_landscape_rgba()
+        .expect("preserved stock water rgba")
+        .to_vec();
+    assert_ne!(wb01_rgba, ul01_rgba);
+    assert_ne!(wb01_rgba, preserved_water_rgba);
+    assert!(
+        wb01_rgba[2] > wb01_rgba[0],
+        "riverbed wb01 should have blue > red: {:?}",
+        &wb01_rgba[..4]
+    );
+
+    preset.water_enabled = false;
+    scene.sync_preset_with_context(&device, &queue, Some(&cat), &proj, Some(&cfg_dir), &preset);
+    assert!(!scene.is_water_landscape_swapped());
+    assert_eq!(scene.landscape_rgba(), Some(ul01_rgba.as_slice()));
+
+    preset.lighting_landscape_tag = None;
+    preset.lighting_landscape_file = Some("colormaps/unlit_raw.256".to_owned());
+    preset.water_enabled = false;
+    scene.sync_preset_with_context(&device, &queue, Some(&cat), &proj, Some(&cfg_dir), &preset);
+    let raw_file_rgba = scene.landscape_rgba().expect("raw file rgba").to_vec();
+    assert_ne!(raw_file_rgba, ul01_rgba);
+
+    preset.water_enabled = true;
+    preset.water_landscape_tag = None;
+    preset.water_landscape_file = Some("colormaps/riverbed_loose.256".to_owned());
+    scene.sync_preset_with_context(&device, &queue, Some(&cat), &proj, Some(&cfg_dir), &preset);
+    assert!(scene.is_water_landscape_swapped());
+    let loose_file_rgba = scene.landscape_rgba().expect("loose file rgba").to_vec();
+    assert_ne!(loose_file_rgba, raw_file_rgba);
+
+    preset.water_landscape_file = Some("colormaps/wrong_dims.256".to_owned());
+    scene.sync_preset_with_context(&device, &queue, Some(&cat), &proj, Some(&cfg_dir), &preset);
+    assert!(
+        !scene.is_water_landscape_swapped(),
+        "mismatched water .256 must fall back cleanly to lighting colormap"
+    );
+    assert_eq!(scene.landscape_rgba(), Some(raw_file_rgba.as_slice()));
+
+    let target = OffscreenTarget::new(&device, 96, 72);
+    let cam = EditorCamera::for_mesh(scene.mesh());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    scene.render_frame(
+        &device,
+        &queue,
+        &mut encoder,
+        &target.color_srgb,
+        &target.color_unorm,
+        &target.depth,
+        (96, 72),
+        &cam,
+        &ViewportDisplayOptions::default(),
+        0.0,
+    );
+    queue.submit([encoder.finish()]);
+    assert_eq!(
+        target
+            .readback_rgba(&device, &queue)
+            .expect("readback")
+            .len(),
+        96 * 72 * 4
+    );
+}
+
+#[test]
+fn stage_m2_preview_copies_nested_landscape_sidecars_and_blocks_escapes() {
+    let tmp = TempDir::new("stage_landscape_sidecars");
+    let user_cfg = tmp.path().join("user_cfg");
+    let preset_dir = tmp.path().join("author_presets");
+    fs::create_dir_all(preset_dir.join("sub")).expect("create author sub");
+    fs::create_dir_all(user_cfg.join("presets").join("beds")).expect("create user beds");
+
+    let unlit_bytes = make_synthetic_landscape_dot256([180, 175, 165]);
+    let bed_bytes = make_synthetic_landscape_dot256([35, 110, 185]);
+    fs::write(preset_dir.join("sub").join("unlit.256"), &unlit_bytes).expect("write unlit.256");
+    fs::write(
+        user_cfg.join("presets").join("beds").join("river.256"),
+        &bed_bytes,
+    )
+    .expect("write river.256");
+
+    let mut preset = M2PresetState::new_for_map(FourCC(*b"00tm"), "Sidecar Mod");
+    preset.loaded_path = Some(preset_dir.join("sidecar_mod.preset.toml"));
+    preset.lighting_enabled = false;
+    preset.dynamic_point_lights = false;
+    preset.lighting_landscape_file = Some("sub/unlit.256".to_owned());
+    preset.water_enabled = true;
+    preset.water_landscape_file = Some("beds/river.256".to_owned());
+
+    let cmd = build_m2_play_command(
+        Path::new("mandrake"),
+        Path::new("myth2_data"),
+        FourCC(*b"00tm"),
+        &["SidecarMod.tag".to_owned()],
+        &preset,
+    );
+    let cmd_str = cmd.display_command();
+    assert!(
+        cmd_str.contains("--lighting on") && cmd_str.contains("--lighting-light-intensity 0.0000"),
+        "swap-in landscape without custom ambient/point-lights must still enable --lighting on: {cmd_str}"
+    );
+
+    let stage_plugin = tmp.path().join("stage_plugin");
+    let staged_plugin = stage_m2_preview_into_dir(
+        &stage_plugin,
+        Some(&user_cfg),
+        &preset,
+        &["SidecarMod.tag".to_owned()],
+    )
+    .expect("stage plugin preview with .256 sidecars");
+    assert_eq!(
+        fs::read(stage_plugin.join("presets").join("sub").join("unlit.256")).expect("staged unlit"),
+        unlit_bytes
+    );
+    assert_eq!(
+        fs::read(stage_plugin.join("presets").join("beds").join("river.256")).expect("staged bed"),
+        bed_bytes
+    );
+    let sidecar_toml = fs::read_to_string(&staged_plugin.sidecar_path).expect("read sidecar");
+    assert!(validate_preset_toml_strict(&sidecar_toml, "preview.preset.toml").is_valid_strict());
+    assert!(sidecar_toml.contains("landscape_file = \"sub/unlit.256\""));
+    assert!(sidecar_toml.contains("landscape_file = \"beds/river.256\""));
+
+    let stage_stock = tmp.path().join("stage_stock");
+    let staged_stock = stage_m2_preview_into_dir(&stage_stock, Some(&user_cfg), &preset, &[])
+        .expect("stage stock preview with .256 sidecars");
+    let stock_conf = fs::read_to_string(&staged_stock.conf_path).expect("read stock mandrake.toml");
+    assert!(
+        stock_conf.contains("landscape_file = \"presets/sub/unlit.256\""),
+        "{stock_conf}"
+    );
+    assert!(
+        stock_conf.contains("landscape_file = \"presets/beds/river.256\""),
+        "{stock_conf}"
+    );
+    assert!(
+        stage_stock
+            .join("presets")
+            .join("sub")
+            .join("unlit.256")
+            .is_file()
+    );
+
+    let mut bad_preset = preset.clone();
+    bad_preset.lighting_landscape_file = Some("../escape.256".to_owned());
+    assert!(
+        stage_m2_preview_into_dir(
+            &tmp.path().join("stage_bad"),
+            Some(&user_cfg),
+            &bad_preset,
+            &["SidecarMod.tag".to_owned()],
+        )
+        .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let secret = tmp.path().join("outside_secret.256");
+        fs::write(&secret, &unlit_bytes).expect("write outside file");
+        let link_path = preset_dir.join("sub").join("escape_link.256");
+        std::os::unix::fs::symlink(&secret, &link_path).expect("create escape symlink");
+        let mut symlink_preset = preset;
+        symlink_preset.lighting_landscape_file = Some("sub/escape_link.256".to_owned());
+        assert!(
+            stage_m2_preview_into_dir(
+                &tmp.path().join("stage_symlink"),
+                Some(&user_cfg),
+                &symlink_preset,
+                &["SidecarMod.tag".to_owned()],
+            )
+            .is_err(),
+            "symlink escaping preset base directory must be rejected"
+        );
+    }
+}
+
+#[test]
+fn embedded_preset_text_tag_roundtrip_dirty_guard_and_preset_studio_widgets() {
+    let tmp = TempDir::new("embedded_preset_plugin");
+    let _ = build_synthetic_m2_dir(tmp.path(), &[]);
+
+    let mut app = BallisticApp::new_with_wgpu(None, None, None);
+    app.set_config_dir(None);
+    app.set_myth2_dir(tmp.path().to_path_buf());
+    app.set_editor_game(EditorGame::Myth2);
+
+    let mesh_tag = make_mesh_monolith_tag(
+        *b"eb01",
+        "Embedded Basin",
+        make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT)),
+    );
+    app.m2_studio_mut().plugin_project.name = "Embedded Preset Plugin".to_owned();
+    app.m2_studio_mut()
+        .plugin_project
+        .upsert_tag(mesh_tag.header, mesh_tag.data);
+    app.open_m2_map(FourCC(*b"eb01"));
+
+    {
+        let preset = &mut app.m2_studio_mut().preset;
+        preset.author = "Plugin Author".to_owned();
+        preset.sun_enabled = true;
+        preset.sun_softness = Some(1.75);
+        preset.neutral_landscape_shading = Some(true);
+        preset.lighting_landscape_file = Some("external/unlit.256".to_owned());
+    }
+    assert!(
+        app.embed_m2_preset_in_plugin().is_err(),
+        "embedded plugin presets must reject external landscape_file paths"
+    );
+
+    {
+        let preset = &mut app.m2_studio_mut().preset;
+        preset.lighting_landscape_file = None;
+        preset.lighting_landscape_tag = Some("ls01".to_owned());
+        preset.water_enabled = true;
+        preset.water_landscape_tag = Some("ls01".to_owned());
+    }
+    let text_id = app
+        .embed_m2_preset_in_plugin()
+        .expect("embed valid tag-based preset into plugin");
+    let embedded_tag = app
+        .m2_studio()
+        .plugin_project
+        .find_embedded_preset_tag()
+        .expect("find embedded preset text tag");
+    assert_eq!(embedded_tag.header.tag_id, text_id);
+    assert_eq!(
+        embedded_tag.header.name_as_str(),
+        mandrake_conf::EMBEDDED_PRESET_TAG_NAME
+    );
+
+    let plugin_path = tmp.path().join("embedded_preset.tag");
+    app.m2_studio_mut()
+        .plugin_project
+        .save_as(&plugin_path)
+        .expect("save plugin with embedded preset");
+
+    let mut clean_app = BallisticApp::new_with_wgpu(None, None, None);
+    clean_app.set_config_dir(None);
+    clean_app.set_myth2_dir(tmp.path().to_path_buf());
+    clean_app.set_editor_game(EditorGame::Myth2);
+    clean_app.open_m2_plugin_path(&plugin_path);
+    assert!(!clean_app.is_embedded_preset_confirm_open());
+    assert!(!clean_app.m2_studio().preset.dirty);
+    assert_eq!(clean_app.m2_studio().preset.author, "Plugin Author");
+    assert_eq!(clean_app.m2_studio().preset.sun_softness, Some(1.75));
+    assert_eq!(
+        clean_app.m2_studio().preset.neutral_landscape_shading,
+        Some(true)
+    );
+    assert_eq!(
+        clean_app
+            .m2_studio()
+            .preset
+            .lighting_landscape_tag
+            .as_deref(),
+        Some("ls01")
+    );
+    assert_eq!(
+        clean_app.m2_studio().preset.water_landscape_tag.as_deref(),
+        Some("ls01")
+    );
+
+    let mut dirty_app = BallisticApp::new_with_wgpu(None, None, None);
+    dirty_app.set_config_dir(None);
+    dirty_app.set_myth2_dir(tmp.path().to_path_buf());
+    dirty_app.set_editor_game(EditorGame::Myth2);
+    dirty_app.m2_studio_mut().preset.author = "Unsaved Local Edits".to_owned();
+    dirty_app.m2_studio_mut().preset.sun_enabled = true;
+    dirty_app.m2_studio_mut().preset.sun_softness = Some(0.25);
+    dirty_app.m2_studio_mut().preset.dirty = true;
+
+    dirty_app.open_m2_plugin_path(&plugin_path);
+    assert!(dirty_app.is_embedded_preset_confirm_open());
+    assert!(dirty_app.m2_studio().preset.dirty);
+    assert_eq!(dirty_app.m2_studio().preset.author, "Unsaved Local Edits");
+    assert!(
+        dirty_app
+            .m2_studio()
+            .preset
+            .to_preset_toml()
+            .contains("sun_softness = 0.250")
+    );
+
+    assert!(dirty_app.confirm_pending_embedded_preset(false));
+    assert!(!dirty_app.is_embedded_preset_confirm_open());
+    assert!(dirty_app.m2_studio().preset.dirty);
+    assert_eq!(dirty_app.m2_studio().preset.author, "Unsaved Local Edits");
+
+    dirty_app.open_m2_plugin_path(&plugin_path);
+    assert!(dirty_app.is_embedded_preset_confirm_open());
+    assert!(dirty_app.confirm_pending_embedded_preset(true));
+    assert!(!dirty_app.m2_studio().preset.dirty);
+    assert_eq!(dirty_app.m2_studio().preset.author, "Plugin Author");
+    assert_eq!(dirty_app.m2_studio().preset.sun_softness, Some(1.75));
+
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+    clean_app.m2_studio_mut().show_preset_studio = true;
+    clean_app.m2_studio_mut().preset.lighting_enabled = true;
+    clean_app.m2_studio_mut().preset.fog_mode = M2PresetFogMode::HeightFog;
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 960.0))),
+        time: Some(0.5),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| {
+        clean_app.render_root_ui(ui);
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+fn myth2_dir_discovery_reads_myth2_data_legacy_fallback_and_validates_patches() {
+    use mandrake_ballistic::data_dir::read_myth3_dir_from_toml;
+    use mandrake_ballistic::m2_target::{read_myth2_dir_from_toml, validate_myth2_dir};
+    use mandrake_tag::tag_files::{REQUIRED_PATCHES, TYPE_PATCH};
+
+    let tmp = TempDir::new("m2_discovery_validation");
+    let modern_conf = tmp.path().join("modern_mandrake.toml");
+    fs::write(
+        &modern_conf,
+        r#"[game]
+myth2_data = "m2_modern"
+data = "m2_legacy"
+myth3_data = "m3_modern"
+"#,
+    )
+    .expect("write modern conf");
+    assert_eq!(
+        read_myth2_dir_from_toml(&modern_conf),
+        Some(tmp.path().join("m2_modern"))
+    );
+    assert_eq!(
+        read_myth3_dir_from_toml(&modern_conf),
+        Some(tmp.path().join("m3_modern"))
+    );
+
+    let legacy_conf = tmp.path().join("legacy_mandrake.toml");
+    fs::write(
+        &legacy_conf,
+        r#"[game]
+data = "m2_legacy_only"
+"#,
+    )
+    .expect("write legacy conf");
+    assert_eq!(
+        read_myth2_dir_from_toml(&legacy_conf),
+        Some(tmp.path().join("m2_legacy_only"))
+    );
+    assert_eq!(
+        read_myth3_dir_from_toml(&legacy_conf),
+        None,
+        "legacy [game].data is a Myth II fallback and must not be read as myth3_data"
+    );
+
+    let m2_root = tmp.path().join("myth2_install");
+    let _ = build_synthetic_m2_dir(&m2_root, &[]);
+    assert!(
+        !validate_myth2_dir(Some(&m2_root)),
+        "unpatched Myth II folder missing required patch monoliths must fail validation"
+    );
+
+    for patch_name in REQUIRED_PATCHES {
+        let patch_hdr = SBMonoHeader {
+            r#type: TYPE_PATCH,
+            version: 1,
+            name: encode_c_string(patch_name),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [0; 4],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let bytes = write_monolith(&patch_hdr, &[], &[]).expect("write patch monolith");
+        fs::write(m2_root.join("plugins").join(patch_name), bytes).expect("write patch file");
+    }
+    assert!(validate_myth2_dir(Some(&m2_root)));
+}
+
+#[test]
+fn switching_m2_maps_and_opening_plugins_preserves_multi_map_presets_and_dirty_flag() {
+    let tmp = TempDir::new("multi_map_preset_safety");
+    let _ = build_synthetic_m2_dir(tmp.path(), &[]);
+
+    let mut app = BallisticApp::new_with_wgpu(None, None, None);
+    app.set_config_dir(None);
+    app.set_myth2_dir(tmp.path().to_path_buf());
+    app.set_editor_game(EditorGame::Myth2);
+
+    let map_b = make_mesh_monolith_tag(
+        *b"m900",
+        "Second Map",
+        make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT)),
+    );
+    app.m2_studio_mut()
+        .plugin_project
+        .upsert_tag(map_b.header, map_b.data);
+
+    let sidecar_path = tmp.path().join("multi.preset.toml");
+    let initial_toml = r#"schema_version = 1
+plugin = "Multi-Map Pack"
+
+[meta]
+author = "Pack Author"
+
+[lighting.map.00tm]
+darkness = 0.2500
+ambient_color = [0.5000, 0.5500, 0.7000]
+
+[lighting.map.m900]
+darkness = 0.7500
+ambient_color = [0.3000, 0.3500, 0.6000]
+
+[lighting.map.othr]
+darkness = 0.5000
+"#;
+    fs::write(&sidecar_path, initial_toml).expect("write multi-map sidecar");
+
+    app.open_m2_map(FourCC(*b"00tm"));
+    let (loaded, rep) = M2PresetState::load_from_path(&sidecar_path, Some(FourCC(*b"00tm")))
+        .expect("load multi-map preset");
+    assert!(rep.is_valid_strict());
+    app.m2_studio_mut().preset = loaded;
+
+    app.m2_studio_mut().preset.darkness = 0.35;
+    app.m2_studio_mut().preset.dirty = true;
+
+    app.open_m2_map(FourCC(*b"m900"));
+    assert_eq!(app.m2_studio().preset.mesh_id, FourCC(*b"m900"));
+    assert!(
+        (app.m2_studio().preset.darkness - 0.75).abs() < 1e-4,
+        "switching to Map B must hydrate Map B's settings, not overwrite with Map A's darkness: {}",
+        app.m2_studio().preset.darkness
+    );
+    assert_eq!(
+        app.m2_studio().preset.loaded_path.as_deref(),
+        Some(sidecar_path.as_path())
+    );
+    assert!(app.m2_studio().preset.dirty);
+
+    app.m2_studio_mut().preset.water_enabled = true;
+    app.m2_studio_mut().preset.water.turbidity = 0.65;
+
+    app.open_m2_map(FourCC(*b"00tm"));
+    assert_eq!(app.m2_studio().preset.mesh_id, FourCC(*b"00tm"));
+    assert!((app.m2_studio().preset.darkness - 0.35).abs() < 1e-4);
+    assert!(app.m2_studio().preset.dirty);
+
+    let merged_toml = app.m2_studio().preset.to_preset_toml();
+    assert!(
+        validate_preset_toml_strict(&merged_toml, "multi.preset.toml").is_valid_strict(),
+        "{merged_toml}"
+    );
+    assert!(merged_toml.contains("darkness = 0.3500"), "{merged_toml}");
+    assert!(merged_toml.contains("darkness = 0.7500"), "{merged_toml}");
+    assert!(merged_toml.contains("darkness = 0.5000"), "{merged_toml}");
+    assert!(merged_toml.contains("[water.map.m900]"), "{merged_toml}");
+    assert!(merged_toml.contains("turbidity = 0.650"), "{merged_toml}");
+
+    let mut plain_proj = M2PluginProject::new_empty();
+    plain_proj.name = "Plain Plugin".to_owned();
+    let plain_mesh = make_mesh_monolith_tag(
+        *b"pl01",
+        "Plain Map",
+        make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT)),
+    );
+    plain_proj.upsert_tag(plain_mesh.header, plain_mesh.data);
+    let plain_path = tmp.path().join("plain.tag");
+    plain_proj.save_as(&plain_path).expect("save plain plugin");
+
+    app.open_m2_plugin_path(&plain_path);
+    assert!(
+        app.m2_studio().preset.dirty,
+        "opening a .tag plugin without discarding must not silently clear preset.dirty"
+    );
+
+    app.reset_m2_plugin_project();
+    assert!(
+        app.m2_studio().preset.dirty,
+        "resetting plugin project must not silently clear preset.dirty"
+    );
+}
+
+#[test]
+fn clearing_m2_projectile_collection_resets_sequence_indices_to_minus_one() {
+    let mut proj_raw = make_synthetic_proj_bytes();
+    proj_raw[0x04..0x08].copy_from_slice(b"sp01");
+    proj_raw[0x08..0x0a].copy_from_slice(&2i16.to_be_bytes());
+    proj_raw[0x0a..0x0c].copy_from_slice(&5i16.to_be_bytes());
+    proj_raw[0x0c..0x0e].copy_from_slice(&9i16.to_be_bytes());
+
+    let mut sess = M2TagEditorSession::from_bytes(FourCC(*b"proj"), FourCC(*b"pr01"), &proj_raw)
+        .expect("parse proj")
+        .expect("proj session");
+    assert_eq!(sess.serialize_bytes().expect("unmodified proj"), proj_raw);
+
+    if let M2TagEditorKind::Projectile(p) = &mut sess.state {
+        assert_eq!(p.collection, Some(FourCC(*b"sp01")));
+        assert_eq!(p.sequences, [2, 5, 9]);
+        p.collection = None;
+    } else {
+        panic!("expected projectile editor");
+    }
+
+    let cleared = sess
+        .serialize_bytes()
+        .expect("serialize cleared collection proj");
+    assert_eq!(&cleared[0x04..0x08], &[0xff, 0xff, 0xff, 0xff]);
+    assert_eq!(i16::from_be_bytes([cleared[0x08], cleared[0x09]]), -1);
+    assert_eq!(i16::from_be_bytes([cleared[0x0a], cleared[0x0b]]), -1);
+    assert_eq!(i16::from_be_bytes([cleared[0x0c], cleared[0x0d]]), -1);
+}

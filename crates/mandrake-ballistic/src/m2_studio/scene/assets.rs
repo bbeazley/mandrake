@@ -1,26 +1,31 @@
 use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 use mandrake_common::FourCC;
+use mandrake_conf::preset_sidecar::parse_fourcc_mac_roman;
 use mandrake_m3_render::M3LocalBounds;
 use mandrake_render::{
     BillboardRenderer, LandscapeTexture, ModelMesh, ModelRenderer, PointLight, TerrainMesh,
     TerrainRenderer, create_atlas_from_images_with_offsets,
 };
 use mandrake_tag::collection::{CollectionTag, TerrainTexture};
+use mandrake_tag::header::SBTagHeader;
 use mandrake_tag::media::MediaDefinition;
 use mandrake_tag::mesh::{MarkerPaletteEntry, MeshTag};
 use mandrake_tag::object::ObjectDefinition;
 use mandrake_tag::projectile::ProjectileDefinition;
 use mandrake_tag::scenery::SceneryTag;
 use mandrake_tag::unit::UnitTag;
-use mandrake_tag::{GeometryTag, ModelTag};
+use mandrake_tag::{GeometryTag, LandscapeShading, ModelTag};
 use mandrake_view::landscape::LandscapeTexels;
 use mandrake_view::media::{MediaSurface, MediaWobble};
 use mandrake_view::water::light_from_angles;
+use tracing::warn;
 
 use crate::catalog::TagKey;
 use crate::m2_studio::catalog::{M2Catalog, M2PluginProject};
-use crate::m2_studio::preset::M2PresetState;
+use crate::m2_studio::preset::{M2PresetState, load_preset_landscape_sidecar_bytes};
 use crate::m2_target::decode_m2_sprite_frame;
 use crate::overlays::default_marker_local_bounds;
 
@@ -36,6 +41,140 @@ pub(super) struct MarkerCounts {
     pub(super) other_markers: usize,
     pub(super) unit_sprites: usize,
     pub(super) scenery_sprites: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PresetLandscapeSpec {
+    Tag(String),
+    File(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ActiveLandscapeKey {
+    pub(super) water_source: Option<PresetLandscapeSpec>,
+    pub(super) lighting_source: Option<PresetLandscapeSpec>,
+    pub(super) neutral_shading: bool,
+    pub(super) preset_loaded_dir: Option<PathBuf>,
+}
+
+impl ActiveLandscapeKey {
+    pub(super) fn from_preset(preset: &M2PresetState) -> Self {
+        let water_source = if preset.water_enabled {
+            if let Some(tag) = preset
+                .water_landscape_tag
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                Some(PresetLandscapeSpec::Tag(tag.to_owned()))
+            } else {
+                preset
+                    .water_landscape_file
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|rel| PresetLandscapeSpec::File(rel.to_owned()))
+            }
+        } else {
+            None
+        };
+        let lighting_source = if let Some(tag) = preset
+            .lighting_landscape_tag
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            Some(PresetLandscapeSpec::Tag(tag.to_owned()))
+        } else {
+            preset
+                .lighting_landscape_file
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|rel| PresetLandscapeSpec::File(rel.to_owned()))
+        };
+        let preset_loaded_dir = preset
+            .loaded_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        Self {
+            water_source,
+            lighting_source,
+            neutral_shading: preset.effective_neutral_landscape_shading(),
+            preset_loaded_dir,
+        }
+    }
+}
+
+pub(super) struct EffectiveLandscape {
+    pub(super) texels: Option<LandscapeTexels>,
+    pub(super) rgba: Option<Vec<u8>>,
+    pub(super) water_map_rgba: Option<Vec<u8>>,
+    pub(super) gpu: Option<LandscapeTexture>,
+}
+
+pub fn neutral_rgb16([r, g, b]: [u16; 3]) -> [u16; 3] {
+    let l = ((30 * u32::from(r) + 59 * u32::from(g) + 11 * u32::from(b) + 50) / 100)
+        .min(u32::from(u16::MAX)) as u16;
+    [l, l, l]
+}
+
+pub fn neutralize_landscape_shading(shading: &mut LandscapeShading) {
+    shading.dark_color = neutral_rgb16(shading.dark_color);
+    shading.light_color = neutral_rgb16(shading.light_color);
+}
+
+pub fn extract_dot256_payload(bytes: &[u8]) -> Result<&[u8], String> {
+    if bytes.len() >= SBTagHeader::SIZE {
+        let mut cursor = Cursor::new(&bytes[..SBTagHeader::SIZE]);
+        if let Ok(header) = SBTagHeader::read(&mut cursor)
+            && header.signature == SBTagHeader::SIGNATURE
+        {
+            if header.tag_type != FourCC(*b".256") {
+                return Err(format!(
+                    "loose tag header has type `{}`, expected `.256`",
+                    header.tag_type
+                ));
+            }
+            let start = usize::try_from(header.tag_data_offset)
+                .ok()
+                .filter(|&off| off >= SBTagHeader::SIZE && off <= bytes.len())
+                .ok_or_else(|| "invalid loose .256 tag_data_offset".to_owned())?;
+            let slice = &bytes[start..];
+            let sz = usize::try_from(header.tag_data_size)
+                .ok()
+                .filter(|&sz| sz > 0 && sz <= slice.len())
+                .ok_or_else(|| "truncated loose .256 tag payload".to_owned())?;
+            return Ok(&slice[..sz]);
+        }
+    }
+    Ok(bytes)
+}
+
+pub fn decode_landscape_dot256_strict(
+    bytes: &[u8],
+    submesh_w: u16,
+    submesh_h: u16,
+) -> Result<TerrainTexture, String> {
+    let payload = extract_dot256_payload(bytes)?;
+    let expected_sections = 2usize
+        .checked_mul(usize::from(submesh_w))
+        .and_then(|v| v.checked_mul(usize::from(submesh_h)))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("invalid mesh submesh dimensions {submesh_w}x{submesh_h}"))?;
+    if payload.len() < TerrainTexture::HDR + 1024 {
+        return Err(format!(
+            ".256 payload too small ({} bytes, expected >= {})",
+            payload.len(),
+            TerrainTexture::HDR + 1024
+        ));
+    }
+    let sections = i32::from_be_bytes([payload[96], payload[97], payload[98], payload[99]]);
+    if sections < 0 || sections as usize != expected_sections {
+        return Err(format!(
+            "landscape .256 has {sections} section(s), expected {expected_sections} for {submesh_w}x{submesh_h} submeshes"
+        ));
+    }
+    TerrainTexture::from_dot256_strict(payload, u32::from(submesh_w), u32::from(submesh_h))
+        .map_err(|e| e.to_string())
 }
 
 pub(super) fn resolve_bytes(
@@ -67,29 +206,104 @@ pub(super) fn resolve_media_surface(
     has_media_cells.then(MediaSurface::default)
 }
 
-pub(super) fn load_landscape(
+pub(super) fn load_stock_landscape(
     catalog: Option<&M2Catalog>,
     project: &M2PluginProject,
     mesh: &MeshTag,
+) -> Option<TerrainTexture> {
+    let key = TagKey::new(FourCC(*b".256"), mesh.landscape_tag);
+    let bytes = resolve_bytes(catalog, project, key)?;
+    TerrainTexture::from_dot256(&bytes, u32::from(mesh.submesh_w), u32::from(mesh.submesh_h)).ok()
+}
+
+fn load_override_texture(
+    spec: &PresetLandscapeSpec,
+    catalog: Option<&M2Catalog>,
+    project: &M2PluginProject,
+    preset: &M2PresetState,
+    user_config_dir: Option<&Path>,
+    mesh: &MeshTag,
+) -> Result<TerrainTexture, String> {
+    let raw = match spec {
+        PresetLandscapeSpec::Tag(raw_tag) => {
+            let tag_id = parse_fourcc_mac_roman(raw_tag)?;
+            resolve_bytes(catalog, project, TagKey::new(FourCC(*b".256"), tag_id))
+                .ok_or_else(|| format!(".256 tag `{raw_tag}` not found in active archives"))?
+        }
+        PresetLandscapeSpec::File(rel_path) => load_preset_landscape_sidecar_bytes(
+            rel_path,
+            preset.loaded_path.as_deref(),
+            user_config_dir,
+        )?,
+    };
+    decode_landscape_dot256_strict(&raw, mesh.submesh_w, mesh.submesh_h)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_effective_landscape(
+    catalog: Option<&M2Catalog>,
+    project: &M2PluginProject,
+    user_config_dir: Option<&Path>,
+    preset: &M2PresetState,
+    key: &ActiveLandscapeKey,
+    mesh: &MeshTag,
+    stock_landscape: Option<&TerrainTexture>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     terrain_renderer: &TerrainRenderer,
-) -> (
-    Option<LandscapeTexels>,
-    Option<Vec<u8>>,
-    Option<LandscapeTexture>,
-) {
-    let key = TagKey::new(FourCC(*b".256"), mesh.landscape_tag);
-    let Some(bytes) = resolve_bytes(catalog, project, key) else {
-        return (None, None, None);
+) -> EffectiveLandscape {
+    let mut active_tex: Option<TerrainTexture> = None;
+    let mut water_color_texture: Option<&TerrainTexture> = None;
+
+    if let Some(water_spec) = key.water_source.as_ref() {
+        match load_override_texture(water_spec, catalog, project, preset, user_config_dir, mesh) {
+            Ok(tex) => {
+                water_color_texture =
+                    stock_landscape.filter(|s| (s.width, s.height) == (tex.width, tex.height));
+                active_tex = Some(tex);
+            }
+            Err(err) => {
+                warn!(
+                    "Water landscape override for mesh '{}' failed ({err}); falling back",
+                    mesh.mesh_id
+                );
+            }
+        }
+    }
+
+    if active_tex.is_none()
+        && let Some(light_spec) = key.lighting_source.as_ref()
+    {
+        match load_override_texture(light_spec, catalog, project, preset, user_config_dir, mesh) {
+            Ok(tex) => {
+                active_tex = Some(tex);
+            }
+            Err(err) => {
+                warn!(
+                    "Lighting landscape override for mesh '{}' failed ({err}); falling back to stock landscape",
+                    mesh.mesh_id
+                );
+            }
+        }
+    }
+
+    if active_tex.is_none() {
+        active_tex = stock_landscape.cloned();
+    }
+
+    let Some(tex) = active_tex else {
+        return EffectiveLandscape {
+            texels: None,
+            rgba: None,
+            water_map_rgba: None,
+            gpu: None,
+        };
     };
-    let Ok(tex) =
-        TerrainTexture::from_dot256(&bytes, u32::from(mesh.submesh_w), u32::from(mesh.submesh_h))
-    else {
-        return (None, None, None);
-    };
+
     let texels = LandscapeTexels::new(&tex, &mesh.landscape_shading);
     let rgba = texels.rgba(&[]);
+    let water_map_rgba = water_color_texture
+        .map(|stock| LandscapeTexels::new(stock, &mesh.landscape_shading).rgba(&[]));
     let gpu = terrain_renderer.create_landscape_texture(
         device,
         queue,
@@ -97,7 +311,12 @@ pub(super) fn load_landscape(
         texels.height,
         &rgba,
     );
-    (Some(texels), Some(rgba), Some(gpu))
+    EffectiveLandscape {
+        texels: Some(texels),
+        rgba: Some(rgba),
+        water_map_rgba,
+        gpu: Some(gpu),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

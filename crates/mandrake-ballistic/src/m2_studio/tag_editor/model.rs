@@ -335,6 +335,10 @@ impl M2EditableProjectile {
             write_be_i16(&mut out, 0x08, self.sequences[0]);
             write_be_i16(&mut out, 0x0a, self.sequences[1]);
             write_be_i16(&mut out, 0x0c, self.sequences[2]);
+        } else {
+            write_be_i16(&mut out, 0x08, -1);
+            write_be_i16(&mut out, 0x0a, -1);
+            write_be_i16(&mut out, 0x0c, -1);
         }
         write_opt_fourcc(&mut out, 0x10, self.detonation_group);
         write_opt_fourcc(&mut out, 0x1c, self.object);

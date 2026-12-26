@@ -1,12 +1,121 @@
 use egui::RichText;
+use mandrake_common::desktop::open_url;
 use mandrake_render::{AO_RADIUS_MAX, AO_RADIUS_MIN, AO_STRENGTH_MAX, AO_STRENGTH_MIN, AoQuality};
 use mandrake_view::water::WaterColorMode;
 
-use crate::app::{BallisticApp, badge};
+use crate::app::{BallisticApp, M2LandscapePickTarget, PendingAction, badge};
 use crate::m2_studio::preset::{
     M2PresetFogMode, M2PresetState, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN, PresetSeverity,
 };
 use crate::theme::BallisticPalette;
+
+fn render_landscape_override_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    tag_slot: &mut Option<String>,
+    file_slot: &mut Option<String>,
+    preset_changed: &mut bool,
+    browse_clicked: &mut bool,
+) {
+    let mode_id = ui.make_persistent_id((id_salt, "landscape_mode"));
+    let stored_mode = ui.ctx().data(|d| d.get_temp::<u8>(mode_id)).unwrap_or(0);
+    let mut active_mode = if tag_slot.is_some() {
+        1u8
+    } else if file_slot.is_some() {
+        2u8
+    } else {
+        stored_mode
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        if ui.selectable_label(active_mode == 0, "Stock").clicked() {
+            if tag_slot.take().is_some() | file_slot.take().is_some() {
+                *preset_changed = true;
+            }
+            active_mode = 0;
+        }
+        if ui
+            .selectable_label(active_mode == 1, "Tag (.256)")
+            .on_hover_text("Swap terrain colormap from a .256 tag in active archives/packs")
+            .clicked()
+        {
+            if file_slot.take().is_some() {
+                *preset_changed = true;
+            }
+            active_mode = 1;
+        }
+        if ui
+            .selectable_label(active_mode == 2, "File (.256)")
+            .on_hover_text("Swap terrain colormap from a relative .256 sidecar file")
+            .clicked()
+        {
+            if tag_slot.take().is_some() {
+                *preset_changed = true;
+            }
+            active_mode = 2;
+        }
+    });
+
+    match active_mode {
+        1 => {
+            let mut tag_buf = tag_slot.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label("Tag ID");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut tag_buf)
+                        .char_limit(4)
+                        .desired_width(68.0)
+                        .hint_text("4CC"),
+                );
+                if resp.changed() {
+                    *file_slot = None;
+                    *tag_slot = (!tag_buf.is_empty()).then_some(tag_buf);
+                    *preset_changed = true;
+                }
+                if ui
+                    .add_enabled(tag_slot.is_some(), egui::Button::new("Clear").small())
+                    .clicked()
+                {
+                    *tag_slot = None;
+                    active_mode = 0;
+                    *preset_changed = true;
+                }
+            });
+        }
+        2 => {
+            let mut file_buf = file_slot.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                let text_w = (ui.available_width() - 108.0).max(90.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut file_buf)
+                        .desired_width(text_w)
+                        .hint_text("colormaps/map.256"),
+                );
+                if resp.changed() {
+                    *tag_slot = None;
+                    *file_slot = (!file_buf.is_empty()).then_some(file_buf);
+                    *preset_changed = true;
+                }
+                if ui.small_button("Browse...").clicked() {
+                    *browse_clicked = true;
+                }
+                if ui
+                    .add_enabled(file_slot.is_some(), egui::Button::new("Clear").small())
+                    .clicked()
+                {
+                    *file_slot = None;
+                    active_mode = 0;
+                    *preset_changed = true;
+                }
+            });
+        }
+        _ => {}
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(mode_id, active_mode));
+}
 
 impl BallisticApp {
     pub(crate) fn render_m2_preset_studio_panel(&mut self, ui: &mut egui::Ui) {
@@ -14,6 +123,15 @@ impl BallisticApp {
         let palette = BallisticPalette::for_ui(ui);
         let mut preset_changed = false;
         let mut client_preview_changed = false;
+        let mut browse_landscape: Option<M2LandscapePickTarget> = None;
+        let mut open_homepage_err: Option<String> = None;
+        let mut do_embed_in_plugin = false;
+        let mut do_load_embedded = false;
+        let has_embedded_tag = self
+            .m2_studio
+            .plugin_project
+            .find_embedded_preset_tag()
+            .is_some();
 
         ui.horizontal(|ui| {
             ui.heading("Preset Studio");
@@ -87,6 +205,27 @@ impl BallisticApp {
                                 preset_changed |= ui.text_edit_singleline(&mut p.version).changed();
                                 ui.end_row();
 
+                                ui.label("Homepage");
+                                ui.horizontal(|ui| {
+                                    let w = (ui.available_width() - 48.0).max(80.0);
+                                    preset_changed |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut p.homepage)
+                                                .desired_width(w)
+                                                .hint_text("https://..."),
+                                        )
+                                        .changed();
+                                    let has_url = !p.homepage.trim().is_empty();
+                                    if ui
+                                        .add_enabled(has_url, egui::Button::new("Open").small())
+                                        .clicked()
+                                        && let Err(err) = open_url(p.homepage.trim())
+                                    {
+                                        open_homepage_err = Some(err);
+                                    }
+                                });
+                                ui.end_row();
+
                                 ui.label("Notes");
                                 preset_changed |= ui.text_edit_singleline(&mut p.notes).changed();
                                 ui.end_row();
@@ -124,6 +263,32 @@ impl BallisticApp {
                                         .text("Shadows"),
                                 )
                                 .changed();
+                            ui.horizontal(|ui| {
+                                let mut softness = p.effective_sun_softness();
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut softness, 0.0..=3.0)
+                                            .text("Softness"),
+                                    )
+                                    .changed()
+                                {
+                                    p.sun_softness = Some(softness.clamp(0.0, 3.0));
+                                    preset_changed = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        p.sun_softness.is_some(),
+                                        egui::Button::new("Auto").small(),
+                                    )
+                                    .on_hover_text(
+                                        "Clear per-map sun_softness override and inherit default",
+                                    )
+                                    .clicked()
+                                {
+                                    p.sun_softness = None;
+                                    preset_changed = true;
+                                }
+                            });
                             ui.horizontal(|ui| {
                                 ui.label("Sun Color");
                                 preset_changed |=
@@ -164,6 +329,45 @@ impl BallisticApp {
                         {
                             p.has_light_intensity_override = true;
                             preset_changed = true;
+                        }
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("Neutral Shading")
+                                .on_hover_text("Desaturate baked mesh landscape dark/light tint colors");
+                            let inherited = if p.default_neutral_landscape_shading == Some(true) {
+                                "Auto (On)"
+                            } else {
+                                "Auto (Off)"
+                            };
+                            for (val, lbl) in [
+                                (None, inherited),
+                                (Some(true), "On"),
+                                (Some(false), "Off"),
+                            ] {
+                                if ui
+                                    .selectable_label(p.neutral_landscape_shading == val, lbl)
+                                    .clicked()
+                                    && p.neutral_landscape_shading != val
+                                {
+                                    p.neutral_landscape_shading = val;
+                                    preset_changed = true;
+                                }
+                            }
+                        });
+
+                        let mut browse_light = false;
+                        render_landscape_override_picker(
+                            ui,
+                            "m2_lighting_landscape",
+                            "Colormap",
+                            &mut p.lighting_landscape_tag,
+                            &mut p.lighting_landscape_file,
+                            &mut preset_changed,
+                            &mut browse_light,
+                        );
+                        if browse_light {
+                            browse_landscape = Some(M2LandscapePickTarget::Lighting);
                         }
                     });
 
@@ -261,6 +465,22 @@ impl BallisticApp {
                         preset_changed |= ui
                             .checkbox(&mut p.water_enabled, "Enable Enhanced Water")
                             .changed();
+
+                        let mut browse_water = false;
+                        render_landscape_override_picker(
+                            ui,
+                            "m2_water_landscape",
+                            "Riverbed",
+                            &mut p.water_landscape_tag,
+                            &mut p.water_landscape_file,
+                            &mut preset_changed,
+                            &mut browse_water,
+                        );
+                        if browse_water {
+                            browse_landscape = Some(M2LandscapePickTarget::Water);
+                        }
+                        ui.separator();
+
                         ui.add_enabled_ui(p.water_enabled, |ui| {
                             preset_changed |= ui
                                 .checkbox(&mut p.water.physical, "Physical Optics")
@@ -503,6 +723,30 @@ impl BallisticApp {
                     if ui.button("Export *.preset.toml...").clicked() {
                         self.trigger_save_m2_preset(&ctx);
                     }
+                    let embed_lbl = if has_embedded_tag {
+                        "Update Plugin Preset"
+                    } else {
+                        "Embed in Plugin"
+                    };
+                    if ui
+                        .button(embed_lbl)
+                        .on_hover_text(
+                            "Embed or update `mandrake.preset.toml` as a `text` tag inside the active Myth II .tag plugin (`landscape_tag` only; `landscape_file` is rejected)",
+                        )
+                        .clicked()
+                    {
+                        do_embed_in_plugin = true;
+                    }
+                    if has_embedded_tag
+                        && ui
+                            .button("Load Plugin Preset")
+                            .on_hover_text(
+                                "Load the embedded `mandrake.preset.toml` text tag from the active Myth II plugin",
+                            )
+                            .clicked()
+                    {
+                        do_load_embedded = true;
+                    }
                 });
 
                 if let Some(report) = &self.m2_studio.preset_report
@@ -541,12 +785,24 @@ impl BallisticApp {
                 }
             });
 
+        if let Some(err) = open_homepage_err {
+            self.error_banner = Some(err);
+        }
+        if let Some(target) = browse_landscape {
+            self.trigger_pick_m2_landscape_file(&ctx, target);
+        }
         if preset_changed {
             self.m2_studio.preset.dirty = true;
             self.m2_studio.preset_report = Some(self.m2_studio.preset.validate());
-            self.viewport.sync_m2_preset(&self.m2_studio.preset);
+            self.sync_m2_viewport_preset();
         } else if client_preview_changed {
-            self.viewport.sync_m2_preset(&self.m2_studio.preset);
+            self.sync_m2_viewport_preset();
+        }
+        if do_embed_in_plugin {
+            let _ = self.embed_m2_preset_in_plugin();
+        }
+        if do_load_embedded {
+            self.request_guarded_action(PendingAction::M2LoadEmbeddedPreset, &ctx);
         }
     }
 }

@@ -12,9 +12,13 @@ pub use linter::{
     M2LintCategory, M2LintIssue, M2LintReport, M2LintSeverity, M2LintTarget, lint_m2_mesh,
 };
 pub use preset::{
-    M2PresetFogMode, M2PresetState, PresetDiagnostic, PresetSeverity, PresetValidationReport,
-    StagedM2PreviewConfig, build_m2_play_command, stage_m2_preview_config_dir,
-    stage_m2_preview_into_dir, validate_preset_toml_strict,
+    EMBEDDED_PRESET_TAG_NAME, M2PresetFogMode, M2PresetState, PresetDiagnostic, PresetSeverity,
+    PresetValidationReport, StagedM2PreviewConfig, build_m2_play_command,
+    load_preset_landscape_sidecar_bytes, resolve_preset_landscape_sidecar_path,
+    stage_m2_preview_config_dir, stage_m2_preview_into_dir, validate_preset_toml_strict,
 };
-pub use scene::{M2PickedMarker, M2SceneStats, M2ViewportScene};
+pub use scene::{
+    M2PickedMarker, M2SceneStats, M2ViewportScene, decode_landscape_dot256_strict,
+    extract_dot256_payload, neutral_rgb16, neutralize_landscape_shading,
+};
 pub use tag_editor::{M2TagEditorKind, M2TagEditorSession, M2TagEditorUiOutcome};

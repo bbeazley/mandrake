@@ -308,11 +308,23 @@ impl BallisticApp {
                                 ui.end_row();
 
                                 ui.label("URL / Description");
-                                ui.add(
-                                    egui::TextEdit::singleline(url_input)
-                                        .char_limit(63)
-                                        .desired_width(360.0),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(url_input)
+                                            .char_limit(63)
+                                            .desired_width(300.0),
+                                    );
+                                    let trimmed_url = url_input.trim();
+                                    let is_web_url = trimmed_url.starts_with("http://")
+                                        || trimmed_url.starts_with("https://");
+                                    if ui
+                                        .add_enabled(is_web_url, egui::Button::new("Open"))
+                                        .clicked()
+                                        && let Err(err) = open_url(trimmed_url)
+                                    {
+                                        *error = Some(err);
+                                    }
+                                });
                                 ui.end_row();
                             });
 
@@ -553,7 +565,9 @@ impl BallisticApp {
                 let is_m2_action = is_m2_tab_close
                     || matches!(
                         pending_clone,
-                        PendingAction::M2NewPlugin | PendingAction::M2OpenPlugin
+                        PendingAction::M2NewPlugin
+                            | PendingAction::M2OpenPlugin
+                            | PendingAction::M2LoadEmbeddedPreset
                     )
                     || (matches!(pending_clone, PendingAction::Quit)
                         && self.editor_game == crate::theme::EditorGame::Myth2);
@@ -570,6 +584,10 @@ impl BallisticApp {
                             ui.label(format!(
                                 "Tag '{group_txt}:{id_txt}' has unapplied edits. Apply to active Myth II plugin before closing?"
                             ));
+                        } else if pending_clone == PendingAction::M2LoadEmbeddedPreset {
+                            ui.label(
+                                "Preset Studio has unsaved changes. Save current preset before loading the plugin's embedded preset?",
+                            );
                         } else if is_m2_action {
                             ui.label(format!(
                                 "Myth II Studio ('{}') has unsaved changes. Save before continuing?",
@@ -606,6 +624,8 @@ impl BallisticApp {
                             if self.try_apply_m2_tag_editor_to_project(key) {
                                 self.close_m2_tag_tab_immediately(key);
                             }
+                        } else if pending_clone == PendingAction::M2LoadEmbeddedPreset {
+                            self.trigger_save_m2_preset_with_after(ctx, Some(pending_clone));
                         } else if is_m2_action {
                             if self.flush_dirty_m2_tag_editors() {
                                 if self.m2_studio.plugin_project.dirty {
@@ -629,12 +649,62 @@ impl BallisticApp {
                     }
                     Some(2) => {
                         keep_open = false;
-                        self.execute_pending_action(pending_clone, ctx);
+                        match pending_clone {
+                            PendingAction::M2NewPlugin => {
+                                self.m2_studio.preset.dirty = false;
+                                self.reset_m2_plugin_project();
+                            }
+                            PendingAction::M2OpenPlugin => {
+                                self.trigger_open_m2_plugin_with_discard(ctx, true);
+                            }
+                            PendingAction::M2LoadEmbeddedPreset => {
+                                self.m2_studio.preset.dirty = false;
+                                self.load_embedded_preset_from_active_plugin();
+                            }
+                            other => self.execute_pending_action(other, ctx),
+                        }
                     }
                     Some(3) => {
                         keep_open = false;
                     }
                     _ => {}
+                }
+            }
+
+            ModalDialog::ConfirmLoadEmbeddedPreset {
+                plugin_name,
+                toml_text,
+            } => {
+                let name_clone = plugin_name.clone();
+                let toml_clone = toml_text.clone();
+                let mut choice: Option<bool> = None;
+                egui::Window::new("Embedded Plugin Preset Found")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "Plugin '{}' contains an embedded '{}' preset.",
+                            name_clone,
+                            mandrake_conf::EMBEDDED_PRESET_TAG_NAME
+                        ));
+                        ui.label(
+                            "Preset Studio has unsaved changes. Load the embedded preset and discard unsaved preset edits?",
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Load Embedded Preset").clicked() {
+                                choice = Some(true);
+                            }
+                            if ui.button("Keep Current Preset").clicked() {
+                                choice = Some(false);
+                            }
+                        });
+                    });
+                if let Some(accept) = choice {
+                    keep_open = false;
+                    if accept {
+                        self.apply_embedded_preset_toml(&toml_clone, &name_clone);
+                    }
                 }
             }
 

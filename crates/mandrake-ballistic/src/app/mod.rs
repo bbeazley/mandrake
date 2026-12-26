@@ -68,7 +68,6 @@ use crate::mesh_editor::{
 use crate::mesh_header_editor::{
     MeshHeaderModalAction, MeshHeaderModalState, render_mesh_header_window, render_tag_picker,
 };
-use crate::os_dialog::{pick_folder, pick_open_file, pick_open_image_file, pick_save_file};
 use crate::overlays::MarkerDisplayMode;
 use crate::project::{DependencyCollectSummary, PluginProject};
 use crate::tag_editors::{TagEditorAction, TagEditorSession};
@@ -82,6 +81,9 @@ use crate::txst_editor::{
 };
 use crate::undo::{MeshEditCommand, MeshSyncScope};
 use crate::viewport::MeshViewport;
+use mandrake_common::desktop::{
+    open_url, pick_folder, pick_open_file, pick_open_image_file, pick_save_file,
+};
 
 #[derive(Clone)]
 struct OpenTab {
@@ -102,8 +104,15 @@ enum PendingAction {
     RevertPlugin,
     M2NewPlugin,
     M2OpenPlugin,
+    M2LoadEmbeddedPreset,
     M2CloseTagTab(TagKey),
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum M2LandscapePickTarget {
+    Lighting,
+    Water,
 }
 
 #[derive(Clone, Debug)]
@@ -185,6 +194,10 @@ enum ModalDialog {
     DependencySummary(DependencyCollectSummary),
     UnsavedChanges {
         pending: PendingAction,
+    },
+    ConfirmLoadEmbeddedPreset {
+        plugin_name: String,
+        toml_text: String,
     },
     MeshHeader(Box<MeshHeaderModalState>),
     ImportColormap {
@@ -308,7 +321,10 @@ enum PickerRequest {
         mesh_key: TagKey,
         path: Option<PathBuf>,
     },
-    OpenM2Plugin(Option<PathBuf>),
+    OpenM2Plugin {
+        path: Option<PathBuf>,
+        discard_unsaved_preset: bool,
+    },
     SaveM2Plugin {
         path: Option<PathBuf>,
         after: Option<PendingAction>,
@@ -317,6 +333,11 @@ enum PickerRequest {
     SaveM2Preset {
         path: Option<PathBuf>,
         after: Option<PendingAction>,
+    },
+    PickM2LandscapeFile {
+        target: M2LandscapePickTarget,
+        base_dir: PathBuf,
+        path: Option<PathBuf>,
     },
 }
 
@@ -591,6 +612,7 @@ impl BallisticApp {
     }
 
     pub fn set_myth2_dir(&mut self, dir: PathBuf) {
+        let dir = mandrake_tag::tfl::Game::Myth2.normalize_game_dir(&dir);
         self.myth2_dir = Some(dir.clone());
         self.m2_sprites_synced_key = None;
         self.invalidate_m2_palette_sidebar_cache();

@@ -1,13 +1,130 @@
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use mandrake_common::FourCC;
 use mandrake_common::desktop::{LaunchCommand, write_replacing};
+use mandrake_conf::preset_sidecar::{
+    MAX_LANDSCAPE_SIDECAR_BYTES, parse_preset_doc, patch_preset_table, validate_landscape_rel_path,
+};
 use mandrake_render::{AO_RADIUS_MAX, AO_RADIUS_MIN, AO_STRENGTH_MAX, AO_STRENGTH_MIN};
 
-use super::{M2PresetFogMode, M2PresetState, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN};
+use super::{
+    M2PresetFogMode, M2PresetState, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN, toml_string,
+};
+
+pub fn resolve_preset_landscape_sidecar_path(
+    rel_path: &str,
+    preset_loaded_path: Option<&Path>,
+    user_config_dir: Option<&Path>,
+) -> std::result::Result<(PathBuf, PathBuf), String> {
+    validate_landscape_rel_path(rel_path)?;
+
+    let mut base_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = preset_loaded_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        base_dirs.push(dir.to_path_buf());
+    }
+    if let Some(cfg_dir) = user_config_dir {
+        let presets_dir = cfg_dir.join("presets");
+        if !base_dirs.iter().any(|d| d == &presets_dir) {
+            base_dirs.push(presets_dir);
+        }
+    }
+    if base_dirs.is_empty() {
+        return Err("no preset base directory available for `landscape_file`".to_owned());
+    }
+
+    for (idx, base_dir) in base_dirs.iter().enumerate() {
+        let mut candidate = base_dir.clone();
+        for seg in rel_path.split('/') {
+            candidate.push(seg);
+        }
+        if let Err(err) = std::fs::symlink_metadata(&candidate) {
+            if err.kind() == std::io::ErrorKind::NotFound && idx + 1 < base_dirs.len() {
+                continue;
+            }
+            return Err(format!(
+                "cannot resolve landscape sidecar {}: {err}",
+                candidate.display()
+            ));
+        }
+
+        let canonical_base = std::fs::canonicalize(base_dir).map_err(|e| {
+            format!(
+                "cannot canonicalize preset directory {}: {e}",
+                base_dir.display()
+            )
+        })?;
+        let canonical_target = std::fs::canonicalize(&candidate).map_err(|e| {
+            format!(
+                "cannot resolve landscape sidecar {}: {e}",
+                candidate.display()
+            )
+        })?;
+        if !canonical_target.starts_with(&canonical_base) {
+            return Err(format!(
+                "landscape_file `{rel_path}` escapes preset directory {}",
+                canonical_base.display()
+            ));
+        }
+        return Ok((canonical_base, canonical_target));
+    }
+
+    Err(format!("landscape sidecar `{rel_path}` not found"))
+}
+
+pub fn load_preset_landscape_sidecar_bytes(
+    rel_path: &str,
+    preset_loaded_path: Option<&Path>,
+    user_config_dir: Option<&Path>,
+) -> std::result::Result<Vec<u8>, String> {
+    let (_canonical_base, canonical_target) =
+        resolve_preset_landscape_sidecar_path(rel_path, preset_loaded_path, user_config_dir)?;
+    let file = std::fs::File::open(&canonical_target).map_err(|e| {
+        format!(
+            "cannot open landscape sidecar {}: {e}",
+            canonical_target.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "cannot stat landscape sidecar {}: {e}",
+            canonical_target.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "landscape sidecar {} is not a regular file",
+            canonical_target.display()
+        ));
+    }
+    if meta.len() > MAX_LANDSCAPE_SIDECAR_BYTES {
+        return Err(format!(
+            "landscape sidecar `{rel_path}` exceeds maximum size of {MAX_LANDSCAPE_SIDECAR_BYTES} bytes ({} bytes)",
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_LANDSCAPE_SIDECAR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            format!(
+                "cannot read landscape sidecar {}: {e}",
+                canonical_target.display()
+            )
+        })?;
+    if bytes.len() as u64 > MAX_LANDSCAPE_SIDECAR_BYTES {
+        return Err(format!(
+            "landscape sidecar `{rel_path}` exceeds maximum size of {MAX_LANDSCAPE_SIDECAR_BYTES} bytes"
+        ));
+    }
+    Ok(bytes)
+}
 
 pub fn build_m2_play_command(
     binary: &Path,
@@ -75,7 +192,12 @@ pub fn build_m2_play_command(
             )));
         }
     }
-    let lighting_on = preset.lighting_enabled || preset.dynamic_point_lights;
+    let has_lighting_override = preset.sun_enabled
+        || preset.lighting_landscape_tag.is_some()
+        || preset.lighting_landscape_file.is_some()
+        || preset.effective_neutral_landscape_shading();
+    let lighting_on =
+        preset.lighting_enabled || preset.dynamic_point_lights || has_lighting_override;
     args.push(OsString::from("--lighting"));
     args.push(OsString::from(if lighting_on { "on" } else { "off" }));
     if preset.lighting_enabled {
@@ -97,12 +219,15 @@ pub fn build_m2_play_command(
                 .to_string(),
         ));
     }
-    if lighting_on {
+    if preset.lighting_enabled || preset.dynamic_point_lights {
         args.push(OsString::from("--lighting-light-intensity"));
         args.push(OsString::from(format!(
             "{:.4}",
             preset.light_intensity.clamp(0.0, 20.0)
         )));
+    } else if lighting_on {
+        args.push(OsString::from("--lighting-light-intensity"));
+        args.push(OsString::from("0.0000"));
     }
     args.push(OsString::from("--water"));
     args.push(OsString::from(if preset.water_enabled {
@@ -161,6 +286,28 @@ pub fn stage_m2_preview_into_dir(
             &presets_dir.join("synced"),
         )?;
         copy_toml_dir_if_present(&cfg_dir.join("lighting"), &stage_dir.join("lighting"))?;
+    }
+
+    for rel in [
+        preset.lighting_landscape_file.as_deref(),
+        preset.water_landscape_file.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    {
+        let bytes = load_preset_landscape_sidecar_bytes(
+            rel,
+            preset.loaded_path.as_deref(),
+            user_config_dir,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut dst = presets_dir.clone();
+        for seg in rel.split('/') {
+            dst.push(seg);
+        }
+        write_replacing(&dst, &bytes)
+            .with_context(|| format!("Failed staging landscape sidecar {}", dst.display()))?;
     }
 
     let base_conf = user_config_dir
@@ -235,7 +382,7 @@ fn build_preview_mandrake_toml(
     preset: &M2PresetState,
     embed_stock_map_overrides: bool,
 ) -> String {
-    let base_valid = if super::toml_patch::parse_doc(base_conf).is_some() {
+    let base_valid = if parse_preset_doc(base_conf).is_some() {
         base_conf
     } else {
         ""
@@ -246,7 +393,7 @@ fn build_preview_mandrake_toml(
             .clamp(NIGHT_BRIGHTNESS_MIN, NIGHT_BRIGHTNESS_MAX),
     );
     let mut display_sets: Vec<(&str, String)> = vec![
-        ("ao", super::toml_string(preset.ao_quality.as_str())),
+        ("ao", toml_string(preset.ao_quality.as_str())),
         (
             "ao_radius",
             format!(
@@ -265,7 +412,7 @@ fn build_preview_mandrake_toml(
     ];
 
     if preset.water_enabled
-        && let Some(doc) = super::toml_patch::parse_doc(base_valid)
+        && let Some(doc) = parse_preset_doc(base_valid)
         && let Some(arr) = doc
             .as_table()
             .get("display")
@@ -281,13 +428,13 @@ fn build_preview_mandrake_toml(
         let exact = preset.exact_mesh_key();
         if !maps.iter().any(|m| m == &exact) {
             maps.push(exact);
-            let formatted: Vec<String> = maps.iter().map(|m| super::toml_string(m)).collect();
+            let formatted: Vec<String> = maps.iter().map(|m| toml_string(m)).collect();
             display_sets.push(("water_maps", format!("[{}]", formatted.join(", "))));
         }
     }
 
-    let mut out = super::toml_patch::patch_table(base_valid, &["display"], &display_sets, &[])
-        .unwrap_or_else(|| {
+    let mut out =
+        patch_preset_table(base_valid, &["display"], &display_sets, &[]).unwrap_or_else(|| {
             let mut fallback = String::from("[display]\n");
             for (k, v) in &display_sets {
                 fallback.push_str(&format!("{k} = {v}\n"));
@@ -296,11 +443,18 @@ fn build_preview_mandrake_toml(
         });
 
     if embed_stock_map_overrides {
-        if let Some(patched) = preset.patch_map_sections_into_text(&out) {
+        let mut stock_preset = preset.clone();
+        if let Some(rel) = stock_preset.lighting_landscape_file.as_mut() {
+            *rel = format!("presets/{rel}");
+        }
+        if let Some(rel) = stock_preset.water_landscape_file.as_mut() {
+            *rel = format!("presets/{rel}");
+        }
+        if let Some(patched) = stock_preset.patch_map_sections_into_text(&out) {
             out = patched;
         } else {
             let mut map_sections = String::new();
-            preset.write_map_sections(&mut map_sections);
+            stock_preset.write_map_sections(&mut map_sections);
             if !map_sections.trim().is_empty() {
                 if !out.ends_with('\n') {
                     out.push('\n');
