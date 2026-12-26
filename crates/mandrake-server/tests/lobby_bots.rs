@@ -1466,7 +1466,8 @@ fn forgiving_bot_syntax_accepts_reversed_order_aliases_deltas_and_mac_roman_nbsp
 
     assert!(!BOT_WELCOME_CHAT.contains('|'));
     assert!(!BOT_USAGE_CHAT.contains('|'));
-    assert!(BOT_WELCOME_CHAT.contains("(easy/normal/hard)"));
+    assert!(BOT_WELCOME_CHAT.contains(".bot 3"));
+    assert!(BOT_USAGE_CHAT.contains("(easy/normal/hard)"));
 
     let dir = SynthGameDir::new("forgiving-syntax");
     let server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();

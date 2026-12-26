@@ -115,12 +115,17 @@ pub fn build_match_summary(
     let mut team_groups: BTreeMap<(bool, i16), Vec<PlayerSummary>> = BTreeMap::new();
     let mut any_bot = false;
 
+    let resolved_records = resolve_player_records(&records, sim);
     for (slot, pl) in sim.engine.players.players.iter().enumerate() {
-        let record = find_player_record(&records, slot, pl.id);
-        let is_observer = pl.field_09 != 0;
+        let dropped = pl.flags & 4 != 0;
+        let record = resolved_records[slot].and_then(|idx| records.get(idx));
+        let is_observer = pl.field_09 != 0 || pl.flags & 0x40 != 0;
         let is_bot = record.is_some_and(is_bot_record);
-        let is_host =
-            (slot == 0 && pl.id == 0) || record.is_some_and(|r| r.field_22 == SERVER_MARK);
+        let is_host = if records.is_empty() {
+            slot == 0 && pl.id == 0 && !dropped
+        } else {
+            record.is_some_and(|r| r.field_22 == SERVER_MARK)
+        };
         if is_bot {
             any_bot = true;
         }
@@ -141,7 +146,6 @@ pub fn build_match_summary(
         let metaserver_id = record
             .filter(|r| r.metaserver != 0 && r.metaserver_id > 0)
             .map_or(0, |r| r.metaserver_id as u32);
-        let dropped = pl.flags & 4 != 0;
         let ranking = stats_view.as_ref().and_then(|v| {
             v.statistics
                 .player_rankings
@@ -369,12 +373,122 @@ pub(crate) fn decode_myth2_text(raw: &[u8]) -> String {
     mandrake_rec::mac_roman::decode(&cleaned).trim().to_owned()
 }
 
-fn find_player_record(records: &[PlayerData], slot: usize, net_id: i32) -> Option<&PlayerData> {
-    records
-        .get(slot)
-        .filter(|p| p.net_id == net_id)
-        .or_else(|| records.iter().find(|p| p.net_id == net_id))
-        .or_else(|| records.get(slot))
+fn resolve_player_records(records: &[PlayerData], sim: &Simulation) -> Vec<Option<usize>> {
+    let players = &sim.engine.players.players;
+    let mut matched = vec![None; players.len()];
+    let mut used = vec![false; records.len()];
+
+    let sim_name = |slot: usize| -> Option<&[u8]> {
+        sim.engine
+            .players
+            .names
+            .get(slot)
+            .map(|raw| until_nul(raw))
+            .filter(|b| !b.is_empty())
+    };
+    let name_matches = |r: &PlayerData, target: &[u8]| until_nul(&r.appearance.name) == target;
+
+    for (slot, pl) in players.iter().enumerate() {
+        let dropped = pl.flags & 4 != 0;
+        if dropped || pl.id == 0 {
+            continue;
+        }
+        let idx = records
+            .get(slot)
+            .filter(|r| !used[slot] && r.net_id == pl.id)
+            .map(|_| slot)
+            .or_else(|| {
+                records
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, r)| !used[i] && r.net_id == pl.id)
+                    .map(|(i, _)| i)
+            });
+        if let Some(i) = idx {
+            matched[slot] = Some(i);
+            used[i] = true;
+        }
+    }
+
+    for (slot, pl) in players.iter().enumerate() {
+        let dropped = pl.flags & 4 != 0;
+        if matched[slot].is_some() || dropped || pl.id != 0 {
+            continue;
+        }
+        let target_name = sim_name(slot);
+        let idx = target_name
+            .and_then(|name| {
+                records
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, r)| !used[i] && r.net_id == 0 && name_matches(r, name))
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                records
+                    .get(slot)
+                    .filter(|r| !used[slot] && r.net_id == 0)
+                    .map(|_| slot)
+            })
+            .or_else(|| {
+                records
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, r)| !used[i] && r.net_id == 0)
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                target_name.and_then(|name| {
+                    records
+                        .iter()
+                        .enumerate()
+                        .find(|&(i, r)| !used[i] && name_matches(r, name))
+                        .map(|(i, _)| i)
+                })
+            });
+        if let Some(i) = idx {
+            matched[slot] = Some(i);
+            used[i] = true;
+        }
+    }
+
+    for (slot, pl) in players.iter().enumerate() {
+        if matched[slot].is_some() {
+            continue;
+        }
+        let target_name = sim_name(slot);
+        let idx = (pl.id != 0)
+            .then(|| {
+                records
+                    .get(slot)
+                    .filter(|r| !used[slot] && r.net_id == pl.id)
+                    .map(|_| slot)
+                    .or_else(|| {
+                        records
+                            .iter()
+                            .enumerate()
+                            .find(|&(i, r)| !used[i] && r.net_id == pl.id)
+                            .map(|(i, _)| i)
+                    })
+            })
+            .flatten()
+            .or_else(|| {
+                target_name.and_then(|name| {
+                    records
+                        .iter()
+                        .enumerate()
+                        .find(|&(i, r)| !used[i] && name_matches(r, name))
+                        .map(|(i, _)| i)
+                })
+            })
+            .or_else(|| (slot < records.len() && !used[slot]).then_some(slot));
+        if let Some(i) = idx {
+            matched[slot] = Some(i);
+            used[i] = true;
+        }
+    }
+
+    matched
 }
 
 fn mesh_tag_from_new_game(game: &NewGameData) -> Option<String> {
@@ -767,5 +881,271 @@ mod tests {
         assert!(summary.teams[0].place_tie);
         assert_eq!(summary.teams[1].place, 1);
         assert!(summary.teams[1].place_tie);
+    }
+
+    #[test]
+    fn dropped_slot_zero_human_is_not_attributed_to_host_in_later_slot() {
+        let mut human = PlayerData::new(b"boneyard", b"Light", [0; 8]);
+        human.net_id = 1;
+        human.metaserver = 1;
+        human.metaserver_id = 77;
+
+        let mut bot = PlayerData::new(b"Alric", b"Dark", [0; 8]);
+        bot.net_id = 2;
+        bot.field_22 = BOT_MARK;
+
+        let mut host = PlayerData::new(b"Dedicated Host", b"Dedicated Host", [0; 8]);
+        host.net_id = 0;
+        host.field_22 = SERVER_MARK;
+
+        let game = make_new_game(*b"18gi", &[human, bot, host]);
+
+        let mut sim = Simulation::new(0);
+        sim.engine.players.players = vec![
+            Player {
+                flags: 4,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 0,
+            },
+            Player {
+                flags: 0,
+                field_09: 0,
+                team: 1,
+                field_0b: 1,
+                id: 2,
+            },
+            Player {
+                flags: 0,
+                field_09: 1,
+                team: -1,
+                field_0b: -1,
+                id: 0,
+            },
+        ];
+        sim.engine.players.names = vec![
+            player_name(b"boneyard"),
+            player_name(b"Alric"),
+            player_name(b"Dedicated Host"),
+        ];
+        sim.engine.players.teams = vec![
+            Team {
+                flags: 1,
+                players: 1,
+                player: 0,
+            },
+            Team {
+                flags: 0,
+                players: 1,
+                player: 1,
+            },
+        ];
+        sim.engine.statistics.rebuilds = 1;
+        sim.engine.statistics.team_rankings = vec![
+            TeamRanking {
+                team: 1,
+                rank: 0,
+                ..TeamRanking::default()
+            },
+            TeamRanking {
+                team: 0,
+                rank: 1,
+                ..TeamRanking::default()
+            },
+        ];
+        sim.engine.statistics.player_rankings = vec![
+            PlayerRanking {
+                player: 0,
+                kills: 5,
+                losses: 8,
+                damage_dealt: 400,
+                damage_taken: 700,
+                ..PlayerRanking::default()
+            },
+            PlayerRanking {
+                player: 1,
+                kills: 8,
+                losses: 5,
+                damage_dealt: 700,
+                damage_taken: 400,
+                ..PlayerRanking::default()
+            },
+        ];
+
+        let summary = build_match_summary(
+            &sim,
+            Some(&game),
+            MatchSummaryMeta {
+                film: "dropped.m2rec",
+                ended_unix: 200,
+                game_name: "Bot Match",
+                map_tag: None,
+                map_name: None,
+                bot_difficulty: Some("normal"),
+            },
+        );
+
+        let human_team = summary
+            .teams
+            .iter()
+            .find(|t| t.team_index == 0)
+            .expect("human team");
+        assert!(human_team.has_humans);
+        assert_eq!(human_team.players.len(), 1);
+        let p = &human_team.players[0];
+        assert_eq!(p.slot, 0);
+        assert_eq!(p.name, "boneyard");
+        assert_eq!(p.metaserver_id, 77);
+        assert!(p.dropped);
+        assert!(!p.is_host);
+        assert!(!p.is_bot);
+        assert_eq!(p.kills, 5);
+
+        let spec_team = summary
+            .teams
+            .iter()
+            .find(|t| t.spectators)
+            .expect("spectators team");
+        assert!(!spec_team.has_humans);
+        assert_eq!(spec_team.players.len(), 1);
+        assert_eq!(spec_team.players[0].name, "Dedicated Host");
+        assert!(spec_team.players[0].is_host);
+        assert!(!spec_team.players[0].dropped);
+    }
+
+    #[test]
+    fn dropped_slot_zero_human_resolves_when_host_is_first_in_lobby_records() {
+        let mut host = PlayerData::new(b"Dedicated Host", b"Dedicated Host", [0; 8]);
+        host.net_id = 0;
+        host.field_22 = SERVER_MARK;
+        host.metaserver = 1;
+        host.metaserver_id = 999;
+
+        let mut human = PlayerData::new(b"boneyard", b"Light", [0; 8]);
+        human.net_id = 1;
+        human.metaserver = 1;
+        human.metaserver_id = 1077;
+
+        let mut bot = PlayerData::new(b"Alric", b"Dark", [0; 8]);
+        bot.net_id = 2;
+        bot.field_22 = BOT_MARK;
+
+        let game = make_new_game(*b"18gi", &[host, human, bot]);
+
+        let mut sim = Simulation::new(0);
+        sim.engine.players.players = vec![
+            Player {
+                flags: 4,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 0,
+            },
+            Player {
+                flags: 0,
+                field_09: 0,
+                team: 1,
+                field_0b: 1,
+                id: 2,
+            },
+            Player {
+                flags: 0x40,
+                field_09: 0,
+                team: -1,
+                field_0b: -1,
+                id: 0,
+            },
+        ];
+        sim.engine.players.names = vec![
+            player_name(b"boneyard"),
+            player_name(b"Alric"),
+            player_name(b"Dedicated Host"),
+        ];
+        sim.engine.players.teams = vec![
+            Team {
+                flags: 1,
+                players: 1,
+                player: 0,
+            },
+            Team {
+                flags: 0,
+                players: 1,
+                player: 1,
+            },
+        ];
+        sim.engine.statistics.rebuilds = 1;
+        sim.engine.statistics.team_rankings = vec![
+            TeamRanking {
+                team: 1,
+                rank: 0,
+                ..TeamRanking::default()
+            },
+            TeamRanking {
+                team: 0,
+                rank: 1,
+                ..TeamRanking::default()
+            },
+        ];
+        sim.engine.statistics.player_rankings = vec![
+            PlayerRanking {
+                player: 0,
+                kills: 8,
+                losses: 25,
+                damage_dealt: 4262,
+                damage_taken: 23569,
+                ..PlayerRanking::default()
+            },
+            PlayerRanking {
+                player: 1,
+                kills: 25,
+                losses: 8,
+                damage_dealt: 23569,
+                damage_taken: 4262,
+                ..PlayerRanking::default()
+            },
+        ];
+
+        let summary = build_match_summary(
+            &sim,
+            Some(&game),
+            MatchSummaryMeta {
+                film: "reordered.m2rec",
+                ended_unix: 300,
+                game_name: "Bot Match",
+                map_tag: None,
+                map_name: None,
+                bot_difficulty: Some("normal"),
+            },
+        );
+
+        let human_team = summary
+            .teams
+            .iter()
+            .find(|t| t.team_index == 0)
+            .expect("human team");
+        assert!(human_team.has_humans);
+        assert_eq!(human_team.team_name, "Light");
+        let p = &human_team.players[0];
+        assert_eq!(p.slot, 0);
+        assert_eq!(p.name, "boneyard");
+        assert_eq!(p.metaserver_id, 1077);
+        assert!(p.dropped);
+        assert!(!p.is_host);
+        assert!(!p.is_bot);
+        assert_eq!(p.kills, 8);
+
+        let spec_team = summary
+            .teams
+            .iter()
+            .find(|t| t.spectators)
+            .expect("spectators team");
+        assert!(!spec_team.has_humans);
+        assert!(!spec_team.has_bots);
+        assert_eq!(spec_team.players.len(), 1);
+        assert_eq!(spec_team.players[0].slot, 2);
+        assert_eq!(spec_team.players[0].name, "Dedicated Host");
+        assert!(spec_team.players[0].is_host);
+        assert!(!spec_team.players[0].dropped);
     }
 }

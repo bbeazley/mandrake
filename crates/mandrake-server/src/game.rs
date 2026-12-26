@@ -125,7 +125,7 @@ impl RoomInviteInfo {
     }
 }
 
-pub const BOT_WELCOME_CHAT: &str = "AI Bots: type \".bot <num> (easy/normal/hard) (team/ffa)\" (or \"!bot ...\") in chat (.bot 0 to clear).";
+pub const BOT_WELCOME_CHAT: &str = "AI Bots: type .bot 3 (or .bot 3 hard team, .bot 0 to clear).";
 pub const BOT_USAGE_CHAT: &str = "Usage: .bot <num> (easy/normal/hard) (team/ffa)";
 pub const LOBBY_HELP_CHAT: &str = "Commands: .bot <num/max> (easy/normal/hard) (team/ffa), .mode <bc/koth/lmoth/stb/ter/ctf/...>, .map <4cc>, .next (or !bot, !mode, !map, !next).";
 
@@ -2660,9 +2660,25 @@ fn parse_dot_bang_command(trimmed: &str, command: &str) -> Option<String> {
     Some(rest.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+fn normalize_bot_command_args(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| {
+            tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']'))
+        })
+        .filter(|tok| !tok.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn parse_bot_chat_command(chat: &mandrake_net::wire::Chat) -> Option<String> {
     let text = extract_server_chat_text(chat)?;
-    parse_dot_bang_command(&text, "bot")
+    let trimmed = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\''))
+        .trim();
+    let args = parse_dot_bang_command(trimmed, "bot")
+        .or_else(|| parse_dot_bang_command(trimmed, "bots"))?;
+    Some(normalize_bot_command_args(&args))
 }
 
 fn parse_help_chat_command(chat: &mandrake_net::wire::Chat) -> bool {
@@ -3639,7 +3655,31 @@ mod tests {
             Some(String::new())
         );
         assert_eq!(
-            parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 0, b".bots 2")),
+            parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 0, b".bots 1")),
+            Some(String::from("1"))
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(lobby_chat::ALL, 0, b"!bots max hard")),
+            Some(String::from("max hard"))
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(
+                lobby_chat::ALL,
+                0,
+                br#"".bot <2> (easy) (ffa)""#
+            )),
+            Some(String::from("2 easy ffa"))
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(
+                lobby_chat::PLAYER,
+                0,
+                b"'.bots \"3\" [hard] (team)'"
+            )),
+            Some(String::from("3 hard team"))
+        );
+        assert_eq!(
+            parse_bot_chat_command(&make_chat(lobby_chat::PLAYER, 0, b".botfoo 2")),
             None
         );
         assert_eq!(

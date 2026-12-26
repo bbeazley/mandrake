@@ -656,9 +656,7 @@ fn wait_owner_ready_in_lobby(ep: &mut Endpoint, clock: Instant) {
                         String::from_utf8_lossy(&chat.text)
                     );
                     if chat.text == mandrake_server::game::BOT_WELCOME_CHAT.as_bytes() {
-                        assert!(
-                            mandrake_server::game::BOT_WELCOME_CHAT.contains("(easy/normal/hard)")
-                        );
+                        assert!(mandrake_server::game::BOT_WELCOME_CHAT.contains(".bot 3"));
                         saw_welcome = true;
                     }
                 }
