@@ -239,6 +239,7 @@ fn player_data(name: &[u8], team: &[u8]) -> MetaserverPlayerData {
 
 fn login_cfg(addr: SocketAddr, user: &str, pass: &str) -> LoginConfig {
     LoginConfig {
+        declaration: None,
         game_kind: mandrake_net::game_kind::GameKind::Myth2,
         login_host: addr.ip().to_string(),
         login_port: addr.port(),

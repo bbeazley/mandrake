@@ -748,6 +748,7 @@ pub fn resolve_metaserver_target(
         player_data,
         language: 0,
         game_kind: kind,
+        declaration: None,
     };
 
     let mut client = MetaserverClient::new(login_cfg, 0);

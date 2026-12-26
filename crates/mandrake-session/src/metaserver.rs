@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mandrake_net::game_description::{FLAG_PASSWORD, GAME_NAME_MAX, GameDescription, Plugin};
 use mandrake_net::game_kind::GameKind;
-pub use mandrake_net::metaserver::client::{LoginConfig, MetaserverEvent, RoomTarget};
+pub use mandrake_net::metaserver::client::{
+    LoginConfig, MetaserverEvent, RoomMoveRequest, RoomTarget,
+};
 use mandrake_net::metaserver::crypto::{decode_saved_password, encode_saved_password};
+use mandrake_net::metaserver::declaration::{ClientDeclaration, ClientKind, FEATURE_ROOM_MOVE};
 pub use mandrake_net::metaserver::wire::{
     BUDDY_LIST_SLOTS, BuddyEntry, CHAT_FLAG_LOCAL_ECHO, CHAT_FLAG_WHISPER, ChatPacket,
     DEFAULT_LOGIN_PORT, GameListEntry, GamePlayerTeams, GameScorePacket, HostProxyConnect,
@@ -2061,6 +2064,10 @@ impl MetaserverSession {
             player_data,
             language: 0,
             game_kind,
+            declaration: Some(ClientDeclaration::new(
+                ClientKind::Player,
+                FEATURE_ROOM_MOVE,
+            )),
         };
         self.ui = MetaserverUi::Connecting(MetaserverConnecting {
             stage: ConnectStage::Login,
@@ -2208,6 +2215,12 @@ impl MetaserverSession {
             room_type: entry.info.room_type,
             room_flags: entry.info.room_flags,
         };
+        self.enter_other_room(target);
+    }
+
+    /// Leaves this room for `target`, clearing what this room showed.
+    fn enter_other_room(&mut self, target: RoomTarget) {
+        let room_id = target.room_id;
         self.room.pending_room_id = Some(room_id);
         self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
         self.room.players.clear();
@@ -2222,6 +2235,44 @@ impl MetaserverSession {
         self.requests
             .push(MetaserverRequest::SendChangeRoom(room_id));
         self.requests.push(MetaserverRequest::ConnectRoom(target));
+    }
+
+    /// The metaserver asks to move to another room before this one restarts. Out of a game the client goes
+    /// at once. In a game (playing, or hosting from this client) it stays, so the game isn't disturbed, and
+    /// remembers the room: when the restart drops the connection, reconnecting enters that room.
+    fn on_room_move(&mut self, request: RoomMoveRequest) {
+        let room_id = request.target.room_id;
+        let mut notice = b"This room is restarting".to_vec();
+        if !request.reason.is_empty() {
+            notice.extend_from_slice(b" (");
+            notice.extend_from_slice(&request.reason);
+            notice.push(b')');
+        }
+        self.config.settings.last_room = Some(room_id);
+        self.requests.push(MetaserverRequest::SaveSettings(
+            self.config.settings.clone(),
+        ));
+        if self.active_game.is_some() || !self.room.connected {
+            notice.extend_from_slice(b"; after the game you'll be in its new room.");
+            self.push_room_notice(notice);
+            return;
+        }
+        if self.room.display_room_id() == Some(room_id) {
+            return;
+        }
+        notice.extend_from_slice(b"; moved you to another room.");
+        self.enter_other_room(request.target); // clears the chat, so the notice follows
+        self.push_room_notice(notice);
+    }
+
+    fn push_room_notice(&mut self, text: Vec<u8>) {
+        self.room.push_chat(RoomChatLine {
+            kind: RoomChatKind::ServerNotice,
+            sender_id: None,
+            sender_name: Text::default(),
+            color: [0; 4],
+            text: Text(text),
+        });
     }
 
     fn select_tab(&mut self, tab: RoomTab) {
@@ -2627,6 +2678,9 @@ impl MetaserverSession {
             }
             MetaserverEvent::ConnectRoom(target) => {
                 self.requests.push(MetaserverRequest::ConnectRoom(target));
+            }
+            MetaserverEvent::MoveRoom(request) => {
+                self.on_room_move(request);
             }
             MetaserverEvent::RoomEntered {
                 room_id,

@@ -63,6 +63,9 @@ pub mod kind {
     pub const ORDER_MEMBER_LIST: u16 = 0x0014;
     pub const URL: u16 = 0x0015;
     pub const HOST_PROXY_CONNECT: u16 = 0x0016;
+    /// bagrada: move to another room. Sent only to clients that declared they take it (see
+    /// [`super::super::declaration`]); the original game doesn't know it.
+    pub const ROOM_MOVE: u16 = 0x012c;
 
     pub const LOGIN: u16 = 0x0064;
     pub const ROOM_LOGIN: u16 = 0x0065;
@@ -1541,6 +1544,20 @@ pub struct GamePlayerTeams {
     pub teams: Vec<GamePlayerTeamEntry>,
 }
 
+/// A metaserver's request to move to another room, before the room restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomMove {
+    pub room_id: i16,
+    pub port: u16,
+    /// The target room server's IPv4 address, big-endian as on the wire.
+    pub host: u32,
+    /// Seconds until the current room goes away; 0 if unknown.
+    pub in_seconds: u16,
+    pub reserved: u16,
+    /// MacRoman text; empty for none.
+    pub reason: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostProxyConnect {
     pub port: u16,
@@ -1609,6 +1626,7 @@ pub enum MetaserverPacket {
         url: Vec<u8>,
     },
     HostProxyConnect(HostProxyConnect),
+    RoomMove(RoomMove),
 
     Login(Box<LoginPacket>),
     RoomLogin {
@@ -1710,6 +1728,7 @@ impl MetaserverPacket {
             MetaserverPacket::OrderMemberList(_) => ORDER_MEMBER_LIST,
             MetaserverPacket::Url { .. } => URL,
             MetaserverPacket::HostProxyConnect(_) => HOST_PROXY_CONNECT,
+            MetaserverPacket::RoomMove(_) => ROOM_MOVE,
             MetaserverPacket::Login(_) => LOGIN,
             MetaserverPacket::RoomLogin { .. } => ROOM_LOGIN,
             MetaserverPacket::Logout => LOGOUT,
@@ -1875,6 +1894,15 @@ impl MetaserverPacket {
                 out.extend_from_slice(header_extra);
                 put_cstr(&mut out, message);
                 put_cstr(&mut out, url);
+            }
+            MetaserverPacket::RoomMove(m) => {
+                out.extend_from_slice(&m.room_id.to_be_bytes());
+                out.extend_from_slice(&m.port.to_be_bytes());
+                out.extend_from_slice(&m.host.to_be_bytes());
+                out.extend_from_slice(&m.in_seconds.to_be_bytes());
+                out.extend_from_slice(&m.reserved.to_be_bytes());
+                out.extend_from_slice(&m.reason);
+                out.push(0);
             }
             MetaserverPacket::HostProxyConnect(p) => {
                 out.extend_from_slice(&p.port.to_be_bytes());
@@ -2154,6 +2182,14 @@ impl MetaserverPacket {
                     url,
                 })
             }
+            ROOM_MOVE => Ok(MetaserverPacket::RoomMove(RoomMove {
+                room_id: r.u16()? as i16,
+                port: r.u16()?,
+                host: r.u32()?,
+                in_seconds: r.u16()?,
+                reserved: r.u16()?,
+                reason: r.cstr_or_empty(),
+            })),
             HOST_PROXY_CONNECT => {
                 let port = r.u16()?;
                 let host = r.cstr_or_empty();

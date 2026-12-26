@@ -15,6 +15,7 @@ pub use mandrake_net::is_private_or_special_ip;
 use mandrake_net::metaserver::client::{
     ClientPhase, LoginConfig, MetaserverClient, MetaserverEvent,
 };
+use mandrake_net::metaserver::declaration::{ClientDeclaration, ClientKind, FEATURE_ROOM_MOVE};
 use mandrake_net::metaserver::wire::{
     GameListEntry, GamePlayerTeams, GameScorePacket, HostProxyConnect, MetaserverGameBlob,
     MetaserverPlayerData, message_code, player_mode, verb,
@@ -339,6 +340,9 @@ struct ActiveGame {
     player_metaserver_ids: Vec<u32>,
     player_teams: Option<GamePlayerTeams>,
     score_sent: bool,
+    /// The film header sent for the game under way, kept to send again on a new connection (a room move or
+    /// a reconnect) along with every command so far, so the room still saves the whole film.
+    recording_header: Vec<Vec<u8>>,
 }
 
 struct PendingProxyDial {
@@ -480,6 +484,7 @@ impl DedicatedMetaserver {
             player_metaserver_ids: Vec::new(),
             player_teams: None,
             score_sent: false,
+            recording_header: Vec::new(),
         });
         let now_ms = self.now_ms();
         let room_id = self.config.room_id;
@@ -559,6 +564,7 @@ impl DedicatedMetaserver {
         active.player_metaserver_ids = player_metaserver_ids;
         active.player_teams = None;
         active.score_sent = false;
+        active.recording_header.clear();
 
         let now_ms = self.now_ms();
         let room_id = self.config.room_id;
@@ -615,6 +621,7 @@ impl DedicatedMetaserver {
         } else {
             Vec::new()
         };
+        active.recording_header = header_chunks.clone();
         let now_ms = self.now_ms();
         let failed = match &mut self.conn {
             ConnState::Connected { stream, client, .. }
@@ -780,6 +787,7 @@ impl DedicatedMetaserver {
         active.player_metaserver_ids.clear();
         active.player_teams = None;
         active.score_sent = false;
+        active.recording_header.clear();
 
         let now_ms = self.now_ms();
         let room_id = self.config.room_id;
@@ -1002,6 +1010,29 @@ impl DedicatedMetaserver {
                 MetaserverEvent::HostProxyConnect(proxy) => {
                     self.handle_proxy_connect(proxy, can_accept_proxy);
                 }
+                MetaserverEvent::MoveRoom(request) => {
+                    // The room is about to restart: go to the room named, with the game (lobby or under
+                    // way), which RoomEntered lists again there.
+                    let ConnState::Connected { client, .. } = &mut self.conn else {
+                        break;
+                    };
+                    let reason = String::from_utf8_lossy(until_nul(&request.reason)).into_owned();
+                    info!(
+                        "metaserver: moving to room {} at {}:{} ({}), the game going along",
+                        request.target.room_id,
+                        request.target.host,
+                        request.target.port,
+                        if reason.is_empty() {
+                            "room restart"
+                        } else {
+                            &reason
+                        }
+                    );
+                    if let Some(target) = client.connect_room_target(request.target, now_ms) {
+                        transition_to_room = Some((target.host, target.port, target.room_flags));
+                    }
+                    break;
+                }
                 MetaserverEvent::ServerMessage { code, text } => {
                     let msg = String::from_utf8_lossy(until_nul(&text));
                     if code != message_code::ROOM_LOGIN_OK
@@ -1096,6 +1127,16 @@ impl DedicatedMetaserver {
                 client.send_game_player_teams(teams, now_ms);
             }
             client.send_start_game(active.description.time_limit_secs(), now_ms);
+            // The film goes again from the start: header, then every command so far (on_sim_commands).
+            let stream_allowed = self.game_kind == GameKind::Myth2
+                && (self.room_flags & RECORDING_STREAM_ROOM_MASK) == RECORDING_STREAM_ROOM_MASK;
+            if stream_allowed && !active.recording_header.is_empty() {
+                client.set_recording_stream_enabled(true);
+                for chunk in &active.recording_header {
+                    client.send_recording_header(chunk, now_ms);
+                }
+                self.recording_stream.restart_after_header();
+            }
         }
     }
 
@@ -1345,6 +1386,7 @@ impl DedicatedMetaserver {
             ..LoginConfig::default()
         }
         .with_game_kind(self.game_kind)
+        .with_declaration(ClientDeclaration::new(ClientKind::Host, FEATURE_ROOM_MOVE))
     }
 
     fn now_ms(&self) -> u64 {
@@ -1697,6 +1739,7 @@ mod tests {
                 player_metaserver_ids: Vec::new(),
                 player_teams: None,
                 score_sent: false,
+                recording_header: Vec::new(),
             }),
             recording_stream: MetaserverRecordingStream::new(),
             pending_proxy_dials: Vec::new(),
@@ -1795,6 +1838,7 @@ mod tests {
                 player_metaserver_ids: Vec::new(),
                 player_teams: None,
                 score_sent: false,
+                recording_header: Vec::new(),
             }),
             recording_stream: MetaserverRecordingStream::new(),
             pending_proxy_dials: Vec::new(),
@@ -1891,6 +1935,7 @@ mod tests {
                         update_appearance: false,
                         player_data: MetaserverPlayerData::default(),
                         language: 0,
+                        declaration: None,
                     },
                     0,
                 )),
@@ -1916,6 +1961,245 @@ mod tests {
             .read(&mut leftover)
             .expect("expected leftover bytes after 128 KiB cap");
         assert!(n > 0);
+    }
+
+    use mandrake_net::metaserver::wire::MetaserverPacket;
+
+    /// A fake metaserver connection, server side.
+    struct FakeMeta {
+        stream: TcpStream,
+        split: mandrake_net::metaserver::wire::FrameSplitter,
+        key: Option<[u8; mandrake_net::metaserver::crypto::SESSION_KEY_LEN]>,
+    }
+
+    impl FakeMeta {
+        fn accept(listener: &std::net::TcpListener) -> Self {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut this = Self {
+                stream,
+                split: mandrake_net::metaserver::wire::FrameSplitter::new(),
+                key: None,
+            };
+            let MetaserverPacket::SessionKey(client_pub) = this.recv() else {
+                panic!("expected the client's session key");
+            };
+            let dh = mandrake_net::metaserver::crypto::DhKeyPair::generate();
+            this.send(MetaserverPacket::SessionKey(dh.public_key));
+            let key = dh.derive_session_key(&client_pub);
+            this.split.set_session_key(Some(key));
+            this.key = Some(key);
+            this
+        }
+
+        fn recv(&mut self) -> MetaserverPacket {
+            loop {
+                if let Ok(Some(frame)) = self.split.next_frame() {
+                    return MetaserverPacket::decode_raw(&frame).unwrap();
+                }
+                let mut buf = [0u8; 8192];
+                let n = self.stream.read(&mut buf).expect("read from the host");
+                assert!(n > 0, "the host closed the connection");
+                self.split.push(&buf[..n]);
+            }
+        }
+
+        fn send(&mut self, packet: MetaserverPacket) {
+            let key = self.key;
+            self.stream
+                .write_all(&packet.encode(key.as_ref()).unwrap())
+                .unwrap();
+        }
+
+        /// Room login: returns the player data the host sent with it.
+        fn room_login(listener: &std::net::TcpListener) -> (Self, Vec<u8>) {
+            let mut room = Self::accept(listener);
+            let mut player_data = None;
+            while player_data.is_none() {
+                match room.recv() {
+                    MetaserverPacket::SetPlayerData(raw) => player_data = Some(raw),
+                    MetaserverPacket::RoomLogin { .. } => {}
+                    other => panic!("unexpected {other:?} at room login"),
+                }
+            }
+            room.send(MetaserverPacket::RoomLoginSuccessful {
+                user_id: 9001,
+                unused: 0,
+                max_players_per_room: 64,
+                extra: Vec::new(),
+            });
+            (room, player_data.unwrap())
+        }
+    }
+
+    #[test]
+    fn host_moves_rooms_when_told_and_its_game_and_film_go_along() {
+        use mandrake_net::game_description::{GameParameters, PARAMETERS_SIZE, PluginList};
+        use mandrake_net::metaserver::declaration::ClientDeclaration;
+        use mandrake_net::metaserver::wire::{RoomInfo, RoomMove};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let login = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let room_a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let room_b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port_of = |l: &TcpListener| l.local_addr().unwrap().port();
+        let (login_port, a_port, b_port) = (port_of(&login), port_of(&room_a), port_of(&room_b));
+        let room = |room_id, port| RoomInfo {
+            room_id,
+            player_count: 0,
+            host_ip: u32::from(Ipv4Addr::LOCALHOST),
+            port,
+            game_count: 0,
+            room_type: 0,
+            room_flags: RECORDING_STREAM_ROOM_MASK,
+            unused: [0; 4],
+        };
+        let rooms = vec![room(13, a_port), room(29, b_port)];
+
+        let login_thread = thread::spawn(move || {
+            let mut meta = FakeMeta::accept(&login);
+            assert!(matches!(meta.recv(), MetaserverPacket::Login(_)));
+            meta.send(MetaserverPacket::LoginSuccessful {
+                user_id: 9001,
+                order_id: 0,
+                unused: 0,
+                token: [0x33; 32],
+            });
+            meta.send(MetaserverPacket::RoomList(rooms));
+            let mut buf = [0u8; 4096];
+            while meta.stream.read(&mut buf).is_ok_and(|n| n > 0) {} // the host leaves for its room
+        });
+        let (a_tx, a_rx) = mpsc::channel();
+        let room_a_thread = thread::spawn(move || {
+            let (mut room, player_data) = FakeMeta::room_login(&room_a);
+            a_tx.send(player_data).unwrap();
+            // The room is about to restart.
+            room.send(MetaserverPacket::RoomMove(RoomMove {
+                room_id: 29,
+                port: b_port,
+                host: u32::from(Ipv4Addr::LOCALHOST),
+                in_seconds: 10,
+                reserved: 0,
+                reason: b"an update".to_vec(),
+            }));
+            let mut buf = [0u8; 4096];
+            while room.stream.read(&mut buf).is_ok_and(|n| n > 0) {} // the host leaves
+        });
+        let (b_tx, b_rx) = mpsc::channel();
+        let room_b_thread = thread::spawn(move || {
+            let (mut room, _) = FakeMeta::room_login(&room_b);
+            let mut seen = Vec::new();
+            loop {
+                let packet = room.recv();
+                let done = matches!(packet, MetaserverPacket::RecordingStreamCommand(_));
+                seen.push(packet);
+                if done
+                    && seen
+                        .iter()
+                        .filter(|p| matches!(p, MetaserverPacket::RecordingStreamCommand(_)))
+                        .count()
+                        == 2
+                {
+                    break;
+                }
+                if matches!(
+                    seen.last(),
+                    Some(MetaserverPacket::RecordingStreamHeader(_))
+                ) {
+                    b_tx.send(()).unwrap();
+                }
+            }
+            seen
+        });
+
+        let mut host = DedicatedMetaserver::new(
+            MetaserverHostConfig {
+                host: "127.0.0.1".to_owned(),
+                port: login_port,
+                login: String::new(),
+                password: String::new(),
+                room_id: 13,
+                advertised_port: None,
+                allow_private_proxy_connect: false,
+            },
+            "Mover",
+            GameKind::Myth2,
+        );
+        let poll_until = |host: &mut DedicatedMetaserver, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out");
+                host.poll(None, false);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // In room 13 with a game under way, whose film header went out at the start.
+        let player_data = {
+            let mut got = None;
+            poll_until(&mut host, &mut || {
+                got = a_rx.try_recv().ok();
+                got.is_some()
+            });
+            got.unwrap()
+        };
+        let decl = ClientDeclaration::read(&player_data).expect("the host declares itself");
+        assert_eq!(decl.kind, ClientKind::Host);
+        assert!(decl.takes_room_move());
+        let mut params = GameParameters::read(&[0; PARAMETERS_SIZE]);
+        params.max_players = 4;
+        host.active_game = Some(ActiveGame {
+            port: 3453,
+            description: GameDescription {
+                parameters: params,
+                plugins: PluginList::default(),
+                foundation_checksum: 0,
+                field_230: 0,
+                flags: 0,
+                player_count: 2,
+                game_name: b"Moving Game".to_vec(),
+                map_name: b"Map".to_vec(),
+            },
+            locked: false,
+            in_progress: true,
+            game_id: 0,
+            player_metaserver_ids: vec![9001, 9002],
+            player_teams: None,
+            score_sent: false,
+            recording_header: vec![b"film header".to_vec()],
+        });
+
+        // Told to move: it enters room 29, lists the game there and sends the film from the start.
+        poll_until(&mut host, &mut || b_rx.try_recv().is_ok());
+        let first = CommandPacket::parse(1, 0, 1, &[1, 2, 3, 4]);
+        let second = CommandPacket::parse(2, 0, 1, &[5, 6, 7, 8]);
+        host.on_sim_commands(&[first.clone(), second.clone()]);
+        let seen = room_b_thread.join().unwrap();
+        login_thread.join().unwrap();
+        room_a_thread.join().unwrap();
+
+        let position = |want: &dyn Fn(&MetaserverPacket) -> bool| {
+            seen.iter()
+                .position(want)
+                .unwrap_or_else(|| panic!("missing in {seen:?}"))
+        };
+        let listed = position(&|p| matches!(p, MetaserverPacket::GameData { port: 3453, .. }));
+        let started = position(&|p| matches!(p, MetaserverPacket::StartGame { .. }));
+        let header = position(
+            &|p| matches!(p, MetaserverPacket::RecordingStreamHeader(h) if h == b"film header"),
+        );
+        assert!(listed < started && started < header, "{seen:?}");
+        let commands: Vec<_> = seen
+            .iter()
+            .filter_map(|p| match p {
+                MetaserverPacket::RecordingStreamCommand(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commands, vec![first.to_bytes(), second.to_bytes()]);
     }
 
     #[test]

@@ -2535,3 +2535,94 @@ fn startup_target_join_supports_myth2_plugin_fetch_and_tfl_external_gor() {
             if j.direct && j.address == Text(b"198.51.100.41:3453".to_vec())
     ));
 }
+
+fn room_move_to_2(host: [u8; 4]) -> MetaserverEvent {
+    MetaserverEvent::MoveRoom(mandrake_session::metaserver::RoomMoveRequest {
+        target: mandrake_session::metaserver::RoomTarget {
+            room_id: 2,
+            host: format!("{}.{}.{}.{}", host[0], host[1], host[2], host[3]),
+            port: 6323,
+            room_type: ROOM_TYPE_RANKED,
+            room_flags: 3,
+        },
+        in_seconds: 20,
+        reason: b"an update".to_vec(),
+    })
+}
+
+#[test]
+fn the_client_declares_itself_and_moves_rooms_when_the_metaserver_asks() {
+    let mut session = new_myth2_session(0xabcd, Vec::new());
+    session.act(Action::Multiplayer);
+    session.metaserver_action(MetaserverAction::Connect {
+        login: Text(b"alric".to_vec()),
+        password: Text(b"secret".to_vec()),
+        guest: false,
+        save_password: true,
+        update_appearance: false,
+    });
+    let declaration = session
+        .drain_metaserver_requests()
+        .into_iter()
+        .find_map(|r| match r {
+            MetaserverRequest::ConnectLogin { config, .. } => Some(config.declaration),
+            _ => None,
+        })
+        .expect("ConnectLogin");
+    let declaration = declaration.expect("the client declares itself");
+    assert_eq!(
+        declaration.kind,
+        mandrake_net::metaserver::declaration::ClientKind::Player
+    );
+    assert!(declaration.takes_room_move());
+
+    let mut session = new_myth2_session(0xabcd, Vec::new());
+    login_to_room(&mut session, 101, 0, 1, 5);
+    session.metaserver_wire_event(room_move_to_2([10, 0, 0, 9]));
+    let reqs = session.drain_metaserver_requests();
+    // To the address the move names, which may differ from the room list's.
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        MetaserverRequest::ConnectRoom(t) if t.room_id == 2 && t.host == "10.0.0.9" && t.port == 6323
+    )));
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, MetaserverRequest::SaveSettings(s) if s.last_room == Some(2)))
+    );
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("the room screen stays up while moving");
+    };
+    assert_eq!(room.pending_room_id, Some(2));
+    assert!(
+        room.chat
+            .iter()
+            .any(|l| l.kind == RoomChatKind::ServerNotice
+                && l.text.0.starts_with(b"This room is restarting (an update)"))
+    );
+}
+
+#[test]
+fn a_client_in_a_game_stays_put_and_reconnects_to_the_new_room() {
+    let mut session = new_myth2_session(0xabcd, Vec::new());
+    login_to_room(&mut session, 101, 7, 1, 11);
+    session.metaserver_action(MetaserverAction::HostGame {
+        name: Text(b"Staying Put".to_vec()),
+        password: Text::default(),
+        port: 3453,
+        autohost: false,
+    });
+    let _ = session.take_requests();
+    let _ = session.drain_metaserver_requests();
+
+    session.metaserver_wire_event(room_move_to_2([10, 0, 0, 9]));
+    let reqs = session.drain_metaserver_requests();
+    assert!(
+        !reqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::ConnectRoom(_)))
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, MetaserverRequest::SaveSettings(s) if s.last_room == Some(2)))
+    );
+}

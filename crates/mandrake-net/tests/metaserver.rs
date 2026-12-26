@@ -575,6 +575,7 @@ fn frame_splitter_enforces_magic_and_size_bounds() {
 #[test]
 fn metaserver_client_full_login_room_chat_game_scoring_and_recording_flow() {
     let config = LoginConfig {
+        declaration: None,
         login_host: "meta.local".to_string(),
         login_port: 6321,
         login: b"alric".to_vec(),
@@ -1058,6 +1059,7 @@ fn host_accept_outbound_peer_reverse_connect_over_loopback() {
 #[test]
 fn metaserver_client_guest_login_room_switch_and_deltas() {
     let cfg = LoginConfig {
+        declaration: None,
         login_host: "meta.example.invalid".to_string(),
         login_port: 6321,
         login: b"Guest".to_vec(),
@@ -1490,6 +1492,7 @@ fn tfl_login_packet_version_control_and_player_data_wire_parity() {
     assert_eq!(until_nul(&m2_login.application_name), b"MYTH2");
 
     let config = LoginConfig {
+        declaration: None,
         login_host: "meta.invalid".to_string(),
         login_port: 6321,
         login: b"alric".to_vec(),
@@ -2143,6 +2146,7 @@ fn myth3_metaserver_login_player_data_and_version_control() {
     assert_eq!(tfl_login.application_version, PROTOCOL_VERSION as u16);
 
     let config = LoginConfig {
+        declaration: None,
         login_host: "meta.invalid".to_string(),
         login_port: 6321,
         login: b"connacht".to_vec(),

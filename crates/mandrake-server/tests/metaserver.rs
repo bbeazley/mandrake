@@ -240,6 +240,7 @@ fn sample_accounts() -> Vec<AccountConfig> {
 
 fn login_cfg(addr: SocketAddr, user: &str, pass: &str, guest: bool) -> LoginConfig {
     LoginConfig {
+        declaration: None,
         login_host: addr.ip().to_string(),
         login_port: addr.port(),
         login: user.as_bytes().to_vec(),
@@ -1769,6 +1770,7 @@ fn tfl_metaserver_login_room_game_list_no_greeting_join_and_reverse_connect() {
         appearance.name[..user.len()].copy_from_slice(user.as_bytes());
         appearance.team_name[..6].copy_from_slice(b"Legion");
         LoginConfig {
+            declaration: None,
             login_host: addr.ip().to_string(),
             login_port: addr.port(),
             login: user.as_bytes().to_vec(),

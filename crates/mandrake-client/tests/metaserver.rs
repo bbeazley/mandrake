@@ -751,6 +751,7 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
         MetaserverPlayerData::from_appearance(&Appearance::read(&[0u8; APPEARANCE_SIZE]), false);
     pd.name = b"Connacht".to_vec();
     let login_cfg = LoginConfig {
+        declaration: None,
         login_host: "127.0.0.1".to_owned(),
         login_port: server.login_addr.port(),
         login: b"Connacht".to_vec(),
