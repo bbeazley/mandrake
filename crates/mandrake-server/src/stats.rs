@@ -16,7 +16,7 @@ use mandrake_sim::{MapSource, Simulation};
 use mandrake_tag::{MeshTag, SBEntryTag, TagArchive};
 use serde::{Deserialize, Serialize};
 
-use crate::bot::imitation::{build_tag_corpus, resolve_film_tag_paths};
+use crate::bot::imitation::{build_tag_corpus, resolve_film_m3_override, resolve_film_tag_paths};
 use crate::bot::trace::game_type_name;
 use crate::metaserver_host::game_score_from_sim;
 
@@ -79,7 +79,26 @@ pub struct MatchSummaryMeta<'a> {
 }
 
 pub fn sidecar_path(film_path: &Path) -> PathBuf {
-    film_path.with_extension("stats.json")
+    let parent = film_path.parent().unwrap_or_else(|| Path::new(""));
+    let Some(file_name) = film_path.file_name().and_then(|n| n.to_str()) else {
+        return film_path.with_extension("stats.json");
+    };
+    let stem = strip_recording_ext(file_name);
+    let out_name = format!("{stem}.stats.json");
+    if parent.as_os_str().is_empty() {
+        PathBuf::from(out_name)
+    } else {
+        parent.join(out_name)
+    }
+}
+
+fn strip_recording_ext(name: &str) -> &str {
+    for ext in [".m2rec", ".tflrec", ".m3rec"] {
+        if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
 }
 
 pub fn write_match_summary(film_path: &Path, summary: &MatchSummary) -> io::Result<PathBuf> {
@@ -87,7 +106,7 @@ pub fn write_match_summary(film_path: &Path, summary: &MatchSummary) -> io::Resu
     let mut json = serde_json::to_vec_pretty(summary)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     json.push(b'\n');
-    std::fs::write(&path, json)?;
+    mandrake_common::desktop::write_replacing(&path, &json)?;
     Ok(path)
 }
 
@@ -257,7 +276,7 @@ pub fn replay_film_stats(
         .map_err(|e| anyhow!("parsing film {}: {e}", film_path.display()))?;
 
     let corpus = build_tag_corpus(data_dir, plugins_dir)?;
-    let tag_paths = resolve_film_tag_paths(&rec, &corpus).map_err(|()| {
+    let tag_paths = resolve_film_tag_paths(&rec, &corpus).ok_or_else(|| {
         let names: Vec<&str> = rec
             .header
             .active_plugins
@@ -271,6 +290,7 @@ pub fn replay_film_stats(
         )
     })?;
 
+    let m3_override = resolve_film_m3_override(&rec, &corpus, &tag_paths)?;
     let vfs = NativeVfs::new(".");
     let mut archives = Vec::with_capacity(tag_paths.len());
     for p in &tag_paths {
@@ -278,18 +298,37 @@ pub fn replay_film_stats(
             .map_err(|e| anyhow!("opening tag archive {}: {e}", p.display()))?;
         archives.push(arch);
     }
-
     let mesh_id = rec.header.mesh_tag_id;
+    let (mesh_data, mesh, m3_map_name, has_m3_override) = match m3_override {
+        Some(m3) => (
+            m3.patched_m2_bytes,
+            m3.patched_m2_mesh,
+            m3.map_display_name,
+            true,
+        ),
+        None => {
+            let data = archives
+                .iter()
+                .rev()
+                .find_map(|a| {
+                    a.find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
+                        .and_then(|e| a.get_tag_data(e).ok())
+                })
+                .with_context(|| format!("mesh tag {mesh_id:?} not found in archives"))?;
+            let parsed =
+                MeshTag::from_bytes(&data).map_err(|e| anyhow!("parsing mesh {mesh_id:?}: {e}"))?;
+            (data, parsed, None, false)
+        }
+    };
     let tags = |g: [u8; 4], id: FourCC| {
+        if has_m3_override && g == *b"mesh" && id == mesh_id {
+            return Some(mesh_data.clone());
+        }
         archives.iter().rev().find_map(|a| {
             a.find_tag_by_id(FourCC::new(g), id)
                 .and_then(|e| a.get_tag_data(e).ok())
         })
     };
-    let mesh_data = tags(*b"mesh", mesh_id)
-        .with_context(|| format!("mesh tag {mesh_id:?} not found in archives"))?;
-    let mesh =
-        MeshTag::from_bytes(&mesh_data).map_err(|e| anyhow!("parsing mesh {mesh_id:?}: {e}"))?;
     let params = GameParameters::from_film(&bytes)
         .ok_or_else(|| anyhow!("failed to decode GameParameters from film"))?;
     let setup = GameSetup::from_film(&bytes)
@@ -335,7 +374,7 @@ pub fn replay_film_stats(
         .and_then(|n| n.to_str())
         .unwrap_or_default();
     let map_tag = mesh_id.as_str().to_owned();
-    let map_name = resolve_map_name_from_archives(&archives, mesh_id);
+    let map_name = m3_map_name.or_else(|| resolve_map_name_from_archives(&archives, mesh_id));
     let new_game =
         mandrake_rec::header::game_parameters(&bytes).map(|slice| NewGameData(slice.to_vec()));
 
@@ -378,15 +417,20 @@ fn resolve_player_records(records: &[PlayerData], sim: &Simulation) -> Vec<Optio
     let mut matched = vec![None; players.len()];
     let mut used = vec![false; records.len()];
 
-    let sim_name = |slot: usize| -> Option<&[u8]> {
+    let sim_name = |slot: usize| -> Option<String> {
         sim.engine
             .players
             .names
             .get(slot)
-            .map(|raw| until_nul(raw))
-            .filter(|b| !b.is_empty())
+            .map(|raw| decode_myth2_text(raw))
+            .filter(|s| !s.is_empty())
     };
-    let name_matches = |r: &PlayerData, target: &[u8]| until_nul(&r.appearance.name) == target;
+    let name_matches =
+        |r: &PlayerData, target: &str| decode_myth2_text(&r.appearance.name) == target;
+    let slot_is_observer =
+        |pl: &mandrake_sim::players::Player| pl.field_09 != 0 || pl.flags & 0x40 != 0;
+    let record_compatible_with_slot =
+        |r: &PlayerData, is_obs: bool| is_obs || r.field_22 != SERVER_MARK;
 
     for (slot, pl) in players.iter().enumerate() {
         let dropped = pl.flags & 4 != 0;
@@ -415,34 +459,49 @@ fn resolve_player_records(records: &[PlayerData], sim: &Simulation) -> Vec<Optio
         if matched[slot].is_some() || dropped || pl.id != 0 {
             continue;
         }
+        let is_obs = slot_is_observer(pl);
         let target_name = sim_name(slot);
         let idx = target_name
+            .as_deref()
             .and_then(|name| {
                 records
                     .iter()
                     .enumerate()
-                    .find(|&(i, r)| !used[i] && r.net_id == 0 && name_matches(r, name))
+                    .find(|&(i, r)| {
+                        !used[i]
+                            && r.net_id == 0
+                            && record_compatible_with_slot(r, is_obs)
+                            && name_matches(r, name)
+                    })
                     .map(|(i, _)| i)
             })
             .or_else(|| {
                 records
                     .get(slot)
-                    .filter(|r| !used[slot] && r.net_id == 0)
+                    .filter(|r| {
+                        !used[slot] && r.net_id == 0 && record_compatible_with_slot(r, is_obs)
+                    })
                     .map(|_| slot)
             })
             .or_else(|| {
                 records
                     .iter()
                     .enumerate()
-                    .find(|&(i, r)| !used[i] && r.net_id == 0)
+                    .find(|&(i, r)| {
+                        !used[i] && r.net_id == 0 && record_compatible_with_slot(r, is_obs)
+                    })
                     .map(|(i, _)| i)
             })
             .or_else(|| {
-                target_name.and_then(|name| {
+                target_name.as_deref().and_then(|name| {
                     records
                         .iter()
                         .enumerate()
-                        .find(|&(i, r)| !used[i] && name_matches(r, name))
+                        .find(|&(i, r)| {
+                            !used[i]
+                                && record_compatible_with_slot(r, is_obs)
+                                && name_matches(r, name)
+                        })
                         .map(|(i, _)| i)
                 })
             });
@@ -456,6 +515,7 @@ fn resolve_player_records(records: &[PlayerData], sim: &Simulation) -> Vec<Optio
         if matched[slot].is_some() {
             continue;
         }
+        let is_obs = slot_is_observer(pl);
         let target_name = sim_name(slot);
         let idx = (pl.id != 0)
             .then(|| {
@@ -473,15 +533,18 @@ fn resolve_player_records(records: &[PlayerData], sim: &Simulation) -> Vec<Optio
             })
             .flatten()
             .or_else(|| {
-                target_name.and_then(|name| {
+                target_name.as_deref().and_then(|name| {
                     records
                         .iter()
                         .enumerate()
-                        .find(|&(i, r)| !used[i] && name_matches(r, name))
+                        .find(|&(i, r)| {
+                            !used[i]
+                                && record_compatible_with_slot(r, is_obs)
+                                && name_matches(r, name)
+                        })
                         .map(|(i, _)| i)
                 })
-            })
-            .or_else(|| (slot < records.len() && !used[slot]).then_some(slot));
+            });
         if let Some(i) = idx {
             matched[slot] = Some(i);
             used[i] = true;
@@ -1147,5 +1210,110 @@ mod tests {
         assert_eq!(spec_team.players[0].name, "Dedicated Host");
         assert!(spec_team.players[0].is_host);
         assert!(!spec_team.players[0].dropped);
+    }
+
+    #[test]
+    fn sidecar_path_preserves_dotted_stems_and_pass3_matches_pipe_styled_names() {
+        assert_eq!(
+            sidecar_path(Path::new("/tmp/match.2026.round1")),
+            PathBuf::from("/tmp/match.2026.round1.stats.json")
+        );
+        assert_eq!(
+            sidecar_path(Path::new("/tmp/match.2026.round1.m2rec")),
+            PathBuf::from("/tmp/match.2026.round1.stats.json")
+        );
+
+        let mut host = PlayerData::new(b"Dedicated Host", b"Dedicated Host", [0; 8]);
+        host.net_id = 0;
+        host.field_22 = SERVER_MARK;
+        host.metaserver = 1;
+        host.metaserver_id = 900;
+
+        let mut styled_human = PlayerData::new(b"|i|bAlice", b"|bVanguard", [0; 8]);
+        styled_human.net_id = 1;
+        styled_human.metaserver = 1;
+        styled_human.metaserver_id = 4242;
+
+        let mut bot = PlayerData::new(b"Alric", b"Legion", [0; 8]);
+        bot.net_id = 2;
+        bot.field_22 = BOT_MARK;
+
+        let game = make_new_game(*b"18gi", &[host, styled_human, bot]);
+
+        let mut sim = Simulation::new(0);
+        sim.engine.players.players = vec![
+            Player {
+                flags: 4,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 0,
+            },
+            Player {
+                flags: 0,
+                field_09: 0,
+                team: 1,
+                field_0b: 1,
+                id: 2,
+            },
+        ];
+        sim.engine.players.names = vec![player_name(b"Alice"), player_name(b"Alric")];
+        sim.engine.players.teams = vec![
+            Team {
+                flags: 1,
+                players: 1,
+                player: 0,
+            },
+            Team {
+                flags: 0,
+                players: 1,
+                player: 1,
+            },
+        ];
+        sim.engine.statistics.rebuilds = 1;
+
+        let summary = build_match_summary(
+            &sim,
+            Some(&game),
+            MatchSummaryMeta {
+                film: "styled.2026.m2rec",
+                ended_unix: 400,
+                game_name: "Styled Match",
+                map_tag: None,
+                map_name: None,
+                bot_difficulty: None,
+            },
+        );
+        let team0 = summary
+            .teams
+            .iter()
+            .find(|t| t.team_index == 0)
+            .expect("team 0");
+        assert_eq!(team0.team_name, "Vanguard");
+        assert_eq!(team0.players[0].name, "Alice");
+        assert_eq!(team0.players[0].metaserver_id, 4242);
+        assert!(!team0.players[0].is_host);
+        assert!(team0.players[0].dropped);
+
+        sim.engine.players.names[0] = player_name(b"UnmatchedGuest");
+        let summary_unmatched = build_match_summary(
+            &sim,
+            Some(&game),
+            MatchSummaryMeta {
+                film: "unmatched.m2rec",
+                ended_unix: 401,
+                game_name: "Unmatched Match",
+                map_tag: None,
+                map_name: None,
+                bot_difficulty: None,
+            },
+        );
+        let unmatched_team0 = summary_unmatched
+            .teams
+            .iter()
+            .find(|t| t.team_index == 0)
+            .expect("team 0");
+        assert!(!unmatched_team0.players[0].is_host);
+        assert_eq!(unmatched_team0.players[0].metaserver_id, 0);
     }
 }

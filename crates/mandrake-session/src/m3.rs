@@ -1519,6 +1519,24 @@ impl M3Game {
     }
 }
 
+pub fn film(
+    header: &M3RecordingHeader,
+    name: &str,
+    end_tick: u32,
+    commands: &[mandrake_rec::CommandPacket],
+) -> Result<Vec<u8>, mandrake_common::M2Error> {
+    let mut out_header = header.clone();
+    out_header.name = name.to_owned();
+    out_header.version = 3;
+    out_header.mode = 1;
+    out_header.end_tick = end_tick;
+    let rec = mandrake_rec::m3::M3Recording {
+        header: out_header,
+        tick_commands: mandrake_rec::TickCommands::group(commands),
+    };
+    rec.to_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use tracing::{info, warn};
 const MAX_LINE: u64 = 64 * 1024;
 const OUT_QUEUE: usize = 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const STATE_INTERVAL: Duration = Duration::from_millis(100);
 const TICKS_A_SECOND: i32 = 30;
 const NO_TIME_LIMIT: i32 = -1;
@@ -399,20 +400,27 @@ pub fn state(host: &Host, phase: &str, games: u32, password: bool) -> Value {
     })
 }
 
-type Out = Arc<Mutex<Option<SyncSender<String>>>>;
+struct ActiveControlConn {
+    id: u64,
+    tx: SyncSender<String>,
+    stream: TcpStream,
+}
 
-fn lock(out: &Out) -> MutexGuard<'_, Option<SyncSender<String>>> {
+type Out = Arc<Mutex<Option<ActiveControlConn>>>;
+
+fn lock(out: &Out) -> MutexGuard<'_, Option<ActiveControlConn>> {
     out.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn send(out: &Out, message: &Value) {
     let mut out = lock(out);
-    if let Some(tx) = &*out
-        && let Err(e) = tx.try_send(message.to_string())
+    if let Some(conn) = &*out
+        && let Err(e) = conn.tx.try_send(message.to_string())
     {
         if matches!(e, TrySendError::Full(_)) {
             warn!("control: the controller doesn't read: disconnected");
         }
+        let _ = conn.stream.shutdown(Shutdown::Both);
         *out = None;
     }
 }
@@ -433,15 +441,48 @@ pub struct Control {
 
 impl Control {
     pub fn listen(listener: TcpListener, game_dir: PathBuf) -> std::io::Result<Control> {
+        Self::listen_with_timeouts(listener, game_dir, HEARTBEAT_INTERVAL, WRITE_TIMEOUT)
+    }
+
+    pub fn listen_with_timeouts(
+        listener: TcpListener,
+        game_dir: PathBuf,
+        heartbeat_interval: Duration,
+        write_timeout: Duration,
+    ) -> std::io::Result<Control> {
         let (tx, requests) = mpsc::channel();
         let out: Out = Arc::default();
         let theirs = Arc::clone(&out);
         std::thread::Builder::new()
             .name("control".into())
             .spawn(move || {
+                let mut next_conn_id = 0u64;
                 for stream in listener.incoming() {
                     match stream {
-                        Ok(s) => serve(s, &game_dir, &tx, &theirs),
+                        Ok(s) => {
+                            next_conn_id = next_conn_id.wrapping_add(1);
+                            let conn_id = next_conn_id;
+                            if let Some(prev) = lock(&theirs).take() {
+                                info!("control: preempting existing controller connection");
+                                let _ = prev.stream.shutdown(Shutdown::Both);
+                            }
+                            let dir = game_dir.clone();
+                            let tx_req = tx.clone();
+                            let out_slot = Arc::clone(&theirs);
+                            let _ = std::thread::Builder::new()
+                                .name(format!("control-conn-{conn_id}"))
+                                .spawn(move || {
+                                    serve(
+                                        conn_id,
+                                        s,
+                                        &dir,
+                                        &tx_req,
+                                        &out_slot,
+                                        heartbeat_interval,
+                                        write_timeout,
+                                    );
+                                });
+                        }
                         Err(e) => {
                             warn!("control: accept: {e}");
                             std::thread::sleep(Duration::from_millis(100));
@@ -511,23 +552,54 @@ fn reply(out: &Out, id: &Value, result: Result<Value, String>) {
     );
 }
 
-fn serve(stream: TcpStream, game_dir: &Path, requests: &Sender<Request>, out: &Out) {
+fn serve(
+    conn_id: u64,
+    stream: TcpStream,
+    game_dir: &Path,
+    requests: &Sender<Request>,
+    out: &Out,
+    heartbeat_interval: Duration,
+    write_timeout: Duration,
+) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(write_timeout));
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
+    let Ok(ctrl_handle) = stream.try_clone() else {
+        return;
+    };
     let (tx, rx) = mpsc::sync_channel::<String>(OUT_QUEUE);
+    let out_for_writer = Arc::clone(out);
     let writing = std::thread::spawn(move || {
-        for mut line in rx {
-            line.push('\n');
-            if writer.write_all(line.as_bytes()).is_err() {
-                break;
+        loop {
+            match rx.recv_timeout(heartbeat_interval) {
+                Ok(mut line) => {
+                    line.push('\n');
+                    if writer.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if writer.write_all(b"{\"event\":\"heartbeat\"}\n").is_err() {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        let mut slot = lock(&out_for_writer);
+        if slot.as_ref().is_some_and(|c| c.id == conn_id) {
+            *slot = None;
+        }
+        drop(slot);
         let _ = writer.shutdown(Shutdown::Both);
     });
-    *lock(out) = Some(tx);
+    *lock(out) = Some(ActiveControlConn {
+        id: conn_id,
+        tx,
+        stream: ctrl_handle,
+    });
     info!("control: connected");
     let _ = requests.send(Request {
         id: Value::Null,
@@ -555,7 +627,12 @@ fn serve(stream: TcpStream, game_dir: &Path, requests: &Sender<Request>, out: &O
             Err(e) => reply(out, &id, Err(e.to_string())),
         }
     }
-    *lock(out) = None;
+    {
+        let mut slot = lock(out);
+        if slot.as_ref().is_some_and(|c| c.id == conn_id) {
+            *slot = None;
+        }
+    }
     let _ = lines.get_ref().shutdown(Shutdown::Both);
     let _ = writing.join();
     info!("control: disconnected");
@@ -677,5 +754,83 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<GameChange>(r#"{"mapp":"52ro"}"#).is_err());
+    }
+
+    #[test]
+    fn new_loopback_controller_preempts_previous_socket_and_receives_heartbeats() {
+        use std::io::{BufRead, BufReader};
+        use std::net::Ipv4Addr;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let control = Control::listen_with_timeouts(
+            listener,
+            PathBuf::from("."),
+            Duration::from_millis(35),
+            Duration::from_millis(80),
+        )
+        .unwrap();
+
+        let client1 = TcpStream::connect(addr).unwrap();
+        client1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !control.connected() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let client2 = TcpStream::connect(addr).unwrap();
+        client2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut reader1 = BufReader::new(client1);
+        let mut drained = String::new();
+        let mut saw_eof = false;
+        for _ in 0..8 {
+            drained.clear();
+            match reader1.read_line(&mut drained) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_eof, "first controller connection must be preempted");
+
+        let mut reader2 = BufReader::new(client2);
+        let mut line = String::new();
+        let mut saw_heartbeat = false;
+        for _ in 0..6 {
+            line.clear();
+            let n = reader2.read_line(&mut line).unwrap();
+            if n > 0 && line.contains("\"event\":\"heartbeat\"") {
+                saw_heartbeat = true;
+                break;
+            }
+        }
+        assert!(
+            saw_heartbeat,
+            "active controller should receive heartbeat lines"
+        );
+
+        control.event(json!({"event": "custom_ping"}));
+        let mut saw_custom = false;
+        for _ in 0..6 {
+            line.clear();
+            let n = reader2.read_line(&mut line).unwrap();
+            if n > 0 && line.contains("\"event\":\"custom_ping\"") {
+                saw_custom = true;
+                break;
+            }
+        }
+        assert!(saw_custom, "second controller should receive server events");
     }
 }

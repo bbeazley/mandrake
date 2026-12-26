@@ -13,3 +13,9 @@ mandrake-m3-render.workspace = true
 mandrake-m3-in-m2.workspace = true
 wgpu.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+naga.workspace = true
+
+[lints.cargo]
+unused_dependencies = "allow"

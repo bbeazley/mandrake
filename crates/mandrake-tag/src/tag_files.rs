@@ -1043,6 +1043,58 @@ pub fn open_tfl_tags_with_plugin_in_vfs(
     Ok(open(&first)?.with_overrides(over))
 }
 
+pub const DEFAULT_TFL_DATA_WORDS: [u32; 2] = [0x1841_8fcf, 0x22cb_50e1];
+pub const TFL_NO_PLUGIN_CHECKSUM: u32 = u32::MAX;
+
+pub fn find_tfl_plugin(data_dir: &Path, spec: &str) -> Option<TflExternalPlugin> {
+    let plugins = tfl_external_plugins(data_dir);
+    if let Some(found) = plugins.iter().find(|p| p.name.eq_ignore_ascii_case(spec)) {
+        return Some(found.clone());
+    }
+    if let Some(found) = plugins.iter().find(|p| {
+        p.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(spec))
+            || p.path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(spec))
+    }) {
+        return Some(found.clone());
+    }
+    let hex = spec
+        .strip_prefix("0x")
+        .or_else(|| spec.strip_prefix("0X"))
+        .unwrap_or(spec);
+    if let Ok(checksum) = u32::from_str_radix(hex, 16) {
+        return plugins.into_iter().find(|p| p.checksum == checksum);
+    }
+    None
+}
+
+pub fn resolve_plugin_for_checksum(
+    game_dir: &Path,
+    default_plugin_checksum: u32,
+    requested_checksum: u32,
+) -> Option<Option<PathBuf>> {
+    if requested_checksum == TFL_NO_PLUGIN_CHECKSUM {
+        return Some(None);
+    }
+    if let Ok(private) = tfl_private_checksum(game_dir)
+        && requested_checksum == private
+    {
+        return Some(None);
+    }
+    if let Some(plugin) = find_tfl_external_plugin_by_checksum(game_dir, requested_checksum) {
+        return Some(Some(plugin.path));
+    }
+    if requested_checksum == default_plugin_checksum {
+        return Some(None);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

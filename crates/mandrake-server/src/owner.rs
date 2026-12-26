@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
-use mandrake_common::game_options::{COOPERATIVE, HOST_OBSERVER, TEAMS};
+use mandrake_common::game_options::{HOST_OBSERVER, TEAMS};
 use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::Host;
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
@@ -255,13 +255,10 @@ impl Owner {
     }
 }
 
-pub fn bots_supported_for_kind(kind: GameKind) -> bool {
-    matches!(kind, GameKind::Myth2 | GameKind::Tfl | GameKind::Myth3)
-}
-
-pub fn bots_mode_supported(d: &GameDescription) -> bool {
-    d.parameters.options & COOPERATIVE == 0 && (0..=12).contains(&d.parameters.game_type)
-}
+pub use mandrake_session::lobby_validation::{
+    bots_mode_supported, bots_supported_for_kind, check_description, check_description_with_m3,
+    check_description_with_name, check_description_with_name_and_m3,
+};
 
 pub(crate) fn human_count_on_host(host: &Host) -> usize {
     host.topology()
@@ -482,131 +479,6 @@ pub(crate) fn reconcile_bots_for_description(
         host.chat_as(SERVER_NAME, line.as_bytes());
     }
     after != before
-}
-
-pub(crate) fn check_description_with_name(
-    game_dir: &Path,
-    d: &GameDescription,
-) -> Result<Vec<u8>, String> {
-    check_description_with_name_and_m3(game_dir, d, None)
-}
-
-pub(crate) fn check_description_with_name_and_m3(
-    game_dir: &Path,
-    d: &GameDescription,
-    m3_catalog: Option<&M3MapsetCatalog>,
-) -> Result<Vec<u8>, String> {
-    mandrake_net::lobby::check(d).map_err(|e| format!("{e:?}"))?;
-    let m3_match = mandrake_session::m3_in_m2::check_m3_net_plugins(
-        &d.plugins.0,
-        m3_catalog.is_some(),
-        m3_catalog,
-    )
-    .map_err(|refusal| refusal.join_notice_str())?;
-    let mut plugins = d.plugins.clone();
-    plugins.remove_gameplay_versions();
-    plugins
-        .0
-        .retain(|p| !mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p));
-    let names: Vec<String> = plugins
-        .0
-        .iter()
-        .map(|p| mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name)))
-        .collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let files = engine_tag_files(game_dir, &refs);
-    if !files.missing_plugins.is_empty() {
-        return Err(format!(
-            "the plugins {:?} aren't on the server",
-            files.missing_plugins
-        ));
-    }
-    let archives: Vec<Option<TagArchive>> = files
-        .paths
-        .iter()
-        .map(|p| {
-            std::fs::File::open(p)
-                .ok()
-                .and_then(|f| TagArchive::from_reader(Box::new(f)).ok())
-        })
-        .collect();
-    let plugin_archives = &archives[archives.len() - plugins.0.len()..];
-    let other: Vec<String> = plugins
-        .0
-        .iter()
-        .zip(&names)
-        .zip(plugin_archives)
-        .filter(|((p, _), arch)| {
-            arch.as_ref()
-                .map(|a| u32::from_be_bytes(a.header().checksum))
-                != Some(p.checksum)
-        })
-        .map(|((p, name), _)| format!("{name} ({:#010x})", p.checksum))
-        .collect();
-    if !other.is_empty() {
-        return Err(format!(
-            "the server's plugins {other:?} have other checksums"
-        ));
-    }
-    let mesh = FourCC::new(d.parameters.mesh);
-    if let mandrake_session::m3_in_m2::M3PluginMatch::Matched(mapset) = m3_match {
-        let map_entry =
-            mapset.maps.iter().find(|m| m.id == mesh).ok_or_else(|| {
-                format!("the Myth III map {mesh} isn't in {}", mapset.display_name)
-            })?;
-        let encoded = mandrake_rec::mac_roman::encode(&map_entry.name);
-        return Ok(until_nul_capped(&encoded, 63));
-    }
-    let mut found_entry_name: Option<Vec<u8>> = None;
-    let mut found_tag_name: Option<Vec<u8>> = None;
-    for archive in archives.iter().rev().flatten() {
-        if found_entry_name.is_none()
-            && let Some(entry) = archive.entry_tags().iter().find(|e| e.tag_id == mesh)
-        {
-            let name = entry_display_name(entry);
-            if !name.is_empty() {
-                found_entry_name = Some(name);
-            }
-        }
-        if found_tag_name.is_none()
-            && let Some(tag) = archive.find_tag_by_id(FourCC::new(*b"mesh"), mesh)
-        {
-            found_tag_name = Some(until_nul_capped(tag.name.as_bytes(), 63));
-        }
-    }
-    if found_tag_name.is_some() {
-        Ok(found_entry_name.or(found_tag_name).unwrap_or_default())
-    } else {
-        Err(format!("the map {mesh} isn't on the server"))
-    }
-}
-
-pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), String> {
-    check_description_with_name(game_dir, d).map(|_| ())
-}
-
-pub fn check_description_with_m3(
-    game_dir: &Path,
-    d: &GameDescription,
-    m3_catalog: Option<&M3MapsetCatalog>,
-) -> Result<(), String> {
-    check_description_with_name_and_m3(game_dir, d, m3_catalog).map(|_| ())
-}
-
-fn entry_display_name(entry: &mandrake_tag::SBEntryTag) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64);
-    buf.extend_from_slice(&entry.display_name);
-    buf.extend_from_slice(&entry.description);
-    until_nul_capped(&buf, 63)
-}
-
-fn until_nul_capped(bytes: &[u8], max_len: usize) -> Vec<u8> {
-    let end = bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(bytes.len())
-        .min(max_len);
-    bytes[..end].to_vec()
 }
 
 #[cfg(test)]

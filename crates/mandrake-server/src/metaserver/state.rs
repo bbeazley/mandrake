@@ -560,6 +560,7 @@ pub(super) struct RecordingAssembler {
 }
 
 const BLOCK_HEADER_SIZE: usize = 8;
+static RECORDING_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl RecordingAssembler {
     pub(super) fn new(game_id: u32, max_bytes: usize) -> Self {
@@ -605,6 +606,9 @@ impl RecordingAssembler {
     }
 
     pub(super) fn push_header(&mut self, chunk: &[u8]) {
+        if !self.command_bytes.is_empty() || !self.block.is_empty() {
+            return;
+        }
         if self.fits(chunk.len()) {
             self.header_bytes.extend_from_slice(chunk);
         }
@@ -655,6 +659,14 @@ impl RecordingAssembler {
             return None;
         }
         let whole = self.sent_whole_file();
+        let min_header = if whole {
+            mandrake_rec::writer::TAG_HEADER_SIZE + mandrake_rec::writer::HEADER_SIZE
+        } else {
+            mandrake_rec::writer::HEADER_SIZE
+        };
+        if self.header_bytes.len() < min_header {
+            return None;
+        }
         let mut out = Vec::with_capacity(
             mandrake_rec::writer::TAG_HEADER_SIZE
                 + self.header_bytes.len()
@@ -701,13 +713,17 @@ impl RecordingAssembler {
 
         let filename = sanitize_recording_filename(game_id, final_tick);
         let path = dir.join(filename);
-        std::fs::write(&path, &assembled)?;
+        mandrake_common::desktop::write_replacing(&path, &assembled)?;
         Ok(Some(path))
     }
 }
 
 pub fn sanitize_recording_filename(game_id: u32, final_tick: u32) -> String {
-    format!("game_{game_id}_{final_tick}.m2rec")
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let seq = RECORDING_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("game_{game_id}_{final_tick}_{ts}_{seq:04}.m2rec")
 }
 
 #[cfg(test)]
@@ -862,12 +878,33 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_filename_has_no_path_separators() {
-        let name = sanitize_recording_filename(42, 1800);
-        assert_eq!(name, "game_42_1800.m2rec");
-        assert!(!name.contains('/'));
-        assert!(!name.contains('\\'));
-        assert!(!name.contains(".."));
+    fn sanitize_filename_has_no_path_separators_and_never_collides() {
+        let name1 = sanitize_recording_filename(42, 1800);
+        let name2 = sanitize_recording_filename(42, 1800);
+        assert!(name1.starts_with("game_42_1800_"));
+        assert!(name1.ends_with(".m2rec"));
+        assert_ne!(name1, name2);
+        assert!(!name1.contains('/'));
+        assert!(!name1.contains('\\'));
+        assert!(!name1.contains(".."));
+    }
+
+    #[test]
+    fn assembler_rejects_header_after_commands_and_truncated_headers() {
+        let mut short = RecordingAssembler::new(9, 100_000);
+        short.push_header(b"too short");
+        short.push_command(&sync_at(30));
+        assert!(short.into_film(30).is_none());
+
+        let header = bare_header();
+        let mut rec = RecordingAssembler::new(10, 100_000);
+        rec.push_header(&header);
+        rec.push_command(&sync_at(30));
+        rec.push_header(&[0xff; 64]);
+        let film = rec.into_film(30).expect("valid header before commands");
+        let parsed =
+            Recording::from_bytes(&film).expect("parses without trailing header corruption");
+        assert_eq!(parsed.total_command_count(), 1);
     }
 
     #[test]

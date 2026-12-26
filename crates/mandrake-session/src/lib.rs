@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod chat_commands;
 pub mod films;
 pub mod front_end;
+pub mod lobby_validation;
 pub mod m3;
 pub mod m3_in_m2;
 pub mod metaserver;

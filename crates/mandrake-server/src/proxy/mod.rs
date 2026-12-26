@@ -197,6 +197,14 @@ pub fn answer_with_client_and_trust(
             head_only,
         );
     }
+    if !upgrade && path_only == "/healthz" {
+        let rooms = config.rooms_control_url.is_some();
+        let body = format!(
+            "{{\"status\":\"ok\",\"sessions\":{sessions},\"max_sessions\":{},\"rooms\":{rooms}}}\n",
+            config.max_sessions
+        );
+        return plain("200 OK", "", &body, "application/json", head_only);
+    }
     if !upgrade
         && let Some(reply) = site::answer_range(
             &config.site,
@@ -207,14 +215,6 @@ pub fn answer_with_client_and_trust(
         )
     {
         return Answer::Site { reply, head_only };
-    }
-    if path_only == "/healthz" {
-        let rooms = config.rooms_control_url.is_some();
-        let body = format!(
-            "{{\"status\":\"ok\",\"sessions\":{sessions},\"max_sessions\":{},\"rooms\":{rooms}}}\n",
-            config.max_sessions
-        );
-        return plain("200 OK", "", &body, "application/json", head_only);
     }
     if let Some(control_url) = config.rooms_control_url.as_deref()
         && let Some(raw_room) = room_code_for_ws_request(config, path_only, query)

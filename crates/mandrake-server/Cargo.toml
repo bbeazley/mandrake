@@ -3,21 +3,28 @@ name = "mandrake-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autobins = false
+autotests = false
 
-# Headless dedicated server for Myth II, TFL, and Myth III network games ("Server is Observer" host
-# with its own authoritative sim). Binaries: `mandrake-server`, `mandrake-bot`,
-# `mandrake-metaserver`, `mandrake-ws-proxy`, `mandrake-ws-tunnel`, and `mandrake-bot-arena`.
 [[bin]]
 name = "mandrake-server"
 path = "src/main.rs"
 
 [[bin]]
-name = "mandrake-bot"
-path = "src/bin/mandrake-bot.rs"
+name = "mandrake-metaserver"
+path = "src/bin/mandrake-metaserver.rs"
 
 [[bin]]
-name = "mandrake-bot-arena"
-path = "src/bin/mandrake-bot-arena.rs"
+name = "mandrake-ws-proxy"
+path = "src/bin/mandrake-ws-proxy.rs"
+
+[[bin]]
+name = "mandrake-ws-tunnel"
+path = "src/bin/mandrake-ws-tunnel.rs"
+
+[[test]]
+name = "all"
+path = "tests/all/main.rs"
 
 [dependencies]
 mandrake-common.workspace = true
@@ -30,6 +37,7 @@ mandrake-m3-sim.workspace = true
 mandrake-m3-in-m2.workspace = true
 mandrake-net.workspace = true
 mandrake-session.workspace = true
+mandrake-bot.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

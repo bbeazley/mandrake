@@ -10,6 +10,15 @@ trim_ws() {
   printf '%s' "$v"
 }
 
+require_uint() {
+  local name="$1"
+  local val="$2"
+  if ! [[ "$val" =~ ^[0-9]+$ ]]; then
+    echo "myth2-entrypoint: ${name}=${val} must be a non-negative integer" >&2
+    exit 2
+  fi
+}
+
 is_loopback_host() {
   local raw
   raw=$(trim_ws "$1")
@@ -150,6 +159,14 @@ if [ -f /config/server.toml ]; then
 elif [ "${M2_SITE_M3_MAPS:-0}" = 1 ] || [ "${M2_ROOMS_ENABLED:-0}" = 1 ] || [ "$ALLOW_PLUGIN_DOWNLOADS" = 1 ] || [ "$PUBLIC_HOST_NON_LOOPBACK" = 1 ]; then
   _esc_host=${PUBLIC_HOST_CLEAN//\\/\\\\}
   _esc_host=${_esc_host//\"/\\\"}
+  if [ "${M2_ROOMS_ENABLED:-0}" = 1 ]; then
+    require_uint M2_ROOMS_MAX "${M2_ROOMS_MAX:-8}"
+    require_uint M2_ROOMS_PORT_START "${M2_ROOMS_PORT_START:-3460}"
+    require_uint M2_ROOMS_PORT_END "${M2_ROOMS_PORT_END:-3467}"
+    require_uint M2_ROOMS_IDLE_TIMEOUT_SECS "${M2_ROOMS_IDLE_TIMEOUT_SECS:-120}"
+    require_uint M2_ROOMS_EMPTY_REAP_SECS "${M2_ROOMS_EMPTY_REAP_SECS:-30}"
+    require_uint M2_ROOMS_RATE_LIMIT "${M2_ROOMS_RATE_LIMIT:-5}"
+  fi
   {
     if [ "${M2_SITE_M3_MAPS:-0}" = 1 ]; then
       echo 'experimental_m3_maps = true'

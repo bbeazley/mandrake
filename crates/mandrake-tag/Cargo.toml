@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 mandrake-common.workspace = true
 byteorder.workspace = true
-mandrake-math.workspace = true
 serde.workspace = true
 zune-jpeg.workspace = true
 jpeg-encoder.workspace = true

@@ -100,7 +100,8 @@ fn main() -> anyhow::Result<()> {
         let mut json = serde_json::to_string_pretty(&summary)?;
         json.push('\n');
         if let Some(out) = out_path {
-            std::fs::write(&out, json).with_context(|| format!("writing {}", out.display()))?;
+            mandrake_common::desktop::write_replacing(&out, json.as_bytes())
+                .with_context(|| format!("writing {}", out.display()))?;
         } else {
             print!("{json}");
         }

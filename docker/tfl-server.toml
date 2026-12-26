@@ -3,6 +3,7 @@ data_dir = "/data/tfl"
 port = 3454
 name = "TFL Server"
 films_dir = "/films/tfl"
+work_dir = "/tmp/mandrake-server"
 
 [game]
 map = "58cm"

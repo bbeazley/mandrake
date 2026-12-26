@@ -1,7 +1,7 @@
 listen = "0.0.0.0:8082"
 data_dir = "/reports"
 trust_cf_header = true
-allowed_origins = ["https://myth.beaz.dev"]
+allowed_origins = ["https://myth.example.com"]
 
 pow_difficulty = 16            # 0 disables PoW (tests/local dev)
 max_body_bytes = 4194304       # 4 MiB compressed

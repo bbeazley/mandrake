@@ -2070,3 +2070,29 @@ fn docker_configs_parse_with_strict_opt_in_plugin_policy() {
         ProxyConfig::parse(include_str!("../../../../docker/proxy-site.toml")).unwrap();
     assert!(proxy_site.site.allows_plugin_downloads());
 }
+
+#[test]
+fn healthz_takes_precedence_over_site_web_root() {
+    let base = std::env::temp_dir().join(format!(
+        "m2-proxy-healthz-precedence-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("web")).unwrap();
+    std::fs::write(base.join("web/index.html"), "<!doctype html>").unwrap();
+    std::fs::write(base.join("web/healthz"), "static shadow").unwrap();
+
+    let cfg = ProxyConfig::parse(&format!(
+        "listen = \"127.0.0.1:0\"\ntarget = \"127.0.0.1:3453\"\nweb_root = {:?}\n",
+        base.join("web").to_str().unwrap()
+    ))
+    .unwrap();
+    let req = parse_request(b"GET /healthz HTTP/1.1\r\nHost: x").unwrap();
+    let Answer::Plain(resp) = answer(&cfg, &req, 5) else {
+        panic!("expected /healthz Plain answer ahead of static web_root");
+    };
+    let text = String::from_utf8(resp).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    assert!(text.contains("\"status\":\"ok\",\"sessions\":5"), "{text}");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1283,6 +1283,8 @@ fn handle_recording_header(
         .get_or_insert_with(|| RecordingAssembler::new(game_id, max_bytes));
     if rec.game_id == 0 {
         rec.game_id = game_id;
+    } else if rec.game_id != game_id {
+        *rec = RecordingAssembler::new(game_id, max_bytes);
     }
     rec.push_header(&chunk);
 }

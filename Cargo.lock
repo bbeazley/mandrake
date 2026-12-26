@@ -1619,6 +1619,7 @@ dependencies = [
  "egui-wgpu",
  "image",
  "mandrake-common",
+ "mandrake-conf",
  "mandrake-m3-in-m2",
  "mandrake-m3-render",
  "mandrake-render",
@@ -1630,6 +1631,26 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wgpu",
+]
+
+[[package]]
+name = "mandrake-bot"
+version = "0.8.2"
+dependencies = [
+ "anyhow",
+ "mandrake-common",
+ "mandrake-conf",
+ "mandrake-m3-in-m2",
+ "mandrake-m3-sim",
+ "mandrake-net",
+ "mandrake-rec",
+ "mandrake-session",
+ "mandrake-sim",
+ "mandrake-tag",
+ "mandrake-tfl-sim",
+ "toml_edit",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1747,6 +1768,7 @@ dependencies = [
  "mandrake-render",
  "mandrake-tag",
  "mandrake-view",
+ "naga",
  "tracing",
  "wgpu",
 ]
@@ -1836,6 +1858,7 @@ name = "mandrake-server"
 version = "0.8.2"
 dependencies = [
  "anyhow",
+ "mandrake-bot",
  "mandrake-common",
  "mandrake-conf",
  "mandrake-m3-in-m2",
@@ -1891,7 +1914,6 @@ dependencies = [
  "byteorder",
  "jpeg-encoder",
  "mandrake-common",
- "mandrake-math",
  "serde",
  "zune-jpeg",
 ]

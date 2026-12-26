@@ -16,6 +16,7 @@ egui.workspace = true
 egui-wgpu = "0.38"
 image.workspace = true
 mandrake-common.workspace = true
+mandrake-conf.workspace = true
 mandrake-m3-in-m2.workspace = true
 mandrake-m3-render.workspace = true
 mandrake-render.workspace = true
@@ -29,3 +30,6 @@ wgpu.workspace = true
 [dev-dependencies]
 mandrake-sim.workspace = true
 pollster.workspace = true
+
+[lints.cargo]
+unused_dependencies = "allow"

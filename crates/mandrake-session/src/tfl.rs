@@ -736,6 +736,27 @@ impl TflGame {
     }
 }
 
+pub const LAST_RECORDING_ID: FourCC = FourCC(*b"lare");
+
+pub fn film(
+    game: &mandrake_rec::tfl::TflNewGame,
+    words: mandrake_net::tfl::DataChecksums,
+    name: &[u8],
+    end_tick: u32,
+    veterans: &[u8],
+    commands: &[mandrake_rec::CommandPacket],
+) -> Vec<u8> {
+    mandrake_rec::tfl::tfl_film(
+        game,
+        words,
+        name,
+        LAST_RECORDING_ID,
+        end_tick,
+        veterans,
+        &mandrake_rec::TickCommands::group(commands),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

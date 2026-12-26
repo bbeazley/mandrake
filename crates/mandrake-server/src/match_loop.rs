@@ -8,12 +8,13 @@ use mandrake_rec::CommandPacket;
 use mandrake_session::net_game::{NetLoop, NetNews, NetSim, PollClock, log_host_event};
 use tracing::{info, warn};
 
-use crate::game::{
-    FRAME, GameResult, Next, Postgame, RoomSignal, Server, alone, human_player_count, log_event,
-    run_postgame,
-};
+use crate::control::{self, Command};
 use crate::metaserver_host::DedicatedMetaserver;
 use crate::owner::Owner;
+use crate::server::{
+    FRAME, GameResult, Next, Postgame, RoomSignal, Server, alone, boot, human_player_count,
+    log_event, postgame_with_controller, run_postgame, should_skip_postgame_for_close,
+};
 
 pub(crate) trait NetQueue {
     fn horizon(&self) -> u32;
@@ -61,6 +62,7 @@ impl<Q: NetQueue> NetSim for Incoming<'_, Q> {
 pub(crate) struct MatchNet {
     pub(crate) core: NetLoop,
     pub(crate) host_events: Vec<HostEvent>,
+    pub(crate) said: Vec<(u8, Vec<u8>)>,
 }
 
 impl MatchNet {
@@ -68,11 +70,26 @@ impl MatchNet {
         Self {
             core: NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "game"),
             host_events: Vec::new(),
+            said: Vec::new(),
         }
     }
 
     pub(crate) fn host(&mut self) -> &mut Host {
         self.core.endpoint.as_host_mut().expect("a host")
+    }
+
+    pub(crate) fn say(&mut self, text: &str) -> Result<serde_json::Value, String> {
+        let mut payload = 0u16.to_be_bytes().to_vec();
+        payload.extend(control::chat_text(text));
+        payload.push(0);
+        let sent = self.core.started
+            && self
+                .core
+                .endpoint
+                .joiner_mut()
+                .send_command(mandrake_rec::CommandType::Chat.to_u8(), payload);
+        sent.then_some(serde_json::Value::Null)
+            .ok_or_else(|| "the game isn't running".to_owned())
     }
 
     pub(crate) fn poll_queue<Q: NetQueue>(
@@ -81,7 +98,15 @@ impl MatchNet {
         tick: u32,
     ) -> (NetNews, Vec<Event>) {
         let mut sim = Incoming { queue, tick };
-        let (news, events) = self.core.poll_events(Some(&mut sim), |_| {});
+        let said = &mut self.said;
+        let (news, events) = self.core.poll_events(Some(&mut sim), |c| {
+            if c.kind == mandrake_rec::CommandType::Chat.to_u8()
+                && c.player != 0
+                && let [0, 0, text @ ..] = c.payload.as_slice()
+            {
+                said.push((c.player, text.to_vec()));
+            }
+        });
         if let Some(host) = self.core.endpoint.as_host_mut() {
             self.host_events.extend(host.take_events());
         }
@@ -187,6 +212,8 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
     let mut written = false;
     let mut stopped: Option<String> = None;
     let mut owner_left = false;
+    let mut close = false;
+    let password = !server.config.game.password.is_empty();
     loop {
         let begun = Instant::now();
         let polls = if net.core.started && !written && stopped.is_none() {
@@ -269,11 +296,50 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
                 let _ = driver.poll(&mut net);
             }
         }
+        if let Some(control) = &mut server.control {
+            for (player, text) in net.said.drain(..) {
+                control.chat(player, &text);
+            }
+            while let Some(request) = control.next_request() {
+                let result = match &request.command {
+                    Command::State => {
+                        control.resend();
+                        Ok(serde_json::Value::Null)
+                    }
+                    Command::Say {
+                        text, player: None, ..
+                    } => net.say(text),
+                    Command::Boot { player } => boot(net.host(), *player),
+                    Command::End => {
+                        if !written && stopped.is_none() {
+                            stopped = Some("ended by controller".to_owned());
+                            Ok(serde_json::Value::Null)
+                        } else {
+                            Err("the game can't be ended now".to_owned())
+                        }
+                    }
+                    Command::Close => {
+                        close = true;
+                        control.closed = true;
+                        Ok(serde_json::Value::Null)
+                    }
+                    _ => Err("not in a game".to_owned()),
+                };
+                control.reply(&request, result);
+            }
+            control.update(false, || {
+                control::state(net.host(), "game", server.games, password)
+            });
+        }
         if let Some(meta) = &mut server.metaserver {
             meta.poll(None, false);
         }
+        let force_stop = close || server.room_should_stop();
+        if force_stop && stopped.is_none() {
+            stopped = Some("room stopped".to_owned());
+        }
         let game_over = driver.game_over();
-        let abandon = (stopped.is_some() || owner_left) && !game_over;
+        let abandon = force_stop || ((stopped.is_some() || owner_left) && !game_over);
         let deserted = net.core.started && !written && alone(&net.core.endpoint);
         if (game_over || abandon || deserted) && !written {
             written = true;
@@ -283,11 +349,11 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
                     driver.tick()
                 );
             }
-            film_path = driver.on_match_end(server, game_over);
+            film_path = driver.on_match_end(server, game_over && !force_stop);
             net.core.map_over();
         }
         if abandon || (written && alone(&net.core.endpoint) && !net.core.ended) {
-            if owner_left {
+            if owner_left && !force_stop {
                 info!(
                     "game: the owner left at tick {}: {} has no forced end, so the server \
                      leaves and the game ends for everyone",
@@ -324,19 +390,36 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
             let more = server.max_games.is_none_or(|n| server.games < n);
             let games = server.games;
             let autohost_restart = server.autohost_restart;
-            let restart = run_postgame(
-                &mut MatchPostgame {
+            let close_requested = should_skip_postgame_for_close(
+                close,
+                server.control.as_ref().is_some_and(|c| c.closed),
+                server.room_should_stop(),
+            );
+            let restart = if close_requested {
+                false
+            } else {
+                let mut post = MatchPostgame {
                     net: &mut net,
                     driver: &mut driver,
                     metaserver: server.metaserver.as_mut(),
                     room_signal: server.room_signal.as_deref(),
-                },
-                owner,
-                owner_left,
-                more,
-                games,
-                autohost_restart,
-            );
+                };
+                if let Some(control) = &mut server.control {
+                    control.event(serde_json::json!({
+                        "event": "game_end",
+                        "film": r.film,
+                        "ticks": r.end_tick,
+                        "out_of_sync": r.out_of_sync,
+                        "stopped": r.stopped,
+                    }));
+                }
+                match &mut server.control {
+                    Some(control) if more && !alone(post.endpoint()) => {
+                        postgame_with_controller(&mut post, control, owner, games, password)
+                    }
+                    _ => run_postgame(&mut post, owner, owner_left, more, games, autohost_restart),
+                }
+            };
             if restart {
                 let next_lobby = driver.prepare_restart(server);
                 if let Some((mesh, name)) = next_lobby.next_mesh {
@@ -494,5 +577,117 @@ mod tests {
             driver.should_stop(Some(10)).as_deref(),
             Some("stopped at tick 15")
         );
+    }
+
+    struct GameOverBarrierDriver {
+        tick: u32,
+        ended_calls: usize,
+    }
+
+    impl DedicatedGameDriver for GameOverBarrierDriver {
+        fn game_label(&self) -> &'static str {
+            "BarrierStub"
+        }
+        fn tick(&self) -> u32 {
+            self.tick
+        }
+        fn game_over(&self) -> bool {
+            true
+        }
+        fn step_frame(
+            &mut self,
+            _net: &mut MatchNet,
+            _polls: i16,
+        ) -> Result<Option<(NetNews, Vec<Event>)>, String> {
+            Ok(None)
+        }
+        fn poll(&mut self, net: &mut MatchNet) -> NetNews {
+            let mut q = StubQueue {
+                horizon: self.tick,
+                incoming: Vec::new(),
+                outgoing: Vec::new(),
+            };
+            net.poll_and_log(&mut q, self.tick)
+        }
+        fn on_tick_advanced(&mut self) {}
+        fn on_match_end(&mut self, _server: &mut Server, _game_over: bool) -> Option<PathBuf> {
+            self.ended_calls += 1;
+            None
+        }
+        fn sync_summary(&self) -> SyncSummary {
+            SyncSummary {
+                syncs_checked: 1,
+                out_of_sync: Vec::new(),
+            }
+        }
+        fn save_sync_counter(&self, _server: &mut Server) {}
+        fn prepare_restart(&mut self, _server: &Server) -> RestartState {
+            RestartState {
+                next_mesh: None,
+                vets: Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn run_match_loop_exits_immediately_when_room_stops_during_endgame_barrier() {
+        use crate::config::Config;
+        use mandrake_net::endpoint::HostMode;
+        use mandrake_net::player_data::{JoinRequest, PlayerData};
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let cfg = Config::parse("data_dir = \"/tmp\"\n", Path::new("/")).unwrap();
+        let mut server = Server::new_with_prepared_dir_for_test(cfg);
+        let signal = Arc::new(RoomSignal::default());
+        server.room_signal = Some(Arc::clone(&signal));
+
+        let clock = Instant::now();
+        let mut host_ep = Endpoint::host_at_with_mode(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            server.options(),
+            HostMode::LAN,
+            0,
+        )
+        .unwrap();
+        let addr = host_ep.listen_addr().unwrap();
+        let mut peer_ep = Endpoint::join(
+            addr,
+            JoinRequest {
+                name: b"Peer".to_vec(),
+                password: Vec::new(),
+                player: PlayerData::new(b"Peer", b"Peer", [0; 8]),
+            },
+            0,
+        )
+        .unwrap();
+        let join_deadline = Instant::now() + Duration::from_secs(3);
+        while host_ep.as_host().unwrap().topology().joined().count() < 2 {
+            assert!(Instant::now() < join_deadline);
+            let now = clock.elapsed().as_millis() as u64;
+            let _ = host_ep.poll(now);
+            let _ = peer_ep.poll(now);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        signal.stop.store(true, Ordering::Release);
+        let mut owner = Owner::default();
+        let net = MatchNet::new(host_ep, clock);
+        let driver = GameOverBarrierDriver {
+            tick: 120,
+            ended_calls: 0,
+        };
+        let started = Instant::now();
+        let (res, next) = run_match_loop(&mut server, net, driver, &mut owner).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "room stop must abort end barrier without waiting for END_BARRIER_WAIT"
+        );
+        assert!(matches!(next, Next::Leave));
+        assert_eq!(res.stopped.as_deref(), Some("room stopped"));
+        peer_ep.leave();
     }
 }

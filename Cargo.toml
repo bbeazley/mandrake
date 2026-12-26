@@ -24,6 +24,7 @@ members = [
     "crates/mandrake-launcher",
     "crates/mandrake-ballistic",
     "crates/mandrake-web",
+    "crates/mandrake-bot",
     "crates/mandrake-server",
     "crates/mandrake-reports",
     "tools/m2-tag-dump",
@@ -78,6 +79,7 @@ mandrake-mov = { path = "crates/mandrake-mov" }
 mandrake-session = { path = "crates/mandrake-session" }
 mandrake-net = { path = "crates/mandrake-net" }
 mandrake-dialogs = { path = "crates/mandrake-dialogs" }
+mandrake-bot = { path = "crates/mandrake-bot" }
 
 # One dev profile for every build:
 # - incremental = true cuts edit-rebuild times by 30-60%; release builds stay non-incremental.
