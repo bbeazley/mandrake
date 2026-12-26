@@ -423,17 +423,15 @@ fn type_relative_index(palettes: &[MarkerPaletteEntry], global_idx: usize) -> i1
 fn resolve_or_insert_palette(
     palettes: &mut Vec<MarkerPaletteEntry>,
     raw_markers: &mut [[u8; MarkerEntry::SIZE]],
-    max_in_place_palettes: usize,
-    can_append_at_eof: bool,
     wanted: MarkerPaletteEntry,
-) -> Result<i16, M2Error> {
+) -> i16 {
     if let Some(global_idx) = palettes.iter().position(|p| {
         p.marker_type == wanted.marker_type
             && p.tag_id == wanted.tag_id
             && p.flags == wanted.flags
             && p.user_data == wanted.user_data
     }) {
-        return Ok(type_relative_index(palettes, global_idx));
+        return type_relative_index(palettes, global_idx);
     }
 
     let mut used_global = vec![false; palettes.len()];
@@ -457,7 +455,7 @@ fn resolve_or_insert_palette(
         .position(|(i, p)| !used_global[i] && p.marker_type == wanted.marker_type)
     {
         palettes[g_idx] = wanted;
-        return Ok(type_relative_index(palettes, g_idx));
+        return type_relative_index(palettes, g_idx);
     }
 
     if let Some(g_idx) = palettes
@@ -484,18 +482,12 @@ fn resolve_or_insert_palette(
             }
         }
         palettes[g_idx] = wanted;
-        return Ok(new_rel);
+        return new_rel;
     }
 
-    if palettes.len() < max_in_place_palettes || can_append_at_eof {
-        let g_idx = palettes.len();
-        palettes.push(wanted);
-        return Ok(type_relative_index(palettes, g_idx));
-    }
-
-    Err(M2Error::TagParse(
-        "TFL mesh has no free marker palette slot and cannot grow palettes at cells_end".into(),
-    ))
+    let g_idx = palettes.len();
+    palettes.push(wanted);
+    type_relative_index(palettes, g_idx)
 }
 
 pub fn patch_tfl_mesh_bytes(
@@ -703,15 +695,13 @@ pub fn patch_tfl_mesh_bytes(
             let rel_pal = resolve_or_insert_palette(
                 &mut palettes,
                 &mut raw_markers,
-                max_in_place_palettes,
-                can_append_at_eof,
                 MarkerPaletteEntry {
                     marker_type: extra.marker_type,
                     flags: extra.palette_flags,
                     tag_id: extra.tag_id,
                     user_data: extra.palette_user_data,
                 },
-            )?;
+            );
             let z = extra.z.unwrap_or_else(|| {
                 let cx = (extra.x >> 10).clamp(0, cw as i32 - 1) as u32;
                 let cy = (extra.y >> 10).clamp(0, ch as i32 - 1) as u32;
@@ -748,18 +738,33 @@ pub fn patch_tfl_mesh_bytes(
             raw_markers.push(rec);
         }
 
-        let pal_bytes = palettes.len() * MarkerPaletteEntry::SIZE;
-        let pal_abs_end = MeshTag::HEADER_SIZE + pal_base + pal_bytes;
+        let pal_bytes = palettes
+            .len()
+            .checked_mul(MarkerPaletteEntry::SIZE)
+            .ok_or_else(|| M2Error::TagParse("TFL mesh palette size overflow".into()))?;
+        let target_pal_base = if palettes.len() > max_in_place_palettes && !can_append_at_eof {
+            out.len() - MeshTag::HEADER_SIZE
+        } else {
+            pal_base
+        };
+        let pal_base_u32 = u32::try_from(target_pal_base)
+            .map_err(|_| M2Error::TagParse("TFL mesh palette offset overflow".into()))?;
+        let pal_bytes_u32 = u32::try_from(pal_bytes)
+            .map_err(|_| M2Error::TagParse("TFL mesh palette size overflow".into()))?;
+        let pal_abs_end = MeshTag::HEADER_SIZE
+            .checked_add(target_pal_base)
+            .and_then(|p| p.checked_add(pal_bytes))
+            .ok_or_else(|| M2Error::TagParse("TFL mesh palette end overflow".into()))?;
         if out.len() < pal_abs_end {
             out.resize(pal_abs_end, 0);
         }
         for (i, p) in palettes.iter().enumerate() {
-            let dst_off = MeshTag::HEADER_SIZE + pal_base + i * MarkerPaletteEntry::SIZE;
+            let dst_off = MeshTag::HEADER_SIZE + target_pal_base + i * MarkerPaletteEntry::SIZE;
             write_palette_entry(&mut out[dst_off..dst_off + MarkerPaletteEntry::SIZE], p);
         }
         out[0x24..0x28].copy_from_slice(&(palettes.len() as u32).to_be_bytes());
-        out[0x28..0x2c].copy_from_slice(&(pal_base as u32).to_be_bytes());
-        out[0x2c..0x30].copy_from_slice(&(pal_bytes as u32).to_be_bytes());
+        out[0x28..0x2c].copy_from_slice(&pal_base_u32.to_be_bytes());
+        out[0x2c..0x30].copy_from_slice(&pal_bytes_u32.to_be_bytes());
 
         let new_markers_rel = u32::try_from(out.len() - MeshTag::HEADER_SIZE)
             .map_err(|_| M2Error::TagParse("TFL mesh marker offset overflow".into()))?;
@@ -980,5 +985,59 @@ mod tests {
         let slope = m.cell_at(4, 6).unwrap();
         assert_ne!(slope.word_2, 0x0000, "shoreline slope has non-zero normal");
         assert_eq!(slope.flags & (0x01 | 0x10), 0x01 | 0x10);
+    }
+
+    #[test]
+    fn patch_tfl_mesh_relocates_palette_table_to_eof_on_zero_slack_mesh() {
+        let mut base = tiny();
+        let cells_bytes = 16 * 16 * 8;
+        let pal_off = cells_bytes;
+        base[1024 + pal_off..1024 + pal_off + 2]
+            .copy_from_slice(&MarkerPaletteEntry::TYPE_SCENERY.to_be_bytes());
+        base[1024 + pal_off + 4..1024 + pal_off + 8].copy_from_slice(b"tree");
+
+        let act_off = pal_off + 32;
+        base.extend_from_slice(&[0x77u8; 64]);
+        base[0x80..0x84].copy_from_slice(&1u32.to_be_bytes());
+        base[0x84..0x88].copy_from_slice(&(act_off as u32).to_be_bytes());
+        base[0x88..0x8c].copy_from_slice(&64u32.to_be_bytes());
+
+        let mkr_off = act_off + 64;
+        base.resize(1024 + mkr_off + 64, 0);
+        base[0x34..0x38].copy_from_slice(&1u32.to_be_bytes());
+        base[0x38..0x3c].copy_from_slice(&(mkr_off as u32).to_be_bytes());
+        base[0x3c..0x40].copy_from_slice(&64u32.to_be_bytes());
+        base[1024 + mkr_off + 4..1024 + mkr_off + 6]
+            .copy_from_slice(&MarkerPaletteEntry::TYPE_SCENERY.to_be_bytes());
+        base[1024 + mkr_off + 8..1024 + mkr_off + 10].copy_from_slice(&100i16.to_be_bytes());
+        let initial_rel_end = base.len() - MeshTag::HEADER_SIZE;
+
+        let extra = [
+            TflExtraMarker::ambient_sound(FourCC(*b"amb1"), 2048, 2048, None),
+            TflExtraMarker::ambient_sound(FourCC(*b"amb2"), 4096, 4096, None),
+        ];
+        let patched = patch_tfl_mesh_bytes(
+            &base,
+            &TflMeshPatch {
+                extra_markers: &extra,
+                ..TflMeshPatch::default()
+            },
+        )
+        .expect("zero-slack TFL mesh relocates expanded palettes to EOF");
+
+        assert_eq!(u32_at(&patched, 0x24), 3);
+        assert_eq!(u32_at(&patched, 0x28) as usize, initial_rel_end);
+        assert_eq!(u32_at(&patched, 0x2c), 96);
+        assert_eq!(u32_at(&patched, 0x84) as usize, act_off);
+        assert_eq!(&patched[1024 + act_off..1024 + act_off + 64], &[0x77u8; 64]);
+
+        let reparsed = TflMesh::from_bytes(&patched).expect("reparse relocated TFL mesh");
+        assert_eq!(reparsed.palettes.len(), 3);
+        assert_eq!(reparsed.palettes[0].tag_id, FourCC(*b"tree"));
+        assert_eq!(reparsed.palettes[1].tag_id, FourCC(*b"amb1"));
+        assert_eq!(reparsed.palettes[2].tag_id, FourCC(*b"amb2"));
+        assert_eq!(reparsed.markers.len(), 3);
+        assert_eq!(reparsed.markers[1].palette_index, 0);
+        assert_eq!(reparsed.markers[2].palette_index, 1);
     }
 }

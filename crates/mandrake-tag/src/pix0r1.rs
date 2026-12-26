@@ -116,6 +116,15 @@ pub fn decode(data: &[u8]) -> Result<Pix0r1Image, M2Error> {
     let (w, h) = (width as usize, height as usize);
     let bw = w.div_ceil(8);
     let bh = h.div_ceil(8);
+    let min_bits = bw
+        .checked_mul(bh)
+        .and_then(|blocks| blocks.checked_mul(9))
+        .and_then(|bits| 26usize.checked_add(bits));
+    if !min_bits.is_some_and(|bits| bits.div_ceil(8) <= data.len()) {
+        return Err(M2Error::TagParse(
+            "pix0r1: stream shorter than block width table".into(),
+        ));
+    }
 
     let mut rd = BitReader {
         data,
@@ -269,5 +278,15 @@ mod tests {
         let img = decode(&wr.bytes()).unwrap();
         assert_eq!((img.width, img.height, img.primary), (9, 2, 1));
         assert!(img.rgb.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn decode_rejects_truncated_stream_claiming_huge_dimensions() {
+        let w0 = (4095u32 << 20) | (4095u32 << 8);
+        let err = decode(&w0.to_le_bytes()).expect_err("4-byte 4095x4095 stream must fail");
+        assert!(
+            err.to_string().contains("shorter than block width table"),
+            "{err}"
+        );
     }
 }

@@ -493,6 +493,7 @@ pub struct M3Data {
     pub formation_def: crate::formations::FormationDefinition,
     pub particle_clock_def: Option<ParticleClockDef>,
     pub particle_density_current: u16,
+    pub particle_density_mult: i16,
     pub media_projectile_groups: [Option<FourCC>; 16],
     pub scenery_defs: HashMap<FourCC, M3SceneryTag>,
     pub scenery_impact_prgr: HashMap<FourCC, FourCC>,
@@ -960,6 +961,7 @@ impl M3Data {
             formation_def,
             particle_clock_def,
             particle_density_current: 0,
+            particle_density_mult: 0x100,
             media_projectile_groups,
             scenery_defs: HashMap::new(),
             scenery_impact_prgr: HashMap::new(),
@@ -1601,7 +1603,7 @@ impl M3Data {
         let prod = x_dens
             .wrapping_mul(y_dens)
             .wrapping_mul(i32::from(self.particle_density_current));
-        let scaled = (0x100i32 * ((prod >> 16) & 0xffff)) >> 8;
+        let scaled = (i32::from(self.particle_density_mult) * ((prod >> 16) & 0xffff)) >> 8;
         scaled.clamp(0, 0xffff) as u16
     }
 }
@@ -1622,23 +1624,22 @@ pub fn resolve_sound_subtitle(archive: &TagArchive, sound_tag: FourCC) -> Option
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+fn sound_header_duration_ticks(hdr: &mandrake_tag::sound::SampledSoundHeader) -> i32 {
+    let sample_rate = hdr.sample_rate();
+    if hdr.channels == 0 || sample_rate == 0 {
+        return 0;
+    }
+    let bytes_per_sample = u64::from(hdr.bits_per_sample >> 3);
+    let frames = (u64::from(hdr.packet_count) * 32 * bytes_per_sample) / u64::from(hdr.channels);
+    let ticks = (frames * 30).div_ceil(u64::from(sample_rate));
+    i32::try_from(ticks).unwrap_or(i32::MAX)
+}
+
 pub fn resolve_sound_duration_ticks(archive: &TagArchive, sound_tag: FourCC) -> Option<i32> {
     let raw = load_tag(archive, FourCC(*b"soun"), sound_tag)?;
     let sound = SoundTag::from_bytes(&raw).ok()?;
     let perm = sound.permutations.first()?;
-    let hdr = &perm.header;
-    let channels = i32::from(hdr.channels);
-    let sample_rate = hdr.sample_rate() as i32;
-    if channels <= 0 || sample_rate <= 0 {
-        return Some(0);
-    }
-    let bytes_per_sample = i32::from(hdr.bits_per_sample) >> 3;
-    let frames = (hdr.packet_count as i32)
-        .wrapping_mul(32)
-        .wrapping_mul(bytes_per_sample)
-        / channels;
-    let ticks = ((f64::from(frames) / f64::from(sample_rate)) * 30.0).ceil() as i32;
-    Some(ticks)
+    Some(sound_header_duration_ticks(&perm.header))
 }
 
 #[cfg(test)]
@@ -1678,5 +1679,69 @@ mod tests {
         let meta = parse_skan_sim_meta(&buf, &skan);
         assert_eq!(meta.anim_fps, vec![0]);
         assert_eq!(meta.state_flags, vec![0]);
+    }
+
+    #[test]
+    fn sound_duration_ticks_uses_exact_integer_ceil_and_handles_large_packet_counts() {
+        use mandrake_tag::sound::SampledSoundHeader;
+
+        for exact_ticks in [31u32, 62, 125] {
+            let hdr_960 = SampledSoundHeader {
+                flags: 0,
+                bits_per_sample: 8,
+                format: 0,
+                channels: 1,
+                sample_rate_fixed: 960 << 16,
+                packet_count: exact_ticks,
+            };
+            assert_eq!(sound_header_duration_ticks(&hdr_960), exact_ticks as i32);
+
+            let hdr_22050 = SampledSoundHeader {
+                flags: 0,
+                bits_per_sample: 120,
+                format: 0,
+                channels: 32,
+                sample_rate_fixed: 22_050 << 16,
+                packet_count: exact_ticks * 49,
+            };
+            assert_eq!(sound_header_duration_ticks(&hdr_22050), exact_ticks as i32);
+            let hdr_22050_plus = SampledSoundHeader {
+                packet_count: exact_ticks * 49 + 1,
+                ..hdr_22050
+            };
+            assert_eq!(
+                sound_header_duration_ticks(&hdr_22050_plus),
+                exact_ticks as i32 + 1
+            );
+        }
+
+        let wrapping_i32_packets = SampledSoundHeader {
+            flags: 0,
+            bits_per_sample: 16,
+            format: 0,
+            channels: 1,
+            sample_rate_fixed: 22_050 << 16,
+            packet_count: 0x0400_0000,
+        };
+        assert_eq!(
+            sound_header_duration_ticks(&wrapping_i32_packets),
+            5_843_493
+        );
+
+        let huge_packets = SampledSoundHeader {
+            flags: 0,
+            bits_per_sample: 16,
+            format: 0,
+            channels: 1,
+            sample_rate_fixed: 1 << 16,
+            packet_count: u32::MAX,
+        };
+        assert_eq!(sound_header_duration_ticks(&huge_packets), i32::MAX);
+
+        let zero_rate = SampledSoundHeader {
+            sample_rate_fixed: 0,
+            ..wrapping_i32_packets
+        };
+        assert_eq!(sound_header_duration_ticks(&zero_rate), 0);
     }
 }

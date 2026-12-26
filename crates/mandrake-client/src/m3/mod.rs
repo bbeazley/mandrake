@@ -70,6 +70,7 @@ mod test_support {
             z: 0,
             facing: 0,
             team_index: team,
+            owner_player: -1,
             controllable,
             is_ambient: false,
             alive: true,

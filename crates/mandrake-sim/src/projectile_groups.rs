@@ -1378,13 +1378,15 @@ pub(crate) fn detonate_engine_record_at(
         };
         world.cause_damage_engine(
             rng,
-            definition,
-            &damage,
-            owner_unit,
-            point,
-            target_monster,
-            record_0e,
-            info,
+            &crate::explosions::EngineDamageRequest {
+                definition,
+                damage: &damage,
+                owner: owner_unit,
+                point,
+                target_monster,
+                scale: record_0e,
+                info,
+            },
         )?
     } else {
         None

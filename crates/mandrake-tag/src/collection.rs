@@ -1322,7 +1322,46 @@ impl TerrainTexture {
     pub const TEXHDR: usize = 52;
     pub const TEXHDR_WITH_ROW_TABLE: usize = 48 + 256 * 4;
 
+    fn resolve_clut_positions(data: &[u8]) -> Result<(usize, usize), M2Error> {
+        let clut_count = crate::parse::be_i32(data, 0x40)
+            .ok_or_else(|| M2Error::TagParse(".256 header too short for CLUT count".into()))?;
+        if clut_count < 0 {
+            return Err(M2Error::TagParse("Negative CLUT count in .256 tag".into()));
+        }
+        let clut_rel = if clut_count > 0 {
+            crate::parse::nonneg_i32(data, 0x44)
+                .ok_or_else(|| M2Error::TagParse("Invalid CLUT offset in .256 tag".into()))?
+        } else {
+            0
+        };
+        let clut_hdr_pos = Self::HDR
+            .checked_add(clut_rel)
+            .ok_or_else(|| M2Error::TagParse("CLUT offset overflow in .256 tag".into()))?;
+        let pal_pos = clut_hdr_pos
+            .checked_add(32)
+            .filter(|&p| p <= data.len())
+            .ok_or_else(|| M2Error::TagParse("Palette offset exceeds file size".into()))?;
+        Ok((clut_hdr_pos, pal_pos))
+    }
+
     pub fn from_dot256(data: &[u8], submesh_w: u32, submesh_h: u32) -> Result<Self, M2Error> {
+        Self::from_dot256_with_mode(data, submesh_w, submesh_h, false)
+    }
+
+    pub fn from_dot256_strict(
+        data: &[u8],
+        submesh_w: u32,
+        submesh_h: u32,
+    ) -> Result<Self, M2Error> {
+        Self::from_dot256_with_mode(data, submesh_w, submesh_h, true)
+    }
+
+    fn from_dot256_with_mode(
+        data: &[u8],
+        submesh_w: u32,
+        submesh_h: u32,
+        strict: bool,
+    ) -> Result<Self, M2Error> {
         if data.len() < Self::HDR + 1024 {
             return Err(M2Error::TagParse(format!(
                 ".256 tag data too small: expected >= {} bytes, got {}",
@@ -1337,11 +1376,14 @@ impl TerrainTexture {
         let sec_off = crate::parse::nonneg_i32(data, 100)
             .ok_or_else(|| M2Error::TagParse("Invalid section offset in .256 tag".into()))?;
 
-        let pal_pos = 0x160;
-        if pal_pos + 256 * 8 > data.len() {
+        let (clut_hdr_pos, pal_pos) = Self::resolve_clut_positions(data)?;
+        let color_count = (crate::parse::be_u32(data, clut_hdr_pos).unwrap_or(0) as usize).min(256);
+        if pal_pos
+            .checked_add(color_count * 8)
+            .is_none_or(|end| end > data.len())
+        {
             return Err(M2Error::TagParse("Palette offset exceeds file size".into()));
         }
-        let color_count = (crate::parse::be_u32(data, Self::HDR).unwrap_or(0) as usize).min(256);
         let mut palette16 = [[0u16; 3]; 256];
         for (i, entry) in palette16.iter_mut().enumerate().take(color_count) {
             let w = |o: usize| {
@@ -1381,12 +1423,22 @@ impl TerrainTexture {
                 let k = r * submesh_w as usize + c;
                 for (section, dst) in [(2 * k, &mut color_index), (2 * k + 1, &mut shadow_map)] {
                     let Some(&base) = sec_offsets.get(section) else {
+                        if strict {
+                            return Err(M2Error::TagParse(format!(
+                                ".256 tag missing landscape section {section}"
+                            )));
+                        }
                         continue;
                     };
                     if base
                         .checked_add(256 * 256)
                         .is_none_or(|end| end > data.len())
                     {
+                        if strict {
+                            return Err(M2Error::TagParse(format!(
+                                ".256 landscape section {section} pixel payload truncated"
+                            )));
+                        }
                         continue;
                     }
                     for y in 0..256 {
@@ -1515,6 +1567,17 @@ impl TerrainTexture {
     }
 
     pub fn texel(table: &[[u8; 3]], shade: u8, index: u8) -> [u8; 3] {
+        if table.len() < 65_536 {
+            let levels = table.len() >> 8;
+            if levels == 0 {
+                return [0, 0, 0];
+            }
+            let level = ((usize::from(shade) * (levels - 1) + 127) / 255).min(levels - 1);
+            return table
+                .get((level << 8) | usize::from(index))
+                .copied()
+                .unwrap_or([0, 0, 0]);
+        }
         table[(shade as usize) << 8 | index as usize]
     }
 
@@ -1559,12 +1622,12 @@ impl TerrainTexture {
     }
 
     pub fn palette_rgb8_from_dot256(data: &[u8]) -> Result<Vec<[u8; 3]>, M2Error> {
-        let pal_pos = 0x160;
-        if data.len() < Self::HDR + 32 {
-            return Err(M2Error::TagParse("Palette offset exceeds file size".into()));
-        }
-        let color_count = (crate::parse::be_u32(data, Self::HDR).unwrap_or(0) as usize).min(256);
-        if pal_pos + color_count * 8 > data.len() {
+        let (clut_hdr_pos, pal_pos) = Self::resolve_clut_positions(data)?;
+        let color_count = (crate::parse::be_u32(data, clut_hdr_pos).unwrap_or(0) as usize).min(256);
+        if pal_pos
+            .checked_add(color_count * 8)
+            .is_none_or(|end| end > data.len())
+        {
             return Err(M2Error::TagParse("Palette entries exceed file size".into()));
         }
         let mut out = Vec::with_capacity(color_count);
@@ -1576,10 +1639,10 @@ impl TerrainTexture {
     }
 
     pub fn template_palette_capacity(template_dot256: &[u8]) -> Result<usize, M2Error> {
-        let pal_pos = 0x160usize;
         if template_dot256.len() < Self::HDR + 1024 {
             return Err(M2Error::TagParse(".256 template too small".into()));
         }
+        let (_, pal_pos) = Self::resolve_clut_positions(template_dot256)?;
         let mut first_after = template_dot256.len();
         for (cnt_off, rel_off) in [
             (0x50usize, 0x54usize),
@@ -1596,6 +1659,29 @@ impl TerrainTexture {
                 && abs >= pal_pos
             {
                 first_after = first_after.min(abs);
+            }
+        }
+        for (cnt_off, rel_off) in [(0x60usize, 0x64usize), (0x80, 0x84), (0xa0, 0xa4)] {
+            if let Some(count) = crate::parse::nonneg_i32(template_dot256, cnt_off)
+                && count > 0
+                && let Some(table_rel) = crate::parse::nonneg_i32(template_dot256, rel_off)
+                && let Some(range) = crate::parse::checked_table_range(
+                    Self::HDR,
+                    table_rel,
+                    count,
+                    128,
+                    template_dot256.len(),
+                )
+            {
+                for i in 0..count {
+                    let e_off = range.start + i * 128 + 64;
+                    if let Some(target_rel) = crate::parse::nonneg_i32(template_dot256, e_off)
+                        && let Some(abs) = Self::HDR.checked_add(target_rel)
+                        && abs >= pal_pos
+                    {
+                        first_after = first_after.min(abs);
+                    }
+                }
             }
         }
         Ok(((first_after - pal_pos) / 8).min(256))
@@ -1636,15 +1722,17 @@ impl TerrainTexture {
                 self.color_count
             )));
         }
-        let pal_pos = 0x160;
+        let (clut_hdr_pos, pal_pos) = Self::resolve_clut_positions(template_dot256)?;
         let capacity = Self::template_palette_capacity(template_dot256)?;
         let mut out = template_dot256.to_vec();
 
         if self.color_count > capacity {
             let split_abs = pal_pos + capacity * 8;
-            let split_rel = (split_abs - Self::HDR) as i32;
+            let split_rel = i32::try_from(split_abs - Self::HDR)
+                .map_err(|_| M2Error::TagParse(".256 CLUT split offset overflow".into()))?;
             let extra_bytes = (self.color_count - capacity) * 8;
-            let delta = extra_bytes as i32;
+            let delta = i32::try_from(extra_bytes)
+                .map_err(|_| M2Error::TagParse(".256 CLUT expansion overflow".into()))?;
             out.splice(split_abs..split_abs, std::iter::repeat_n(0u8, extra_bytes));
 
             for (cnt_off, rel_off) in [
@@ -1674,8 +1762,9 @@ impl TerrainTexture {
             {
                 out[0xc4..0xc8].copy_from_slice(&(data_sz + delta).to_be_bytes());
             }
-            for (cnt_off, rel_off) in [(0x60usize, 0x64usize), (0x80, 0x84)] {
+            for (cnt_off, rel_off) in [(0x60usize, 0x64usize), (0x80, 0x84), (0xa0, 0xa4)] {
                 if let Some(count) = crate::parse::nonneg_i32(&out, cnt_off)
+                    && count > 0
                     && let Some(table_rel) = crate::parse::nonneg_i32(&out, rel_off)
                     && let Some(range) = crate::parse::checked_table_range(
                         Self::HDR,
@@ -1716,7 +1805,14 @@ impl TerrainTexture {
         }
 
         let clear_slots = capacity.max(self.color_count);
-        out[Self::HDR..Self::HDR + 4].copy_from_slice(&(self.color_count as u32).to_be_bytes());
+        if crate::parse::be_i32(&out, 0x40).unwrap_or(0) == 0 {
+            let clut_rel = u32::try_from(clut_hdr_pos - Self::HDR)
+                .map_err(|_| M2Error::TagParse(".256 CLUT offset overflow".into()))?;
+            out[0x40..0x44].copy_from_slice(&1u32.to_be_bytes());
+            out[0x44..0x48].copy_from_slice(&clut_rel.to_be_bytes());
+        }
+        out[clut_hdr_pos..clut_hdr_pos + 4]
+            .copy_from_slice(&(self.color_count as u32).to_be_bytes());
         out[pal_pos..pal_pos + clear_slots * 8].fill(0);
         for (i, entry) in self.palette16.iter().enumerate().take(self.color_count) {
             let off = pal_pos + i * 8;
@@ -2884,5 +2980,132 @@ mod sequence_tests {
         let coll = CollectionTag::from_bytes(&replaced).unwrap();
         let used_max = coll.frames[0].pixels.iter().copied().max().unwrap_or(0);
         assert!(used_max as usize <= OVERHEAD_MAX_OPAQUE_COLORS);
+    }
+
+    #[test]
+    fn terrain_dot256_nonzero_clut_offset_expansion_and_texel_bounds() {
+        assert_eq!(TerrainTexture::texel(&[], 200, 12), [0, 0, 0]);
+        let mut short_table = vec![[0u8; 3]; 32 * 256];
+        short_table[(31 << 8) | 7] = [12, 34, 56];
+        assert_eq!(TerrainTexture::texel(&short_table, 255, 7), [12, 34, 56]);
+
+        let sec_off = 0usize;
+        let n_secs = 2usize;
+        let sref_off = n_secs * TerrainTexture::SECSZ;
+        let hires_off = sref_off + 128;
+        let clut_rel = hires_off + 128;
+        let initial_colors = 4usize;
+        let seq_data_rel = clut_rel + 32 + initial_colors * 8;
+        let seq_data_len = 64 + 48;
+        let hires_data_rel = seq_data_rel + seq_data_len;
+        let hires_data_len = 64usize;
+        let pixels_rel = hires_data_rel + hires_data_len;
+        let sec_len = TerrainTexture::TEXHDR + 256 * 256;
+
+        let mut template = vec![0u8; TerrainTexture::HDR + pixels_rel + n_secs * sec_len];
+        template[0x40..0x44].copy_from_slice(&1i32.to_be_bytes());
+        template[0x44..0x48].copy_from_slice(&(clut_rel as i32).to_be_bytes());
+        template[0x48..0x4c].copy_from_slice(&((32 + initial_colors * 8) as i32).to_be_bytes());
+        template[0x60..0x64].copy_from_slice(&(n_secs as i32).to_be_bytes());
+        template[0x64..0x68].copy_from_slice(&(sec_off as i32).to_be_bytes());
+        template[0x80..0x84].copy_from_slice(&1i32.to_be_bytes());
+        template[0x84..0x88].copy_from_slice(&(sref_off as i32).to_be_bytes());
+        template[0xa0..0xa4].copy_from_slice(&1i32.to_be_bytes());
+        template[0xa4..0xa8].copy_from_slice(&(hires_off as i32).to_be_bytes());
+
+        let clut_hdr = TerrainTexture::HDR + clut_rel;
+        template[clut_hdr..clut_hdr + 4].copy_from_slice(&(initial_colors as u32).to_be_bytes());
+        for c in 0..initial_colors {
+            let off = clut_hdr + 32 + c * 8;
+            template[off] = (10 + c) as u8;
+            template[off + 2] = (20 + c) as u8;
+            template[off + 4] = (30 + c) as u8;
+        }
+
+        let sref_abs = TerrainTexture::HDR + sref_off;
+        template[sref_abs..sref_abs + 4].copy_from_slice(b"seq0");
+        template[sref_abs + 64..sref_abs + 68]
+            .copy_from_slice(&(seq_data_rel as i32).to_be_bytes());
+        let seq_abs = TerrainTexture::HDR + seq_data_rel;
+        template[seq_abs + 4..seq_abs + 6].copy_from_slice(&1i16.to_be_bytes());
+        template[seq_abs + 8..seq_abs + 10].copy_from_slice(&1i16.to_be_bytes());
+        template[seq_abs + 10..seq_abs + 12].copy_from_slice(&1i16.to_be_bytes());
+        template[seq_abs + 12..seq_abs + 14].copy_from_slice(&1i16.to_be_bytes());
+
+        let hires_abs = TerrainTexture::HDR + hires_off;
+        template[hires_abs + 64..hires_abs + 68]
+            .copy_from_slice(&(hires_data_rel as i32).to_be_bytes());
+        template[TerrainTexture::HDR + hires_data_rel..TerrainTexture::HDR + hires_data_rel + 4]
+            .copy_from_slice(b"HRBM");
+
+        for i in 0..n_secs {
+            let rel = pixels_rel + i * sec_len;
+            let e = TerrainTexture::HDR + sec_off + i * TerrainTexture::SECSZ + 64;
+            template[e..e + 4].copy_from_slice(&(rel as u32).to_be_bytes());
+            template[e + 4..e + 8].copy_from_slice(&(sec_len as u32).to_be_bytes());
+            let bmp = TerrainTexture::HDR + rel;
+            template[bmp..bmp + 2].copy_from_slice(&16i16.to_be_bytes());
+            template[bmp + 2..bmp + 4].copy_from_slice(&16i16.to_be_bytes());
+            let px = bmp + TerrainTexture::TEXHDR;
+            template[px..px + 256 * 256].fill((i + 1) as u8);
+        }
+
+        assert_eq!(
+            TerrainTexture::template_palette_capacity(&template).unwrap(),
+            initial_colors
+        );
+        assert_eq!(
+            TerrainTexture::palette_rgb8_from_dot256(&template).unwrap(),
+            vec![[10, 20, 30], [11, 21, 31], [12, 22, 32], [13, 23, 33]]
+        );
+
+        let mut truncated = template.clone();
+        truncated.truncate(template.len() - 128);
+        assert!(TerrainTexture::from_dot256_strict(&truncated, 1, 1).is_err());
+
+        let mut palette16 = [[0u16; 3]; 256];
+        let expanded_colors = 16usize;
+        for (i, entry) in palette16.iter_mut().enumerate().take(expanded_colors) {
+            *entry = [
+                ((i as u16) * 0x101) ^ 0x1111,
+                ((i as u16) * 0x101) ^ 0x2222,
+                ((i as u16) * 0x101) ^ 0x3333,
+            ];
+        }
+        let color_index: Vec<u8> = (0..256 * 256)
+            .map(|i| (i % expanded_colors) as u8)
+            .collect();
+        let shadow_map: Vec<u8> = (0..256 * 256).map(|i| (255 - (i % 200)) as u8).collect();
+        let tex = TerrainTexture {
+            width: 256,
+            height: 256,
+            color_index: color_index.clone(),
+            shadow_map: shadow_map.clone(),
+            palette16,
+            color_count: expanded_colors,
+            blood_remap: None,
+        };
+        let encoded = tex.encode_into_dot256(&template, 1, 1).unwrap();
+        let decoded = TerrainTexture::from_dot256_strict(&encoded, 1, 1).unwrap();
+        assert_eq!(decoded.color_count, expanded_colors);
+        assert_eq!(
+            decoded.palette16[..expanded_colors],
+            palette16[..expanded_colors]
+        );
+        assert_eq!(decoded.color_index, color_index);
+        assert_eq!(decoded.shadow_map, shadow_map);
+
+        let delta = (expanded_colors - initial_colors) * 8;
+        let shifted_hires_rel =
+            crate::parse::nonneg_i32(&encoded, TerrainTexture::HDR + hires_off + 64).unwrap();
+        assert_eq!(shifted_hires_rel, hires_data_rel + delta);
+        assert_eq!(
+            &encoded[TerrainTexture::HDR + shifted_hires_rel
+                ..TerrainTexture::HDR + shifted_hires_rel + 4],
+            b"HRBM"
+        );
+        let parsed_coll = CollectionTag::from_bytes(&encoded).unwrap();
+        assert_eq!(parsed_coll.sequences.len(), 1);
+        assert_eq!(parsed_coll.sequences[0].name, "seq0");
     }
 }

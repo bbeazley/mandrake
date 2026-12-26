@@ -492,7 +492,9 @@ impl MapActionRuntime {
                     touched = true;
                 }
                 if let Some(mult_fixed) = self.param_first(idx, b"mult") {
-                    self.particle_density_mult = (mult_fixed >> 8) as i16;
+                    let mult = (mult_fixed >> 8) as i16;
+                    self.particle_density_mult = mult;
+                    data.particle_density_mult = mult;
                     touched = true;
                 } else if self.param_flag(idx, b"mult") {
                     touched = true;

@@ -702,7 +702,17 @@ impl MapActionRuntime {
                 old.animating_scenery,
             );
             if let Some((mut new_obj, impassable)) = crate::setup::spawn_scenery_object(
-                data, rng, scen_tag, x, y, z, facing, pitch, roll,
+                data,
+                rng,
+                scen_tag,
+                crate::setup::SceneryPlacement {
+                    x,
+                    y,
+                    z,
+                    yaw: facing,
+                    pitch,
+                    roll,
+                },
             ) {
                 new_obj.cell_order = cell_order;
                 new_obj.generation = generation.wrapping_add(1);
@@ -793,11 +803,13 @@ impl MapActionRuntime {
                 data,
                 rng,
                 mid,
-                objects,
-                monsters,
-                projectiles,
-                mons_counters,
-                &mut self.datum_ids,
+                &mut crate::setup::MonsterSpawnState {
+                    objects,
+                    monsters,
+                    projectiles,
+                    mons_counters,
+                    datum_ids: &mut self.datum_ids,
+                },
             )
             .is_some()
             {
@@ -933,11 +945,13 @@ impl MapActionRuntime {
                         data,
                         rng,
                         e.identifier,
-                        objects,
-                        monsters,
-                        projectiles,
-                        mons_counters,
-                        &mut self.datum_ids,
+                        &mut crate::setup::MonsterSpawnState {
+                            objects,
+                            monsters,
+                            projectiles,
+                            mons_counters,
+                            datum_ids: &mut self.datum_ids,
+                        },
                     );
                     if monster.is_some() {
                         self.spawned_monster_markers.insert(e.identifier);

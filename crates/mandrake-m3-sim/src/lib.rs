@@ -283,6 +283,7 @@ impl M3Sim {
             .particle_clock
             .as_ref()
             .map_or(0, setup::ParticleClockState::current_density);
+        data.particle_density_mult = map_actions.particle_density_mult;
 
         let mut visual_events = M3ProjectileVisualEvents::default();
         for (x, y, z, facing, lpgr_tag, unit_tag) in map_actions.lpgr_spawns.drain(..) {
@@ -598,6 +599,7 @@ impl M3Sim {
             .particle_clock
             .as_ref()
             .map_or(0, setup::ParticleClockState::current_density);
+        self.data.particle_density_mult = self.map_actions.particle_density_mult;
         self.sound_events
             .extend(self.map_actions.sound_events.iter().copied());
         {
@@ -797,6 +799,7 @@ impl M3Sim {
 
         self.data.wind_velocity = cp.wind_velocity;
         self.data.particle_density_current = cp.particle_density_current;
+        self.data.particle_density_mult = cp.map_actions.particle_density_mult;
         self.data.alliances = cp.alliances;
         self.data.restore_mesh_cells(&cp.mesh_cells);
         self.data.mesh.mesh.markers = cp.mesh_markers.clone();

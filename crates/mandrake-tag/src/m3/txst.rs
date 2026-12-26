@@ -985,13 +985,21 @@ fn sample_detail_layer_rgb(
     d_vy *= sv;
 
     const SUBSAMPLE: usize = 8;
-    let big_w = work_w * SUBSAMPLE;
-    let big_h = work_h * SUBSAMPLE;
+    let big_w = work_w
+        .checked_mul(SUBSAMPLE)
+        .ok_or_else(|| M2Error::TagParse("detail subsample width overflow".to_string()))?;
+    let big_h = work_h
+        .checked_mul(SUBSAMPLE)
+        .ok_or_else(|| M2Error::TagParse("detail subsample height overflow".to_string()))?;
+    let out_bytes = work_w
+        .checked_mul(work_h)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| M2Error::TagParse("detail rgb buffer size overflow".to_string()))?;
     let step_x = (w as f32) / (big_w as f32);
     let step_y = (h as f32) / (big_h as f32);
     let inv_samples = 1.0 / ((SUBSAMPLE * SUBSAMPLE) as f32);
 
-    let mut out = vec![0u8; work_w * work_h * 3];
+    let mut out = vec![0u8; out_bytes];
     for wy in 0..work_h {
         for wx in 0..work_w {
             let mut sum_r = 0.0f32;
@@ -1033,6 +1041,7 @@ pub fn collapse_terrain_detail(
         .first()
         .and_then(|s| s.textures.first())
         .ok_or_else(|| M2Error::TagParse("terrain txst stack 0 has no base texture".to_string()))?;
+    let _ = first_base.checked_pixel_count()?;
     let work_w = usize::from(first_base.width);
     let work_h = usize::from(first_base.height);
     if work_w == 0 || work_h == 0 {
@@ -1055,10 +1064,14 @@ pub fn collapse_terrain_detail(
                 "terrain txst stack {stack_idx} has no base texture"
             ))
         })?;
+        let base_pixels = base.checked_pixel_count()?;
+        let base_rgb_bytes = base_pixels
+            .checked_mul(3)
+            .ok_or_else(|| M2Error::TagParse("terrain txst rgb size overflow".to_string()))?;
         let base_w = usize::from(base.width);
         let base_h = usize::from(base.height);
         let base_rgba = base.decode_rgba()?;
-        let mut work_rgb = Vec::with_capacity(base_w * base_h * 3);
+        let mut work_rgb = Vec::with_capacity(base_rgb_bytes);
         for px in base_rgba.as_chunks::<4>().0 {
             work_rgb.extend_from_slice(&px[0..3]);
         }
@@ -1293,5 +1306,38 @@ mod tests {
         bad_tex[stack0_off + 8..stack0_off + 12].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
         assert!(TxstTag::validate_structure_and_stack_count(&bad_tex).is_err());
         assert!(TxstTag::from_bytes(&bad_tex).is_err());
+    }
+
+    #[test]
+    fn collapse_terrain_detail_rejects_oversized_base_dimensions_before_sampling() {
+        let oversized_terrain = TxstTag {
+            stacks: vec![TxstStack {
+                flags: 0,
+                textures: vec![TxstTexture {
+                    format: TxstFormat::RawRgb24,
+                    flags: 0,
+                    width: u16::MAX,
+                    height: u16::MAX,
+                    metadata: [0; 3],
+                    data: Vec::new(),
+                }],
+            }],
+        };
+        let detail = TxstTag {
+            stacks: vec![TxstStack {
+                flags: 0,
+                textures: vec![TxstTexture {
+                    format: TxstFormat::RawRgb24,
+                    flags: 0,
+                    width: 2,
+                    height: 2,
+                    metadata: [0; 3],
+                    data: vec![128; 12],
+                }],
+            }],
+        };
+        let err = collapse_terrain_detail(&oversized_terrain, &detail, 85)
+            .expect_err("65535x65535 base texture must be rejected before detail sampling");
+        assert!(err.to_string().contains("exceed maximum"), "{err}");
     }
 }

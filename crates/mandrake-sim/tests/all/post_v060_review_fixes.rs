@@ -800,11 +800,16 @@ fn c5_scenery_moved_syncs_to_flight_scenery_and_checkpoint() {
     sim.kill_engine_monster(
         (1, 1),
         &mut actions,
-        (0, 10),
-        0x26,
-        &zero_damage,
-        (0, [512, 512, 0]),
-        None,
+        0,
+        &mandrake_sim::engine_damage::MonsterDeathDrop {
+            tick: 1,
+            victim: 10,
+            code: 0x26,
+            damage: &zero_damage,
+            amount: 0,
+            point: [512, 512, 0],
+            record: None,
+        },
     )
     .expect("in_engine_stage succeeds");
     assert!(sim.engine.scenery_moved.is_empty());

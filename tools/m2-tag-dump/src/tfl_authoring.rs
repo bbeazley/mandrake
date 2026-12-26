@@ -285,7 +285,7 @@ pub fn export_tfl_landscape(
     let entry = find_tag_any(&arc, ".256", &tag_lookup)
         .ok_or_else(|| anyhow!("landscape .256 tag '{tag_lookup}' not found"))?;
     let dot256 = arc.get_tag_data(entry)?;
-    let tex = TerrainTexture::from_dot256(&dot256, submesh_w, submesh_h)?;
+    let tex = TerrainTexture::from_dot256_strict(&dot256, submesh_w, submesh_h)?;
 
     let out_dir = Path::new(out_dir_str);
     fs::create_dir_all(out_dir)

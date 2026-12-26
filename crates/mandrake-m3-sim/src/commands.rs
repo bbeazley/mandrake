@@ -742,11 +742,13 @@ impl M3Sim {
                     &mk,
                     pal,
                     None,
-                    &mut self.objects,
-                    &mut self.monsters,
-                    &mut self.projectiles,
-                    &mut self.mons_counters,
-                    &mut self.map_actions.datum_ids,
+                    &mut crate::setup::MonsterSpawnState {
+                        objects: &mut self.objects,
+                        monsters: &mut self.monsters,
+                        projectiles: &mut self.projectiles,
+                        mons_counters: &mut self.mons_counters,
+                        datum_ids: &mut self.map_actions.datum_ids,
+                    },
                 ) {
                     let is_ambient = self
                         .data

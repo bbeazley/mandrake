@@ -103,12 +103,14 @@ impl MapActionRuntime {
                         data,
                         rng,
                         marker_id as i16,
-                        objects,
-                        monsters,
-                        projectiles,
-                        mons_counters,
                         initializers,
-                        &mut self.datum_ids,
+                        &mut crate::setup::MonsterSpawnState {
+                            objects,
+                            monsters,
+                            projectiles,
+                            mons_counters,
+                            datum_ids: &mut self.datum_ids,
+                        },
                     );
                     if spawned.is_some() {
                         self.spawned_monster_markers.insert(marker_id as i16);
