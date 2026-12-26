@@ -1086,3 +1086,123 @@ fn lmoth_stage_poke_hysteresis_and_long_range_staging_ring_scaling() {
         "once hold expires and enemy backs beyond 13 cells, should return to StageOutsideHill, got {back_to_stage:?}"
     );
 }
+
+#[test]
+fn lone_unit_stalled_far_from_goal_reissues_move_while_unit_at_goal_does_not_spam() {
+    let mut world = LmothTestWorld::koth(12_000, hill_center(), -1);
+    world.add_unit(0, (8, 24), 400);
+    world.add_unit(1, (40, 24), 400);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let plan = StrategicPlan {
+        mode: GameModeKind::KingOfTheHill,
+        posture: StrategicPosture::ControlHill {
+            hill_pos: hill_center(),
+            capture_radius: KOTH_CAPTURE_RADIUS,
+            threat_pos: world.units[1].position,
+        },
+        our_value: 400,
+        total_enemy_value: 400,
+        active_enemy_teams: 1,
+        learned_macro: None,
+        recommended_formation: None,
+        doctrine: None,
+        phase: None,
+        updated_tick: 100,
+    };
+
+    let mut memory = SquadMemoryState::default();
+    let micro_memory = MicroMemoryState::default();
+
+    let initial = issue_squad_tactical_orders_view(
+        &mut SquadOrderCtx {
+            world: &world,
+            encoder: &RecordingEncoder,
+            tick: 100,
+            bot_net_id: 1,
+            params: &BotParams::NORMAL,
+            roles: &mut roles,
+            plan: &plan,
+            snapshot: &snapshot,
+            terrain: &terrain,
+            influence: &influence,
+            micro_memory: &micro_memory,
+            memory: &mut memory,
+        },
+        4,
+    );
+    assert_eq!(initial.len(), 1, "initial lone-unit move must be issued");
+
+    let before_stale = issue_squad_tactical_orders_view(
+        &mut SquadOrderCtx {
+            world: &world,
+            encoder: &RecordingEncoder,
+            tick: 160,
+            bot_net_id: 1,
+            params: &BotParams::NORMAL,
+            roles: &mut roles,
+            plan: &plan,
+            snapshot: &snapshot,
+            terrain: &terrain,
+            influence: &influence,
+            micro_memory: &micro_memory,
+            memory: &mut memory,
+        },
+        4,
+    );
+    assert!(
+        before_stale.is_empty(),
+        "must not re-issue move before staleness window elapses"
+    );
+
+    let reissued = issue_squad_tactical_orders_view(
+        &mut SquadOrderCtx {
+            world: &world,
+            encoder: &RecordingEncoder,
+            tick: 100 + formation_spacing::STALLED_SQUAD_REISSUE_TICKS,
+            bot_net_id: 1,
+            params: &BotParams::NORMAL,
+            roles: &mut roles,
+            plan: &plan,
+            snapshot: &snapshot,
+            terrain: &terrain,
+            influence: &influence,
+            micro_memory: &micro_memory,
+            memory: &mut memory,
+        },
+        4,
+    );
+    assert_eq!(
+        reissued.len(),
+        1,
+        "lone unit stalled far from stationary goal must re-issue move after staleness window"
+    );
+
+    let goal = memory.vanguard.last_goal.expect("goal recorded");
+    world.units[0].position = goal;
+    let snapshot_at_goal = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let at_goal = issue_squad_tactical_orders_view(
+        &mut SquadOrderCtx {
+            world: &world,
+            encoder: &RecordingEncoder,
+            tick: 100 + formation_spacing::STALLED_SQUAD_REISSUE_TICKS * 2 + 30,
+            bot_net_id: 1,
+            params: &BotParams::NORMAL,
+            roles: &mut roles,
+            plan: &plan,
+            snapshot: &snapshot_at_goal,
+            terrain: &terrain,
+            influence: &influence,
+            micro_memory: &micro_memory,
+            memory: &mut memory,
+        },
+        4,
+    );
+    assert!(
+        at_goal.is_empty(),
+        "lone unit already standing at goal must not be spammed after staleness window: {at_goal:?}"
+    );
+}

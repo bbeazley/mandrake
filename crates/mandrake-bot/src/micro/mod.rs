@@ -40,8 +40,9 @@ pub use artillery::{
     find_best_safe_artillery_target_with_policy,
 };
 pub use ballistics::{
-    friendly_fire_score, friendly_fire_score_view, friendly_fire_score_with_weights,
-    friendly_fire_score_with_weights_view, projected_impact_point, projected_impact_point_view,
+    friendly_fire_score, friendly_fire_score_projected_view, friendly_fire_score_view,
+    friendly_fire_score_with_weights, friendly_fire_score_with_weights_view,
+    projected_impact_point, projected_impact_point_view,
 };
 
 pub(super) const DEFAULT_FF_MARGIN_WU: i32 = WORLD_UNITS_PER_CELL + (WORLD_UNITS_PER_CELL / 2);
@@ -79,7 +80,7 @@ pub(super) const SATCHEL_TRAP_COOLDOWN_TICKS: u32 = 90;
 pub(super) const SATCHEL_RETREAT_DELAY_TICKS: u32 = 10;
 pub(super) const COMBAT_SPECIAL_COOLDOWN_TICKS: u32 = 90;
 pub(super) const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
-pub(super) const FF_STOP_COOLDOWN_TICKS: u32 = 60;
+pub(super) const FF_STOP_COOLDOWN_TICKS: u32 = 15;
 pub(super) const CORRIDOR_LEAD_TICKS: i32 = 15;
 pub(super) const ARTILLERY_ATKLOC_COOLDOWN_TICKS: u32 = 25;
 pub(super) const FOCUS_HYSTERESIS_TICKS: u32 = 20;

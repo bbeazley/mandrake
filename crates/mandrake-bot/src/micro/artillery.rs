@@ -4,7 +4,7 @@ use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::distance2d;
 use mandrake_sim::engine_rng::EngineWorld;
 
-use super::ballistics::{friendly_fire_score_with_weights_view, projected_impact_point_view};
+use super::ballistics::{friendly_fire_score_projected_view, projected_impact_point_view};
 use super::evasion::point_to_segment_distance;
 use super::focus_fire::{enemy_ball_carrier_bonus, enemy_vip_bonus};
 use super::{
@@ -119,11 +119,13 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
                             safe_target.z.max(world.sample_ground_z(impact)),
                             true,
                         ))
-                    && friendly_fire_score_with_weights_view(
+                    && friendly_fire_score_projected_view(
                         world,
                         roles,
                         bot_team,
+                        art_pos,
                         impact,
+                        profile.projectile_speed,
                         profile.blast_radius,
                         params.ff_margin_wu,
                         params.ff_ally_weight_pct,
@@ -159,7 +161,7 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
                 find_best_edge_blast_point_view(world, roles, bot_team, art_idx, &profile, params)
         {
             atkloc_cmds.push((art_id, edge_pt));
-        } else if active_aim_unsafe {
+        } else if current_unsafe {
             let cooldown_end = memory.ff_stop_until.get(&art_id).copied().unwrap_or(0);
             if tick >= cooldown_end {
                 stop_units.push(art_id);
@@ -318,11 +320,13 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
                         continue;
                     }
                 }
-                let ff = friendly_fire_score_with_weights_view(
+                let ff = friendly_fire_score_projected_view(
                     world,
                     roles,
                     bot_team,
+                    art_pos,
                     pt,
+                    profile.projectile_speed,
                     profile.blast_radius,
                     params.ff_margin_wu,
                     params.ff_ally_weight_pct,
@@ -446,11 +450,13 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
         {
             return true;
         }
-        let score = friendly_fire_score_with_weights_view(
+        let score = friendly_fire_score_projected_view(
             world,
             roles,
             bot_team,
+            art.position,
             art.attack_location,
+            profile.projectile_speed,
             profile.blast_radius,
             params.ff_margin_wu,
             params.ff_ally_weight_pct,
@@ -484,11 +490,13 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
         {
             return true;
         }
-        let score = friendly_fire_score_with_weights_view(
+        let score = friendly_fire_score_projected_view(
             world,
             roles,
             bot_team,
+            art.position,
             impact,
+            profile.projectile_speed,
             profile.blast_radius,
             params.ff_margin_wu,
             params.ff_ally_weight_pct,
@@ -549,11 +557,13 @@ fn is_auto_engage_artillery_unsafe<W: BotWorldView + ?Sized>(
         {
             return true;
         }
-        return friendly_fire_score_with_weights_view(
+        return friendly_fire_score_projected_view(
             world,
             roles,
             bot_team,
+            art.position,
             impact,
+            profile.projectile_speed,
             profile.blast_radius,
             params.ff_margin_wu,
             params.ff_ally_weight_pct,
@@ -674,11 +684,13 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
                 continue;
             }
         }
-        let ff = friendly_fire_score_with_weights_view(
+        let ff = friendly_fire_score_projected_view(
             world,
             roles,
             bot_team,
+            art_pos,
             impact,
+            profile.projectile_speed,
             profile.blast_radius,
             params.ff_margin_wu,
             params.ff_ally_weight_pct,

@@ -1637,3 +1637,153 @@ fn friendly_fire_score_penalizes_friendly_detonator_in_blast_radius() {
         "artillery blast splashing a friendly detonator must score negative to prevent chain wipes, got {score}"
     );
 }
+
+#[test]
+fn auto_engage_unsafe_artillery_is_stopped_when_no_safe_or_edge_target_exists() {
+    let mut art = PickupTestWorld::unit(0, 101, 0, (12, 20));
+    art.definition = 1;
+    art.auto_engage_range = 10 * WORLD_UNITS_PER_CELL;
+
+    let enemy = PickupTestWorld::unit(1, 201, 1, (18, 20));
+    let f1 = PickupTestWorld::unit(2, 102, 0, (17, 20));
+    let f2 = PickupTestWorld::unit(3, 103, 0, (19, 20));
+    let f3 = PickupTestWorld::unit(4, 104, 0, (18, 19));
+    let f4 = PickupTestWorld::unit(5, 105, 0, (18, 21));
+
+    let world = PickupTestWorld {
+        units: vec![art, enemy, f1, f2, f3, f4],
+        items: Vec::new(),
+        flights: Vec::new(),
+        profiles: vec![
+            default_melee_profile(),
+            PickupTestWorld::artillery_profile(),
+        ],
+        scavenged_actions: BTreeMap::new(),
+        combat_special_actions: BTreeMap::new(),
+    };
+    let mut roles = RoleCache::default();
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let terrain = TerrainGrid::from_world_view(&world);
+    let mut memory = MicroMemoryState::default();
+
+    let run_at = |tick: u32, roles: &mut RoleCache, memory: &mut MicroMemoryState| {
+        let mut rng = BotRng::new(1, 1);
+        handle_friendly_fire_gate_and_artillery(
+            &mut MicroTickCtx {
+                world: &world,
+                encoder: &world,
+                tick,
+                bot_net_id: 1,
+                bot_team: 0,
+                params: &BotParams::HARD,
+                policy: &TacticalPolicyNet::TRAINED_V3,
+                focus_pos: (0, 0),
+                terrain: &terrain,
+                roles,
+                snapshot: &snapshot,
+                strategic_plan: None,
+                rng: &mut rng,
+                memory,
+            },
+            4,
+        )
+    };
+
+    let first = run_at(100, &mut roles, &mut memory);
+    assert_eq!(first.len(), 1);
+    assert!(
+        matches!(
+            first[0].payload,
+            CommandPayload::General(ref g)
+                if g.action == crate::commands::GENERAL_STOP && g.unit_ids == vec![101]
+        ),
+        "idle artillery about to auto-engage into surrounded friendlies must receive GENERAL_STOP: {first:?}"
+    );
+
+    let during_cooldown = run_at(100 + FF_STOP_COOLDOWN_TICKS - 1, &mut roles, &mut memory);
+    assert!(
+        during_cooldown.is_empty(),
+        "must respect FF_STOP_COOLDOWN_TICKS: {during_cooldown:?}"
+    );
+
+    const {
+        assert!(FF_STOP_COOLDOWN_TICKS <= 20);
+    }
+    let after_cooldown = run_at(100 + FF_STOP_COOLDOWN_TICKS, &mut roles, &mut memory);
+    assert_eq!(after_cooldown.len(), 1);
+    assert!(
+        matches!(
+            after_cooldown[0].payload,
+            CommandPayload::General(ref g)
+                if g.action == crate::commands::GENERAL_STOP && g.unit_ids == vec![101]
+        ),
+        "artillery must be stopped again once the short cooldown expires: {after_cooldown:?}"
+    );
+}
+
+#[test]
+fn velocity_projected_friendly_splash_rejects_artillery_shot_into_charging_ally() {
+    let mut art = PickupTestWorld::unit(0, 101, 0, (10, 20));
+    art.definition = 1;
+    let mut charging_ally = PickupTestWorld::unit(1, 102, 0, (15, 20));
+    charging_ally.velocity = (128, 0);
+    let enemy = PickupTestWorld::unit(2, 201, 1, (20, 20));
+
+    let world = PickupTestWorld {
+        units: vec![art, charging_ally, enemy],
+        items: Vec::new(),
+        flights: Vec::new(),
+        profiles: vec![
+            default_melee_profile(),
+            PickupTestWorld::artillery_profile(),
+        ],
+        scavenged_actions: BTreeMap::new(),
+        combat_special_actions: BTreeMap::new(),
+    };
+    let mut roles = RoleCache::default();
+    let profile = PickupTestWorld::artillery_profile();
+
+    let static_score = friendly_fire_score_with_weights_view(
+        &world,
+        &mut roles,
+        0,
+        enemy.position,
+        profile.blast_radius,
+        BotParams::HARD.ff_margin_wu,
+        BotParams::HARD.ff_ally_weight_pct,
+    );
+    assert!(
+        static_score > 0,
+        "charging ally starts outside static blast radius, got {static_score}"
+    );
+
+    let projected_score = friendly_fire_score_projected_view(
+        &world,
+        &mut roles,
+        0,
+        art.position,
+        enemy.position,
+        profile.projectile_speed,
+        profile.blast_radius,
+        BotParams::HARD.ff_margin_wu,
+        BotParams::HARD.ff_ally_weight_pct,
+    );
+    assert!(
+        projected_score <= 0,
+        "velocity-projected FF score must reject shot where charging ally enters blast zone on impact, got {projected_score}"
+    );
+
+    let target = find_best_safe_artillery_target_view(
+        &world,
+        &mut roles,
+        0,
+        0,
+        &profile,
+        &BotParams::HARD,
+        &TacticalPolicyNet::TRAINED_V3,
+    );
+    assert!(
+        target.is_none(),
+        "artillery target search must reject enemy when friendly melee is charging into impact zone: {target:?}"
+    );
+}

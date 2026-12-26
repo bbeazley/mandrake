@@ -1205,14 +1205,14 @@ fn artillery_prefers_flank_edge_blast_over_stop_and_respects_long_stop_cooldown(
         "actively aiming artillery with no safe blast point must stop: {p60:?}"
     );
 
-    boxed.tick = 80;
-    let p80 = stop_brain.tick_view(&boxed, &MockEncoder);
+    boxed.tick = 70;
+    let p70 = stop_brain.tick_view(&boxed, &MockEncoder);
     assert!(
-        !p80.iter().any(|p| matches!(
+        !p70.iter().any(|p| matches!(
             &p.payload,
             CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
         )),
-        "artillery STOP cooldown must suppress repeated STOP within 20 ticks: {p80:?}"
+        "artillery STOP cooldown must suppress repeated STOP within 15 ticks: {p70:?}"
     );
 
     boxed.tick = 120;
@@ -1220,11 +1220,11 @@ fn artillery_prefers_flank_edge_blast_over_stop_and_respects_long_stop_cooldown(
     boxed.units[art_slot].target_slot = None;
     let p120 = stop_brain.tick_view(&boxed, &MockEncoder);
     assert!(
-        !p120.iter().any(|p| matches!(
+        p120.iter().any(|p| matches!(
             &p.payload,
             CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
         )),
-        "idle artillery without an active target or AttackLocation must not emit STOP: {p120:?}"
+        "idle artillery with an unsafe enemy in auto-engage range must emit STOP: {p120:?}"
     );
 }
 
@@ -1654,11 +1654,11 @@ fn flat_trajectory_explosive_guards_firing_corridor_and_redirects_or_stops() {
 fn idle_artillery_with_passive_target_slot_does_not_spam_stop() {
     let mut boxed = MockWorld::new(60);
     let art_slot = boxed.add_unit(10, 1, 0, 0, (10, 20), 200);
-    boxed.add_unit(11, 0, 0, 0, (16, 20), 200);
-    boxed.add_unit(12, 0, 0, 0, (18, 20), 200);
-    boxed.add_unit(13, 0, 0, 0, (17, 19), 200);
-    boxed.add_unit(14, 0, 0, 0, (17, 21), 200);
-    let enemy_slot = boxed.add_unit(20, 0, 1, 1, (17, 20), 200);
+    boxed.add_unit(11, 0, 0, 0, (24, 20), 200);
+    boxed.add_unit(12, 0, 0, 0, (26, 20), 200);
+    boxed.add_unit(13, 0, 0, 0, (25, 19), 200);
+    boxed.add_unit(14, 0, 0, 0, (25, 21), 200);
+    let enemy_slot = boxed.add_unit(20, 0, 1, 1, (25, 20), 200);
 
     boxed.units[art_slot].has_target_order = false;
     boxed.units[art_slot].has_attack_location_order = false;
@@ -1674,7 +1674,7 @@ fn idle_artillery_with_passive_target_slot_does_not_spam_stop() {
                 &p.payload,
                 CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
             )),
-            "idle artillery with passive target_slot must not emit GENERAL_STOP at tick {tick}: {pkts:?}"
+            "idle artillery with out-of-range passive target_slot must not emit GENERAL_STOP at tick {tick}: {pkts:?}"
         );
     }
 
@@ -1689,14 +1689,14 @@ fn idle_artillery_with_passive_target_slot_does_not_spam_stop() {
         "actively attacking artillery aiming into friendlies must emit GENERAL_STOP: {active_pkts:?}"
     );
 
-    boxed.tick = 350;
+    boxed.tick = 310;
     let cooldown_pkts = brain.tick_view(&boxed, &MockEncoder);
     assert!(
         !cooldown_pkts.iter().any(|p| matches!(
             &p.payload,
             CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
         )),
-        "GENERAL_STOP cooldown must remain active for 60 ticks: {cooldown_pkts:?}"
+        "GENERAL_STOP cooldown must remain active for 15 ticks: {cooldown_pkts:?}"
     );
 }
 

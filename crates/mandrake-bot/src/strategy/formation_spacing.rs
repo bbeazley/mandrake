@@ -58,8 +58,12 @@ pub(super) fn melee_under_ranged_threat(
     nearest_enemy_ranged_threat(snapshot, pos)
 }
 
+pub(super) const STALLED_SQUAD_REISSUE_TICKS: u32 = 180;
+pub(super) const STALLED_SQUAD_GOAL_TOLERANCE_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
+
 pub(super) fn should_send_squad_move(
     mem: &SquadOrderMemory,
+    squad_center: (i32, i32),
     goal: (i32, i32),
     facing: u16,
     unit_count: usize,
@@ -71,6 +75,12 @@ pub(super) fn should_send_squad_move(
     };
     let shifted = distance2d(goal.0 - last_goal.0, goal.1 - last_goal.1);
     let elapsed = tick.saturating_sub(mem.last_tick);
+    if elapsed >= STALLED_SQUAD_REISSUE_TICKS
+        && distance2d(squad_center.0 - goal.0, squad_center.1 - goal.1)
+            > STALLED_SQUAD_GOAL_TOLERANCE_WU
+    {
+        return true;
+    }
     if unit_count == 1 {
         let single_hysteresis = hysteresis_wu.max(3 * WORLD_UNITS_PER_CELL);
         if shifted >= single_hysteresis.saturating_mul(2) {

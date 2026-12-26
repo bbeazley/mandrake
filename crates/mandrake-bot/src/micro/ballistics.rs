@@ -104,6 +104,56 @@ pub fn friendly_fire_score_with_weights_view<W: BotWorldView + ?Sized>(
     margin_wu: i32,
     ally_weight_pct: i32,
 ) -> i32 {
+    friendly_fire_score_core_view(
+        world,
+        roles,
+        bot_team,
+        impact_pos,
+        0,
+        blast_radius,
+        margin_wu,
+        ally_weight_pct,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn friendly_fire_score_projected_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    shooter_pos: (i32, i32),
+    impact_pos: (i32, i32),
+    projectile_speed: i32,
+    blast_radius: i32,
+    margin_wu: i32,
+    ally_weight_pct: i32,
+) -> i32 {
+    let dist = distance2d(impact_pos.0 - shooter_pos.0, impact_pos.1 - shooter_pos.1);
+    let speed = projectile_speed.max(128);
+    let tof_ticks = (dist / speed).clamp(0, 45);
+    friendly_fire_score_core_view(
+        world,
+        roles,
+        bot_team,
+        impact_pos,
+        tof_ticks,
+        blast_radius,
+        margin_wu,
+        ally_weight_pct,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn friendly_fire_score_core_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    bot_team: i16,
+    impact_pos: (i32, i32),
+    tof_ticks: i32,
+    blast_radius: i32,
+    margin_wu: i32,
+    ally_weight_pct: i32,
+) -> i32 {
     let enemy_radius = blast_radius.max(WORLD_UNITS_PER_CELL);
     let ally_radius = enemy_radius + margin_wu.max(256);
     let mut enemy_value = 0i32;
@@ -113,23 +163,38 @@ pub fn friendly_fire_score_with_weights_view<W: BotWorldView + ?Sized>(
         let Some(u) = world.unit(idx) else {
             continue;
         };
-        let d = distance2d(u.position.0 - impact_pos.0, u.position.1 - impact_pos.1);
-        if d > ally_radius {
-            continue;
-        }
-        if d <= enemy_radius && u.is_enemy_perceivable(world, bot_team) {
+        let d_now = distance2d(u.position.0 - impact_pos.0, u.position.1 - impact_pos.1);
+        if d_now <= enemy_radius && u.is_enemy_perceivable(world, bot_team) {
             let profile = roles.unit_profile(world, idx);
             enemy_value = enemy_value.saturating_add(u.combat_value(&profile));
         } else if u.is_friendly_or_allied_present(world, bot_team) {
-            let profile = roles.unit_profile(world, idx);
-            let unit_val = if profile.role == UnitRole::Detonator {
-                u.combat_value(&profile)
-                    .saturating_mul(4)
-                    .max(FRIENDLY_DETONATOR_FF_MIN_VALUE)
+            let d_ally = if tof_ticks > 0 && u.velocity != (0, 0) {
+                let proj_pos = (
+                    u.position
+                        .0
+                        .saturating_add(u.velocity.0.saturating_mul(tof_ticks)),
+                    u.position
+                        .1
+                        .saturating_add(u.velocity.1.saturating_mul(tof_ticks)),
+                );
+                d_now.min(distance2d(
+                    proj_pos.0 - impact_pos.0,
+                    proj_pos.1 - impact_pos.1,
+                ))
             } else {
-                u.combat_value(&profile)
+                d_now
             };
-            friendly_value = friendly_value.saturating_add(unit_val);
+            if d_ally <= ally_radius {
+                let profile = roles.unit_profile(world, idx);
+                let unit_val = if profile.role == UnitRole::Detonator {
+                    u.combat_value(&profile)
+                        .saturating_mul(4)
+                        .max(FRIENDLY_DETONATOR_FF_MIN_VALUE)
+                } else {
+                    u.combat_value(&profile)
+                };
+                friendly_value = friendly_value.saturating_add(unit_val);
+            }
         }
     }
 
