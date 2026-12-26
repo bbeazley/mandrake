@@ -803,6 +803,7 @@ pub(crate) fn draw_dialogs(
         window,
         format,
     } = to;
+    scaler.begin_frame();
     if !(dialogs.is_scaled() && dialogs.window == window) {
         front_end.draw(&mut InterfaceFrame {
             device,
@@ -852,6 +853,8 @@ pub(crate) fn encode_hud_with_ingame_fade(
         view,
         window,
     } = to;
+    overlay.begin_frame();
+    scaler.begin_frame();
     if let (Some(screen_fade), Some((color, alpha))) = (screen_fade, ingame_fade) {
         if !map_draws.is_empty() {
             encode_bars(

@@ -1,10 +1,16 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+mod runtime;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
 #[cfg(test)]
 mod tests;
+
+pub use runtime::{
+    MAX_METASERVER_DRAIN_PASSES, MenuMetaserverRuntime, StartupFlow,
+    load_shared_m2_metaserver_fallback,
+};
 
 use std::collections::BTreeMap;
 use std::path::Path;

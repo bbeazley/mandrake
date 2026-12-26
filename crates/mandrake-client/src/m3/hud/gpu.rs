@@ -783,6 +783,67 @@ impl M3HudGpu {
         self.overhead_overlay_dirty = false;
     }
 
+    pub fn is_over_minimap(&self, x: f32, y: f32, ui: UiScale, state: &M3HudState) -> bool {
+        if !state.overhead_map_visible {
+            return false;
+        }
+        let layout = self.layout(ui);
+        let (lx, ly) = ui.to_logical(x, y);
+        !layout.map_buttons.iter().any(|r| r.contains(lx, ly)) && layout.minimap.contains(lx, ly)
+    }
+
+    pub fn minimap_order_point(
+        &self,
+        x: f32,
+        y: f32,
+        ui: UiScale,
+        state: &M3HudState,
+    ) -> Option<(i32, i32)> {
+        if !state.overhead_map_visible {
+            return None;
+        }
+        let layout = self.layout(ui);
+        let (lx, ly) = ui.to_logical(x, y);
+        if layout.map_buttons.iter().any(|r| r.contains(lx, ly)) {
+            return None;
+        }
+        let mm_view = self
+            .last_minimap_view
+            .unwrap_or_else(|| MinimapView::full(layout.minimap, self.overhead_art_dims));
+        if let Some(view) = self.last_minimap_view
+            && !self.minimap_point_explored(lx as f32, ly as f32, view)
+        {
+            return None;
+        }
+        let (cx, cy) =
+            mm_view.px_to_cell(lx as f32, ly as f32, self.cell_width, self.cell_height)?;
+        super::cell_to_clamped_fixed_point(cx, cy, self.cell_width, self.cell_height)
+    }
+
+    pub fn minimap_drag_point(
+        &self,
+        x: f32,
+        y: f32,
+        ui: UiScale,
+        state: &M3HudState,
+    ) -> Option<(i32, i32)> {
+        if !state.overhead_map_visible {
+            return None;
+        }
+        let layout = self.layout(ui);
+        let (lx, ly) = ui.to_logical(x, y);
+        let mm_view = self
+            .last_minimap_view
+            .unwrap_or_else(|| MinimapView::full(layout.minimap, self.overhead_art_dims));
+        let clamped_x =
+            (lx as f32).clamp(mm_view.rect.left as f32, (mm_view.rect.right - 1) as f32);
+        let clamped_y =
+            (ly as f32).clamp(mm_view.rect.top as f32, (mm_view.rect.bottom - 1) as f32);
+        let (cx, cy) =
+            mm_view.px_to_cell(clamped_x, clamped_y, self.cell_width, self.cell_height)?;
+        super::cell_to_clamped_fixed_point(cx, cy, self.cell_width, self.cell_height)
+    }
+
     pub fn on_mouse_down(
         &mut self,
         x: f32,
@@ -797,6 +858,7 @@ impl M3HudGpu {
             ly as f32,
             state.overhead_map_visible,
             state.status_bar_visible,
+            state.bottom_bar_visible,
             state.dialogue_history_open,
             self.cell_width,
             self.cell_height,
@@ -861,6 +923,7 @@ impl M3HudGpu {
             ly_f,
             state.overhead_map_visible,
             state.status_bar_visible,
+            state.bottom_bar_visible,
             state.dialogue_history_open,
             self.cell_width,
             self.cell_height,
@@ -888,6 +951,7 @@ impl M3HudGpu {
             ly as f32,
             state.overhead_map_visible,
             state.status_bar_visible,
+            state.bottom_bar_visible,
             state.dialogue_history_open,
             self.cell_width,
             self.cell_height,
@@ -1028,6 +1092,11 @@ impl M3HudGpu {
     ) {
         let viewport = ui.window;
         let layout = self.layout(ui);
+        self.overlay.begin_frame();
+        self.scaler.begin_frame();
+        if let Some(cs) = self.cursor_scaler.as_mut() {
+            cs.begin_frame();
+        }
 
         let top_bar_logical_w = ((layout.top_bar.width() as f32) / layout.scale).round() as i32;
         let pause_hovered = self.hovered == Some(HudButton::Pause);
@@ -1956,7 +2025,9 @@ impl M3HudGpu {
                 tint: HUD_CHROME_TINT,
             });
         }
-        if let Some(img) = self.bottom_bar_img.as_ref() {
+        if state.bottom_bar_visible
+            && let Some(img) = self.bottom_bar_img.as_ref()
+        {
             let r = layout.bottom_bar;
             let dst = [r.left, r.top, r.width(), r.height()];
             hud_draws.push(OverlayDraw {

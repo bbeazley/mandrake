@@ -7,12 +7,11 @@ use crate::app::ClientApp;
 use crate::app::fps_cap::FpsCap;
 use crate::args::ReverbMode;
 pub(crate) use crate::dev_console::host_common::{
-    CommonConsoleContext, apply_hrtf_cvar, compute_snapped_ui_zoom, fps_cap_to_cvar,
+    CommonConsoleContext, CommonCvarTargets, apply_hrtf_cvar, compute_snapped_ui_zoom,
     gameplay_console_key_action, parse_reverb_cvar, parse_sampling_cvar, parse_sprite_filter_cvar,
     parse_water_mode_cvar, plugin_peer_uploads_file_command, plugin_registry_file_command,
-    sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
-    sync_stream_cvars, sync_sun_cvars_initial, sync_sun_cvars_live, sync_water_swell_cvars,
-    water_mode_to_cvar,
+    sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_sun_cvars_initial,
+    sync_sun_cvars_live, sync_water_swell_cvars, water_mode_to_cvar,
 };
 use crate::dev_console::{
     ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
@@ -25,19 +24,30 @@ use crate::ui_scale::UiScaleMode;
 
 impl ClientApp {
     pub(crate) fn sync_dev_console_initial(&mut self, initial_fps_cap: FpsCap) {
+        let sound_3d = self.map_sound.as_ref().is_none_or(|ms| ms.sound_3d());
+        let reverb = self
+            .map_sound
+            .as_ref()
+            .map_or(ReverbMode::Auto, |ms| ms.reverb_mode());
         let r = &mut self.dev_console.registry;
+        CommonCvarTargets {
+            ui_zoom_pct: self.ui.zoom.unwrap_or(100),
+            initial_fps_cap,
+            frame_budget_enabled: self.frame_budget.is_some(),
+            ao_config: self.ao_config,
+            resolution_scale: self.resolution_scale,
+            audio_link: self.audio.as_ref(),
+            sound_3d,
+            hrtf_fallback: false,
+            reverb,
+            control_options: &self.controls.options,
+            async_streaming: self.async_streaming,
+            stream_budget_mb: self.stream_budget_mb,
+        }
+        .sync_initial(r);
         r.sync_initial(
             "display.night_brightness",
             CvarValue::Int(i32::from(self.lighting.night_brightness)),
-        );
-        r.sync_initial(
-            "display.ui_zoom",
-            CvarValue::Int(i32::from(self.ui.zoom.unwrap_or(100))),
-        );
-        r.sync_initial("display.fps_cap", fps_cap_to_cvar(initial_fps_cap));
-        r.sync_initial(
-            "display.frame_budget",
-            CvarValue::Bool(self.frame_budget.is_some()),
         );
         r.sync_initial(
             "render.sampling",
@@ -76,24 +86,10 @@ impl ClientApp {
                 crate::dev_console::cvar::FIRE_CHOICES,
             ),
         );
-        sync_ao_cvars(r, self.ao_config);
-        r.sync_initial(
-            "render.resolution_scale",
-            CvarValue::Float(self.resolution_scale),
-        );
         sync_sun_cvars_initial(r, self.lighting.sun);
         r.sync_initial("fog.density", CvarValue::Float(self.fog.density()));
         r.sync_initial("fog.height", CvarValue::Float(self.fog.height_base()));
         sync_water_swell_cvars(r, self.water.as_ref());
-
-        let sound_3d = self.map_sound.as_ref().is_none_or(|ms| ms.sound_3d());
-        let reverb = self
-            .map_sound
-            .as_ref()
-            .map_or(ReverbMode::Auto, |ms| ms.reverb_mode());
-        sync_audio_cvars(r, self.audio.as_ref(), sound_3d, false, reverb);
-        sync_camera_cvars(r, &self.controls.options);
-        sync_stream_cvars(r, self.async_streaming, self.stream_budget_mb);
     }
 
     pub(crate) fn handle_dev_console_key(&mut self, event: &KeyEvent) -> bool {

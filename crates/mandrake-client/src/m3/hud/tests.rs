@@ -21,6 +21,55 @@ fn minimap_projection_round_trips_cell_coordinates() {
     assert!((cy - 32.0).abs() < 1.5);
 
     assert!(layout.minimap_px_to_cell(0.0, 0.0, 128, 128).is_none());
+    assert!(
+        layout
+            .minimap_px_to_cell(px as f32, py as f32, 0, 128)
+            .is_none()
+    );
+
+    let left_edge = layout
+        .minimap_px_to_cell(
+            layout.minimap.left as f32,
+            layout.minimap.top as f32,
+            128,
+            128,
+        )
+        .expect("top-left edge inside minimap");
+    assert!(left_edge.0 >= 0.0 && left_edge.0 < 128.0);
+    assert!(left_edge.1 >= 0.0 && left_edge.1 < 128.0);
+
+    let bottom_right = layout
+        .minimap_px_to_cell(
+            (layout.minimap.right - 1) as f32,
+            (layout.minimap.bottom - 1) as f32,
+            128,
+            128,
+        )
+        .expect("bottom-right edge inside minimap");
+    assert!(bottom_right.0 >= 0.0 && bottom_right.0 < 128.0);
+    assert!(bottom_right.1 >= 0.0 && bottom_right.1 < 128.0);
+
+    let max_fixed = 128 * 512 - 1;
+    let fixed_tl = layout
+        .minimap_order_point(
+            layout.minimap.left as f32,
+            layout.minimap.top as f32,
+            128,
+            128,
+        )
+        .expect("fixed order point at top-left");
+    assert_eq!(fixed_tl, (max_fixed, 0));
+
+    let fixed_br = layout
+        .minimap_order_point(
+            (layout.minimap.right - 1) as f32,
+            (layout.minimap.bottom - 1) as f32,
+            128,
+            128,
+        )
+        .expect("fixed order point at bottom-right");
+    assert!(fixed_br.0 >= 0 && fixed_br.0 <= max_fixed);
+    assert!(fixed_br.1 >= 0 && fixed_br.1 <= max_fixed);
 }
 
 #[test]
@@ -201,6 +250,7 @@ fn selected_unit_summary_formats_single_same_type_and_mixed() {
         singular_name: "Barbarian",
         plural_name: "Barbarians",
         individual_name: Some("Connacht"),
+        owner_name: None,
         flavor: Some("“...the gathered wood carried upon his back...”"),
         portrait_tag: Some(FourCC(*b"PCoG")),
         ammo_icon_tag: None,
@@ -225,11 +275,31 @@ fn selected_unit_summary_formats_single_same_type_and_mixed() {
     assert_eq!(single.levels_survived, 0);
     assert!(!single.is_veteran);
 
+    let remote_owned = format_selected_unit_summary(&[M3SelectedUnitInfo {
+        singular_name: "Barbarian",
+        plural_name: "Barbarians",
+        individual_name: Some("Connacht"),
+        owner_name: Some("Rabican"),
+        flavor: None,
+        portrait_tag: None,
+        ammo_icon_tag: None,
+        ammo_remaining: 0,
+        is_local_team: false,
+        vitality: 100,
+        max_vitality: 100,
+        kills: 1,
+        experience: 1,
+        levels_survived: 0,
+    }])
+    .expect("remote owned summary");
+    assert_eq!(remote_owned.heading, "Connacht (Barbarian) Rabican");
+
     let same_type = format_selected_unit_summary(&[
         M3SelectedUnitInfo {
             singular_name: "Hearth Guard",
             plural_name: "Hearth Guardsmen",
             individual_name: Some("Alaric"),
+            owner_name: None,
             flavor: Some("Guard flavor"),
             portrait_tag: Some(FourCC(*b"PWar")),
             ammo_icon_tag: None,
@@ -245,6 +315,7 @@ fn selected_unit_summary_formats_single_same_type_and_mixed() {
             singular_name: "Hearth Guard",
             plural_name: "Hearth Guardsmen",
             individual_name: Some("Ulrik"),
+            owner_name: None,
             flavor: Some("Guard flavor"),
             portrait_tag: Some(FourCC(*b"PWar")),
             ammo_icon_tag: None,
@@ -269,6 +340,7 @@ fn selected_unit_summary_formats_single_same_type_and_mixed() {
             singular_name: "Barbarian",
             plural_name: "Barbarians",
             individual_name: Some("Connacht"),
+            owner_name: None,
             flavor: Some("Connacht flavor"),
             portrait_tag: Some(FourCC(*b"PCoG")),
             ammo_icon_tag: None,
@@ -284,6 +356,7 @@ fn selected_unit_summary_formats_single_same_type_and_mixed() {
             singular_name: "Berserk",
             plural_name: "Berserks",
             individual_name: None,
+            owner_name: None,
             flavor: None,
             portrait_tag: Some(FourCC(*b"PBer")),
             ammo_icon_tag: None,
@@ -299,6 +372,7 @@ fn selected_unit_summary_formats_single_same_type_and_mixed() {
             singular_name: "Berserk",
             plural_name: "Berserks",
             individual_name: None,
+            owner_name: None,
             flavor: None,
             portrait_tag: Some(FourCC(*b"PBer")),
             ammo_icon_tag: None,
@@ -323,6 +397,7 @@ fn selected_unit_summary_formats_single_same_type_and_mixed() {
             singular_name: "Thrall",
             plural_name: "Thrall",
             individual_name: None,
+            owner_name: None,
             flavor: None,
             portrait_tag: None,
             ammo_icon_tag: None,
@@ -338,6 +413,7 @@ fn selected_unit_summary_formats_single_same_type_and_mixed() {
             singular_name: "Thrall",
             plural_name: "Thrall",
             individual_name: Some(""),
+            owner_name: None,
             flavor: None,
             portrait_tag: None,
             ammo_icon_tag: None,
@@ -670,6 +746,7 @@ fn minimap_pen_and_eraser_hit_test_strokes_and_scrolling_projection() {
             (pencil.top + pencil.bottom) as f32 * 0.5,
             true,
             true,
+            true,
             false,
             128,
             128,
@@ -681,6 +758,7 @@ fn minimap_pen_and_eraser_hit_test_strokes_and_scrolling_projection() {
         layout.hit_test_with_minimap(
             (eraser.left + eraser.right) as f32 * 0.5,
             (eraser.top + eraser.bottom) as f32 * 0.5,
+            true,
             true,
             true,
             false,
@@ -1054,6 +1132,7 @@ fn veteran_status_requires_levels_survived_not_kill_count() {
         singular_name: "Berserk",
         plural_name: "Berserks",
         individual_name: Some("Bryn"),
+        owner_name: None,
         flavor: None,
         portrait_tag: None,
         ammo_icon_tag: None,
@@ -1074,6 +1153,7 @@ fn veteran_status_requires_levels_survived_not_kill_count() {
         singular_name: "Heron Guard",
         plural_name: "Heron Guards",
         individual_name: Some("Alden"),
+        owner_name: None,
         flavor: None,
         portrait_tag: None,
         ammo_icon_tag: None,
@@ -1094,6 +1174,7 @@ fn veteran_status_requires_levels_survived_not_kill_count() {
         singular_name: "Dwarf",
         plural_name: "Dwarves",
         individual_name: Some("Bram"),
+        owner_name: None,
         flavor: None,
         portrait_tag: None,
         ammo_icon_tag: None,

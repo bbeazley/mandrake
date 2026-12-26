@@ -131,6 +131,7 @@ impl SoftwareCursor {
             let image = overlay.create_image(device, queue, b.size.0, b.size.1, &b.rgba);
             (overlay, image)
         });
+        overlay.begin_frame();
         if !ui.is_scaled() {
             let (x, y) = b.top_left(at);
             let draw = OverlayDraw::at(OverlayLayer::Dialog, image, x, y, 0xff);
@@ -142,6 +143,7 @@ impl SoftwareCursor {
         let scaler = self
             .scaler
             .get_or_insert_with(|| InterfaceScaler::new(device, format));
+        scaler.begin_frame();
         let layer = scaler.layer_view(device, ui.logical);
         overlay.encode_cleared(device, queue, encoder, layer, ui.logical, &[draw]);
         scaler.composite_content(queue, encoder, target, ui.window, filter, &[draw.dst]);

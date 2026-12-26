@@ -99,6 +99,24 @@ pub(super) fn load_locale(archive: &TagArchive) -> TextLocale {
         .unwrap_or_else(|| TextLocale::from_stli_bytes(&[]))
 }
 
+pub(crate) fn load_m3_console_font_and_locale(
+    archive: &TagArchive,
+) -> (Option<FontFamily>, TextLocale) {
+    let font = load_font_family(
+        archive,
+        &[
+            FourCC(*b"m3s1"),
+            FourCC(*b"m3sb"),
+            FourCC(*b"co#1"),
+            FourCC(*b"ti1p"),
+            FourCC(*b"m3s2"),
+            FourCC(*b"co1b"),
+        ],
+    );
+    let locale = load_locale(archive);
+    (font, locale)
+}
+
 pub(super) fn load_m3_visibility_stencils(archive: &TagArchive) -> HashMap<FourCC, i16> {
     let mut out = HashMap::new();
     for entry in archive.find_tags_by_type(FourCC(*b"mons")) {
@@ -214,6 +232,7 @@ pub struct M3SelectedUnitInfo<'a> {
     pub singular_name: &'a str,
     pub plural_name: &'a str,
     pub individual_name: Option<&'a str>,
+    pub owner_name: Option<&'a str>,
     pub flavor: Option<&'a str>,
     pub portrait_tag: Option<FourCC>,
     pub ammo_icon_tag: Option<FourCC>,
@@ -234,13 +253,17 @@ pub fn format_selected_unit_summary(
     }
     if units.len() == 1 {
         let u = &units[0];
-        let heading = match u.individual_name.filter(|n| !n.is_empty()) {
+        let mut heading = match u.individual_name.filter(|n| !n.is_empty()) {
             Some(name) if !name.eq_ignore_ascii_case(u.singular_name) => {
                 format!("{name} ({})", u.singular_name)
             }
             Some(name) => name.to_owned(),
             None => u.singular_name.to_owned(),
         };
+        if let Some(owner) = u.owner_name.map(str::trim).filter(|s| !s.is_empty()) {
+            heading.push(' ');
+            heading.push_str(owner);
+        }
         let vit_pct = if u.max_vitality > 0 {
             ((i32::from(u.vitality.clamp(0, u.max_vitality)) * 100 + i32::from(u.max_vitality) / 2)
                 / i32::from(u.max_vitality))

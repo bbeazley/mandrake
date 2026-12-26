@@ -1270,8 +1270,9 @@ impl OverheadMap {
         if self.hit_pixel(px, py).is_none() {
             return false;
         }
+        let before = self.zoom;
         self.apply_clamped_zoom(self.base_scale());
-        true
+        (self.zoom - before).abs() > f32::EPSILON
     }
 
     pub fn release(&mut self) {
@@ -1291,6 +1292,13 @@ impl OverheadMap {
         let x = (w - 1) - w.wrapping_mul(sx + px - self.rect[1]) / self.scaled.0.max(1);
         let y = h.wrapping_mul(sy + py - self.rect[0]) / self.scaled.1.max(1);
         (x, y)
+    }
+
+    pub fn clamped_world_point(&self, px: i32, py: i32) -> (i32, i32) {
+        let (x, y) = self.world_point(px, py);
+        let max_x = (self.mesh.0 << 9).saturating_sub(1).max(0);
+        let max_y = (self.mesh.1 << 9).saturating_sub(1).max(0);
+        (x.clamp(0, max_x), y.clamp(0, max_y))
     }
 
     pub fn order_point(&self, px: i32, py: i32) -> Option<(i32, i32)> {

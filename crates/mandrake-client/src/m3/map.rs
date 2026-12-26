@@ -153,7 +153,7 @@ pub(super) fn load_m3_map(
     film: Option<&Path>,
     mesh_arg: Option<&str>,
 ) -> anyhow::Result<M3Map> {
-    load_m3_map_with_options(game_dir, film, mesh_arg, &[], false)
+    load_m3_map_with_options(game_dir, film, mesh_arg, &[], false, false)
 }
 
 pub(super) fn load_m3_map_with_options(
@@ -162,6 +162,7 @@ pub(super) fn load_m3_map_with_options(
     mesh_arg: Option<&str>,
     plugins: &[String],
     include_local: bool,
+    is_restore: bool,
 ) -> anyhow::Result<M3Map> {
     let has_local_tags = include_local
         && mandrake_tag::m3::m3_local_archive(game_dir).is_ok_and(|a| a.tag_count() > 0);
@@ -187,7 +188,8 @@ pub(super) fn load_m3_map_with_options(
         None
     };
 
-    // Replays use only the film's recorded plugin list and never local/ overrides so simulation stays deterministic.
+    // Pure replays use only the film's recorded plugin list and never local/ overrides;
+    // single-player saved-game restores keep local/ overrides when enabled.
     let (effective_plugins, effective_local): (Vec<&str>, bool) =
         if let Some(rec) = loaded_film.as_ref() {
             (
@@ -196,7 +198,7 @@ pub(super) fn load_m3_map_with_options(
                     .iter()
                     .map(|p| p.name.as_str())
                     .collect(),
-                false,
+                include_local && is_restore,
             )
         } else {
             (plugins.iter().map(String::as_str).collect(), include_local)
@@ -1060,6 +1062,7 @@ mod tests {
             cli.mesh.as_deref(),
             &cli.plugin,
             cli.include_local(),
+            false,
         )
         .expect("load synthetic plugin mesh by id");
         assert_eq!(map_by_id.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
@@ -1085,6 +1088,7 @@ mod tests {
             cli_no_local.mesh.as_deref(),
             &cli_no_local.plugin,
             cli_no_local.include_local(),
+            false,
         )
         .expect("load synthetic plugin mesh with --no-local");
         assert_eq!(
@@ -1093,7 +1097,7 @@ mod tests {
         );
 
         let map_by_display =
-            load_m3_map_with_options(&dir, None, Some("Custom Arena"), &cli.plugin, true)
+            load_m3_map_with_options(&dir, None, Some("Custom Arena"), &cli.plugin, true, false)
                 .expect("load synthetic plugin mesh by SBEntryTag display name");
         assert_eq!(map_by_display.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
         assert_eq!(
@@ -1101,8 +1105,9 @@ mod tests {
             Some(b"local override".as_slice())
         );
 
-        let map_default_plugin = load_m3_map_with_options(&dir, None, None, &cli.plugin, false)
-            .expect("default to plugin entry tag when no mesh arg");
+        let map_default_plugin =
+            load_m3_map_with_options(&dir, None, None, &cli.plugin, false, false)
+                .expect("default to plugin entry tag when no mesh arg");
         assert_eq!(map_default_plugin.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
 
         let map_by_id_direct =
@@ -1150,13 +1155,30 @@ mod tests {
         let film_path = dir.join("recordings/custom_replay");
         std::fs::write(&film_path, rec.to_bytes().unwrap()).unwrap();
 
-        let replay_map = load_m3_map_with_options(&dir, Some(&film_path), None, &[], true)
+        let replay_map = load_m3_map_with_options(&dir, Some(&film_path), None, &[], true, false)
             .expect("film replay loads active_plugins and ignores local/");
         assert_eq!(replay_map.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
         assert_eq!(
             tag_data(&replay_map.archive, b"text", FourCC::new(*b"note")).as_deref(),
             Some(b"plugin".as_slice()),
             "film replay must ignore local/ overrides"
+        );
+
+        let restore_map = load_m3_map_with_options(&dir, Some(&film_path), None, &[], true, true)
+            .expect("saved-game restore preserves local/ overrides");
+        assert_eq!(
+            tag_data(&restore_map.archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"local override".as_slice()),
+            "saved-game restore must keep local/ overrides when enabled"
+        );
+
+        let restore_no_local =
+            load_m3_map_with_options(&dir, Some(&film_path), None, &[], false, true)
+                .expect("saved-game restore honors --no-local");
+        assert_eq!(
+            tag_data(&restore_no_local.archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"plugin".as_slice()),
+            "saved-game restore with --no-local must skip local/"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

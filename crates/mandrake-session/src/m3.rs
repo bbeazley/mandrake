@@ -1298,6 +1298,7 @@ pub fn scan_m3_saves(
 pub struct M3Game {
     pub game_dir: PathBuf,
     pub archive: Arc<TagArchive>,
+    pub net_archive: Arc<TagArchive>,
     pub prefs: M3Prefs,
     pub our_films: Option<PathBuf>,
     pub our_saves: Option<PathBuf>,
@@ -1328,11 +1329,15 @@ impl M3Game {
         our_films: Option<PathBuf>,
         our_saves: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let archive = mandrake_tag::m3::open_m3_tags(game_dir)
-            .map_err(|e| format!("Myth III tags in {}: {e}", game_dir.display()))?;
-        Ok(Self::with(
+        let archive = Arc::new(
+            mandrake_tag::m3::open_m3_tags(game_dir)
+                .map_err(|e| format!("Myth III tags in {}: {e}", game_dir.display()))?,
+        );
+        let net_archive = Arc::clone(&archive);
+        Ok(Self::with_shared_archives(
             game_dir,
             archive,
+            net_archive,
             M3Prefs::read(game_dir),
             our_films,
             our_saves,
@@ -1356,9 +1361,24 @@ impl M3Game {
         our_films: Option<PathBuf>,
         our_saves: Option<PathBuf>,
     ) -> Self {
+        let net_archive = mandrake_tag::m3::open_m3_tags(game_dir)
+            .map(Arc::new)
+            .unwrap_or_else(|_| Arc::clone(&archive));
+        Self::with_shared_archives(game_dir, archive, net_archive, prefs, our_films, our_saves)
+    }
+
+    pub fn with_shared_archives(
+        game_dir: &Path,
+        archive: Arc<TagArchive>,
+        net_archive: Arc<TagArchive>,
+        prefs: M3Prefs,
+        our_films: Option<PathBuf>,
+        our_saves: Option<PathBuf>,
+    ) -> Self {
         Self {
             game_dir: game_dir.to_path_buf(),
             archive,
+            net_archive,
             prefs,
             our_films,
             our_saves,
@@ -1457,7 +1477,7 @@ impl M3Game {
     }
 
     pub fn mp_levels(&self) -> Vec<M3MpLevel> {
-        m3_mp_levels(&self.archive)
+        m3_mp_levels(&self.net_archive)
     }
 
     pub fn default_mp_level(&self) -> Option<M3MpLevel> {
@@ -1482,8 +1502,12 @@ impl M3Game {
     }
 
     pub fn net_mapsets(&self) -> (Vec<Campaign>, Vec<MaxTeams>) {
-        let (base, mut max_teams) =
-            m3_net_mapset_with_teams(&self.archive, M3_BASE_MAPSET_NAME, NO_PLUGIN, Vec::new());
+        let (base, mut max_teams) = m3_net_mapset_with_teams(
+            &self.net_archive,
+            M3_BASE_MAPSET_NAME,
+            NO_PLUGIN,
+            Vec::new(),
+        );
         let (plugins, plugin_teams) = m3_plugin_net_mapsets(&self.game_dir);
         let mut campaigns = Vec::with_capacity(1 + plugins.len());
         campaigns.push(base);
@@ -1493,29 +1517,137 @@ impl M3Game {
     }
 
     pub fn coop_mapset(&self) -> NetMapset {
-        coop_mapset(&self.archive, &self.prefs)
+        coop_mapset(&self.net_archive, &self.prefs)
     }
 
     pub fn game_type_names(&self) -> Vec<Text> {
-        m3_game_type_names(&self.archive)
+        m3_game_type_names(&self.net_archive)
     }
 
     pub fn game_type_name(&self, game_type: i16) -> Text {
-        m3_game_type_name(&self.archive, game_type)
+        m3_game_type_name(&self.net_archive, game_type)
     }
 
     pub fn option_strings(&self) -> Vec<Text> {
-        m3_option_strings(&self.archive)
+        m3_option_strings(&self.net_archive)
+    }
+
+    fn open_selected_mp_plugin_archives(
+        &self,
+        requested: &[(String, u32)],
+    ) -> (Vec<(String, TagArchive)>, bool) {
+        if requested.is_empty() {
+            return (Vec::new(), false);
+        }
+        let installed = mandrake_tag::m3::m3_installed_plugins(&self.game_dir);
+        let vfs = mandrake_common::game_vfs();
+        let mut opened = Vec::with_capacity(requested.len());
+        let mut missing = false;
+        for (name, checksum) in requested {
+            let matched = installed.iter().find(|p| {
+                let p_cs = u32::from_be_bytes(p.header.checksum);
+                (*checksum != 0 && p_cs == *checksum) || p.matches_name(name)
+            });
+            match matched.and_then(|p| {
+                TagArchive::open(vfs, &p.path.to_string_lossy())
+                    .ok()
+                    .map(|a| (p.file_name.clone(), a))
+            }) {
+                Some(pair) => opened.push(pair),
+                None => missing = true,
+            }
+        }
+        (opened, missing)
     }
 
     pub fn format_game_options(&self, description: &GameDescription) -> Vec<Text> {
-        let starts = level_header(&self.archive, FourCC(description.parameters.mesh))
+        let requested: Vec<(String, u32)> = description
+            .plugins
+            .0
+            .iter()
+            .map(|p| (String::from_utf8_lossy(&p.name).into_owned(), p.checksum))
+            .collect();
+        let (plugin_archives, _) = self.open_selected_mp_plugin_archives(&requested);
+        let mesh = FourCC(description.parameters.mesh);
+        let starts = plugin_archives
+            .iter()
+            .rev()
+            .find_map(|(_, a)| level_header(a, mesh))
+            .or_else(|| level_header(&self.net_archive, mesh))
             .map_or(0, |h| h.starting_locations);
-        m3_format_game_options(&self.archive, description, starts)
+        m3_format_game_options(&self.net_archive, description, starts)
     }
 
     pub fn describe_net_game(&self, game: &mut FilmGame) {
-        describe_net_game(&self.archive, game);
+        if game.plugins.is_empty() {
+            describe_net_game(&self.net_archive, game);
+            return;
+        }
+        let requested: Vec<(String, u32)> = game
+            .plugins
+            .iter()
+            .map(|p| (p.name.clone(), p.checksum as u32))
+            .collect();
+        let (plugin_archives, missing) = self.open_selected_mp_plugin_archives(&requested);
+        game.plugins_missing = missing;
+        game.plugins_present = !missing;
+        game.map_name = None;
+        game.map_subtitle = None;
+        game.version_of_id = i16::MAX;
+        for (file_name, plugin_archive) in plugin_archives.iter().rev() {
+            if let Some(header) = level_header(plugin_archive, game.mesh) {
+                game.map_name = Some(Text(level_name(plugin_archive, game.mesh, &header)));
+                let subtitle = level_subtitle(plugin_archive, &header);
+                game.map_subtitle = (!subtitle.is_empty()).then_some(Text(subtitle));
+                game.art = header.level_picture_256.or(header.pregame_art);
+                game.art_plugins = vec![file_name.clone()];
+                game.starting_locations = header.starting_locations;
+                return;
+            }
+        }
+        describe_net_game(&self.net_archive, game);
+        game.plugins_missing = missing;
+        game.plugins_present = !missing;
+    }
+}
+
+impl crate::Session {
+    pub fn refresh_m3_archives(
+        &mut self,
+        archive: Arc<TagArchive>,
+        net_archive: Arc<TagArchive>,
+    ) -> usize {
+        if self.m3().is_none() {
+            return 0;
+        }
+        let m3 = self.m3_mut();
+        m3.archive = archive;
+        m3.net_archive = net_archive;
+        let game_dir = m3.game_dir.clone();
+        let (net_mapsets, net_max_teams) = m3.net_mapsets();
+        let catalog = crate::catalog::Catalog {
+            net_mapsets,
+            net_max_teams,
+            difficulties: m3.difficulties(),
+            campaign_end: m3.campaign_end(),
+            ..crate::catalog::Catalog::default()
+        };
+        let installed = m3_installed_net_plugins(&game_dir);
+        let count = installed.len();
+        let was_new_game = matches!(self.screen(), crate::Screen::NewGame(_));
+        if was_new_game {
+            self.act(crate::Action::Cancel);
+        }
+        self.refresh_plugins(catalog, installed);
+        if was_new_game {
+            self.act(crate::Action::NewGame {
+                all_levels: false,
+                include_secret: false,
+            });
+        }
+        self.m3_list_films();
+        self.m3_list_saves();
+        count
     }
 }
 
@@ -2185,6 +2317,92 @@ mod tests {
                 .any(|l| l.contains("Normal Difficulty Level"))
         );
         assert!(formatted.iter().any(|l| l.contains("5 starting locations")));
+
+        std::fs::create_dir_all(root.join("local/meshes")).unwrap();
+        let mut local_mesh_raw = vec![0u8; M3MeshHeader::HEADER_SIZE];
+        local_mesh_raw[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+        local_mesh_raw[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+        local_mesh_raw[0x18..0x1c]
+            .copy_from_slice(&(M3MeshHeader::HEADER_SIZE as u32).to_be_bytes());
+        local_mesh_raw[0x4c..0x50]
+            .copy_from_slice(&(LEVEL_SOLO | LEVEL_LISTED | 0x0007).to_be_bytes());
+        local_mesh_raw[0x54..0x58].copy_from_slice(&3i32.to_be_bytes());
+        let mut loose_tag = Vec::with_capacity(64 + local_mesh_raw.len());
+        let mut name_buf = [0u8; 32];
+        name_buf[..14].copy_from_slice(b"99 Local Arena");
+        loose_tag.extend_from_slice(&0i16.to_be_bytes());
+        loose_tag.extend_from_slice(&0u16.to_be_bytes());
+        loose_tag.extend_from_slice(&name_buf);
+        loose_tag.extend_from_slice(b"mesh");
+        loose_tag.extend_from_slice(b"loc1");
+        loose_tag.extend_from_slice(&64u32.to_be_bytes());
+        loose_tag.extend_from_slice(&(local_mesh_raw.len() as u32).to_be_bytes());
+        loose_tag.extend_from_slice(&0u32.to_be_bytes());
+        loose_tag.extend_from_slice(&1u16.to_be_bytes());
+        loose_tag.extend_from_slice(&0u16.to_be_bytes());
+        loose_tag.extend_from_slice(b"mth2");
+        loose_tag.extend_from_slice(&local_mesh_raw);
+        std::fs::write(root.join("local/meshes/local_arena"), &loose_tag).unwrap();
+
+        let tag_files = mandrake_tag::m3::m3_tag_files_with_plugins(&root, &[]);
+        let solo_archive = Arc::new(
+            mandrake_tag::m3::open_m3_tag_files(&root, &tag_files, true)
+                .expect("open solo archive with local/"),
+        );
+        let net_base_archive =
+            Arc::new(mandrake_tag::m3::open_m3_tags(&root).expect("open clean stock net archive"));
+        let isolated = M3Game::with_shared_archives(
+            &root,
+            Arc::clone(&solo_archive),
+            net_base_archive,
+            M3Prefs::default(),
+            None,
+            None,
+        );
+        let solo_ids: Vec<FourCC> = solo_levels(&isolated.archive, &isolated.prefs, true, false)
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert!(
+            solo_ids.contains(&FourCC(*b"loc1")),
+            "loose local/ mesh must appear in solo_levels()"
+        );
+        let (net_campaigns, _) = isolated.net_mapsets();
+        for camp in &net_campaigns {
+            assert!(
+                camp.entries.iter().all(|e| e.mesh != FourCC(*b"loc1")),
+                "loose local/ mesh must never leak into net_mapsets()"
+            );
+        }
+        let coop = isolated.coop_mapset();
+        assert!(
+            coop.maps.iter().all(|m| m.mesh != FourCC(*b"loc1")),
+            "loose local/ mesh must never leak into coop_mapset()"
+        );
+        let mut local_film_game = FilmGame {
+            mesh: FourCC(*b"loc1"),
+            ..FilmGame::default()
+        };
+        isolated.describe_net_game(&mut local_film_game);
+        assert!(
+            local_film_game.map_name.is_none(),
+            "describe_net_game() must not resolve loose local/ mesh"
+        );
+        let mut plugin_film_game = FilmGame {
+            mesh: FourCC(*b"pl01"),
+            plugins: vec![FilmPlugin {
+                name: "custom_pack.tag".to_owned(),
+                url: String::new(),
+                checksum: 0xabcd_ef01u32 as i32,
+            }],
+            ..FilmGame::default()
+        };
+        isolated.describe_net_game(&mut plugin_film_game);
+        assert_eq!(
+            plugin_film_game.map_name,
+            Some(Text(b"80 Plugin Arena".to_vec())),
+            "describe_net_game() must resolve selected MP plugin overlay"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

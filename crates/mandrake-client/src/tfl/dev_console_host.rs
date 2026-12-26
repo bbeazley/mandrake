@@ -4,12 +4,11 @@ use mandrake_tag::tfl::Game;
 use winit::event::KeyEvent;
 
 use crate::dev_console::host_common::{
-    CommonConsoleContext, apply_hrtf_cvar, compute_snapped_ui_zoom, fps_cap_to_cvar,
+    CommonConsoleContext, CommonCvarTargets, apply_hrtf_cvar, compute_snapped_ui_zoom,
     gameplay_console_key_action, parse_reverb_cvar, parse_sampling_cvar, parse_sprite_filter_cvar,
     parse_water_mode_cvar, plugin_peer_uploads_file_command, plugin_registry_file_command,
-    sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
-    sync_stream_cvars, sync_sun_cvars_initial, sync_sun_cvars_live, sync_water_swell_cvars,
-    water_mode_to_cvar,
+    sampling_to_cvar, sprite_filter_to_cvar, sync_sun_cvars_initial, sync_sun_cvars_live,
+    sync_water_swell_cvars, water_mode_to_cvar,
 };
 use crate::dev_console::{
     ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
@@ -28,22 +27,31 @@ impl TflApp {
         let ao_config = self
             .tfl_look()
             .map_or(self.view.ao_config, |l| l.view.ao_config);
-        let r = &mut self.dev_console.registry;
-        r.set_controls_options_table(&["tfl", "controls", "options"]);
         let night = self
             .game
             .as_ref()
             .and_then(GameView::current_night_brightness)
             .or(self.args.night_brightness)
             .unwrap_or(crate::lighting::NIGHT_BRIGHTNESS_DEFAULT);
-        r.sync_initial("display.night_brightness", CvarValue::Int(i32::from(night)));
         let zoom = self.ui.and_then(|u| u.zoom).unwrap_or(100);
-        r.sync_initial("display.ui_zoom", CvarValue::Int(i32::from(zoom)));
-        r.sync_initial("display.fps_cap", fps_cap_to_cvar(initial_fps_cap));
-        r.sync_initial(
-            "display.frame_budget",
-            CvarValue::Bool(self.args.frame_budget.is_some()),
-        );
+        let r = &mut self.dev_console.registry;
+        r.set_controls_options_table(&["tfl", "controls", "options"]);
+        CommonCvarTargets {
+            ui_zoom_pct: zoom,
+            initial_fps_cap,
+            frame_budget_enabled: self.args.frame_budget.is_some(),
+            ao_config,
+            resolution_scale: self.view.resolution_scale,
+            audio_link: self.audio.as_ref(),
+            sound_3d: self.args.sound_3d_enabled(),
+            hrtf_fallback: self.args.hrtf_enabled(),
+            reverb: self.args.reverb_mode(),
+            control_options: &self.controls.options,
+            async_streaming: self.view.async_streaming,
+            stream_budget_mb: self.view.stream_budget_mb,
+        }
+        .sync_initial(r);
+        r.sync_initial("display.night_brightness", CvarValue::Int(i32::from(night)));
         r.sync_initial(
             "render.sampling",
             CvarValue::enum_val(
@@ -74,20 +82,6 @@ impl TflApp {
             "render.fire",
             CvarValue::enum_val("off", crate::dev_console::cvar::FIRE_CHOICES),
         );
-        sync_ao_cvars(r, ao_config);
-        r.sync_initial(
-            "render.resolution_scale",
-            CvarValue::Float(self.view.resolution_scale),
-        );
-        sync_audio_cvars(
-            r,
-            self.audio.as_ref(),
-            self.args.sound_3d_enabled(),
-            self.args.hrtf_enabled(),
-            self.args.reverb_mode(),
-        );
-        sync_camera_cvars(r, &self.controls.options);
-        sync_stream_cvars(r, self.view.async_streaming, self.view.stream_budget_mb);
         self.sync_tfl_map_console_cvars();
     }
 
@@ -224,6 +218,12 @@ impl TflApp {
             }));
         }
         lighting.sun.as_mut()
+    }
+
+    fn sync_tfl_water_sun_light(&mut self) {
+        if let Some(look) = self.tfl_look_mut() {
+            realign_tfl_look_water_with_sun(look);
+        }
     }
 
     fn apply_tfl_sound_config(&mut self) {
@@ -486,12 +486,14 @@ impl DevConsoleHost for TflApp {
                         sun.intensity = 0.6;
                         sun.shadow_strength = 0.5;
                     }
+                    self.sync_tfl_water_sun_light();
                 } else if let Some(sun) = self
                     .tfl_look_mut()
                     .and_then(|l| l.lighting.as_mut())
                     .and_then(|l| l.sun.take())
                 {
                     self.saved_sun = Some(sun);
+                    self.sync_tfl_water_sun_light();
                 }
                 return Ok(None);
             }
@@ -523,6 +525,7 @@ impl DevConsoleHost for TflApp {
                 if let Some(sun) = self.ensure_tfl_sun_mut() {
                     sun.azimuth = az;
                 }
+                self.sync_tfl_water_sun_light();
                 return Ok(None);
             }
             "lighting.sun_elevation" => {
@@ -532,6 +535,7 @@ impl DevConsoleHost for TflApp {
                 if let Some(sun) = self.ensure_tfl_sun_mut() {
                     sun.elevation = el;
                 }
+                self.sync_tfl_water_sun_light();
                 return Ok(None);
             }
             "lighting.sun_intensity" => {
@@ -541,6 +545,7 @@ impl DevConsoleHost for TflApp {
                 if let Some(sun) = self.ensure_tfl_sun_mut() {
                     sun.intensity = v;
                 }
+                self.sync_tfl_water_sun_light();
                 return Ok(None);
             }
             "lighting.sun_shadow_strength" => {
@@ -550,6 +555,7 @@ impl DevConsoleHost for TflApp {
                 if let Some(sun) = self.ensure_tfl_sun_mut() {
                     sun.shadow_strength = v;
                 }
+                self.sync_tfl_water_sun_light();
                 return Ok(None);
             }
             "lighting.sun_softness" => {
@@ -559,6 +565,7 @@ impl DevConsoleHost for TflApp {
                 if let Some(sun) = self.ensure_tfl_sun_mut() {
                     sun.softness = v;
                 }
+                self.sync_tfl_water_sun_light();
                 return Ok(None);
             }
             "fog.density" => {
@@ -868,5 +875,57 @@ impl DevConsoleHost for TflApp {
     fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
         let (_, _, msg) = plugin_peer_uploads_file_command(self.save_path().as_deref(), args)?;
         Ok(msg)
+    }
+}
+
+pub(super) fn realign_tfl_look_water_with_sun(look: &mut super::scene::TflLook) {
+    if look.water_explicit_light {
+        return;
+    }
+    let sun = look.lighting.as_ref().and_then(|l| l.sun);
+    if let Some(settings) = look.water.as_mut() {
+        settings.light_direction = None;
+        crate::water_config::align_with_sun(settings, sun);
+        look.water_settings_dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn realign_tfl_look_water_with_sun_updates_light_direction_unless_explicit() {
+        let mut look = super::super::scene::TflLook::tfl_1_5();
+        look.water = Some(mandrake_view::water::WaterSettings::default());
+        let mut lighting = crate::lighting::MapLighting::default();
+        let sun = DirectionalSun {
+            elevation: 0.5,
+            azimuth: 1.25,
+            color: DEFAULT_SUN_COLOR,
+            intensity: 0.7,
+            shadow_strength: 0.5,
+            softness: mandrake_render::DEFAULT_SUN_SOFTNESS,
+        };
+        lighting.sun = Some(sun);
+        look.lighting = Some(lighting);
+
+        realign_tfl_look_water_with_sun(&mut look);
+        assert!(look.water_settings_dirty);
+        let aligned = look.water.unwrap().light_direction;
+        assert_eq!(aligned, Some(sun.direction()));
+
+        look.water_settings_dirty = false;
+        look.water_explicit_light = true;
+        look.lighting
+            .as_mut()
+            .unwrap()
+            .sun
+            .as_mut()
+            .unwrap()
+            .azimuth = 2.5;
+        realign_tfl_look_water_with_sun(&mut look);
+        assert!(!look.water_settings_dirty);
+        assert_eq!(look.water.unwrap().light_direction, aligned);
     }
 }

@@ -681,6 +681,35 @@ impl CvarRegistry {
         }
     }
 
+    pub fn carry_persistent_state_from(&mut self, prev: &CvarRegistry) {
+        let mut changed = false;
+        for (&name, prev_entry) in &prev.entries {
+            let is_persistent = prev_entry.meta.toml_key.is_some()
+                || matches!(name, "render.ao_radius" | "render.ao_strength");
+            if !is_persistent {
+                continue;
+            }
+            let is_map_dependent =
+                matches!(name, "render.fog" | "render.lighting" | "water.shore_waves");
+            if let Some(entry) = self.entries.get_mut(name) {
+                if !is_map_dependent
+                    || prev_entry.modified
+                    || prev_entry.value != prev_entry.meta.default
+                {
+                    entry.value = prev_entry.value.clone();
+                }
+                if !is_map_dependent || prev_entry.modified {
+                    entry.saved_value = prev_entry.saved_value.clone();
+                }
+                entry.modified = entry.value != entry.saved_value;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+    }
+
     pub fn set_from_str(&mut self, name: &str, raw: &str) -> Result<CvarValue, String> {
         let entry = self
             .entries
@@ -959,5 +988,52 @@ fn parse_value_for(meta: &CvarMeta, raw: &str) -> Result<CvarValue, String> {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+
+    #[test]
+    fn carry_persistent_state_preserves_unsaved_edits_without_clobbering_unmodified_map_fog() {
+        let mut prev = CvarRegistry::with_builtins();
+        prev.sync_initial("render.fog", CvarValue::Bool(false));
+        prev.sync_initial("render.water", CvarValue::enum_val("auto", WATER_CHOICES));
+        prev.set_from_str("render.water", "off").unwrap();
+        prev.set_from_str("audio.sound_3d", "false").unwrap();
+        assert!(prev.get("render.water").unwrap().modified);
+        assert!(prev.get("audio.sound_3d").unwrap().modified);
+        assert!(!prev.get("render.fog").unwrap().modified);
+
+        let mut next = CvarRegistry::with_builtins();
+        next.sync_initial("render.fog", CvarValue::Bool(true));
+        next.sync_initial("render.water", CvarValue::enum_val("auto", WATER_CHOICES));
+        next.carry_persistent_state_from(&prev);
+
+        let water = next.get("render.water").unwrap();
+        assert_eq!(water.value.as_str(), Some("off"));
+        assert!(water.modified);
+        assert_eq!(water.saved_value.as_str(), Some("auto"));
+
+        let audio_3d = next.get("audio.sound_3d").unwrap();
+        assert_eq!(audio_3d.value.as_bool(), Some(false));
+        assert!(audio_3d.modified);
+
+        let fog = next.get("render.fog").unwrap();
+        assert_eq!(
+            fog.value.as_bool(),
+            Some(true),
+            "leaving an unmodified non-foggy map must not disable fog on a foggy map"
+        );
+        assert!(!fog.modified);
+
+        prev.set_from_str("render.fog", "true").unwrap();
+        let mut next_after_explicit = CvarRegistry::with_builtins();
+        next_after_explicit.sync_initial("render.fog", CvarValue::Bool(false));
+        next_after_explicit.carry_persistent_state_from(&prev);
+        let carried_fog = next_after_explicit.get("render.fog").unwrap();
+        assert_eq!(carried_fog.value.as_bool(), Some(true));
+        assert!(carried_fog.modified);
     }
 }

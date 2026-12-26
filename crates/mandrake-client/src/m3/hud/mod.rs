@@ -14,6 +14,7 @@ mod tests;
 
 pub use gpu::M3HudGpu;
 pub use minimap::project_camera_frustum_cells;
+pub(crate) use strings::load_m3_console_font_and_locale;
 pub use strings::{
     M3SelectedUnitInfo, compute_team_vitality_pct, format_selected_unit_summary,
     load_m3_mission_title_lines,
@@ -324,6 +325,7 @@ pub struct M3HudState {
     pub minimap_strokes: Vec<Vec<(f32, f32)>>,
     pub minimap_strokes_rev: u64,
     pub status_bar_visible: bool,
+    pub bottom_bar_visible: bool,
     pub local_team: i16,
     pub is_multiplayer: bool,
     pub alliances: [u16; 16],
@@ -363,6 +365,7 @@ impl Default for M3HudState {
             minimap_strokes: Vec::new(),
             minimap_strokes_rev: 0,
             status_bar_visible: true,
+            bottom_bar_visible: true,
             local_team: 0,
             is_multiplayer: false,
             alliances: [0; 16],
@@ -772,6 +775,9 @@ impl M3HudLayout {
         cell_width: u16,
         cell_height: u16,
     ) -> Option<(f32, f32)> {
+        if cell_width == 0 || cell_height == 0 {
+            return None;
+        }
         let ix = px.round() as i32;
         let iy = py.round() as i32;
         if !self.minimap.contains(ix, iy) {
@@ -781,10 +787,23 @@ impl M3HudLayout {
             ((px - self.minimap.left as f32) / self.minimap.width().max(1) as f32).clamp(0.0, 1.0);
         let v =
             ((py - self.minimap.top as f32) / self.minimap.height().max(1) as f32).clamp(0.0, 1.0);
+        let max_cx = f32::from(cell_width).next_down().max(0.0);
+        let max_cy = f32::from(cell_height).next_down().max(0.0);
         Some((
-            (1.0 - u) * f32::from(cell_width),
-            v * f32::from(cell_height),
+            ((1.0 - u) * f32::from(cell_width)).clamp(0.0, max_cx),
+            (v * f32::from(cell_height)).clamp(0.0, max_cy),
         ))
+    }
+
+    pub fn minimap_order_point(
+        &self,
+        px: f32,
+        py: f32,
+        cell_width: u16,
+        cell_height: u16,
+    ) -> Option<(i32, i32)> {
+        let (cx, cy) = self.minimap_px_to_cell(px, py, cell_width, cell_height)?;
+        cell_to_clamped_fixed_point(cx, cy, cell_width, cell_height)
     }
 
     pub fn dialogue_history_panel_rect(
@@ -889,6 +908,7 @@ impl M3HudLayout {
             y,
             overhead_map_visible,
             status_bar_visible,
+            true,
             dialogue_history_open,
             cell_width,
             cell_height,
@@ -903,6 +923,7 @@ impl M3HudLayout {
         y: f32,
         overhead_map_visible: bool,
         status_bar_visible: bool,
+        bottom_bar_visible: bool,
         dialogue_history_open: bool,
         cell_width: u16,
         cell_height: u16,
@@ -979,13 +1000,15 @@ impl M3HudLayout {
                 return M3HudAction::MinimapJump { cell_x, cell_y };
             }
         }
-        for (i, r) in self.bottom_buttons.iter().enumerate() {
-            if r.contains(ix, iy) {
-                return M3HudAction::BottomCommand(i);
+        if bottom_bar_visible {
+            for (i, r) in self.bottom_buttons.iter().enumerate() {
+                if r.contains(ix, iy) {
+                    return M3HudAction::BottomCommand(i);
+                }
             }
-        }
-        if self.bottom_bar.contains(ix, iy) {
-            return M3HudAction::Consumed;
+            if self.bottom_bar.contains(ix, iy) {
+                return M3HudAction::Consumed;
+            }
         }
         M3HudAction::None
     }
@@ -1088,6 +1111,9 @@ impl MinimapView {
         cell_width: u16,
         cell_height: u16,
     ) -> Option<(f32, f32)> {
+        if cell_width == 0 || cell_height == 0 {
+            return None;
+        }
         let ix = px.round() as i32;
         let iy = py.round() as i32;
         if !self.rect.contains(ix, iy) {
@@ -1099,9 +1125,27 @@ impl MinimapView {
             ((py - self.rect.top as f32) / self.rect.height().max(1) as f32).clamp(0.0, 1.0);
         let u = (self.u0 + local_u * self.win_u).clamp(0.0, 1.0);
         let v = (self.v0 + local_v * self.win_v).clamp(0.0, 1.0);
+        let max_cx = f32::from(cell_width).next_down().max(0.0);
+        let max_cy = f32::from(cell_height).next_down().max(0.0);
         Some((
-            (1.0 - u) * f32::from(cell_width),
-            v * f32::from(cell_height),
+            ((1.0 - u) * f32::from(cell_width)).clamp(0.0, max_cx),
+            (v * f32::from(cell_height)).clamp(0.0, max_cy),
         ))
     }
+}
+
+pub fn cell_to_clamped_fixed_point(
+    cell_x: f32,
+    cell_y: f32,
+    cell_width: u16,
+    cell_height: u16,
+) -> Option<(i32, i32)> {
+    if cell_width == 0 || cell_height == 0 {
+        return None;
+    }
+    let max_x = i32::from(cell_width) * 512 - 1;
+    let max_y = i32::from(cell_height) * 512 - 1;
+    let fx = ((cell_x * 512.0) as i32).clamp(0, max_x);
+    let fy = ((cell_y * 512.0) as i32).clamp(0, max_y);
+    Some((fx, fy))
 }

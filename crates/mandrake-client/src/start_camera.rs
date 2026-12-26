@@ -33,6 +33,107 @@ pub(crate) fn load_observer_physics_constants(archive: &TagArchive) -> ObserverP
     }
 }
 
+fn is_local_override_layer(layer: &TagArchive) -> bool {
+    layer.format() == mandrake_tag::ArchiveFormat::TflLoose
+        || (layer.path().is_none() && layer.header().name_as_str() == "local")
+}
+
+pub(crate) fn load_non_local_observer_physics_constants(
+    archive: &TagArchive,
+    fallback_base_path: Option<&Path>,
+) -> ObserverPhysicsConstants {
+    let obpc = FourCC::new(*b"obpc");
+    let layers: Vec<&TagArchive> = archive.layers().skip(1).collect();
+    for layer in layers.into_iter().rev() {
+        if is_local_override_layer(layer) {
+            continue;
+        }
+        if let Some(constants) = layer
+            .find_tag_by_id(obpc, obpc)
+            .and_then(|e| layer.get_tag_data(e).ok())
+            .and_then(|d| ObserverPhysicsConstants::from_tag_bytes(&d))
+        {
+            info!("Observer physics constants from non-local archive layer: {constants:?}");
+            return constants;
+        }
+    }
+    if let Some(base_path) = fallback_base_path
+        && archive.path().map(Path::new) != Some(base_path)
+        && let Ok(base_archive) =
+            TagArchive::open(mandrake_common::game_vfs(), &base_path.to_string_lossy())
+    {
+        return load_observer_physics_constants(&base_archive);
+    }
+    if let Some(entry) = archive.find_tag_by_id(obpc, obpc)
+        && entry.layer == 0
+        && let Some(constants) = archive
+            .get_tag_data(entry)
+            .ok()
+            .and_then(|d| ObserverPhysicsConstants::from_tag_bytes(&d))
+    {
+        info!("Observer physics constants from obpc tag: {constants:?}");
+        return constants;
+    }
+    if let Some(base_path) = archive.path().map(Path::new).or(fallback_base_path)
+        && let Ok(base_archive) =
+            TagArchive::open(mandrake_common::game_vfs(), &base_path.to_string_lossy())
+    {
+        return load_observer_physics_constants(&base_archive);
+    }
+    warn!("No non-local obpc tag in the archive; using the shipped tag's observer physics values");
+    ObserverPhysicsConstants::SHIPPED_TAG
+}
+
+pub(crate) fn load_m3_observer_physics_constants(
+    game_dir: &Path,
+    choice: &mandrake_conf::AddonChoice,
+    allow_local: bool,
+    archive: &TagArchive,
+) -> ObserverPhysicsConstants {
+    let obpc = FourCC::new(*b"obpc");
+    match choice {
+        mandrake_conf::AddonChoice::Stock => {
+            if !game_dir.as_os_str().is_empty()
+                && let Ok(stock) = mandrake_tag::m3::open_m3_tags(game_dir)
+            {
+                return load_observer_physics_constants(&stock);
+            }
+            load_non_local_observer_physics_constants(archive, None)
+        }
+        mandrake_conf::AddonChoice::Named(wanted) => {
+            if !game_dir.as_os_str().is_empty() {
+                for plugin in mandrake_tag::m3::m3_installed_plugins(game_dir) {
+                    if !plugin.matches_name(wanted) {
+                        continue;
+                    }
+                    if let Ok(plug_archive) = TagArchive::open(
+                        mandrake_common::game_vfs(),
+                        &plugin.path.to_string_lossy(),
+                    ) && let Some(constants) = plug_archive
+                        .find_tag_by_id(obpc, obpc)
+                        .and_then(|e| plug_archive.get_tag_data(e).ok())
+                        .and_then(|d| ObserverPhysicsConstants::from_tag_bytes(&d))
+                    {
+                        info!(
+                            "Observer physics constants from Myth III plugin '{}': {constants:?}",
+                            plugin.file_name
+                        );
+                        return constants;
+                    }
+                }
+            }
+            load_non_local_observer_physics_constants(archive, None)
+        }
+        mandrake_conf::AddonChoice::Auto => {
+            if allow_local {
+                load_observer_physics_constants(archive)
+            } else {
+                load_non_local_observer_physics_constants(archive, None)
+            }
+        }
+    }
+}
+
 pub(crate) fn load_observer_physics_constants_with_addons(
     archive_path: &Path,
     explicit_addons: &[String],
@@ -41,12 +142,7 @@ pub(crate) fn load_observer_physics_constants_with_addons(
     archive: &TagArchive,
 ) -> ObserverPhysicsConstants {
     if matches!(choice, mandrake_conf::AddonChoice::Stock) {
-        if let Ok(base_archive) =
-            TagArchive::open(mandrake_common::game_vfs(), &archive_path.to_string_lossy())
-        {
-            return load_observer_physics_constants(&base_archive);
-        }
-        return load_observer_physics_constants(archive);
+        return load_non_local_observer_physics_constants(archive, Some(archive_path));
     }
     let obpc = FourCC::new(*b"obpc");
     if allow_local
@@ -92,7 +188,7 @@ pub(crate) fn load_observer_physics_constants_with_addons(
             }
         }
     }
-    load_observer_physics_constants(archive)
+    load_non_local_observer_physics_constants(archive, Some(archive_path))
 }
 
 fn camera_overridden(args: &Args) -> bool {
@@ -286,7 +382,7 @@ pub(crate) fn initial_camera_with_limits(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn teams(mode: i16, local_team: i16) -> StartTeams {
@@ -357,7 +453,7 @@ mod tests {
         buf
     }
 
-    fn write_monolith_with_single_tag(
+    pub(crate) fn write_monolith_with_single_tag(
         path: &Path,
         header_type: i16,
         version: u16,
@@ -848,6 +944,57 @@ mod tests {
             ),
             stock_constants,
             "stock camera choice reads stock obpc from archive_path instead of local/-merged archive"
+        );
+
+        let base_for_layered = TagArchive::open(
+            mandrake_common::game_vfs(),
+            &base_archive_path.to_string_lossy(),
+        )
+        .unwrap();
+        let local_layer = TagArchive::from_monolith_tags(
+            "local",
+            vec![mandrake_tag::MonolithTag {
+                header: mandrake_tag::header::SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: 0,
+                    name: mandrake_tag::encode_c_string("observer constants"),
+                    tag_type: FourCC::new(*b"obpc"),
+                    tag_id: FourCC::new(*b"obpc"),
+                    tag_data_offset: 0,
+                    tag_data_size: 0,
+                    user_data: u32::MAX,
+                    version: 1,
+                    destination: 0,
+                    owner_index: -1,
+                    signature: mandrake_tag::header::SBTagHeader::SIGNATURE,
+                },
+                data: encode_obpc_tag(&local_constants).to_vec(),
+            }],
+        )
+        .unwrap();
+        let layered = base_for_layered.with_overrides(vec![local_layer]);
+        assert_eq!(load_observer_physics_constants(&layered), local_constants);
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                true,
+                &layered,
+            ),
+            stock_constants
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Named("Missing Camera Addon".to_owned()),
+                true,
+                &layered,
+            ),
+            stock_constants,
+            "missing named camera add-on falls back to non-local gameplay archive layers"
         );
 
         let _ = std::fs::remove_dir_all(&root);

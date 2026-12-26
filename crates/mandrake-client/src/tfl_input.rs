@@ -49,6 +49,7 @@ pub(crate) struct MouseAction {
     pub(crate) number: Option<usize>,
     pub(crate) center_held: bool,
     pub(crate) sniffed_away: bool,
+    pub(crate) overhead_map_click: Option<(i32, i32)>,
 }
 
 impl MouseAction {
@@ -784,7 +785,10 @@ fn input_action(
 ) -> InputAction {
     let mut flags = ActionFlags::default();
     for (on, flag) in [
-        (modifiers && a.option, si::OPTION),
+        (
+            (modifiers || a.overhead_map_click.is_some()) && a.option,
+            si::OPTION,
+        ),
         (modifiers && a.control, si::CONTROL),
         (
             (modifiers || modern_mouse) && a.right_double,
@@ -827,11 +831,15 @@ pub(crate) fn render_yaw(facing: u16) -> f32 {
 }
 
 impl TflSelection {
-    fn flick(&self, sim: &TflSim, view: &View) -> Option<Flick> {
+    fn flick(
+        &self,
+        sim: &TflSim,
+        view: &View,
+        overhead_map_click: Option<(i32, i32)>,
+    ) -> Option<Flick> {
         let (_, cursor) = self.machine.held_gesture()?;
-        let facing = self
-            .machine
-            .gesture_facing(&mut PickWorld::tfl(sim, view), cursor);
+        let mut pick_world = PickWorld::tfl(sim, view).with_overhead_map_click(overhead_map_click);
+        let facing = self.machine.gesture_facing(&mut pick_world, cursor);
         let place = |slot: usize| {
             view.world
                 .units
@@ -872,6 +880,27 @@ impl TflSelection {
 
     fn commandable(&self) -> bool {
         !self.selected.is_empty() && !self.viewing()
+    }
+
+    pub(crate) fn can_issue_minimap_left_order(&self, option: bool) -> bool {
+        if !self.commandable() {
+            return false;
+        }
+        if !self.machine.modern_mouse_controls && option {
+            return true;
+        }
+        matches!(self.mode, Mode::Attack | Mode::Special)
+    }
+
+    pub(crate) fn can_issue_minimap_right_order(&self) -> bool {
+        if !self.commandable() {
+            return false;
+        }
+        self.machine.modern_mouse_controls
+            || matches!(
+                self.machine.right_click,
+                si::RightClickMode::GestureMove | si::RightClickMode::AttackGround
+            )
     }
 
     fn clear(&mut self) {
@@ -1263,12 +1292,14 @@ impl TflSelection {
         }
         self.machine.context.selection_mode = self.mode.number();
         let mut selection = self.selected_ids();
+        let mut pick_world =
+            PickWorld::tfl(sim, view).with_overhead_map_click(a.overhead_map_click);
         let outcome = self
             .machine
-            .update(&action, &mut PickWorld::tfl(sim, view), &mut selection);
+            .update(&action, &mut pick_world, &mut selection);
         self.selected = selection.into_iter().map(|id| id as usize).collect();
         self.band = self.machine.band_bounds();
-        self.gesture = self.flick(sim, view);
+        self.gesture = self.flick(sim, view, a.overhead_map_click);
         self.selection_changed();
         let order = self.outcome(sim, outcome, &a);
         let keys = !double && buttonless;

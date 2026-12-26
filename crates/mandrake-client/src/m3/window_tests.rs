@@ -216,6 +216,7 @@ fn hud_notifications_fire_for_speed_pause_quicksave_screenshot_and_toggles() {
     assert_eq!(p.title, "Overhead Map");
     assert_eq!(p.value.as_deref(), Some("OFF"));
 
+    app.hud_state.status_bar_visible = false;
     app.apply_hud_action(M3HudAction::ToggleStatusBar);
     let p = app.hud_state.popup.as_ref().expect("status bar popup");
     assert_eq!(p.title, "Status Bar");
@@ -705,4 +706,193 @@ fn m3_confined_cursor_on_leave_gates_fullscreen_focus_console_and_overlays() {
 
     app.pending_menu_overlay = Some(M3OverlayRequest::Pause);
     assert_eq!(app.confined_cursor_on_leave(true), None);
+}
+
+#[test]
+fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
+    use mandrake_m3_sim::M3PlayerCommand;
+    use winit::event::MouseButton;
+
+    let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+    let mut controls = Controls::default();
+    controls.options.modern_mouse_controls = true;
+    let mut app = M3WindowApp::new(args, test_map(), controls, None, None);
+    app.size = (1280, 720);
+    app.hud_state.overhead_map_visible = true;
+    let unit = make_monster(1, 512 * 8, 512 * 8, 0, true, *b"warr");
+    app.latest_snapshot = Some(test_snapshot(vec![unit]));
+    app.hud_state.local_team = 0;
+
+    let ui = app.ui_for_size(app.size);
+    let layout = app.fallback_hud_layout(ui);
+    let mm_x = ((layout.minimap.left + layout.minimap.right) / 2) as f32;
+    let mm_y = ((layout.minimap.top + layout.minimap.bottom) / 2) as f32;
+    let expected_point = app
+        .minimap_order_point_at(mm_x, mm_y)
+        .expect("minimap center resolves to fixed order point");
+
+    app.mouse = Some((mm_x, mm_y));
+    app.mouse_input.cursor = (mm_x as i32, mm_y as i32);
+    app.handle_right_mouse_press();
+    assert!(app.right_orbit_drag.is_none());
+    assert!(!app.mouse_input.right);
+
+    app.selected_unit_ids = vec![1];
+    app.handle_right_mouse_press();
+    app.poll_selection();
+    app.handle_right_mouse_release();
+    app.poll_selection();
+    assert!(
+        matches!(
+            app.dispatched_commands.last(),
+            Some(M3PlayerCommand::Move { waypoints, facing: None, .. })
+                if waypoints.as_slice() == [expected_point]
+        ),
+        "expected Move to {expected_point:?}, got {:?}",
+        app.dispatched_commands
+    );
+
+    app.dispatched_commands.clear();
+    let drag_x = (mm_x + 12.0).min((layout.minimap.right - 2) as f32);
+    app.mouse = Some((mm_x, mm_y));
+    app.mouse_input.cursor = (mm_x as i32, mm_y as i32);
+    app.handle_right_mouse_press();
+    app.poll_selection();
+    app.mouse = Some((drag_x, mm_y));
+    app.mouse_input.cursor = (drag_x as i32, mm_y as i32);
+    app.poll_selection();
+    app.handle_right_mouse_release();
+    app.poll_selection();
+    assert!(
+        matches!(
+            app.dispatched_commands.last(),
+            Some(M3PlayerCommand::Move { waypoints, facing: Some(_), .. })
+                if waypoints.as_slice() == [expected_point]
+        ),
+        "expected gestured Move on minimap, got {:?}",
+        app.dispatched_commands
+    );
+
+    app.dispatched_commands.clear();
+    app.keys.press(crate::controls::MythKey::OPTION);
+    let cam_before = app.observer.origin;
+    app.mouse = Some((mm_x + 20.0, mm_y - 15.0));
+    app.mouse_input.cursor = ((mm_x + 20.0) as i32, (mm_y - 15.0) as i32);
+    app.window_event(
+        &WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        },
+        (1280, 720),
+    );
+    app.poll_selection();
+    app.window_event(
+        &WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Released,
+            button: MouseButton::Left,
+        },
+        (1280, 720),
+    );
+    app.poll_selection();
+    assert!(app.dispatched_commands.is_empty());
+    assert_ne!(app.observer.origin, cam_before);
+
+    app.controls.options.modern_mouse_controls = false;
+    let cam_before = app.observer.origin;
+    app.mouse = Some((mm_x, mm_y));
+    app.mouse_input.cursor = (mm_x as i32, mm_y as i32);
+    app.window_event(
+        &WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        },
+        (1280, 720),
+    );
+    app.poll_selection();
+    app.window_event(
+        &WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Released,
+            button: MouseButton::Left,
+        },
+        (1280, 720),
+    );
+    app.poll_selection();
+    app.keys.release(crate::controls::MythKey::OPTION);
+    assert_eq!(app.observer.origin, cam_before);
+    assert!(matches!(
+        app.dispatched_commands.last(),
+        Some(M3PlayerCommand::Move { waypoints, .. }) if waypoints.as_slice() == [expected_point]
+    ));
+
+    app.dispatched_commands.clear();
+    for _ in 0..12 {
+        app.poll_selection();
+    }
+    app.selection_machine.context.selection_mode = SELECTION_MODE_ATTACK_GROUND;
+    app.window_event(
+        &WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        },
+        (1280, 720),
+    );
+    app.poll_selection();
+    app.window_event(
+        &WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Released,
+            button: MouseButton::Left,
+        },
+        (1280, 720),
+    );
+    app.poll_selection();
+    let expected_z = app.map.mesh.mesh.mesh_height(
+        expected_point.0,
+        expected_point.1,
+        mandrake_tag::mesh::MeshHeightMode::Surface,
+    );
+    assert!(matches!(
+        app.dispatched_commands.last(),
+        Some(M3PlayerCommand::AttackLocation { target, special: false, .. })
+            if *target == [expected_point.0, expected_point.1, expected_z]
+    ));
+
+    app.dispatched_commands.clear();
+    app.is_replay = true;
+    app.controls.options.modern_mouse_controls = true;
+    app.handle_right_mouse_press();
+    app.poll_selection();
+    assert!(app.dispatched_commands.is_empty());
+}
+
+#[test]
+fn m3_toggle_status_bar_and_toggle_control_bar_are_independent() {
+    use winit::keyboard::KeyCode;
+
+    let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+    let mut app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
+    app.hud_state.status_bar_visible = false;
+    app.hud_state.bottom_bar_visible = true;
+
+    app.handle_key_input(KeyCode::F6, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::F6, ElementState::Released, false);
+    assert!(app.hud_state.status_bar_visible);
+    assert!(app.hud_state.bottom_bar_visible);
+
+    app.handle_key_input(KeyCode::ShiftLeft, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::F6, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::F6, ElementState::Released, false);
+    assert!(app.hud_state.status_bar_visible);
+    assert!(!app.hud_state.bottom_bar_visible);
+
+    app.handle_key_input(KeyCode::F6, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::F6, ElementState::Released, false);
+    app.handle_key_input(KeyCode::ShiftLeft, ElementState::Released, false);
+    assert!(app.hud_state.status_bar_visible);
+    assert!(app.hud_state.bottom_bar_visible);
 }

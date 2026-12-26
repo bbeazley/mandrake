@@ -747,6 +747,30 @@ impl TflHud {
         m.mouse_poll(held, cursor, now)
     }
 
+    pub(crate) fn sketch_mode(&self) -> bool {
+        self.map
+            .as_ref()
+            .is_some_and(TflOverheadMap::is_sketch_mode)
+    }
+
+    pub(crate) fn minimap_order_point(
+        &mut self,
+        size: (i32, i32),
+        cursor: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        self.map_layout(size);
+        self.map.as_ref()?.minimap_order_point(cursor)
+    }
+
+    pub(crate) fn minimap_drag_point(
+        &mut self,
+        size: (i32, i32),
+        cursor: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        self.map_layout(size);
+        self.map.as_ref()?.minimap_drag_point(cursor)
+    }
+
     pub(crate) fn toggle_sketch(&mut self) -> bool {
         let Some((it, b)) = self
             .bar

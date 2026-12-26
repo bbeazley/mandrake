@@ -136,7 +136,7 @@ impl Session {
         self.m3.as_deref()
     }
 
-    fn m3_mut(&mut self) -> &mut M3Game {
+    pub(crate) fn m3_mut(&mut self) -> &mut M3Game {
         self.m3.as_mut().expect("Myth III menus")
     }
 

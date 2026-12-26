@@ -41,6 +41,7 @@ pub(super) struct Mouse {
     pub(super) number: Option<usize>,
     pub(super) center_held: bool,
     pub(super) overhead_map: bool,
+    pub(super) minimap_order_drag: bool,
 }
 
 pub(crate) const TFL_MOVE: crate::camera_control::MoveRules = crate::camera_control::MoveRules {
@@ -871,10 +872,20 @@ impl TflApp {
         let Some((game, logical, (lx, ly))) = self.bar_mouse() else {
             return false;
         };
+        let can_right_order = game
+            .live
+            .as_ref()
+            .is_some_and(|live| live.selection.can_issue_minimap_right_order());
         let Some(hud) = game.hud.as_mut() else {
             return false;
         };
-        hud.on_bar(logical, lx, ly) || hud.map_rect(logical).is_some_and(|r| r.contains(lx, ly))
+        if hud.on_bar(logical, lx, ly) {
+            return true;
+        }
+        if !hud.map_rect(logical).is_some_and(|r| r.contains(lx, ly)) {
+            return false;
+        }
+        !(can_right_order && hud.minimap_order_point(logical, (lx, ly)).is_some())
     }
 
     pub(super) fn bar_moved(&mut self) {
@@ -971,7 +982,7 @@ impl TflApp {
             modifiers.set(ModifiersState::SHIFT, shift);
             modifiers.set(ModifiersState::ALT, alt);
             modifiers.set(ModifiersState::CONTROL, held.ctrl);
-            crate::app::shell_menu::key_events(
+            crate::menu_input::key_events(
                 PhysicalKey::Code(code),
                 pressed,
                 event.repeat,
@@ -1257,15 +1268,50 @@ impl TflApp {
         );
         if cleared {
             action = Self::clear_action(action);
+            live.mouse.minimap_order_drag = false;
         }
+        let logical_size = (ui.logical.0 as i32, ui.logical.1 as i32);
         let (lx, ly) = ui.to_logical(action.cursor.0 as f32, action.cursor.1 as f32);
+        let mut minimap_consumed = false;
+        if !quit_open {
+            if action.left_pressed
+                && !locked
+                && live.selection.can_issue_minimap_left_order(action.option)
+                && let Some(hud) = game.hud.as_mut()
+                && !hud.sketch_mode()
+                && hud
+                    .map_rect(logical_size)
+                    .is_some_and(|r| r.contains(lx, ly))
+            {
+                if let Some(p) = hud.minimap_order_point(logical_size, (lx, ly)) {
+                    action.overhead_map_click = Some(p);
+                    live.mouse.minimap_order_drag = true;
+                } else {
+                    minimap_consumed = true;
+                }
+            } else if action.right_pressed
+                && live.selection.can_issue_minimap_right_order()
+                && let Some(hud) = game.hud.as_mut()
+                && let Some(p) = hud.minimap_order_point(logical_size, (lx, ly))
+            {
+                action.overhead_map_click = Some(p);
+                live.mouse.minimap_order_drag = true;
+            } else if live.mouse.minimap_order_drag {
+                action.overhead_map_click = game
+                    .hud
+                    .as_mut()
+                    .and_then(|hud| hud.minimap_drag_point(logical_size, (lx, ly)));
+            }
+        }
         let poll = game
             .hud
             .as_mut()
-            .filter(|_| !quit_open && !locked)
+            .filter(|_| {
+                !quit_open && !locked && !live.mouse.minimap_order_drag && !minimap_consumed
+            })
             .and_then(|hud| {
                 hud.map_mouse(
-                    (ui.logical.0 as i32, ui.logical.1 as i32),
+                    logical_size,
                     action.left_held || action.left_pressed,
                     (lx, ly),
                     live.game_time,
@@ -1297,6 +1343,7 @@ impl TflApp {
             }
         }
         if poll.is_none()
+            && !minimap_consumed
             && !quit_open
             && let Some(sim) = game.replay.as_ref().and_then(TflReplay::sim)
         {
@@ -1366,6 +1413,10 @@ impl TflApp {
                 );
                 live.game.give(c);
             }
+        }
+        if !action.left_held && !action.left_pressed && !action.right_held && !action.right_pressed
+        {
+            live.mouse.minimap_order_drag = false;
         }
         let center = live.selection.center.take();
         let popup = live.selection.preset_popup.take();
@@ -1564,7 +1615,7 @@ impl TflApp {
                 if event.physical_key == PhysicalKey::Code(KeyCode::KeyG) {
                     menus.g_held = pressed;
                 }
-                crate::app::shell_menu::key_events(
+                crate::menu_input::key_events(
                     event.physical_key,
                     pressed,
                     event.repeat,
@@ -1574,7 +1625,7 @@ impl TflApp {
                 );
             }
             WindowEvent::Focused(false) => menus.clear_held_input(),
-            other => menus.events.extend(crate::app::shell_menu::ui_event(other)),
+            other => menus.events.extend(crate::menu_input::ui_event(other)),
         }
     }
 }

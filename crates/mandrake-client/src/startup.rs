@@ -381,6 +381,15 @@ fn resolve_plugins_and_enhancement_packs_with_config_dir(
     }
 }
 
+fn should_include_local(
+    args_include_local: bool,
+    has_replay_recording: bool,
+    is_restore: bool,
+    is_network: bool,
+) -> bool {
+    args_include_local && (!has_replay_recording || is_restore) && !is_network
+}
+
 fn load_local_formation_definition(
     archive_path: &Path,
     explicit_names: &[String],
@@ -395,19 +404,18 @@ fn load_local_formation_definition(
         && let Some((name, data)) =
             mandrake_tag::tag_files::find_local_loose_tag(game_dir, "formations", form, info)
     {
-        return match mandrake_sim::formations::FormationDefinition::from_tag(&data) {
+        match mandrake_sim::formations::FormationDefinition::from_tag(&data) {
             Some(def) => {
                 info!("Loaded custom formation definition from local/formations '{name}'");
-                Some(def)
+                return Some(def);
             }
             None => {
                 warn!(
                     "Ignoring formation tag in local/formations '{name}': expected at least 40 bytes, got {}",
                     data.len()
                 );
-                None
             }
-        };
+        }
     }
     let (name, data) =
         crate::map_load::find_addon_tag(archive_path, explicit_names, choice, form, info)?;
@@ -585,7 +593,12 @@ fn start_level_of(
     check_cancelled(progress)?;
     MODEL_ARCHIVES.get_or_init(|| open_model_archives(&args.archive));
     let metaserver = args.metaserver_plugin.as_deref();
-    let include_local = args.include_local() && replay_recording.is_none() && network.is_none();
+    let include_local = should_include_local(
+        args.include_local(),
+        replay_recording.is_some(),
+        restore.is_some(),
+        network.is_some(),
+    );
     let (
         LoadedMap {
             mut mesh_tag,
@@ -940,7 +953,7 @@ fn start_level_of(
     if args.play.is_some() || network.is_some() {
         game.sim.halt_on_stop = true;
     }
-    if replay_recording.is_none() || network.is_some() {
+    if replay_recording.is_none() || restore.is_some() || network.is_some() {
         let explicit_pack_names = args.explicit_enhancement_pack_names();
         let explicit_addon_names =
             explicit_enhancement_pack_names(&explicit_pack_names, &args.plugin);
@@ -948,7 +961,7 @@ fn start_level_of(
             &args.archive,
             &explicit_addon_names,
             &args.formation_addon,
-            args.include_local(),
+            include_local,
         );
     }
     info!(
@@ -1529,6 +1542,11 @@ mod tests {
         write_loose("custom", &[0u8; 12]);
         assert_eq!(
             load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto, true),
+            Some(expected_plugin)
+        );
+        std::fs::remove_file(plugins_dir.join("Plugin Formations")).unwrap();
+        assert_eq!(
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto, true),
             None
         );
 
@@ -1779,5 +1797,66 @@ mod tests {
         .err()
         .expect("cancelled load must fail immediately");
         assert!(err.to_string().contains(LOAD_CANCELLED_MSG), "{err}");
+    }
+
+    #[test]
+    fn include_local_preserved_for_sp_restore_and_disabled_for_replay_or_net() {
+        assert!(should_include_local(true, false, false, false));
+        assert!(should_include_local(true, true, true, false));
+        assert!(!should_include_local(true, true, false, false));
+        assert!(!should_include_local(true, false, false, true));
+        assert!(!should_include_local(true, true, true, true));
+        assert!(!should_include_local(false, true, true, false));
+
+        let root = std::env::temp_dir().join(format!(
+            "mandrake-m2-local-form-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tags")).unwrap();
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        std::fs::create_dir_all(root.join("local/formations")).unwrap();
+        let archive_path = root.join("tags/small install");
+        crate::start_camera::tests::write_monolith_with_single_tag(
+            &archive_path,
+            0,
+            1,
+            "small install",
+            *b"text",
+            *b"none",
+            b"",
+        );
+
+        let mut bad_loose = vec![0u8; 64 + 12];
+        bad_loose[4..16].copy_from_slice(b"broken local");
+        bad_loose[36..40].copy_from_slice(b"form");
+        bad_loose[40..44].copy_from_slice(b"info");
+        bad_loose[44..48].copy_from_slice(&64u32.to_be_bytes());
+        bad_loose[48..52].copy_from_slice(&12u32.to_be_bytes());
+        bad_loose[60..64].copy_from_slice(&mandrake_tag::SBTagHeader::SIGNATURE.0);
+        std::fs::write(root.join("local/formations/broken"), &bad_loose).unwrap();
+
+        let mut addon_form = vec![0u8; 40];
+        addon_form[0..2].copy_from_slice(&512i16.to_be_bytes());
+        crate::start_camera::tests::write_monolith_with_single_tag(
+            &root.join("plugins/Fallback Formations"),
+            mandrake_tag::tag_files::TYPE_ADDON,
+            10,
+            "Fallback Formations",
+            *b"form",
+            *b"info",
+            &addon_form,
+        );
+
+        let loaded = load_local_formation_definition(
+            &archive_path,
+            &[],
+            &mandrake_conf::AddonChoice::Auto,
+            true,
+        )
+        .expect("broken local/formations tag must fall through to addon");
+        assert_eq!(loaded.fields[0], 512);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -806,7 +806,9 @@ impl Myth2Scene {
                 foundation_checksum: self.foundation_checksum,
                 allow_downloads: downloads.allow,
                 #[cfg(target_arch = "wasm32")]
-                server: if shell.args.metaserver_startup_requested() {
+                server: if crate::metaserver::StartupFlow::suppresses_auto_server_or_intro(
+                    &shell.args,
+                ) {
                     None
                 } else {
                     crate::metaserver::web_direct_server_for_room(
@@ -829,19 +831,11 @@ impl Myth2Scene {
             {
                 let reqs = menu.act(mandrake_session::Action::Multiplayer);
                 self.perform(shell, reqs, event_loop);
-            } else if let Some(addr) = shell.args.interactive_join_address().map(str::to_owned)
+            } else if let Some((address, password)) =
+                crate::metaserver::StartupFlow::join_lobby_from_args(&shell.args)
                 && let Some(menu) = self.menu.as_mut()
             {
-                let password = shell
-                    .args
-                    .net_password
-                    .as_deref()
-                    .map(|p| Text(p.as_bytes().to_vec()))
-                    .unwrap_or_default();
-                let reqs = menu.act(mandrake_session::Action::JoinByAddress {
-                    address: Text(addr.into_bytes()),
-                    password,
-                });
+                let reqs = menu.act(mandrake_session::Action::JoinByAddress { address, password });
                 self.perform(shell, reqs, event_loop);
             } else if shell.args.metaserver_startup_requested() {
                 let default_net = self
@@ -972,82 +966,104 @@ impl Myth2Scene {
         event_loop: &ActiveEventLoop,
     ) {
         use crate::metaserver::{
-            MetaserverDrainState, ShellMetaserverRequest, dispatch_common_metaserver_request,
+            MAX_METASERVER_DRAIN_PASSES, MenuMetaserverRuntime, ShellMetaserverRequest,
             normalize_cli_host_override, resolve_metaserver_settings_for_disk_save,
         };
-        for _ in 0..8 {
+        for _ in 0..MAX_METASERVER_DRAIN_PASSES {
             let Some(requests) = self.menu.as_mut().map(|m| m.drain_metaserver_requests()) else {
                 break;
             };
             if requests.is_empty() {
                 break;
             }
-            for req in requests {
+            let mut deferred_switches = Vec::new();
+            {
+                #[cfg(not(target_arch = "wasm32"))]
+                let can_accept_proxy = self.can_accept_proxy_peer();
+                #[cfg(not(target_arch = "wasm32"))]
+                let proxy_dial_counter = self.metaserver.proxy_dial_counter().clone();
                 let mut fallback_reported = false;
-                let score_reported = match self.menu.as_mut() {
-                    Some(menu) => &mut menu.score_reported_for_match,
-                    None => &mut fallback_reported,
-                };
-                let special = dispatch_common_metaserver_request(
-                    MetaserverDrainState {
-                        conn: &mut self.metaserver,
-                        active_game_id: &mut self.active_metaserver_game_id,
-                        user_id: &mut self.metaserver_user_id,
-                        score_reported_for_match: score_reported,
-                        recording_stream: Some(&mut self.recording_stream),
-                        log_prefix: "metaserver",
-                    },
-                    req,
-                );
-                match special {
-                    None => {}
-                    Some(ShellMetaserverRequest::SwitchPlugin(chosen)) => {
-                        self.handle_metaserver_switch_plugin(shell, chosen, event_loop);
-                    }
-                    Some(ShellMetaserverRequest::SaveSettings(ms)) => {
-                        let mut fallback_cli =
-                            normalize_cli_host_override(shell.args.metaserver_host.as_deref());
-                        let cli_slot = match self.menu.as_mut() {
-                            Some(menu) => &mut menu.cli_metaserver_host,
-                            None => &mut fallback_cli,
-                        };
-                        let to_save = resolve_metaserver_settings_for_disk_save(
-                            ms,
-                            &mut self.disk_host_override,
-                            cli_slot,
-                        );
-                        let game_dir = self.menu.as_ref().map(|m| m.game_dir());
-                        if let Err(err) =
-                            crate::settings::save_user_metaserver_settings(&to_save, game_dir)
-                        {
-                            warn!("settings: metaserver settings were not saved: {err}");
+                let (score_reported, mut fallback_cli, cli_slot_opt, menu_game_dir) =
+                    match self.menu.as_mut() {
+                        Some(menu) => {
+                            let dir = menu.game_dir().to_path_buf();
+                            (
+                                &mut menu.score_reported_for_match,
+                                None,
+                                Some(&mut menu.cli_metaserver_host),
+                                Some(dir),
+                            )
                         }
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    Some(ShellMetaserverRequest::ProxyConnect {
-                        host,
-                        port,
-                        allow_private,
-                    }) => {
-                        if !self.can_accept_proxy_peer() {
-                            warn!(
-                                "net: ignoring reverse-connect to {host}:{port}: host lobby not accepting"
+                        None => (
+                            &mut fallback_reported,
+                            Some(normalize_cli_host_override(
+                                shell.args.metaserver_host.as_deref(),
+                            )),
+                            None,
+                            None,
+                        ),
+                    };
+                let cli_slot = match cli_slot_opt {
+                    Some(slot) => slot,
+                    None => fallback_cli.as_mut().expect("fallback cli slot"),
+                };
+                let mut batch = Some(requests);
+                let mut runtime = MenuMetaserverRuntime {
+                    conn: &mut self.metaserver,
+                    active_game_id: &mut self.active_metaserver_game_id,
+                    user_id: &mut self.metaserver_user_id,
+                    score_reported_for_match: score_reported,
+                    recording_stream: Some(&mut self.recording_stream),
+                    log_prefix: "metaserver",
+                };
+                runtime.drain_requests_with(
+                    || batch.take(),
+                    |special| match special {
+                        ShellMetaserverRequest::SwitchPlugin(chosen) => {
+                            deferred_switches.push(chosen);
+                        }
+                        ShellMetaserverRequest::SaveSettings(ms) => {
+                            let to_save = resolve_metaserver_settings_for_disk_save(
+                                ms,
+                                &mut self.disk_host_override,
+                                cli_slot,
                             );
-                        } else if !host.is_empty() && port != 0 {
-                            match crate::net_game::PendingProxyPeer::start(
-                                host,
-                                port,
-                                allow_private,
-                                self.metaserver.proxy_dial_counter(),
-                                crate::net_game::MAX_PENDING_PROXY_PEERS,
-                                shell.net_waker.clone(),
+                            if let Err(err) = crate::settings::save_user_metaserver_settings(
+                                &to_save,
+                                menu_game_dir.as_deref(),
                             ) {
-                                Ok(peer) => self.pending_proxy_peers.push(peer),
-                                Err(err) => warn!("net: reverse-connect rejected: {err}"),
+                                warn!("settings: metaserver settings were not saved: {err}");
                             }
                         }
-                    }
-                }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        ShellMetaserverRequest::ProxyConnect {
+                            host,
+                            port,
+                            allow_private,
+                        } => {
+                            if !can_accept_proxy {
+                                warn!(
+                                    "net: ignoring reverse-connect to {host}:{port}: host lobby not accepting"
+                                );
+                            } else if !host.is_empty() && port != 0 {
+                                match crate::net_game::PendingProxyPeer::start(
+                                    host,
+                                    port,
+                                    allow_private,
+                                    &proxy_dial_counter,
+                                    crate::net_game::MAX_PENDING_PROXY_PEERS,
+                                    shell.net_waker.clone(),
+                                ) {
+                                    Ok(peer) => self.pending_proxy_peers.push(peer),
+                                    Err(err) => warn!("net: reverse-connect rejected: {err}"),
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+            for chosen in deferred_switches {
+                self.handle_metaserver_switch_plugin(shell, chosen, event_loop);
             }
         }
     }

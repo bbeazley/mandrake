@@ -678,7 +678,8 @@ impl M3GpuScene {
         if self.streamer.is_idle() {
             return;
         }
-        self.run_streaming_step(device, queue, false);
+        let blocking = !self.streamer.is_enabled();
+        self.run_streaming_step(device, queue, blocking);
     }
 
     pub(in crate::m3) fn drain_streaming_sync(

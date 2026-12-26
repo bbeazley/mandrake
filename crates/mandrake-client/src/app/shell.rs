@@ -649,6 +649,94 @@ impl ShellHost {
         &self.view
     }
 
+    pub(crate) fn capture_from_client(&mut self, app: &crate::app::ClientApp) {
+        self.ui_mode = app.ui_mode;
+        if let Some(pct) = app.night_brightness_override {
+            self.args.night_brightness = Some(pct);
+        }
+        if let Some(cap) = app.fps_cap_override {
+            self.set_fps_cap_override(cap);
+        }
+        self.controls.options = app.controls.options;
+        self.view.sampling = app.sampling;
+        self.args.sampling = app.sampling;
+        self.view.reflection_soft_edge =
+            crate::args::reflection_soft_edge_enabled(self.args.reflection_soft_edge, app.sampling);
+        self.view.sprite_filter = app.sprite_filter;
+        self.args.sprite_filter = app.sprite_filter;
+        self.view.water = app.console_view_water;
+        self.view.water_maps = app.console_view_water_maps.clone();
+        self.args.water = app.console_view_water;
+        self.args.water_maps = app.console_view_water_maps.clone();
+        if let Some(entry) = app.dev_console.registry.get("water.shore_waves")
+            && (entry.modified || entry.value != entry.meta.default)
+            && let Some(sw) = entry.value.as_float()
+        {
+            self.view.water_shore_waves = Some(sw);
+            self.args.water_shore_waves = Some(sw);
+        }
+        let fire = if app.fire_enhanced {
+            crate::args::Fire::Enhanced
+        } else {
+            crate::args::Fire::Off
+        };
+        self.view.fire = fire;
+        self.args.fire = Some(fire);
+        self.view.ao_config = app.ao_config;
+        self.view.resolution_scale = app.resolution_scale;
+        self.args.resolution_scale = app.resolution_scale;
+        self.view.async_streaming = app.async_streaming;
+        self.args.async_streaming = Some(if app.async_streaming {
+            crate::args::AsyncStreaming::On
+        } else {
+            crate::args::AsyncStreaming::Off
+        });
+        self.view.stream_budget_mb = app.stream_budget_mb;
+        self.args.stream_budget_mb = Some(app.stream_budget_mb);
+        if let Some(entry) = app.dev_console.registry.get("render.lighting")
+            && (entry.modified || entry.value != entry.meta.default)
+            && let Some(on) = entry.value.as_bool()
+        {
+            self.view.extras.lighting = on;
+            self.args.lighting = Some(if on {
+                crate::args::Lighting::On
+            } else {
+                crate::args::Lighting::Off
+            });
+        }
+        if let Some(entry) = app.dev_console.registry.get("render.fog")
+            && (entry.modified || entry.value != entry.meta.default)
+            && let Some(on) = entry.value.as_bool()
+        {
+            self.view.extras.fog = on;
+            self.args.fog = Some(if on {
+                crate::args::Fog::On
+            } else {
+                crate::args::Fog::Off
+            });
+        }
+        if let Some(ms) = app.map_sound.as_ref() {
+            self.args.sound_3d = Some(if ms.sound_3d() {
+                crate::args::Sound3d::On
+            } else {
+                crate::args::Sound3d::Off
+            });
+            self.args.reverb = Some(ms.reverb_mode());
+        }
+        if let Some(hrtf) = app
+            .dev_console
+            .registry
+            .value("audio.hrtf")
+            .and_then(crate::dev_console::CvarValue::as_bool)
+        {
+            self.args.hrtf = Some(if hrtf {
+                crate::args::HrtfMode::On
+            } else {
+                crate::args::HrtfMode::Off
+            });
+        }
+    }
+
     pub(crate) fn make_scene(
         &mut self,
         make: impl FnOnce(&Args, SceneSetup) -> anyhow::Result<Box<dyn GameScene>>,

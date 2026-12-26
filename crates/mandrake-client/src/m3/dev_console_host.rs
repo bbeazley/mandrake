@@ -4,10 +4,9 @@ use mandrake_tag::tfl::Game;
 use winit::event::KeyEvent;
 
 use crate::dev_console::host_common::{
-    CommonConsoleContext, apply_hrtf_cvar, compute_snapped_ui_zoom, fps_cap_to_cvar,
+    CommonConsoleContext, CommonCvarTargets, apply_hrtf_cvar, compute_snapped_ui_zoom,
     gameplay_console_key_action, parse_reverb_cvar, plugin_peer_uploads_file_command,
-    plugin_registry_file_command, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
-    sync_stream_cvars,
+    plugin_registry_file_command,
 };
 use crate::dev_console::{
     ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
@@ -21,22 +20,24 @@ impl M3WindowApp {
     pub(super) fn sync_dev_console_initial(&mut self) {
         let initial_fps_cap = crate::startup::fps_cap_wanted(&self.args).0;
         let r = &mut self.dev_console.registry;
-        r.sync_initial(
-            "display.ui_zoom",
-            CvarValue::Int(i32::from(self.ui.zoom.unwrap_or(100))),
-        );
-        r.sync_initial("display.fps_cap", fps_cap_to_cvar(initial_fps_cap));
-        r.sync_initial(
-            "display.frame_budget",
-            CvarValue::Bool(self.args.frame_budget.is_some()),
-        );
+        CommonCvarTargets {
+            ui_zoom_pct: self.ui.zoom.unwrap_or(100),
+            initial_fps_cap,
+            frame_budget_enabled: self.args.frame_budget.is_some(),
+            ao_config: self.ao_config,
+            resolution_scale: self.args.resolution_scale,
+            audio_link: self.audio_link.as_ref(),
+            sound_3d: self.audio.sound_3d(),
+            hrtf_fallback: self.args.hrtf_enabled(),
+            reverb: self.audio.reverb_mode(),
+            control_options: &self.controls.options,
+            async_streaming: self.args.async_streaming_enabled(),
+            stream_budget_mb: self.args.stream_budget_mb_value(),
+        }
+        .sync_initial(r);
         r.sync_initial(
             "render.lighting",
             CvarValue::Bool(self.args.lighting != Some(crate::args::Lighting::Off)),
-        );
-        r.sync_initial(
-            "render.resolution_scale",
-            CvarValue::Float(self.args.resolution_scale),
         );
         r.sync_initial(
             "render.fire",
@@ -48,20 +49,6 @@ impl M3WindowApp {
                 },
                 crate::dev_console::cvar::FIRE_CHOICES,
             ),
-        );
-        sync_ao_cvars(r, self.ao_config);
-        sync_audio_cvars(
-            r,
-            self.audio_link.as_ref(),
-            self.audio.sound_3d(),
-            self.args.hrtf_enabled(),
-            self.audio.reverb_mode(),
-        );
-        sync_camera_cvars(r, &self.controls.options);
-        sync_stream_cvars(
-            r,
-            self.args.async_streaming_enabled(),
-            self.args.stream_budget_mb_value(),
         );
     }
 
@@ -471,5 +458,365 @@ impl DevConsoleHost for M3WindowApp {
     fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
         let (_, _, msg) = plugin_peer_uploads_file_command(self.save_path().as_deref(), args)?;
         Ok(msg)
+    }
+}
+
+impl super::shell::M3ShellApp {
+    pub(super) fn sync_menu_console_initial(&mut self) {
+        let initial_fps_cap = crate::startup::fps_cap_wanted(&self.args).0;
+        let zoom = match self.args.ui_scale {
+            Some(crate::ui_scale::UiScaleMode::Zoom(z)) => z,
+            _ => 100,
+        };
+        let ao_config = self
+            .saved_ao_config
+            .unwrap_or_else(|| mandrake_render::GtaoConfig::with_quality(self.args.ao_quality()));
+        let (sound_3d, reverb) = self
+            .saved_sound_config
+            .unwrap_or_else(|| (self.args.sound_3d_enabled(), self.args.reverb_mode()));
+        let r = &mut self.menu_console.registry;
+        CommonCvarTargets {
+            ui_zoom_pct: zoom,
+            initial_fps_cap,
+            frame_budget_enabled: self.args.frame_budget.is_some(),
+            ao_config,
+            resolution_scale: self.args.resolution_scale,
+            audio_link: self.audio.as_ref(),
+            sound_3d,
+            hrtf_fallback: self.args.hrtf_enabled(),
+            reverb,
+            control_options: &self.controls.options,
+            async_streaming: self.args.async_streaming_enabled(),
+            stream_budget_mb: self.args.stream_budget_mb_value(),
+        }
+        .sync_initial(r);
+        r.sync_initial(
+            "render.lighting",
+            CvarValue::Bool(self.args.lighting != Some(crate::args::Lighting::Off)),
+        );
+        r.sync_initial(
+            "render.fire",
+            CvarValue::enum_val(
+                if self.args.fire_enhanced_enabled() {
+                    "enhanced"
+                } else {
+                    "off"
+                },
+                crate::dev_console::cvar::FIRE_CHOICES,
+            ),
+        );
+    }
+
+    pub(super) fn handle_menu_dev_console_key(&mut self, event: &KeyEvent) -> bool {
+        let mods = crate::controls::Modifiers {
+            ctrl: self.winit_modifiers.control_key(),
+            shift: self.winit_modifiers.shift_key(),
+            alt: self.winit_modifiers.alt_key() || self.winit_modifiers.super_key(),
+        };
+        let action = gameplay_console_key_action(
+            &mut self.menu_console,
+            event,
+            self.winit_modifiers,
+            mods,
+            &self.controls,
+            self.menus.has_active_text_input(),
+        );
+        match action {
+            DevConsoleAction::Ignored => false,
+            DevConsoleAction::Opened => {
+                self.menus.cancel_pointer_tracking();
+                self.menu_wheel_notches.clear();
+                self.set_os_cursor_visible(true);
+                true
+            }
+            DevConsoleAction::Closed => {
+                self.set_os_cursor_visible(false);
+                true
+            }
+            DevConsoleAction::Consumed => true,
+            DevConsoleAction::Submit(line) => {
+                let mut console = std::mem::take(&mut self.menu_console);
+                console.execute(&line, self);
+                self.menu_console = console;
+                true
+            }
+        }
+    }
+
+    pub(super) fn poll_menu_invite_joins(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(pending) = self.pending_invite_join.as_ref()
+                && let Some(res) = pending.poll()
+            {
+                self.pending_invite_join = None;
+                match res {
+                    Ok(addr) => self.pending_invite_address = Some(addr),
+                    Err(err) => self
+                        .menu_console
+                        .log(crate::dev_console::ConsoleSeverity::Error, err),
+                }
+            }
+            if let Some(addr) = self.pending_invite_address.take() {
+                let password = self
+                    .args
+                    .net_password
+                    .as_deref()
+                    .map(|p| mandrake_session::Text(p.as_bytes().to_vec()))
+                    .unwrap_or_default();
+                let step = self.menus.act(mandrake_session::Action::JoinByAddress {
+                    address: mandrake_session::Text(addr.into_bytes()),
+                    password,
+                });
+                self.apply_menu_step(step);
+            }
+        }
+    }
+
+    pub(super) fn draw_menu_console(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) {
+        let font = self.menus.console_font();
+        let locale = self.menus.console_locale();
+        let overlay = self
+            .menu_console_overlay
+            .get_or_insert_with(|| mandrake_render::OverlayRenderer::new(device, format));
+        overlay.begin_frame();
+        self.menu_console_renderer.update(
+            overlay,
+            device,
+            queue,
+            size.0 as i32,
+            size.1 as i32,
+            0,
+            &self.menu_console,
+            crate::dev_console::ConsoleStatus::new("Myth III", "menu"),
+            font,
+            Some(locale),
+        );
+        let elapsed_ms = self.clock.elapsed().as_millis() as u64;
+        let draws = self.menu_console_renderer.draws(
+            &self.menu_console,
+            crate::dev_console::DevConsole::cursor_blink_visible(elapsed_ms),
+        );
+        overlay.encode(device, queue, encoder, target, size, &draws);
+    }
+}
+
+impl DevConsoleHost for super::shell::M3ShellApp {
+    fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String> {
+        let mut ao_config = self
+            .saved_ao_config
+            .unwrap_or_else(|| mandrake_render::GtaoConfig::with_quality(self.args.ao_quality()));
+        {
+            let mut common = CommonConsoleContext {
+                fps_cap_override: &mut self.pending_fps_cap_override,
+                resolution_scale: &mut self.args.resolution_scale,
+                ao_config: &mut ao_config,
+                audio_link: self.audio.as_ref(),
+                control_options: &mut self.controls.options,
+            };
+            if let Some(res) = common.try_apply(name, value) {
+                let note = res?;
+                self.saved_ao_config = Some(ao_config);
+                return Ok(note);
+            }
+        }
+        match name {
+            "display.ui_zoom" => {
+                let (level, note) = compute_snapped_ui_zoom(value, self.size)?;
+                self.args.ui_scale = Some(crate::ui_scale::UiScaleMode::from_zoom(level));
+                self.pending_ui_zoom_override = Some(level);
+                return Ok(note);
+            }
+            "display.frame_budget" => {
+                let _ = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                return Ok(None);
+            }
+            "render.lighting" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.args.lighting = Some(if on {
+                    crate::args::Lighting::On
+                } else {
+                    crate::args::Lighting::Off
+                });
+                return Ok(None);
+            }
+            "render.fire" => {
+                let mode = value.as_str().ok_or_else(|| "expected string".to_owned())?;
+                let fire = match mode {
+                    "enhanced" => crate::args::Fire::Enhanced,
+                    "off" => crate::args::Fire::Off,
+                    _ => return Err(format!("invalid fire mode '{mode}'")),
+                };
+                self.args.fire = Some(fire);
+                return Ok(None);
+            }
+            "audio.sound_3d" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                let (_, reverb) = self
+                    .saved_sound_config
+                    .unwrap_or_else(|| (self.args.sound_3d_enabled(), self.args.reverb_mode()));
+                self.args.sound_3d = Some(if on {
+                    crate::args::Sound3d::On
+                } else {
+                    crate::args::Sound3d::Off
+                });
+                self.saved_sound_config = Some((on, reverb));
+                return Ok(None);
+            }
+            "audio.hrtf" => {
+                let (sound_3d, _) = self
+                    .saved_sound_config
+                    .unwrap_or_else(|| (self.args.sound_3d_enabled(), self.args.reverb_mode()));
+                return apply_hrtf_cvar(
+                    value,
+                    self.audio.as_ref(),
+                    sound_3d,
+                    Some(&mut self.args.hrtf),
+                );
+            }
+            "audio.reverb" => {
+                let mode =
+                    parse_reverb_cvar(value.as_str().ok_or_else(|| "expected string".to_owned())?)?;
+                let (sound_3d, _) = self
+                    .saved_sound_config
+                    .unwrap_or_else(|| (self.args.sound_3d_enabled(), self.args.reverb_mode()));
+                self.args.reverb = Some(mode);
+                self.saved_sound_config = Some((sound_3d, mode));
+                return Ok(None);
+            }
+            "stream.enabled" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.args.async_streaming = Some(if on {
+                    crate::args::AsyncStreaming::On
+                } else {
+                    crate::args::AsyncStreaming::Off
+                });
+                return Ok(None);
+            }
+            "stream.budget_mb" => {
+                let mb = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?
+                    .clamp(
+                        crate::args::MIN_STREAM_BUDGET_MB,
+                        crate::args::MAX_STREAM_BUDGET_MB,
+                    );
+                self.args.stream_budget_mb = Some(mb);
+                return Ok(None);
+            }
+            "display.night_brightness"
+            | "render.sampling"
+            | "render.sprites"
+            | "render.sun_shadows"
+            | "render.fog"
+            | "render.water"
+            | "lighting.sun_azimuth"
+            | "lighting.sun_elevation"
+            | "lighting.sun_intensity"
+            | "lighting.sun_shadow_strength"
+            | "lighting.sun_softness"
+            | "fog.density"
+            | "fog.height" => {
+                return Ok(Some("Myth II / TFL setting (no-op in Myth III)".to_owned()));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn stats(&self) -> ConsoleStats {
+        ConsoleStats {
+            game: "Myth III",
+            map_id: "menu".to_owned(),
+            map_name: "Main Menu".to_owned(),
+            resolution: self.size,
+            scene_resolution: self.size,
+            frame_budget_enabled: self.args.frame_budget.is_some(),
+            ..ConsoleStats::default()
+        }
+    }
+
+    fn plugins(&self) -> Vec<PluginInfo> {
+        mandrake_session::m3::m3_installed_net_plugins(&self.game_dir)
+            .into_iter()
+            .map(|p| PluginInfo {
+                name: mandrake_common::mac_roman::decode(mandrake_net::player_data::until_nul(
+                    &p.name,
+                )),
+                checksum: p.checksum,
+            })
+            .collect()
+    }
+
+    fn sync_status(&self) -> SyncHealth {
+        SyncHealth::NotApplicable
+    }
+
+    fn preset_dump_data(&self) -> PresetDumpData {
+        PresetDumpData {
+            game: Game::Myth3,
+            mesh_id: "none".to_owned(),
+            lighting: None,
+            fog: None,
+            fog_enabled: false,
+            water_enhanced: false,
+            water: None,
+        }
+    }
+
+    fn save_path(&self) -> Option<PathBuf> {
+        self.args.conf.clone().or_else(crate::conf::in_use)
+    }
+
+    fn reload_plugins(&mut self) -> Result<String, String> {
+        let count = self.menus.refresh_plugins(&self.args)?;
+        Ok(format!(
+            "reloaded plugins from plugins/ ({count} installed plugins)"
+        ))
+    }
+
+    fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
+        plugin_registry_file_command(self.save_path().as_deref(), args)
+    }
+
+    fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
+        let (_, _, msg) = plugin_peer_uploads_file_command(self.save_path().as_deref(), args)?;
+        Ok(msg)
+    }
+
+    fn invite_join(&mut self, target: &mandrake_conf::InviteTarget) -> Result<String, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(format!(
+                "validated invite target ({}); open /join/<room> in the browser or pass --open-url on desktop",
+                target.display_summary()
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match target {
+                mandrake_conf::InviteTarget::DirectTcp { host, port } => {
+                    let addr = mandrake_conf::format_host_port(host, *port);
+                    self.pending_invite_address = Some(addr.clone());
+                    Ok(format!("joining {addr}..."))
+                }
+                mandrake_conf::InviteTarget::Room { .. } => {
+                    let summary = target.display_summary();
+                    self.pending_invite_join = Some(crate::invite::PendingInviteJoin::start(
+                        target.clone(),
+                        self.args.allow_insecure_invite_http,
+                    ));
+                    Ok(format!("resolving {summary}..."))
+                }
+            }
+        }
     }
 }

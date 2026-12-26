@@ -1515,6 +1515,8 @@ pub(super) fn draw_hud(
         replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
         dev_console_renderer: crate::dev_console::DevConsoleRenderer::new(),
     });
+    overlay.begin_frame();
+    scaler.begin_frame();
     let fps_frame = hud.view_frame(logical);
     let mut fps_buf = [0u8; 32];
     let fps_text = hud.fps.write_text(&mut fps_buf);
@@ -2356,6 +2358,8 @@ impl LiveGpu {
             revision,
             scaler,
         } = self;
+        dialog_overlay.begin_frame();
+        scaler.begin_frame();
         if *revision != quit.revision() {
             let rgba = quit.canvas().to_rgba();
             match dialog.as_ref() {
@@ -2410,6 +2414,8 @@ impl LiveGpu {
             revision,
             scaler,
         } = self;
+        dialog_overlay.begin_frame();
+        scaler.begin_frame();
         let canvas = dialogs.menu_canvas();
         if *revision != canvas.revision {
             let rgba = canvas.canvas.to_rgba();

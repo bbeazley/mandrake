@@ -306,6 +306,7 @@ fn test_physical_keys_reach_every_default_binding() {
         Slash,
         ControlLeft,
         AltLeft,
+        SuperLeft,
         Space,
         ArrowUp,
         ArrowDown,
@@ -349,7 +350,13 @@ fn test_physical_keys_reach_every_default_binding() {
     assert_eq!(myth_key(KeyW), Some(MythKey(0x20)));
     assert_eq!(myth_key(KeyA), Some(MythKey(0x2d)));
     assert_eq!(myth_key(Numpad8), Some(MythKey(0x5e)));
-    assert_eq!(myth_key(SuperLeft), Some(MythKey::ALT_COMMAND));
+    if cfg!(target_os = "macos") {
+        assert_eq!(myth_key(AltLeft), Some(MythKey::OPTION));
+        assert_eq!(myth_key(SuperLeft), Some(MythKey::ALT_COMMAND));
+    } else {
+        assert_eq!(myth_key(AltLeft), Some(MythKey::ALT_COMMAND));
+        assert_eq!(myth_key(SuperLeft), Some(MythKey::OPTION));
+    }
     assert_eq!(myth_key(Fn), None);
 }
 

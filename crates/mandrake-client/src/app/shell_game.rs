@@ -1248,6 +1248,9 @@ impl Myth2Scene {
                 }
                 app.sync_map_reverb();
                 if let Some(menu) = &self.menu {
+                    app.dev_console
+                        .registry
+                        .carry_persistent_state_from(&menu.menu_console.registry);
                     let file = FilmFile::new(menu.game_dir(), menu.last_recording_name());
                     app.start_recording(&args, menu.game_dir(), Some(file));
                 }
@@ -1346,6 +1349,11 @@ impl Myth2Scene {
             app.net_strings = crate::net_game::networking_strings(&host.args.archive);
             app.net = Some(net);
         }
+        if let Some(menu) = &self.menu {
+            app.dev_console
+                .registry
+                .carry_persistent_state_from(&menu.menu_console.registry);
+        }
         if let (MapRun::Session, Some(args), Some(menu)) = (run, &level_args, &self.menu) {
             let file = FilmFile::new(menu.game_dir(), menu.last_recording_name());
             app.start_recording(args, menu.game_dir(), Some(file));
@@ -1409,7 +1417,12 @@ impl Myth2Scene {
         if let Some(gpu) = host.gpu() {
             let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         }
-        host.ui_mode = app.ui_mode;
+        host.capture_from_client(&app);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.menu_console
+                .registry
+                .carry_persistent_state_from(&app.dev_console.registry);
+        }
         self.finish_metaserver_recording_on_drop(&app);
         app.finish_recording();
         if let Some(mut net) = app.net.take() {

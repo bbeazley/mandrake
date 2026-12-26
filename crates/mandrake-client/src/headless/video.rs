@@ -975,6 +975,8 @@ pub(crate) fn run_myth2_video_capture(
                     draws.extend(images.score_draws());
                     draws.extend(images.key_binding_draws());
                     draws.extend(images.draws(hud, view.translucent_bars));
+                    overlay.begin_frame();
+                    scaler.begin_frame();
                     encode_bars(
                         BarTargets {
                             device: &rig.device,

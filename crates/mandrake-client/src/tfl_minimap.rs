@@ -386,6 +386,29 @@ impl TflOverheadMap {
         Some(MapPoll::Centre((p.0 * 2 + 1, p.1 * 2)))
     }
 
+    pub(crate) fn is_sketch_mode(&self) -> bool {
+        self.local.mode
+    }
+
+    pub(crate) fn minimap_order_point(&self, cursor: (i32, i32)) -> Option<(i32, i32)> {
+        if !self.map.drawn() || self.local.mode {
+            return None;
+        }
+        let p = self.map.order_point(cursor.0, cursor.1)?;
+        Some((p.0 * 2 + 1, p.1 * 2))
+    }
+
+    pub(crate) fn minimap_drag_point(&self, cursor: (i32, i32)) -> Option<(i32, i32)> {
+        if !self.map.drawn() || self.local.mode {
+            return None;
+        }
+        let p = self
+            .map
+            .order_point(cursor.0, cursor.1)
+            .unwrap_or_else(|| self.map.clamped_world_point(cursor.0, cursor.1));
+        Some((p.0 * 2 + 1, p.1 * 2))
+    }
+
     fn take_point(&mut self, x: i32, y: i32, now: i32) {
         let l = &mut self.local;
         if let Some(&last) = l.pending.last() {
@@ -1222,5 +1245,50 @@ mod tests {
         let after_sketch = m.state_revision();
         m.erase_sketch();
         assert_ne!(m.state_revision(), after_sketch);
+    }
+
+    #[test]
+    fn tfl_minimap_order_point_scales_to_tfl_world_units_and_respects_sketch_and_fog() {
+        let mut m = large_map();
+        m.slots = vec![250, 249, 248, 247, 246, 245];
+        let bar = Some(Rect::new(0, 192, 64, 832));
+        m.set_shown(true);
+        for _ in 0..20 {
+            m.tick();
+        }
+        let view = WorldView {
+            tick: 20,
+            ..WorldView::default()
+        };
+        let rules = TflBlipRules {
+            solo: false,
+            local_team: 0,
+            local_player: Some(0),
+            fog: false,
+            observer: false,
+        };
+        m.update(&view, &rules);
+        m.frame((1024, 768), bar);
+        let rect = m.rect();
+        let center = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+
+        let order_pt = m
+            .minimap_order_point(center)
+            .expect("explored minimap center yields order point");
+        let centre_pt = match m.mouse_poll(true, center, 21) {
+            Some(MapPoll::Centre(p)) => p,
+            other => panic!("expected MapPoll::Centre, got {other:?}"),
+        };
+        m.mouse_poll(false, center, 22);
+        assert_eq!(order_pt, centre_pt);
+
+        m.set_sketch_mode(true);
+        assert_eq!(m.minimap_order_point(center), None);
+        m.set_sketch_mode(false);
+
+        m.map.explored_only = true;
+        m.map.overlay.fill(0);
+        assert_eq!(m.minimap_order_point(center), None);
+        assert!(m.minimap_drag_point(center).is_some());
     }
 }

@@ -506,9 +506,11 @@ impl M3WindowApp {
     }
 
     pub(super) fn terrain_fixed_z(&self, point: (i32, i32)) -> i32 {
-        let col = point.0 as f32 / 512.0;
-        let row = point.1 as f32 / 512.0;
-        (self.map.mesh.mesh.terrain_height_at(col, row) * 512.0).round() as i32
+        self.map.mesh.mesh.mesh_height(
+            point.0,
+            point.1,
+            mandrake_tag::mesh::MeshHeightMode::Surface,
+        )
     }
 
     pub(super) fn selection_centroid(&self) -> Option<(i32, i32)> {
@@ -775,6 +777,104 @@ impl M3WindowApp {
         }
     }
 
+    pub(super) fn fallback_hud_layout(
+        &self,
+        ui: crate::ui_scale::UiScale,
+    ) -> crate::m3_hud::M3HudLayout {
+        let aspect = f32::from(self.map.mesh.mesh.cell_width.max(1))
+            / f32::from(self.map.mesh.mesh.cell_height.max(1));
+        let defs = crate::m3_hud::M3HudDialogDefs::from_archive(&self.map.archive);
+        crate::m3_hud::M3HudLayout::compute_for_ui(ui, &defs, aspect)
+    }
+
+    pub(super) fn is_cursor_over_minimap(&self, x: f32, y: f32) -> bool {
+        if !self.hud_state.overhead_map_visible {
+            return false;
+        }
+        let ui = self.ui_for_size(self.size);
+        if let Some(scene) = self.scene.as_ref() {
+            return scene.hud.is_over_minimap(x, y, ui, &self.hud_state);
+        }
+        let layout = self.fallback_hud_layout(ui);
+        let (lx, ly) = ui.to_logical(x, y);
+        !layout.map_buttons.iter().any(|r| r.contains(lx, ly)) && layout.minimap.contains(lx, ly)
+    }
+
+    pub(super) fn minimap_order_point_at(&self, x: f32, y: f32) -> Option<(i32, i32)> {
+        if !self.hud_state.overhead_map_visible {
+            return None;
+        }
+        let ui = self.ui_for_size(self.size);
+        if let Some(scene) = self.scene.as_ref() {
+            return scene.hud.minimap_order_point(x, y, ui, &self.hud_state);
+        }
+        let layout = self.fallback_hud_layout(ui);
+        let (lx, ly) = ui.to_logical(x, y);
+        if layout.map_buttons.iter().any(|r| r.contains(lx, ly)) {
+            return None;
+        }
+        layout.minimap_order_point(
+            lx as f32,
+            ly as f32,
+            self.map.mesh.mesh.cell_width,
+            self.map.mesh.mesh.cell_height,
+        )
+    }
+
+    pub(super) fn minimap_drag_point_at(&self, x: f32, y: f32) -> Option<(i32, i32)> {
+        if !self.hud_state.overhead_map_visible {
+            return None;
+        }
+        let ui = self.ui_for_size(self.size);
+        if let Some(scene) = self.scene.as_ref() {
+            return scene.hud.minimap_drag_point(x, y, ui, &self.hud_state);
+        }
+        let layout = self.fallback_hud_layout(ui);
+        let (lx, ly) = ui.to_logical(x, y);
+        let clamped_x = (lx as f32).clamp(
+            layout.minimap.left as f32,
+            (layout.minimap.right - 1) as f32,
+        );
+        let clamped_y = (ly as f32).clamp(
+            layout.minimap.top as f32,
+            (layout.minimap.bottom - 1) as f32,
+        );
+        layout.minimap_order_point(
+            clamped_x,
+            clamped_y,
+            self.map.mesh.mesh.cell_width,
+            self.map.mesh.mesh.cell_height,
+        )
+    }
+
+    pub(super) fn can_issue_minimap_left_order(&self, option: bool) -> bool {
+        if self.is_replay
+            || self.end_game.is_some()
+            || self.hud_state.minimap_pen_active
+            || self.commandable_selection().is_empty()
+        {
+            return false;
+        }
+        if !self.controls.options.modern_mouse_controls && option {
+            return true;
+        }
+        matches!(
+            self.selection_machine.context.selection_mode,
+            SELECTION_MODE_ATTACK_GROUND | SELECTION_MODE_SPECIAL
+        )
+    }
+
+    pub(super) fn can_issue_minimap_right_order(&self) -> bool {
+        if self.is_replay || self.end_game.is_some() || self.commandable_selection().is_empty() {
+            return false;
+        }
+        self.controls.options.modern_mouse_controls
+            || matches!(
+                self.controls.options.right_click,
+                controls::RightClick::GestureMove | controls::RightClick::AttackGround
+            )
+    }
+
     pub(super) fn is_cursor_over_dialogue_history(&self, x: f32, y: f32) -> bool {
         if !self.hud_state.dialogue_history_open {
             return false;
@@ -785,10 +885,7 @@ impl M3WindowApp {
                 .hud
                 .is_over_dialogue_history(x, y, ui, &self.hud_state);
         }
-        let aspect = f32::from(self.map.mesh.mesh.cell_width.max(1))
-            / f32::from(self.map.mesh.mesh.cell_height.max(1));
-        let defs = crate::m3_hud::M3HudDialogDefs::from_archive(&self.map.archive);
-        let layout = crate::m3_hud::M3HudLayout::compute_for_ui(ui, &defs, aspect);
+        let layout = self.fallback_hud_layout(ui);
         let (lx, ly) = ui.to_logical(x, y);
         layout
             .dialogue_history_panel_rect(
@@ -848,6 +945,16 @@ impl M3WindowApp {
             return;
         };
         if self.is_cursor_over_dialogue_history(x, y) {
+            return;
+        }
+        if self.is_cursor_over_minimap(x, y) {
+            if self.can_issue_minimap_right_order()
+                && let Some(point) = self.minimap_order_point_at(x, y)
+            {
+                self.minimap_click_location = Some(point);
+                self.minimap_order_drag = true;
+                self.mouse_input.press(false);
+            }
             return;
         }
         if self.is_replay || self.end_game.is_some() {
@@ -1012,6 +1119,9 @@ impl M3WindowApp {
             }
             M3HudAction::ToggleStatusBar => {
                 self.hud_state.status_bar_visible = !self.hud_state.status_bar_visible;
+                if !self.is_replay {
+                    crate::interface_config::remember_status_bar(self.hud_state.status_bar_visible);
+                }
                 let (title, value) = self
                     .notification_strings
                     .toggle_notification("Status Bar", self.hud_state.status_bar_visible);
@@ -1168,8 +1278,20 @@ impl M3WindowApp {
                 ControlAction::OverheadMap => {
                     self.apply_hud_action(M3HudAction::ToggleOverheadMap);
                 }
-                ControlAction::ToggleStatusBar | ControlAction::ToggleControlBar => {
+                ControlAction::ToggleStatusBar => {
                     self.apply_hud_action(M3HudAction::ToggleStatusBar);
+                }
+                ControlAction::ToggleControlBar => {
+                    self.hud_state.bottom_bar_visible = !self.hud_state.bottom_bar_visible;
+                    if !self.is_replay {
+                        crate::interface_config::remember_control_bar(
+                            self.hud_state.bottom_bar_visible,
+                        );
+                    }
+                    let (title, value) = self
+                        .notification_strings
+                        .toggle_notification("Control Bar", self.hud_state.bottom_bar_visible);
+                    self.show_popup(title, Some(value), M3_POPUP_ACTION_HOLD_TICKS);
                 }
                 ControlAction::ToggleFpsDisplay => {
                     self.toggle_fps_display();
@@ -1486,11 +1608,18 @@ impl M3WindowApp {
             .mouse_input
             .poll(self.size, &self.keys, &self.controls, clear);
         if self.is_replay || self.end_game.is_some() {
+            self.minimap_click_location = None;
+            self.minimap_order_drag = false;
             self.hud_state.selection_box = None;
             self.hud_state.formation_line = None;
             self.ground_markers.clear_preview();
             return;
         }
+        let overhead_map_click = self.minimap_click_location.take().or_else(|| {
+            self.minimap_order_drag.then(|| {
+                self.minimap_drag_point_at(f32::from(action.cursor.0), f32::from(action.cursor.1))
+            })?
+        });
         let Some(snap) = self.latest_snapshot.as_ref() else {
             return;
         };
@@ -1539,19 +1668,24 @@ impl M3WindowApp {
         let was_formation_mode =
             self.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION;
         let local_team = self.local_team_index();
-        let outcome = {
+        let (outcome, picked_interactive) = {
             let mut world = M3SelectionWorld {
+                archive: &self.map.archive,
                 mesh: &self.map.mesh.mesh,
                 camera: &self.render_camera,
                 viewport: self.size,
                 snap,
                 sim: self.sim.as_ref(),
-                pick_bounds: &self.pick_bounds,
+                pick_bounds: &mut self.pick_bounds,
                 selected: selection.clone(),
                 local_team,
+                overhead_map_click,
+                picked_interactive: None,
             };
-            self.selection_machine
-                .update(&action, &mut world, &mut selection)
+            let outcome = self
+                .selection_machine
+                .update(&action, &mut world, &mut selection);
+            (outcome, world.picked_interactive)
         };
 
         let had_selection = !self.selected_unit_ids.is_empty();
@@ -1582,8 +1716,48 @@ impl M3WindowApp {
 
         let unit_ids = self.commandable_selection();
         self.update_gesture_preview_markers(&unit_ids);
+        if !action.flags.test(selection_input::LEFT_HELD)
+            && !action.flags.test(selection_input::LEFT_PRESSED)
+            && !action.flags.test(selection_input::RIGHT_HELD)
+            && !action.flags.test(selection_input::RIGHT_PRESSED)
+            && !self.mouse_input.left
+            && !self.mouse_input.right
+        {
+            self.minimap_order_drag = false;
+        }
         let mut issued_order = false;
         match outcome {
+            Outcome::PickUp {
+                index, identifier, ..
+            } if !unit_ids.is_empty() => {
+                self.pending_waypoints.clear();
+                issued_order = true;
+                match picked_interactive {
+                    Some(M3InteractiveObjectPick::Activate {
+                        object_index,
+                        object_identifier,
+                        activate,
+                    }) => {
+                        if self.push_player_command(M3PlayerCommand::ObjectActivation {
+                            unit_ids,
+                            object_index,
+                            object_identifier,
+                            activate,
+                        }) {
+                            self.start_target_object_highlight(object_index, object_identifier);
+                        }
+                    }
+                    _ => {
+                        if self.push_player_command(M3PlayerCommand::PickUp {
+                            unit_ids,
+                            object_index: index,
+                            object_identifier: identifier,
+                        }) {
+                            self.start_target_object_highlight(index, identifier);
+                        }
+                    }
+                }
+            }
             Outcome::Move {
                 point,
                 facing,

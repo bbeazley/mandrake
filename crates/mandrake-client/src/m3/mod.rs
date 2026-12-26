@@ -1,21 +1,30 @@
+pub(crate) mod audio;
 mod dev_console_host;
 mod effects;
 mod enhanced_fire;
+mod frame_budget;
 mod game_scene;
+#[cfg(test)]
+mod game_scene_tests;
 mod headless;
+pub mod hud;
 mod hud_sync;
 mod input;
 pub(crate) mod map;
+pub mod menu;
+pub mod menu_net;
 pub mod metaserver;
 pub mod net;
 mod picking;
 mod ragdoll;
 mod recording;
+mod render_frame;
 mod replay_theater;
 mod scene;
 mod shell;
 mod skmd;
 mod textures;
+mod tick;
 #[cfg(test)]
 mod window_tests;
 

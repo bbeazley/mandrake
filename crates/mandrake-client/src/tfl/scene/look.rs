@@ -262,7 +262,7 @@ pub(crate) struct TflLook {
     pub(super) hd_sprite_packs: Vec<std::sync::Arc<mandrake_tag::TagArchive>>,
     pub(in crate::tfl) water: Option<mandrake_view::water::WaterSettings>,
     pub(in crate::tfl) water_settings_dirty: bool,
-    pub(super) water_explicit_light: bool,
+    pub(in crate::tfl) water_explicit_light: bool,
     pub(super) fog_seconds_override: Option<f32>,
     pub(in crate::tfl) point_shadows: bool,
     pub(super) ambient_pulse: TflAmbientPulseState,

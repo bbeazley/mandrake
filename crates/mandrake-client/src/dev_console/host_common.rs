@@ -230,6 +230,49 @@ pub(crate) fn sync_camera_cvars(r: &mut CvarRegistry, options: &ControlOptions) 
     );
 }
 
+pub(crate) struct CommonCvarTargets<'a> {
+    pub ui_zoom_pct: u16,
+    pub initial_fps_cap: FpsCap,
+    pub frame_budget_enabled: bool,
+    pub ao_config: mandrake_render::GtaoConfig,
+    pub resolution_scale: f32,
+    pub audio_link: Option<&'a AudioLink>,
+    pub sound_3d: bool,
+    pub hrtf_fallback: bool,
+    pub reverb: ReverbMode,
+    pub control_options: &'a ControlOptions,
+    pub async_streaming: bool,
+    pub stream_budget_mb: f32,
+}
+
+impl CommonCvarTargets<'_> {
+    pub fn sync_initial(self, r: &mut CvarRegistry) {
+        r.sync_initial(
+            "display.ui_zoom",
+            CvarValue::Int(i32::from(self.ui_zoom_pct)),
+        );
+        r.sync_initial("display.fps_cap", fps_cap_to_cvar(self.initial_fps_cap));
+        r.sync_initial(
+            "display.frame_budget",
+            CvarValue::Bool(self.frame_budget_enabled),
+        );
+        sync_ao_cvars(r, self.ao_config);
+        r.sync_initial(
+            "render.resolution_scale",
+            CvarValue::Float(self.resolution_scale),
+        );
+        sync_audio_cvars(
+            r,
+            self.audio_link,
+            self.sound_3d,
+            self.hrtf_fallback,
+            self.reverb,
+        );
+        sync_camera_cvars(r, self.control_options);
+        sync_stream_cvars(r, self.async_streaming, self.stream_budget_mb);
+    }
+}
+
 pub(crate) fn sync_sun_cvars_initial(r: &mut CvarRegistry, active_sun: Option<DirectionalSun>) {
     let sun = active_sun.unwrap_or(DirectionalSun {
         elevation: DEFAULT_SUN_ELEVATION,

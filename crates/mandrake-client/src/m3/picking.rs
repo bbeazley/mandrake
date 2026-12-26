@@ -691,18 +691,24 @@ impl M3MouseState {
 }
 
 pub(super) struct M3SelectionWorld<'a> {
+    pub(super) archive: &'a TagArchive,
     pub(super) mesh: &'a mandrake_tag::mesh::MeshTag,
     pub(super) camera: &'a Camera,
     pub(super) viewport: (u32, u32),
     pub(super) snap: &'a M3SimSnapshot,
     pub(super) sim: Option<&'a M3Sim>,
-    pub(super) pick_bounds: &'a M3PickBoundsCache,
+    pub(super) pick_bounds: &'a mut M3PickBoundsCache,
     pub(super) selected: Vec<u32>,
     pub(super) local_team: i16,
+    pub(super) overhead_map_click: Option<(i32, i32)>,
+    pub(super) picked_interactive: Option<M3InteractiveObjectPick>,
 }
 
 impl SelectionWorld for M3SelectionWorld<'_> {
     fn press_target(&mut self, cursor: (i16, i16)) -> PressTarget {
+        if let Some(point) = self.overhead_map_click {
+            return PressTarget::Ground { point };
+        }
         let pos = (f32::from(cursor.0), f32::from(cursor.1));
         if let Some(m) = pick_monster_at_screen(
             &self.snap.monsters,
@@ -726,6 +732,44 @@ impl SelectionWorld for M3SelectionWorld<'_> {
         self.polygon_target(cursor)
     }
 
+    fn polygon_target(&mut self, cursor: (i16, i16)) -> PressTarget {
+        if let Some(point) = self.overhead_map_click {
+            return PressTarget::Ground { point };
+        }
+        self.gesture_point(cursor)
+            .map_or(PressTarget::Nothing, |point| PressTarget::Ground { point })
+    }
+
+    fn pick_up_target(&mut self, cursor: (i16, i16), selection: &[u32]) -> Option<(i16, i16)> {
+        if self.overhead_map_click.is_some() {
+            return None;
+        }
+        let sim = self.sim?;
+        let unit_ids: Vec<i16> = selection.iter().map(|&id| id as i16).collect();
+        let pick = pick_interactive_object_at_screen(
+            sim,
+            self.archive,
+            self.mesh,
+            self.camera,
+            self.viewport,
+            (f32::from(cursor.0), f32::from(cursor.1)),
+            &unit_ids,
+            self.pick_bounds,
+        )?;
+        self.picked_interactive = Some(pick);
+        Some(match pick {
+            M3InteractiveObjectPick::PickUp {
+                object_index,
+                object_identifier,
+            }
+            | M3InteractiveObjectPick::Activate {
+                object_index,
+                object_identifier,
+                ..
+            } => (object_index, object_identifier),
+        })
+    }
+
     fn band_units(&mut self, rect: PixelRect) -> Vec<u32> {
         select_monsters_in_box(
             &self.snap.monsters,
@@ -747,6 +791,9 @@ impl SelectionWorld for M3SelectionWorld<'_> {
     }
 
     fn gesture_point(&mut self, cursor: (i16, i16)) -> Option<(i32, i32)> {
+        if let Some(point) = self.overhead_map_click {
+            return Some(point);
+        }
         let (origin, dir) = unproject_cursor(
             f32::from(cursor.0),
             f32::from(cursor.1),
@@ -1220,15 +1267,19 @@ mod tests {
             "submerged allied unit must remain pickable"
         );
 
+        let mut bounds = bounds;
         let mut world = M3SelectionWorld {
+            archive: &map.archive,
             mesh: &map.mesh.mesh,
             camera: &camera,
             viewport,
             snap: &snap,
             sim: None,
-            pick_bounds: &bounds,
+            pick_bounds: &mut bounds,
             selected: Vec::new(),
             local_team: 0,
+            overhead_map_click: None,
+            picked_interactive: None,
         };
         assert!(!world.monster_visible(1));
         assert!(world.monster_visible(2));
@@ -1281,15 +1332,19 @@ mod tests {
         );
         assert_eq!(same_type, vec![1, 2]);
 
+        let mut bounds = bounds;
         let mut world = M3SelectionWorld {
+            archive: &map.archive,
             mesh: &map.mesh.mesh,
             camera: &camera,
             viewport,
             snap: &snap,
             sim: None,
-            pick_bounds: &bounds,
+            pick_bounds: &mut bounds,
             selected: Vec::new(),
             local_team: 3,
+            overhead_map_click: None,
+            picked_interactive: None,
         };
         let (own_sx, own_sy, _) =
             project_world_to_screen(&camera, viewport, [0.0, 0.5, 0.0]).expect("own unit projects");
@@ -1360,15 +1415,19 @@ mod tests {
             .is_empty()
         );
 
+        let mut bounds = bounds;
         let mut world = M3SelectionWorld {
+            archive: &map.archive,
             mesh: &map.mesh.mesh,
             camera: &camera,
             viewport,
             snap: &snap,
             sim: None,
-            pick_bounds: &bounds,
+            pick_bounds: &mut bounds,
             selected: Vec::new(),
             local_team: -1,
+            overhead_map_click: None,
+            picked_interactive: None,
         };
         let (sx, sy, _) =
             project_world_to_screen(&camera, viewport, [0.0, 0.5, 0.0]).expect("unit projects");

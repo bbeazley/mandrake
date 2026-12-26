@@ -831,6 +831,12 @@ impl selection_input::SelectionWorld for PickWorld<'_> {
     }
 
     fn gesture_facing(&mut self, from: (i16, i16), to: (i16, i16)) -> u16 {
+        if self.overhead_map_click.is_some() {
+            return mandrake_math::engine::arctangent(
+                i32::from(from.0) - i32::from(to.0),
+                i32::from(to.1) - i32::from(from.1),
+            );
+        }
         match &self.game {
             GamePicks::Myth2(_) => 0,
             GamePicks::Tfl(g) => g.gesture_facing(&self.scene, from, to),

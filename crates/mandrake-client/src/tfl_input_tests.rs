@@ -256,6 +256,42 @@ mod rules_tests {
                 .test(si::RIGHT_DOUBLE)
         );
     }
+
+    #[test]
+    fn tfl_minimap_order_eligibility_and_overhead_option_flag() {
+        let mut sel = TflSelection::with_rules(SelectionRules::TFL);
+        assert!(!sel.can_issue_minimap_left_order(true));
+        assert!(!sel.can_issue_minimap_right_order());
+
+        sel.selected = vec![0];
+        assert!(sel.can_issue_minimap_left_order(true));
+        assert!(!sel.can_issue_minimap_left_order(false));
+        sel.set_mode(Mode::Attack);
+        assert!(sel.can_issue_minimap_left_order(false));
+        sel.set_mode(Mode::None);
+
+        sel.machine.modern_mouse_controls = true;
+        assert!(!sel.can_issue_minimap_left_order(true));
+        assert!(sel.can_issue_minimap_right_order());
+
+        sel.machine.modern_mouse_controls = false;
+        sel.machine.right_click = si::RightClickMode::DeselectUnits;
+        assert!(!sel.can_issue_minimap_right_order());
+        sel.machine.right_click = si::RightClickMode::GestureMove;
+        assert!(sel.can_issue_minimap_right_order());
+
+        let overhead_opt = MouseAction {
+            option: true,
+            overhead_map_click: Some((4096, 8192)),
+            ..MouseAction::default()
+        };
+        assert!(
+            input_action(&overhead_opt, false, false, false)
+                .flags
+                .test(si::OPTION),
+            "TFL classic rules must still pass OPTION through on minimap order clicks"
+        );
+    }
 }
 
 mod film_tests {

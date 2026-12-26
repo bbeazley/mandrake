@@ -56,11 +56,9 @@ mod landscape_override;
 mod lighting;
 mod lightning_draw;
 pub mod m3;
-mod m3_audio;
-pub mod m3_hud;
+pub(crate) use m3::audio as m3_audio;
+pub use m3::{hud as m3_hud, menu as m3_menu, menu_net as m3_menu_net};
 mod m3_in_m2_adapter;
-pub mod m3_menu;
-pub mod m3_menu_net;
 mod map_load;
 mod model_effects;
 mod model_instances;
@@ -118,6 +116,7 @@ mod key_bindings;
 mod local_input;
 mod map_sound;
 mod media;
+mod menu_input;
 mod mesh_effect_sprites;
 mod mesh_ripple;
 mod minimap;
@@ -366,16 +365,22 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     }
     match tfl_game::chosen_game(&args) {
         (mandrake_tag::tfl::Game::Tfl, Some(dir)) => {
-            if args.net_host.is_some() || args.net_join.is_some() {
-                return tfl_net::run(&args, &dir);
-            }
-            return tfl::run_tfl(&args, &dir);
+            let result = if args.net_host.is_some() || args.net_join.is_some() {
+                tfl_net::run(&args, &dir)
+            } else {
+                tfl::run_tfl(&args, &dir)
+            };
+            interface_config::save_at_exit(args.is_headless());
+            return result;
         }
         (mandrake_tag::tfl::Game::Myth3, Some(dir)) => {
-            if args.net_host.is_some() || args.net_join.is_some() {
-                return m3::net::run(&args, &dir);
-            }
-            return m3::run_m3(&args, &dir);
+            let result = if args.net_host.is_some() || args.net_join.is_some() {
+                m3::net::run(&args, &dir)
+            } else {
+                m3::run_m3(&args, &dir)
+            };
+            interface_config::save_at_exit(args.is_headless());
+            return result;
         }
         _ => {}
     }

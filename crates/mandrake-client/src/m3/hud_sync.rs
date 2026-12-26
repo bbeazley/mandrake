@@ -851,11 +851,22 @@ impl M3CasualtyTracker {
     }
 }
 
+#[cfg(test)]
 pub(super) fn selected_summary_from_snapshot(
     snapshot: &M3SimSnapshot,
     selected: &[i16],
     unit_names: &HashMap<FourCC, M3UnitNameEntry>,
     local_team: i16,
+) -> Option<M3SelectedUnitSummary> {
+    selected_summary_from_snapshot_with_players(snapshot, selected, unit_names, local_team, None)
+}
+
+pub(super) fn selected_summary_from_snapshot_with_players(
+    snapshot: &M3SimSnapshot,
+    selected: &[i16],
+    unit_names: &HashMap<FourCC, M3UnitNameEntry>,
+    local_team: i16,
+    owner_context: Option<(i16, bool, &[mandrake_rec::m3::M3PlayerInfo])>,
 ) -> Option<M3SelectedUnitSummary> {
     if selected.is_empty() {
         return None;
@@ -877,6 +888,19 @@ pub(super) fn selected_summary_from_snapshot(
         .enumerate()
         .map(|(idx, m)| {
             let is_local_team = local_team >= 0 && m.team_index == local_team;
+            let owner_name = owner_context.and_then(|(viewer_player, is_coop, players)| {
+                let other = m.owner_player >= 0 && m.owner_player != viewer_player;
+                let shared_ai = is_coop && m.team_index != 0;
+                if !other || shared_ai {
+                    return None;
+                }
+                let owner_idx = m.owner_player as usize;
+                players
+                    .get(owner_idx)
+                    .or_else(|| players.iter().find(|p| p.slot == owner_idx))
+                    .map(|p| p.name.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
             if let Some(entry) = unit_names.get(&m.mons_tag) {
                 let individual_name = if entry.individual_names.is_empty() {
                     None
@@ -894,6 +918,7 @@ pub(super) fn selected_summary_from_snapshot(
                     singular_name: entry.singular.as_str(),
                     plural_name: entry.plural.as_str(),
                     individual_name,
+                    owner_name,
                     flavor,
                     portrait_tag: entry.portrait_tag,
                     ammo_icon_tag: entry.ammo_icon_tag,
@@ -911,6 +936,7 @@ pub(super) fn selected_summary_from_snapshot(
                     singular_name: fallback,
                     plural_name: fallback,
                     individual_name: None,
+                    owner_name,
                     flavor: None,
                     portrait_tag: None,
                     ammo_icon_tag: None,
@@ -1775,6 +1801,103 @@ mod tests {
             units_observer.len(),
             4,
             "observer must see submerged units on all teams"
+        );
+    }
+
+    #[test]
+    fn selected_summary_appends_owner_name_for_non_local_mp_and_net_film_players() {
+        use mandrake_rec::m3::M3PlayerInfo;
+
+        let mut unit_names = HashMap::new();
+        let mons = FourCC(*b"warr");
+        unit_names.insert(
+            mons,
+            M3UnitNameEntry {
+                singular: "Warrior".to_owned(),
+                plural: "Warriors".to_owned(),
+                individual_names: vec!["Garrick".to_owned()],
+                flavors: Vec::new(),
+                portrait_tag: None,
+                ammo_icon_tag: None,
+            },
+        );
+
+        let mut own = make_monster(1, 0, 0, 0, true, *b"warr");
+        own.owner_player = 0;
+        let mut ally = make_monster(2, 512, 0, 0, false, *b"warr");
+        ally.owner_player = 1;
+        let mut enemy_ai = make_monster(3, 1024, 0, 1, false, *b"warr");
+        enemy_ai.owner_player = 0;
+
+        let snap = test_snapshot(vec![own, ally, enemy_ai]);
+        let players = vec![
+            M3PlayerInfo {
+                slot: 0,
+                team: 0,
+                field_02: 0,
+                flags: 0,
+                captain: 0,
+                net_id: 1,
+                name: "Connacht".to_owned(),
+                team_name: "Light".to_owned(),
+                primary_color: [0; 3],
+                secondary_color: [0; 3],
+            },
+            M3PlayerInfo {
+                slot: 1,
+                team: 0,
+                field_02: 0,
+                flags: 0,
+                captain: 0,
+                net_id: 2,
+                name: "Damas".to_owned(),
+                team_name: "Light".to_owned(),
+                primary_color: [0; 3],
+                secondary_color: [0; 3],
+            },
+        ];
+
+        let live_own = selected_summary_from_snapshot_with_players(
+            &snap,
+            &[1],
+            &unit_names,
+            0,
+            Some((0, false, &players)),
+        )
+        .unwrap();
+        assert_eq!(live_own.heading, "Garrick (Warrior)");
+
+        let live_ally = selected_summary_from_snapshot_with_players(
+            &snap,
+            &[2],
+            &unit_names,
+            0,
+            Some((0, false, &players)),
+        )
+        .unwrap();
+        assert_eq!(live_ally.heading, "Garrick (Warrior) Damas");
+
+        let net_replay_own = selected_summary_from_snapshot_with_players(
+            &snap,
+            &[1],
+            &unit_names,
+            0,
+            Some((-1, false, &players)),
+        )
+        .unwrap();
+        assert_eq!(net_replay_own.heading, "Garrick (Warrior) Connacht");
+
+        let coop_ai = selected_summary_from_snapshot_with_players(
+            &snap,
+            &[3],
+            &unit_names,
+            0,
+            Some((-1, true, &players)),
+        )
+        .unwrap();
+        assert_eq!(
+            coop_ai.heading, "Garrick (Warrior)",
+            "co-op shared AI monsters on non-zero teams must not carry a human player owner tag"
         );
     }
 }

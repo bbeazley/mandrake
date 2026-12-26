@@ -789,6 +789,8 @@ impl Cutscene {
             return;
         };
         let gpu = self.gpu.as_mut().expect("initialized above");
+        gpu.overlay.begin_frame();
+        gpu.scaler.begin_frame();
         if !hd_shows && gpu.drawn != Some(*index) {
             OverlayRenderer::update_image(queue, &gpu.image, rgba);
             let mut draw = OverlayDraw::at(OverlayLayer::Dialog, &gpu.image, 0, 0, 0xff);
