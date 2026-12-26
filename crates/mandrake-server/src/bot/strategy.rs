@@ -11,7 +11,11 @@ use crate::bot::commands::{
 use crate::bot::micro::MicroMemoryState;
 use crate::bot::myth2::Myth2WorldView;
 use crate::bot::params::BotParams;
-use crate::bot::plan::{EMERGENCY_CONTACT_DIST_WU, GameDoctrine, GamePhase, GamePlan};
+use crate::bot::plan::{
+    BODY_COUNT_STALEMATE_TICKS, EMERGENCY_CONTACT_DIST_WU, FFA_CLASH_PAIR_DIST_WU, GameDoctrine,
+    GamePhase, GamePlan, KOTH_APPROACH_RADIUS_WU, KOTH_STALEMATE_TICKS, LMOTH_CONTROL_HOLD_TICKS,
+    LMOTH_STAGE_HOLD_TICKS,
+};
 use crate::bot::policy::{
     MacroAction, PolicyEvaluation, TacticalPolicyNet, extract_policy_features_view,
     has_active_objective_flag_view,
@@ -40,6 +44,7 @@ pub const LMOTH_CAPTURE_RADIUS: i32 = 0x0a00;
 pub const STAMPEDE_CAPTURE_RADIUS: i32 = 0x0800;
 pub const LMOTH_ENDGAME_TICKS: i32 = 2_250;
 const LMOTH_OPENING_STAGE_TICKS: u32 = 1_200;
+const LMOTH_HILL_WATCH_EXIT_HYSTERESIS_WU: i32 = 4 * WORLD_UNITS_PER_CELL;
 pub const MOVE_HYSTERESIS_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
 
 const CLUSTER_MERGE_RADIUS_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
@@ -580,6 +585,7 @@ pub fn evaluate_strategic_plan_view_with_plan<W: BotWorldView + ?Sized>(
     let posture = match mode {
         GameModeKind::BodyCount => evaluate_body_count_posture_with_plan(
             world,
+            tick,
             params,
             snapshot,
             terrain,
@@ -604,6 +610,7 @@ pub fn evaluate_strategic_plan_view_with_plan<W: BotWorldView + ?Sized>(
         ),
         GameModeKind::KingOfTheHill => evaluate_koth_posture(
             world,
+            tick,
             bot_team,
             params,
             snapshot,
@@ -3027,6 +3034,7 @@ fn evaluate_body_count_posture<W: BotWorldView + ?Sized>(
 ) -> StrategicPosture {
     evaluate_body_count_posture_with_plan(
         world,
+        world.current_tick(),
         params,
         snapshot,
         terrain,
@@ -3042,6 +3050,7 @@ fn evaluate_body_count_posture<W: BotWorldView + ?Sized>(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
     world: &W,
+    tick: u32,
     params: &BotParams,
     snapshot: &WorldSnapshot,
     terrain: &TerrainGrid,
@@ -3062,6 +3071,8 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
         primary_threat.0 - snapshot.army_center.0,
         primary_threat.1 - snapshot.army_center.1,
     );
+    let combat_stale =
+        game_plan.is_some_and(|gp| gp.is_combat_stale(tick, BODY_COUNT_STALEMATE_TICKS));
     let outnumbered_ffa = active_enemy_teams >= 2
         && i64::from(snapshot.our_value) * 100
             < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct)
@@ -3078,13 +3089,20 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
         )
     });
     let multi_ffa_hold_ratio_pct = (params.ffa_hold_value_ratio_pct + 25).clamp(105, 120);
-    let multi_ffa_patient_hold = active_enemy_teams >= 3
+    let rivals_brawling = rivals_actively_brawling(snapshot);
+    let multi_ffa_patient_hold = !combat_stale
+        && active_enemy_teams >= 3
         && healthy_enemy_teams >= 3
         && non_aggressor
         && !third_party_commit
-        && i64::from(snapshot.our_value) * 100
-            < i64::from(strongest_enemy) * i64::from(multi_ffa_hold_ratio_pct);
-    let hold_ffa = outnumbered_ffa || sandwiched_ffa || multi_ffa_patient_hold;
+        && if rivals_brawling {
+            i64::from(snapshot.our_value) * 100
+                < i64::from(strongest_enemy) * i64::from(multi_ffa_hold_ratio_pct)
+        } else {
+            i64::from(snapshot.our_value) * 100
+                < i64::from(strongest_enemy) * i64::from(params.ffa_hold_value_ratio_pct)
+        };
+    let hold_ffa = (!combat_stale && outnumbered_ffa) || sandwiched_ffa || multi_ffa_patient_hold;
 
     let preferred_team = game_plan.and_then(|gp| match gp.phase {
         GamePhase::DecisiveCommit { target_team } => target_team,
@@ -3220,6 +3238,9 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
                     };
                 }
                 GamePhase::ClaimPosition { anchor } => {
+                    if combat_stale {
+                        return StrategicPosture::Advance { target_pos };
+                    }
                     if params.enable_poke_and_screen
                         && snapshot.our_ranged_value > 0
                         && dist_to_target <= snapshot.our_max_range_wu + 4 * WORLD_UNITS_PER_CELL
@@ -3241,7 +3262,20 @@ fn evaluate_body_count_posture_with_plan<W: BotWorldView + ?Sized>(
                         threat_pos: primary_threat,
                     };
                 }
-                GamePhase::SkirmishAndTrade | GamePhase::ProtectLead => {
+                GamePhase::SkirmishAndTrade => {
+                    if params.enable_poke_and_screen && snapshot.our_ranged_value > 0 {
+                        return make_poke();
+                    }
+                    let not_outnumbered = strongest_enemy == 0
+                        || i64::from(snapshot.our_value) * 100
+                            >= i64::from(strongest_enemy)
+                                * i64::from(params.ffa_hold_value_ratio_pct);
+                    if not_outnumbered || combat_stale {
+                        return StrategicPosture::Advance { target_pos };
+                    }
+                    return make_hold();
+                }
+                GamePhase::ProtectLead => {
                     if params.enable_poke_and_screen && snapshot.our_ranged_value > 0 {
                         return make_poke();
                     }
@@ -3561,6 +3595,7 @@ fn is_enemy_aoe_nearby(snapshot: &WorldSnapshot, pos: (i32, i32), radius_wu: i32
 #[allow(clippy::too_many_arguments)]
 fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
     world: &W,
+    tick: u32,
     bot_team: i16,
     params: &BotParams,
     snapshot: &WorldSnapshot,
@@ -3575,6 +3610,7 @@ fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
     let Some(hill_pos) = select_hill_flag(world, bot_team, snapshot.army_center) else {
         return evaluate_body_count_posture_with_plan(
             world,
+            tick,
             params,
             snapshot,
             terrain,
@@ -3587,6 +3623,30 @@ fn evaluate_koth_posture<W: BotWorldView + ?Sized>(
         );
     };
     let threat_pos = nearest_enemy_position(snapshot, hill_pos).unwrap_or(primary_threat);
+
+    if active_enemy_teams == 1 {
+        let we_hold_hill = (0..world.objective_flag_count())
+            .filter_map(|i| world.objective_flag(i))
+            .any(|f| f.position == hill_pos && f.holder_team == bot_team);
+        let enemy_value: i32 = snapshot.enemy_by_team.values().copied().sum();
+        let enemy_far_from_hill = distance2d(threat_pos.0 - hill_pos.0, threat_pos.1 - hill_pos.1)
+            > KOTH_APPROACH_RADIUS_WU;
+        let uncontested_ticks = game_plan
+            .and_then(|gp| gp.koth_uncontested_since_tick)
+            .map_or(0, |since| tick.saturating_sub(since));
+        let behind_or_tied =
+            game_plan.is_some_and(|gp| gp.koth_our_hold_ticks <= gp.koth_enemy_hold_ticks);
+        let has_value_lead = snapshot.our_value >= enemy_value;
+        if we_hold_hill
+            && enemy_far_from_hill
+            && uncontested_ticks > KOTH_STALEMATE_TICKS
+            && (behind_or_tied || has_value_lead)
+        {
+            return StrategicPosture::Advance {
+                target_pos: threat_pos,
+            };
+        }
+    }
 
     if active_enemy_teams >= 2 {
         let we_hold_hill = (0..world.objective_flag_count())
@@ -3833,6 +3893,7 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
     let Some(hill_pos) = select_hill_flag(world, bot_team, snapshot.army_center) else {
         return evaluate_body_count_posture_with_plan(
             world,
+            tick,
             params,
             snapshot,
             terrain,
@@ -3885,8 +3946,19 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         };
     }
 
+    let nearest_enemy_dist = distance2d(
+        primary_threat.0 - snapshot.army_center.0,
+        primary_threat.1 - snapshot.army_center.1,
+    );
+    let emergency_contact = nearest_enemy_dist <= EMERGENCY_CONTACT_DIST_WU;
+    let stage_entered_tick = game_plan.and_then(|gp| gp.lmoth_stage_entered_tick);
+    let control_entered_tick = game_plan.and_then(|gp| gp.lmoth_control_entered_tick);
+    let currently_staging = stage_entered_tick.is_some();
+
     let hill_watch_radius = LMOTH_CAPTURE_RADIUS + 5 * WORLD_UNITS_PER_CELL;
+    let exit_watch_radius = hill_watch_radius + LMOTH_HILL_WATCH_EXIT_HYSTERESIS_WU;
     let mut rival_teams_on_hill = Vec::new();
+    let mut rival_teams_near_hill = Vec::new();
     let mut enemy_value_on_hill = 0i32;
     for cluster in &snapshot.enemy_clusters {
         let d = distance2d(cluster.center.0 - hill_pos.0, cluster.center.1 - hill_pos.1);
@@ -3895,6 +3967,12 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
             if !rival_teams_on_hill.contains(&cluster.team) {
                 rival_teams_on_hill.push(cluster.team);
             }
+        }
+        if currently_staging
+            && d <= exit_watch_radius
+            && !rival_teams_near_hill.contains(&cluster.team)
+        {
+            rival_teams_near_hill.push(cluster.team);
         }
     }
 
@@ -3909,8 +3987,30 @@ fn evaluate_lmoth_posture<W: BotWorldView + ?Sized>(
         )
     };
 
-    if active_enemy_teams >= 2 && rival_teams_on_hill.len() >= 2 {
+    if let Some(entered) = stage_entered_tick
+        && (emergency_contact || tick.saturating_sub(entered) < LMOTH_STAGE_HOLD_TICKS)
+    {
         return make_stage_outside_hill();
+    }
+
+    let rivals_brawling_on_hill = if currently_staging {
+        rival_teams_near_hill.len() >= 2
+    } else {
+        rival_teams_on_hill.len() >= 2
+    };
+    if active_enemy_teams >= 2 && rivals_brawling_on_hill {
+        return make_stage_outside_hill();
+    }
+
+    if let Some(entered) = control_entered_tick
+        && !emergency_contact
+        && tick.saturating_sub(entered) < LMOTH_CONTROL_HOLD_TICKS
+    {
+        return StrategicPosture::ControlHill {
+            hill_pos,
+            capture_radius: LMOTH_CAPTURE_RADIUS,
+            threat_pos,
+        };
     }
 
     let multi_ffa_early_stage = !rival_teams_on_hill.is_empty()
@@ -5189,6 +5289,22 @@ fn is_sandwiched_in_ffa(snapshot: &WorldSnapshot) -> bool {
     false
 }
 
+fn rivals_actively_brawling(snapshot: &WorldSnapshot) -> bool {
+    for (i, a) in snapshot.enemy_clusters.iter().enumerate() {
+        for b in snapshot.enemy_clusters.iter().skip(i + 1) {
+            if a.team == b.team {
+                continue;
+            }
+            if distance2d(a.center.0 - b.center.0, a.center.1 - b.center.1)
+                <= FFA_CLASH_PAIR_DIST_WU
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn rivals_closer_to_each_other_than_us(snapshot: &WorldSnapshot) -> bool {
     let mut best_rival_pair: Option<i32> = None;
     for (i, a) in snapshot.enemy_clusters.iter().enumerate() {
@@ -6000,6 +6116,7 @@ mod tests {
     };
 
     struct LmothTestWorld {
+        game_type: i16,
         game_timer: i32,
         units: Vec<UnitView>,
         flags: Vec<ObjectiveFlagView>,
@@ -6008,6 +6125,7 @@ mod tests {
     impl LmothTestWorld {
         fn new(game_timer: i32, hill_pos: (i32, i32), holder_team: i16) -> Self {
             Self {
+                game_type: GAME_TYPE_LAST_MAN_ON_THE_HILL,
                 game_timer,
                 units: Vec::new(),
                 flags: vec![ObjectiveFlagView {
@@ -6019,6 +6137,22 @@ mod tests {
                     object_identifier: 0,
                     touched_mask: 0,
                 }],
+            }
+        }
+
+        fn body_count(game_timer: i32) -> Self {
+            Self {
+                game_type: GAME_TYPE_BODY_COUNT,
+                game_timer,
+                units: Vec::new(),
+                flags: Vec::new(),
+            }
+        }
+
+        fn koth(game_timer: i32, hill_pos: (i32, i32), holder_team: i16) -> Self {
+            Self {
+                game_type: GAME_TYPE_KING_OF_THE_HILL,
+                ..Self::new(game_timer, hill_pos, holder_team)
             }
         }
 
@@ -6072,7 +6206,7 @@ mod tests {
         }
 
         fn game_type(&self) -> i16 {
-            GAME_TYPE_LAST_MAN_ON_THE_HILL
+            self.game_type
         }
 
         fn game_state(&self) -> i16 {
@@ -6408,6 +6542,242 @@ mod tests {
                 }
             ),
             "outnumbered PatientThirdParty should still stage carefully, got {patient_posture:?}"
+        );
+    }
+
+    fn eval_with_game_plan(
+        world: &LmothTestWorld,
+        tick: u32,
+        params: &BotParams,
+        game_plan: &GamePlan,
+    ) -> StrategicPosture {
+        let mut roles = RoleCache::default();
+        let terrain = TerrainGrid::from_world_view(world);
+        let snapshot = build_world_snapshot_view(world, &mut roles, 0, 0);
+        let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+        let mut rng = BotRng::new(42, 1);
+        evaluate_strategic_plan_view_with_plan(
+            world,
+            tick,
+            0,
+            params,
+            &snapshot,
+            &terrain,
+            &influence,
+            &mut roles,
+            &TacticalPolicyNet::TRAINED_V3,
+            Some(game_plan),
+            &mut rng,
+        )
+        .posture
+    }
+
+    #[test]
+    fn lmoth_stage_hysteresis_prevents_border_yoyo_and_allows_urgent_bypasses() {
+        let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS * 2 + 4_000, hill_center(), -1);
+        world.add_unit(0, (4, 24), 400);
+        world.add_unit(0, (5, 24), 400);
+        world.add_unit(1, (24, 24), 400);
+        world.add_unit(2, (33, 24), 400);
+
+        let mut gp = GamePlan::new(GameDoctrine::WideFlankPincer, 0, 480);
+        gp.active_play_start_tick = Some(0);
+        gp.phase = GamePhase::DecisiveCommit { target_team: None };
+
+        let t0 = LMOTH_OPENING_STAGE_TICKS + 60;
+        let initial = eval_with_game_plan(&world, t0, &BotParams::HARD, &gp);
+        assert!(
+            matches!(initial, StrategicPosture::StageOutsideHill { .. }),
+            "expected initial StageOutsideHill with 2 rivals inside watch radius, got {initial:?}"
+        );
+        gp.record_posture(initial, t0);
+
+        world.units[3].position = (
+            36 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+            24 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+        );
+        let after_hold = eval_with_game_plan(
+            &world,
+            t0 + LMOTH_STAGE_HOLD_TICKS + 60,
+            &BotParams::HARD,
+            &gp,
+        );
+        assert!(
+            matches!(after_hold, StrategicPosture::StageOutsideHill { .. }),
+            "wider exit hysteresis radius must keep bot staged instead of yo-yoing, got {after_hold:?}"
+        );
+
+        world.units[2].position = (44 * WORLD_UNITS_PER_CELL, 8 * WORLD_UNITS_PER_CELL);
+        world.units[3].position = (44 * WORLD_UNITS_PER_CELL, 40 * WORLD_UNITS_PER_CELL);
+        let during_hold = eval_with_game_plan(&world, t0 + 60, &BotParams::HARD, &gp);
+        assert!(
+            matches!(during_hold, StrategicPosture::StageOutsideHill { .. }),
+            "minimum hold window must suppress immediate flip to ControlHill, got {during_hold:?}"
+        );
+
+        let after_clear = eval_with_game_plan(
+            &world,
+            t0 + LMOTH_STAGE_HOLD_TICKS + 60,
+            &BotParams::HARD,
+            &gp,
+        );
+        assert!(
+            matches!(after_clear, StrategicPosture::ControlHill { .. }),
+            "expected clean transition to ControlHill once hold expires and rivals clear, got {after_clear:?}"
+        );
+
+        let mut endgame_world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS - 100, hill_center(), -1);
+        endgame_world.add_unit(0, (4, 24), 400);
+        endgame_world.add_unit(1, (24, 24), 400);
+        endgame_world.add_unit(2, (25, 24), 400);
+        let endgame_posture = eval_with_game_plan(&endgame_world, t0 + 60, &BotParams::HARD, &gp);
+        assert!(
+            matches!(endgame_posture, StrategicPosture::CommitHill { .. }),
+            "endgame must bypass staging hold, got {endgame_posture:?}"
+        );
+
+        let mut held_world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS * 2 + 4_000, hill_center(), 0);
+        held_world.add_unit(0, (24, 24), 400);
+        held_world.add_unit(1, (44, 8), 400);
+        held_world.add_unit(2, (44, 40), 400);
+        let held_posture = eval_with_game_plan(&held_world, t0 + 60, &BotParams::HARD, &gp);
+        assert!(
+            matches!(held_posture, StrategicPosture::ControlHill { .. }),
+            "holding the hill must bypass staging hold, got {held_posture:?}"
+        );
+    }
+
+    #[test]
+    fn body_count_equal_ffa_stalemate_breaker_and_easy_skirmish_advance() {
+        let mut spread_world = LmothTestWorld::body_count(10_000);
+        spread_world.add_unit(0, (6, 6), 400);
+        spread_world.add_unit(0, (7, 6), 400);
+        spread_world.add_unit(1, (40, 6), 400);
+        spread_world.add_unit(1, (41, 6), 400);
+        spread_world.add_unit(2, (6, 40), 400);
+        spread_world.add_unit(2, (7, 40), 400);
+        spread_world.add_unit(3, (40, 40), 400);
+        spread_world.add_unit(3, (41, 40), 400);
+
+        let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+        gp.active_play_start_tick = Some(0);
+        gp.last_combat_tick = Some(0);
+        gp.phase = GamePhase::SkirmishAndTrade;
+
+        let spread_posture = eval_with_game_plan(&spread_world, 600, &BotParams::NORMAL, &gp);
+        assert!(
+            matches!(spread_posture, StrategicPosture::Advance { .. }),
+            "equal-strength 4-team FFA with spread non-brawling rivals should advance, got {spread_posture:?}"
+        );
+
+        let mut brawl_world = LmothTestWorld::body_count(10_000);
+        brawl_world.add_unit(0, (6, 6), 400);
+        brawl_world.add_unit(0, (7, 6), 400);
+        brawl_world.add_unit(1, (26, 24), 400);
+        brawl_world.add_unit(1, (27, 24), 400);
+        brawl_world.add_unit(2, (30, 24), 400);
+        brawl_world.add_unit(2, (31, 24), 400);
+        brawl_world.add_unit(3, (40, 6), 400);
+        brawl_world.add_unit(3, (41, 6), 400);
+
+        let early_brawl = eval_with_game_plan(&brawl_world, 600, &BotParams::NORMAL, &gp);
+        assert!(
+            matches!(early_brawl, StrategicPosture::HoldHighGround { .. }),
+            "early active rival brawl should hold patiently, got {early_brawl:?}"
+        );
+        let stale_brawl = eval_with_game_plan(
+            &brawl_world,
+            BODY_COUNT_STALEMATE_TICKS + 60,
+            &BotParams::NORMAL,
+            &gp,
+        );
+        assert!(
+            matches!(stale_brawl, StrategicPosture::Advance { .. }),
+            "sustained combat inactivity must break HoldHighGround stalemate, got {stale_brawl:?}"
+        );
+
+        let mut easy_world = LmothTestWorld::body_count(10_000);
+        easy_world.add_unit(0, (8, 24), 400);
+        easy_world.add_unit(0, (9, 24), 400);
+        easy_world.add_unit(1, (38, 24), 400);
+        easy_world.add_unit(1, (39, 24), 400);
+        let easy_posture = eval_with_game_plan(&easy_world, 600, &BotParams::EASY, &gp);
+        assert!(
+            matches!(easy_posture, StrategicPosture::Advance { .. }),
+            "easy SkirmishAndTrade when not outnumbered should advance, got {easy_posture:?}"
+        );
+    }
+
+    #[test]
+    fn koth_one_v_one_stalemate_breaker_advances_when_uncontested_and_ahead_or_behind() {
+        let mut world = LmothTestWorld::koth(12_000, hill_center(), 0);
+        world.add_unit(0, (24, 24), 400);
+        world.add_unit(0, (25, 24), 400);
+        world.add_unit(1, (44, 44), 400);
+
+        let mut gp = GamePlan::new(GameDoctrine::WideFlankPincer, 0, 480);
+        gp.active_play_start_tick = Some(0);
+        gp.koth_uncontested_since_tick = Some(1_000);
+        gp.koth_our_hold_ticks = 600;
+        gp.koth_enemy_hold_ticks = 0;
+
+        let before = eval_with_game_plan(
+            &world,
+            1_000 + KOTH_STALEMATE_TICKS,
+            &BotParams::NORMAL,
+            &gp,
+        );
+        assert!(
+            matches!(before, StrategicPosture::ControlHill { .. }),
+            "should hold hill before KotH stalemate window elapses, got {before:?}"
+        );
+
+        let after_lead = eval_with_game_plan(
+            &world,
+            1_000 + KOTH_STALEMATE_TICKS + 60,
+            &BotParams::NORMAL,
+            &gp,
+        );
+        assert!(
+            matches!(after_lead, StrategicPosture::Advance { .. }),
+            "uncontested 1v1 KotH holder with value lead should advance after stalemate window, got {after_lead:?}"
+        );
+
+        world.add_unit(1, (44, 43), 400);
+        world.add_unit(1, (43, 44), 400);
+        let weaker_ahead = eval_with_game_plan(
+            &world,
+            1_000 + KOTH_STALEMATE_TICKS + 60,
+            &BotParams::NORMAL,
+            &gp,
+        );
+        assert!(
+            matches!(weaker_ahead, StrategicPosture::ControlHill { .. }),
+            "weaker 1v1 KotH holder ahead on hill time should keep defending hill, got {weaker_ahead:?}"
+        );
+
+        gp.koth_enemy_hold_ticks = 1_200;
+        let weaker_behind = eval_with_game_plan(
+            &world,
+            1_000 + KOTH_STALEMATE_TICKS + 60,
+            &BotParams::NORMAL,
+            &gp,
+        );
+        assert!(
+            matches!(weaker_behind, StrategicPosture::Advance { .. }),
+            "1v1 KotH holder behind on hill time should advance after stalemate window, got {weaker_behind:?}"
+        );
+
+        world.units[2].position = (28 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+        let enemy_near = eval_with_game_plan(
+            &world,
+            1_000 + KOTH_STALEMATE_TICKS + 60,
+            &BotParams::NORMAL,
+            &gp,
+        );
+        assert!(
+            matches!(enemy_near, StrategicPosture::ControlHill { .. }),
+            "approaching enemy must keep bot defending hill, got {enemy_near:?}"
         );
     }
 }

@@ -477,7 +477,7 @@ impl BotBrain {
                     &influence,
                 );
             }
-            self.strategic_plan = Some(strategy::evaluate_strategic_plan_view_with_plan(
+            let evaluated = strategy::evaluate_strategic_plan_view_with_plan(
                 world,
                 tick,
                 identity.team,
@@ -489,7 +489,11 @@ impl BotBrain {
                 &self.policy,
                 self.game_plan.as_ref(),
                 &mut self.rng,
-            ));
+            );
+            if let Some(gp) = self.game_plan.as_mut() {
+                gp.record_posture(evaluated.posture, tick);
+            }
+            self.strategic_plan = Some(evaluated);
         }
 
         if due_micro {

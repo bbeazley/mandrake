@@ -7,7 +7,8 @@ use crate::bot::policy::{is_lmoth_endgame_override_view, select_primary_objectiv
 use crate::bot::rng::BotRng;
 use crate::bot::strategy::{
     GAME_TYPE_ASSASSIN, GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL,
-    GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_TERRITORIES, WorldSnapshot,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_TERRITORIES, KOTH_CAPTURE_RADIUS, StrategicPosture,
+    WorldSnapshot,
 };
 use crate::bot::terrain::{InfluenceGrid, TerrainGrid};
 use crate::bot::world::BotWorldView;
@@ -20,6 +21,11 @@ pub const CLAIM_ARRIVAL_DIST_WU: i32 = 6 * WORLD_UNITS_PER_CELL;
 pub const FFA_CLASH_PAIR_DIST_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
 pub const FFA_CLASH_VALUE_LOSS_MIN: i32 = 150;
 pub const FFA_MULTI_CLASH_VALUE_LOSS_MIN: i32 = 300;
+pub const BODY_COUNT_STALEMATE_TICKS: u32 = 1_200;
+pub const KOTH_STALEMATE_TICKS: u32 = 1_200;
+pub const KOTH_APPROACH_RADIUS_WU: i32 = KOTH_CAPTURE_RADIUS + 12 * WORLD_UNITS_PER_CELL;
+pub const LMOTH_STAGE_HOLD_TICKS: u32 = 300;
+pub const LMOTH_CONTROL_HOLD_TICKS: u32 = 180;
 const MAJOR_ARMY_LOSS_PCT: i32 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,6 +83,13 @@ pub struct GamePlan {
     pub prev_enemy_by_team: BTreeMap<i16, i32>,
     pub prev_our_value: i32,
     pub active_play_start_tick: Option<u32>,
+    pub last_update_tick: Option<u32>,
+    pub last_combat_tick: Option<u32>,
+    pub lmoth_stage_entered_tick: Option<u32>,
+    pub lmoth_control_entered_tick: Option<u32>,
+    pub koth_our_hold_ticks: u32,
+    pub koth_enemy_hold_ticks: u32,
+    pub koth_uncontested_since_tick: Option<u32>,
 }
 
 impl GamePlan {
@@ -89,11 +102,45 @@ impl GamePlan {
             prev_enemy_by_team: BTreeMap::new(),
             prev_our_value: 0,
             active_play_start_tick: None,
+            last_update_tick: None,
+            last_combat_tick: None,
+            lmoth_stage_entered_tick: None,
+            lmoth_control_entered_tick: None,
+            koth_our_hold_ticks: 0,
+            koth_enemy_hold_ticks: 0,
+            koth_uncontested_since_tick: None,
         }
     }
 
     pub fn is_committed(&self, tick: u32) -> bool {
         tick.saturating_sub(self.phase_entered_tick) < self.min_commit_ticks
+    }
+
+    pub fn is_combat_stale(&self, tick: u32, window_ticks: u32) -> bool {
+        self.last_combat_tick
+            .or(self.active_play_start_tick)
+            .is_some_and(|t| tick.saturating_sub(t) >= window_ticks)
+    }
+
+    pub fn record_posture(&mut self, posture: StrategicPosture, tick: u32) {
+        match posture {
+            StrategicPosture::StageOutsideHill { .. } => {
+                if self.lmoth_stage_entered_tick.is_none() {
+                    self.lmoth_stage_entered_tick = Some(tick);
+                }
+                self.lmoth_control_entered_tick = None;
+            }
+            StrategicPosture::ControlHill { .. } => {
+                if self.lmoth_control_entered_tick.is_none() {
+                    self.lmoth_control_entered_tick = Some(tick);
+                }
+                self.lmoth_stage_entered_tick = None;
+            }
+            _ => {
+                self.lmoth_stage_entered_tick = None;
+                self.lmoth_control_entered_tick = None;
+            }
+        }
     }
 
     fn transition(&mut self, next: GamePhase, tick: u32) {
@@ -346,11 +393,23 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         }
     };
 
+    let dt = plan
+        .last_update_tick
+        .map_or(0, |prev| tick.saturating_sub(prev));
+    plan.last_update_tick = Some(tick);
+
     let third_party = detect_third_party_opportunity(snapshot, &plan.prev_enemy_by_team);
     let our_drop = plan.prev_our_value.saturating_sub(snapshot.our_value);
     let major_army_drop = plan.prev_our_value > 0
         && i64::from(our_drop) * 100
             >= i64::from(plan.prev_our_value) * i64::from(MAJOR_ARMY_LOSS_PCT);
+    let had_prev_state = plan.prev_our_value > 0 || !plan.prev_enemy_by_team.is_empty();
+    let our_value_changed = had_prev_state && snapshot.our_value != plan.prev_our_value;
+    let any_enemy_damaged = had_prev_state
+        && plan.prev_enemy_by_team.iter().any(|(&team, &prev_val)| {
+            let cur_val = snapshot.enemy_by_team.get(&team).copied().unwrap_or(0);
+            cur_val < prev_val
+        });
 
     plan.prev_enemy_by_team = snapshot.enemy_by_team.clone();
     plan.prev_our_value = snapshot.our_value;
@@ -361,6 +420,46 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         nearest_enemy_dist_and_team(snapshot);
     let (friendly_count, distinct_roles) = friendly_composition_stats(snapshot);
     let close_contact = nearest_enemy_dist <= EMERGENCY_CONTACT_DIST_WU;
+    let our_combat_happened = our_value_changed || close_contact;
+    let combat_happened = our_combat_happened || any_enemy_damaged;
+    if our_combat_happened {
+        plan.last_combat_tick = Some(tick);
+    } else if plan.last_combat_tick.is_none() {
+        plan.last_combat_tick = Some(start_tick);
+    }
+
+    if world.game_type() == GAME_TYPE_KING_OF_THE_HILL {
+        let mut our_hill = None;
+        let mut enemy_holds_any = false;
+        for i in 0..world.objective_flag_count() {
+            let Some(flag) = world.objective_flag(i) else {
+                continue;
+            };
+            if flag.holder_team == bot_team {
+                our_hill = Some(flag.position);
+            } else if flag.holder_team >= 0 && !world.teams_are_allied(bot_team, flag.holder_team) {
+                enemy_holds_any = true;
+            }
+        }
+        if let Some(hill_pos) = our_hill {
+            plan.koth_our_hold_ticks = plan.koth_our_hold_ticks.saturating_add(dt);
+            let enemy_approaching_hill = snapshot.enemy_points.iter().any(|&(pos, _)| {
+                distance2d(pos.0 - hill_pos.0, pos.1 - hill_pos.1) <= KOTH_APPROACH_RADIUS_WU
+            });
+            if !enemy_approaching_hill && !combat_happened {
+                if plan.koth_uncontested_since_tick.is_none() {
+                    plan.koth_uncontested_since_tick = Some(tick);
+                }
+            } else {
+                plan.koth_uncontested_since_tick = None;
+            }
+        } else {
+            if enemy_holds_any {
+                plan.koth_enemy_hold_ticks = plan.koth_enemy_hold_ticks.saturating_add(dt);
+            }
+            plan.koth_uncontested_since_tick = None;
+        }
+    }
     let enemy_on_high_ground = nearest_enemy_pos.is_some_and(|epos| {
         let sample_dz = world.sample_ground_z(epos) - world.sample_ground_z(snapshot.army_center);
         let terrain_dz = terrain.tile_at_world(epos.0, epos.1).mean_z
@@ -490,6 +589,9 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
     }
 
     let committed = plan.is_committed(tick);
+    let body_count_stale = world.game_type() == GAME_TYPE_BODY_COUNT
+        && !protect_lead
+        && plan.is_combat_stale(tick, BODY_COUNT_STALEMATE_TICKS);
 
     match plan.phase {
         GamePhase::OpeningFormUp => {}
@@ -498,7 +600,14 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
                 snapshot.army_center.0 - anchor.0,
                 snapshot.army_center.1 - anchor.1,
             );
-            if dist_to_anchor <= CLAIM_ARRIVAL_DIST_WU && !committed {
+            if !committed && body_count_stale {
+                plan.transition(
+                    GamePhase::DecisiveCommit {
+                        target_team: nearest_enemy_team,
+                    },
+                    tick,
+                );
+            } else if dist_to_anchor <= CLAIM_ARRIVAL_DIST_WU && !committed {
                 let next = if protect_lead {
                     GamePhase::ProtectLead
                 } else if matches!(
@@ -520,6 +629,13 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
             if !committed {
                 if protect_lead {
                     plan.transition(GamePhase::ProtectLead, tick);
+                } else if body_count_stale {
+                    plan.transition(
+                        GamePhase::DecisiveCommit {
+                            target_team: nearest_enemy_team,
+                        },
+                        tick,
+                    );
                 } else {
                     let strong_advantage = strongest_enemy > 0
                         && i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 115;
@@ -572,10 +688,12 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
             } else if !committed {
                 if protect_lead && plan.doctrine != GameDoctrine::TempoPush {
                     plan.transition(GamePhase::ProtectLead, tick);
-                } else if enemy_uphill_hold
-                    || (strongest_enemy > 0
-                        && i64::from(snapshot.our_value) * 100 < i64::from(strongest_enemy) * 85
-                        && !close_contact)
+                } else if !body_count_stale
+                    && (enemy_uphill_hold
+                        || (strongest_enemy > 0
+                            && i64::from(snapshot.our_value) * 100
+                                < i64::from(strongest_enemy) * 85
+                            && !close_contact))
                 {
                     plan.transition(GamePhase::SkirmishAndTrade, tick);
                 }
