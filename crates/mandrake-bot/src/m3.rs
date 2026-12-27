@@ -836,6 +836,27 @@ impl BotWorldView for M3WorldView<'_> {
             already_applied: state.unit_trading_applied,
         })
     }
+
+    fn team_damage_score(&self, team: i16) -> Option<(i32, i32)> {
+        use mandrake_m3_sim::statistics::M3_MAX_STAT_TEAMS;
+        let t = usize::try_from(team).ok()?;
+        if t >= M3_MAX_STAT_TEAMS {
+            return None;
+        }
+        let mut inflicted = 0i32;
+        let mut suffered = 0i32;
+        for other in 0..M3_MAX_STAT_TEAMS {
+            if other == t {
+                let self_dmg = self.sim.statistics.totals.damage[t][t];
+                inflicted = inflicted.saturating_sub(self_dmg);
+                suffered = suffered.saturating_add(self_dmg);
+            } else {
+                inflicted = inflicted.saturating_add(self.sim.statistics.totals.damage[t][other]);
+                suffered = suffered.saturating_add(self.sim.statistics.totals.damage[other][t]);
+            }
+        }
+        Some((inflicted, suffered))
+    }
 }
 
 impl BotCommandEncoder for M3WorldView<'_> {

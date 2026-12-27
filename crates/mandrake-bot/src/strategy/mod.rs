@@ -38,6 +38,9 @@ pub use allocator::{
     allocate_squad_tasks_view, build_allocator_squads_view, marginal_objective_utility,
     role_task_affinity,
 };
+pub(crate) use formation_spacing::{
+    DetonatorPocketQuery, best_detonator_strike_pocket, detonator_segment_clear_of_friendlies,
+};
 pub use lookahead::{
     LOOKAHEAD_HORIZON_TICKS, LookaheadCtx, LookaheadOutcome, evaluate_squad_task_lookahead_view,
 };
@@ -229,6 +232,7 @@ pub struct SquadOrderMemory {
     pub task_entered_tick: u32,
     pub last_goal: Option<(i32, i32)>,
     pub last_facing: u16,
+    pub last_formation: Option<i16>,
     pub last_tick: u32,
     pub unit_count: usize,
 }

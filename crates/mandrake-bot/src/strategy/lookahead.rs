@@ -679,15 +679,36 @@ fn compute_aoe_and_choke_penalty<W: BotWorldView + ?Sized>(
         (squad.center.0 + projected_pos.0) / 2,
         (squad.center.1 + projected_pos.1) / 2,
     );
-    let nearby_aoe = ctx
-        .snapshot
-        .enemy_aoe_positions
-        .iter()
-        .filter(|&&ep| {
-            distance2d(ep.0 - projected_pos.0, ep.1 - projected_pos.1) <= aoe_check_radius
-                || distance2d(ep.0 - mid_pos.0, ep.1 - mid_pos.1) <= aoe_check_radius
-        })
-        .count();
+    let mut nearby_aoe = 0usize;
+    let mut all_aoe_minor_decoys = true;
+    for &ep in &ctx.snapshot.enemy_aoe_positions {
+        if distance2d(ep.0 - projected_pos.0, ep.1 - projected_pos.1) <= aoe_check_radius
+            || distance2d(ep.0 - mid_pos.0, ep.1 - mid_pos.1) <= aoe_check_radius
+        {
+            nearby_aoe += 1;
+            let is_decoy = ctx
+                .snapshot
+                .enemy_clusters
+                .iter()
+                .find(|c| {
+                    distance2d(c.center.0 - ep.0, c.center.1 - ep.1) <= 8 * WORLD_UNITS_PER_CELL
+                })
+                .is_some_and(|c| {
+                    let team_total = ctx
+                        .snapshot
+                        .enemy_by_team
+                        .get(&c.team)
+                        .copied()
+                        .unwrap_or(c.combat_value);
+                    c.members.len() <= 2
+                        && i64::from(c.combat_value) * 3 < i64::from(team_total)
+                        && i64::from(c.combat_value) * 4 < i64::from(ctx.snapshot.our_value)
+                });
+            if !is_decoy {
+                all_aoe_minor_decoys = false;
+            }
+        }
+    }
     if nearby_aoe == 0 {
         return 0;
     }
@@ -716,9 +737,18 @@ fn compute_aoe_and_choke_penalty<W: BotWorldView + ?Sized>(
 
     if task.tight_ring && squad.unit_count >= 2 {
         let clump_units = squad.unit_count.min(8) as i32;
-        penalty = penalty.saturating_add(
-            ((ctx.params.trade_choke_aoe_penalty * clump_units) / 5).saturating_mul(aoe_mult),
-        );
+        let raw_clump_pen =
+            ((ctx.params.trade_choke_aoe_penalty * clump_units) / 5).saturating_mul(aoe_mult);
+        let clump_pen = if task.kind == SquadTaskKind::HoldZone
+            && !task.forbid_kiting_exit
+            && min_passable >= 750
+            && all_aoe_minor_decoys
+        {
+            raw_clump_pen.min(ctx.params.trade_choke_aoe_penalty / 2)
+        } else {
+            raw_clump_pen
+        };
+        penalty = penalty.saturating_add(clump_pen);
     }
 
     penalty

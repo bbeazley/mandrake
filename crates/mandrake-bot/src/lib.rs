@@ -47,10 +47,11 @@ pub use myth2::{
 };
 pub use params::{BotDifficulty, BotParams, ParamSpec, TUNABLE_I32_PARAMS};
 pub use plan::{
-    CLAIM_ARRIVAL_DIST_WU, DEFAULT_MIN_COMMIT_TICKS, EMERGENCY_CONTACT_DIST_WU,
-    FFA_CLASH_PAIR_DIST_WU, FFA_CLASH_VALUE_LOSS_MIN, GameDoctrine, GamePhase, GamePlan,
-    OPENING_FORM_UP_TICKS, OPENING_SKIP_ENEMY_DIST_WU, ThirdPartyOpportunity,
-    detect_third_party_opportunity, select_doctrine, update_game_plan,
+    BODY_COUNT_STALEMATE_TICKS, BODY_COUNT_TRAILING_STALEMATE_TICKS, CLAIM_ARRIVAL_DIST_WU,
+    DEFAULT_MIN_COMMIT_TICKS, EMERGENCY_CONTACT_DIST_WU, FFA_CLASH_PAIR_DIST_WU,
+    FFA_CLASH_VALUE_LOSS_MIN, GameDoctrine, GamePhase, GamePlan, OPENING_FORM_UP_TICKS,
+    OPENING_SKIP_ENEMY_DIST_WU, ThirdPartyOpportunity, detect_third_party_opportunity,
+    select_doctrine, update_game_plan,
 };
 pub use policy::{
     DEFAULT_TASK_B1, DEFAULT_TASK_W1, DEFAULT_TASK_W2, FormationChoice, MASKED_LOGIT, MacroAction,

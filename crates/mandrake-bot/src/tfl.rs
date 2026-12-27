@@ -852,6 +852,65 @@ impl BotWorldView for TflWorldView<'_> {
             already_applied: false,
         })
     }
+
+    fn team_damage_score(&self, team: i16) -> Option<(i32, i32)> {
+        let team_idx = usize::try_from(team).ok()?;
+        if team_idx >= self.sim.statistics.team_data.len() {
+            return None;
+        }
+        let mut player_teams = [-1i16; 16];
+        for (idx, p) in self
+            .sim
+            .data
+            .film
+            .header
+            .players
+            .iter()
+            .enumerate()
+            .take(16)
+        {
+            if let Ok(net_id) = u8::try_from(p.net_id)
+                && let Some((p_idx, p_team)) = self.sim.player_team_for_net_id(net_id)
+                && let Ok(pi) = usize::try_from(p_idx)
+                && pi < 16
+            {
+                player_teams[pi] = p_team;
+            } else {
+                player_teams[idx] = p.team;
+            }
+        }
+        let mut inflicted = 0i32;
+        let mut suffered = 0i32;
+        for att in 0..16usize {
+            let Some(row) = self.sim.statistics.totals.rows.get(att) else {
+                continue;
+            };
+            for vic in 0..16usize {
+                let d = row[vic];
+                if d == 0 {
+                    continue;
+                }
+                if player_teams[att] == team {
+                    if player_teams[vic] == team {
+                        inflicted = inflicted.saturating_sub(d);
+                    } else if player_teams[vic] >= 0 {
+                        inflicted = inflicted.saturating_add(d);
+                    }
+                }
+                if player_teams[vic] == team {
+                    suffered = suffered.saturating_add(d);
+                }
+            }
+        }
+        if let Some(no_att_row) = self.sim.statistics.totals.rows.get(16) {
+            for vic in 0..16usize {
+                if player_teams[vic] == team {
+                    suffered = suffered.saturating_add(no_att_row[vic]);
+                }
+            }
+        }
+        Some((inflicted, suffered))
+    }
 }
 
 impl BotCommandEncoder for TflWorldView<'_> {

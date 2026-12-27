@@ -9,7 +9,7 @@ use crate::commands::{
     FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
 };
 use crate::params::BotParams;
-use crate::roles::{RoleCache, UnitRole};
+use crate::roles::{RoleCache, UnitProfile, UnitRole};
 use crate::strategy::WorldSnapshot;
 use crate::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
 use crate::world::BotWorldView;
@@ -25,10 +25,34 @@ pub(super) struct GoalSeparationSpec<'a> {
 }
 
 pub(super) struct DetonatorGoalSpec<'a> {
+    pub bot_team: i16,
+    pub worth_ratio_pct: i32,
     pub front_anchor: (i32, i32),
     pub threat_pos: (i32, i32),
     pub friendly_anchors: &'a [(i32, i32)],
     pub hold_detonators: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DetonatorStrikePocket {
+    pub pos: (i32, i32),
+    pub enemy_val: i32,
+    pub enemy_count: usize,
+    pub core_friendly_val: i32,
+    pub fringe_friendly_val: i32,
+    pub weighted_friendly: i32,
+}
+
+pub(crate) struct DetonatorPocketQuery<'a> {
+    pub det_slot: Option<usize>,
+    pub det_pos: (i32, i32),
+    pub det_profile: UnitProfile,
+    pub bot_team: i16,
+    pub friendly_anchor: (i32, i32),
+    pub worth_ratio_pct: i32,
+    pub max_dist_from_anchor_wu: i32,
+    pub snapshot: &'a WorldSnapshot,
+    pub terrain: &'a TerrainGrid,
 }
 
 pub(super) fn safe_ranged_standoff_wu(ranged_max_range: i32) -> i32 {
@@ -66,20 +90,41 @@ pub(super) fn melee_under_ranged_threat(
 pub(super) const STALLED_SQUAD_REISSUE_TICKS: u32 = 180;
 pub(super) const STALLED_SQUAD_GOAL_TOLERANCE_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
 
-pub(super) fn should_send_squad_move(
-    mem: &SquadOrderMemory,
-    squad_center: (i32, i32),
-    goal: (i32, i32),
-    facing: u16,
-    unit_count: usize,
-    tick: u32,
-    hysteresis_wu: i32,
-) -> bool {
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SquadMoveProposal {
+    pub squad_center: (i32, i32),
+    pub goal: (i32, i32),
+    pub facing: u16,
+    pub formation: Option<i16>,
+    pub unit_count: usize,
+    pub tick: u32,
+    pub hysteresis_wu: i32,
+}
+
+pub(super) fn should_send_squad_move(mem: &SquadOrderMemory, prop: &SquadMoveProposal) -> bool {
+    let &SquadMoveProposal {
+        squad_center,
+        goal,
+        facing,
+        formation,
+        unit_count,
+        tick,
+        hysteresis_wu,
+    } = prop;
     let Some(last_goal) = mem.last_goal else {
         return true;
     };
     let shifted = distance2d(goal.0 - last_goal.0, goal.1 - last_goal.1);
     let elapsed = tick.saturating_sub(mem.last_tick);
+    if mem.last_formation == Some(FORMATION_LOOSE_LINE)
+        && matches!(
+            formation,
+            Some(FORMATION_SHORT_LINE) | Some(FORMATION_LONG_LINE)
+        )
+        && elapsed >= 20
+    {
+        return true;
+    }
     if elapsed >= STALLED_SQUAD_REISSUE_TICKS
         && distance2d(squad_center.0 - goal.0, squad_center.1 - goal.1)
             > STALLED_SQUAD_GOAL_TOLERANCE_WU
@@ -107,17 +152,12 @@ pub(super) fn should_send_squad_move(
     unit_count > mem.unit_count && elapsed >= 40
 }
 
-pub(super) fn record_squad_move(
-    mem: &mut SquadOrderMemory,
-    goal: (i32, i32),
-    facing: u16,
-    unit_count: usize,
-    tick: u32,
-) {
-    mem.last_goal = Some(goal);
-    mem.last_facing = facing;
-    mem.last_tick = tick;
-    mem.unit_count = unit_count;
+pub(super) fn record_squad_move(mem: &mut SquadOrderMemory, prop: &SquadMoveProposal) {
+    mem.last_goal = Some(prop.goal);
+    mem.last_facing = prop.facing;
+    mem.last_formation = prop.formation;
+    mem.last_tick = prop.tick;
+    mem.unit_count = prop.unit_count;
 }
 
 pub(super) fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
@@ -143,8 +183,9 @@ pub(super) fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
     if u.has_target_order
         && let Some(t) = u.target_slot
         && let Some(tm) = world.unit(t)
+        && tm.alive
         && distance2d(tm.position.0 - u.position.0, tm.position.1 - u.position.1)
-            <= 2 * WORLD_UNITS_PER_CELL
+            <= 4 * WORLD_UNITS_PER_CELL
     {
         return true;
     }
@@ -154,15 +195,32 @@ pub(super) fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
     } else {
         4 * WORLD_UNITS_PER_CELL
     };
+    let nearby_friendly_swinging = snapshot.friendly_vanguard.iter().any(|&f_idx| {
+        f_idx != idx
+            && world.unit(f_idx).is_some_and(|fu| {
+                fu.alive
+                    && fu.in_melee_swing
+                    && distance2d(fu.position.0 - u.position.0, fu.position.1 - u.position.1)
+                        <= 3 * WORLD_UNITS_PER_CELL
+            })
+    });
     let goal_dist = distance2d(move_goal.0 - u.position.0, move_goal.1 - u.position.1);
     if goal_dist > WORLD_UNITS_PER_CELL / 2 {
         let gx = i64::from(move_goal.0 - u.position.0);
         let gy = i64::from(move_goal.1 - u.position.1);
         for &(epos, _) in &snapshot.enemy_points {
-            if distance2d(epos.0 - u.position.0, epos.1 - u.position.1) <= threat_range {
+            let enemy_dist = distance2d(epos.0 - u.position.0, epos.1 - u.position.1);
+            if enemy_dist <= threat_range {
                 let ex = i64::from(epos.0 - u.position.0);
                 let ey = i64::from(epos.1 - u.position.1);
                 if ex * gx + ey * gy <= 0 {
+                    return true;
+                }
+            }
+            if nearby_friendly_swinging && enemy_dist <= 4 * WORLD_UNITS_PER_CELL + 256 {
+                let ex = i64::from(epos.0 - u.position.0);
+                let ey = i64::from(epos.1 - u.position.1);
+                if ex * gx + ey * gy <= (i64::from(goal_dist) * i64::from(enemy_dist)) / 4 {
                     return true;
                 }
             }
@@ -507,6 +565,213 @@ pub(super) fn separate_squad_goal(
     best.map_or(goal, |(_, pos)| pos)
 }
 
+pub(crate) fn point_to_seg_dist_2d(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> i32 {
+    let abx = i64::from(b.0 - a.0);
+    let aby = i64::from(b.1 - a.1);
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 0 {
+        return distance2d(p.0 - a.0, p.1 - a.1);
+    }
+    let apx = i64::from(p.0 - a.0);
+    let apy = i64::from(p.1 - a.1);
+    let dot = (apx * abx + apy * aby).clamp(0, len_sq);
+    let proj_x = a.0 + ((abx * dot) / len_sq) as i32;
+    let proj_y = a.1 + ((aby * dot) / len_sq) as i32;
+    distance2d(p.0 - proj_x, p.1 - proj_y)
+}
+
+pub(crate) fn detonator_segment_clear_of_friendlies(
+    det_pos: (i32, i32),
+    pocket_pos: (i32, i32),
+    core_friendly_val_at_pocket: i32,
+    blast_wu: i32,
+    friendly_non_det_positions: &[(i32, i32)],
+) -> bool {
+    let strict_clear = blast_wu + WORLD_UNITS_PER_CELL;
+    if friendly_non_det_positions
+        .iter()
+        .all(|&fp| point_to_seg_dist_2d(fp, det_pos, pocket_pos) >= strict_clear)
+    {
+        return true;
+    }
+    if core_friendly_val_at_pocket != 0 {
+        return false;
+    }
+    let dx = i64::from(pocket_pos.0 - det_pos.0);
+    let dy = i64::from(pocket_pos.1 - det_pos.1);
+    let min_corridor = 2 * WORLD_UNITS_PER_CELL + 256;
+    friendly_non_det_positions.iter().all(|&fp| {
+        let seg_d = point_to_seg_dist_2d(fp, det_pos, pocket_pos);
+        if seg_d >= strict_clear {
+            return true;
+        }
+        let fx = i64::from(fp.0 - det_pos.0);
+        let fy = i64::from(fp.1 - det_pos.1);
+        let behind_det = fx * dx + fy * dy <= 0
+            && distance2d(fp.0 - det_pos.0, fp.1 - det_pos.1) >= 2 * WORLD_UNITS_PER_CELL;
+        behind_det || seg_d >= min_corridor
+    })
+}
+
+pub(crate) fn best_detonator_strike_pocket<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    query: &DetonatorPocketQuery<'_>,
+) -> Option<DetonatorStrikePocket> {
+    let blast = query.det_profile.blast_radius.max(3 * WORLD_UNITS_PER_CELL);
+    let pus_radius = (blast * 3) / 4;
+    let fringe_outer = blast + WORLD_UNITS_PER_CELL;
+    let cost = query.det_profile.unit_weight.max(100);
+    let worth_ratio = query.worth_ratio_pct.max(80);
+    let min_worth = ((i64::from(cost) * i64::from(worth_ratio)) / 100) as i32;
+    let undead_pus = query.det_profile.is_undead && query.det_profile.self_detonation_untargeted;
+
+    let mut enemies: Vec<((i32, i32), i32, bool)> =
+        Vec::with_capacity(query.snapshot.enemy_points.len());
+    let mut friendlies: Vec<((i32, i32), i32)> =
+        Vec::with_capacity(query.snapshot.friendly_points.len());
+    for idx in 0..world.unit_count() {
+        if query.det_slot == Some(idx) {
+            continue;
+        }
+        let Some(u) = world.unit(idx) else {
+            continue;
+        };
+        if u.is_enemy_perceivable(world, query.bot_team) {
+            let p = roles.unit_profile(world, idx);
+            enemies.push((u.position, u.combat_value(&p), !p.is_undead));
+        } else if u.is_friendly_or_allied_present(world, query.bot_team) {
+            let p = roles.unit_profile(world, idx);
+            if p.role != UnitRole::Detonator {
+                friendlies.push((u.position, u.combat_value(&p)));
+            }
+        }
+    }
+    if enemies.is_empty() {
+        return None;
+    }
+
+    let (map_w, map_h) = world.map_cells();
+    let min_bound = WORLD_UNITS_PER_CELL;
+    let max_x = ((map_w - 1).max(1) * WORLD_UNITS_PER_CELL).max(min_bound);
+    let max_y = ((map_h - 1).max(1) * WORLD_UNITS_PER_CELL).max(min_bound);
+    let clamp_to_map = |pt: (i32, i32)| -> (i32, i32) {
+        (pt.0.clamp(min_bound, max_x), pt.1.clamp(min_bound, max_y))
+    };
+    let push_rear_offsets = |cands: &mut Vec<(i32, i32)>, base: (i32, i32), repel: (i32, i32)| {
+        let rx = base.0 - repel.0;
+        let ry = base.1 - repel.1;
+        let rlen = distance2d(rx, ry);
+        if rlen > 0 {
+            for off in [blast / 2, (blast * 3) / 4] {
+                let pt = clamp_to_map((
+                    base.0 + ((i64::from(rx) * i64::from(off)) / i64::from(rlen)) as i32,
+                    base.1 + ((i64::from(ry) * i64::from(off)) / i64::from(rlen)) as i32,
+                ));
+                cands.push(pt);
+            }
+        }
+    };
+
+    let mut cands: Vec<(i32, i32)> = Vec::with_capacity(enemies.len().min(32) * 2 + 12);
+    for c in &query.snapshot.enemy_clusters {
+        cands.push(clamp_to_map(c.center));
+        let repel = friendlies
+            .iter()
+            .min_by_key(|&&(fp, _)| distance2d(fp.0 - c.center.0, fp.1 - c.center.1))
+            .map_or(query.friendly_anchor, |&(fp, _)| fp);
+        push_rear_offsets(&mut cands, c.center, repel);
+    }
+    for &(epos, _, _) in enemies.iter().take(32) {
+        cands.push(clamp_to_map(epos));
+        if let Some(&(nearest_fp, _)) = friendlies
+            .iter()
+            .min_by_key(|&&(fp, _)| distance2d(fp.0 - epos.0, fp.1 - epos.1))
+            && distance2d(nearest_fp.0 - epos.0, nearest_fp.1 - epos.1) <= fringe_outer
+        {
+            push_rear_offsets(&mut cands, epos, nearest_fp);
+        }
+    }
+
+    let mut best: Option<(i64, DetonatorStrikePocket)> = None;
+    for pt in cands {
+        if distance2d(
+            pt.0 - query.friendly_anchor.0,
+            pt.1 - query.friendly_anchor.1,
+        ) > query.max_dist_from_anchor_wu
+        {
+            continue;
+        }
+        let tile = query.terrain.tile_at_world(pt.0, pt.1);
+        if !tile.is_walkable()
+            || tile.media == MediaDepth::Deep
+            || (query.det_profile.duds_in_water && world.is_point_wet_for_explosives(pt))
+        {
+            continue;
+        }
+
+        let mut enemy_val = 0i32;
+        let mut enemy_count = 0usize;
+        for &(epos, val, non_undead) in &enemies {
+            let d = distance2d(epos.0 - pt.0, epos.1 - pt.1);
+            if d <= blast {
+                enemy_count += 1;
+                let eff = if undead_pus && non_undead && d <= pus_radius {
+                    (val * 125) / 100
+                } else {
+                    val
+                };
+                enemy_val = enemy_val.saturating_add(eff);
+            }
+        }
+        if enemy_val < min_worth {
+            continue;
+        }
+
+        let mut core_friendly_val = 0i32;
+        let mut fringe_friendly_val = 0i32;
+        for &(fpos, val) in &friendlies {
+            let d = distance2d(fpos.0 - pt.0, fpos.1 - pt.1);
+            if d <= blast {
+                core_friendly_val = core_friendly_val.saturating_add(val);
+            } else if d <= fringe_outer {
+                fringe_friendly_val = fringe_friendly_val.saturating_add(val);
+            }
+        }
+        let weighted_friendly = core_friendly_val.saturating_add(fringe_friendly_val / 2);
+        if i64::from(core_friendly_val) * 4 > i64::from(enemy_val)
+            || i64::from(weighted_friendly) * 3 > i64::from(enemy_val)
+        {
+            continue;
+        }
+
+        let dist_det = distance2d(pt.0 - query.det_pos.0, pt.1 - query.det_pos.1);
+        let media_bonus = match tile.media {
+            MediaDepth::Dry => 800i64,
+            MediaDepth::Shallow => -500,
+            MediaDepth::Deep => -12_000,
+        };
+        let score =
+            i64::from(enemy_val) * 3 - i64::from(weighted_friendly) * 5 - i64::from(dist_det) / 2
+                + media_bonus;
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((
+                score,
+                DetonatorStrikePocket {
+                    pos: pt,
+                    enemy_val,
+                    enemy_count,
+                    core_friendly_val,
+                    fringe_friendly_val,
+                    weighted_friendly,
+                },
+            ));
+        }
+    }
+
+    best.map(|(_, p)| p)
+}
+
 pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
@@ -515,6 +780,8 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
     spec: &DetonatorGoalSpec<'_>,
 ) -> (i32, i32) {
     let &DetonatorGoalSpec {
+        bot_team,
+        worth_ratio_pct,
         front_anchor,
         threat_pos,
         friendly_anchors,
@@ -552,7 +819,32 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
     }
 
     let det_center = crate::world::unit_centerpoint(world, &snapshot.friendly_detonators);
-    let target_cluster = best_detonator_target_point(snapshot, front_anchor);
+    let strike_pocket = snapshot
+        .friendly_detonators
+        .first()
+        .copied()
+        .and_then(|det_idx| {
+            let det_profile = roles.unit_profile(world, det_idx);
+            best_detonator_strike_pocket(
+                world,
+                roles,
+                &DetonatorPocketQuery {
+                    det_slot: Some(det_idx),
+                    det_pos: det_center,
+                    det_profile,
+                    bot_team,
+                    friendly_anchor: front_anchor,
+                    worth_ratio_pct,
+                    max_dist_from_anchor_wu: 32 * WORLD_UNITS_PER_CELL,
+                    snapshot,
+                    terrain,
+                },
+            )
+        });
+    let target_cluster = strike_pocket.map_or_else(
+        || best_detonator_target_point(snapshot, front_anchor),
+        |p| p.pos,
+    );
     let dist_to_target = distance2d(
         det_center.0 - target_cluster.0,
         det_center.1 - target_cluster.1,
@@ -566,11 +858,29 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
             .unwrap_or(i32::MAX)
     };
 
-    if !hold_detonators
-        && dist_to_target <= 6 * WORLD_UNITS_PER_CELL
-        && min_clearance(target_cluster) >= safe_sep
-    {
-        return target_cluster;
+    if !hold_detonators {
+        if let Some(pocket) = strike_pocket {
+            let direct_range = if pocket.enemy_count >= 2 {
+                11 * WORLD_UNITS_PER_CELL
+            } else {
+                7 * WORLD_UNITS_PER_CELL
+            };
+            if dist_to_target <= direct_range
+                && detonator_segment_clear_of_friendlies(
+                    det_center,
+                    pocket.pos,
+                    pocket.core_friendly_val,
+                    max_blast,
+                    &friendly_unit_positions,
+                )
+            {
+                return pocket.pos;
+            }
+        } else if dist_to_target <= 6 * WORLD_UNITS_PER_CELL
+            && min_clearance(target_cluster) >= safe_sep
+        {
+            return target_cluster;
+        }
     }
 
     let (map_w, map_h) = world.map_cells();
@@ -581,7 +891,22 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
         (pt.0.clamp(min_bound, max_x), pt.1.clamp(min_bound, max_y))
     };
 
-    let flank_lat = safe_sep + 2 * WORLD_UNITS_PER_CELL;
+    let engaged_flank = !hold_detonators
+        && strike_pocket.is_some()
+        && distance2d(
+            front_anchor.0 - target_cluster.0,
+            front_anchor.1 - target_cluster.1,
+        ) <= 8 * WORLD_UNITS_PER_CELL;
+    let active_sep = if engaged_flank {
+        (max_blast + 2 * WORLD_UNITS_PER_CELL + 256).max(5 * WORLD_UNITS_PER_CELL + 256)
+    } else {
+        safe_sep
+    };
+    let flank_lat = if engaged_flank {
+        (max_blast + 3 * WORLD_UNITS_PER_CELL).max(6 * WORLD_UNITS_PER_CELL)
+    } else {
+        safe_sep + 2 * WORLD_UNITS_PER_CELL
+    };
     let wide_lat = flank_lat + 2 * WORLD_UNITS_PER_CELL;
     let forward_off = if hold_detonators {
         0
@@ -604,21 +929,6 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
         (base_point.0 + WORLD_UNITS_PER_CELL, base_point.1)
     };
 
-    let point_to_seg_dist = |p: (i32, i32), a: (i32, i32), b: (i32, i32)| -> i32 {
-        let abx = i64::from(b.0 - a.0);
-        let aby = i64::from(b.1 - a.1);
-        let len_sq = abx * abx + aby * aby;
-        if len_sq <= 0 {
-            return distance2d(p.0 - a.0, p.1 - a.1);
-        }
-        let apx = i64::from(p.0 - a.0);
-        let apy = i64::from(p.1 - a.1);
-        let dot = (apx * abx + apy * aby).clamp(0, len_sq);
-        let proj_x = a.0 + ((abx * dot) / len_sq) as i32;
-        let proj_y = a.1 + ((aby * dot) / len_sq) as i32;
-        distance2d(p.0 - proj_x, p.1 - proj_y)
-    };
-
     let score_flank = |pt: (i32, i32)| -> i64 {
         let tile = terrain.tile_at_world(pt.0, pt.1);
         let walk = if tile.is_walkable() { 0i64 } else { -20_000 };
@@ -628,18 +938,23 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
             MediaDepth::Deep => -12_000,
         };
         let clr = min_clearance(pt);
-        let clearance = if clr >= safe_sep {
-            6_000i64 + i64::from(clr.min(safe_sep + 4 * WORLD_UNITS_PER_CELL)) * 2
+        let clearance = if clr >= active_sep {
+            6_000i64 + i64::from(clr.min(active_sep + 4 * WORLD_UNITS_PER_CELL)) * 2
         } else {
             i64::from(clr) * 3 - 6_000
         };
         let crosses_friendly = repel_points.iter().any(|&fp| {
             let start_d = distance2d(det_center.0 - fp.0, det_center.1 - fp.1);
-            start_d >= safe_sep && point_to_seg_dist(fp, det_center, pt) < safe_sep
+            start_d >= active_sep && point_to_seg_dist_2d(fp, det_center, pt) < active_sep
         });
         let crossing_penalty = if crosses_friendly { 12_000i64 } else { 0 };
         let dist_det = i64::from(distance2d(pt.0 - det_center.0, pt.1 - det_center.1));
-        walk + media + clearance - crossing_penalty - dist_det / 2
+        let strike_approach = if !hold_detonators && strike_pocket.is_some() {
+            -i64::from(distance2d(pt.0 - target_cluster.0, pt.1 - target_cluster.1))
+        } else {
+            0
+        };
+        walk + media + clearance - crossing_penalty - dist_det / 2 + strike_approach
     };
 
     let candidates = [
@@ -681,14 +996,14 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
             let dx = goal.0 - fp.0;
             let dy = goal.1 - fp.1;
             let d = distance2d(dx, dy);
-            if d < safe_sep {
-                let deficit = safe_sep - d + WORLD_UNITS_PER_CELL / 2;
+            if d < active_sep {
+                let deficit = active_sep - d + WORLD_UNITS_PER_CELL / 2;
                 if d > 0 {
                     push_x += (i64::from(dx) * i64::from(deficit)) / i64::from(d);
                     push_y += (i64::from(dy) * i64::from(deficit)) / i64::from(d);
                 } else {
                     let fallback =
-                        offset_relative_to_axis(fp, axis_threat, 0, preferred_sign * safe_sep);
+                        offset_relative_to_axis(fp, axis_threat, 0, preferred_sign * active_sep);
                     push_x += i64::from(fallback.0 - fp.0);
                     push_y += i64::from(fallback.1 - fp.1);
                 }
@@ -706,7 +1021,7 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
 
     if !terrain.tile_at_world(goal.0, goal.1).is_walkable()
         || terrain.tile_at_world(goal.0, goal.1).media == MediaDepth::Deep
-        || min_clearance(goal) < safe_sep
+        || min_clearance(goal) < active_sep
     {
         goal = clamp_to_map(separate_squad_goal(
             &GoalSeparationSpec {
@@ -714,7 +1029,7 @@ pub(super) fn choose_detonator_goal<W: BotWorldView + ?Sized>(
                 anchor: base_point,
                 threat: axis_threat,
                 avoid: &repel_points,
-                min_sep_wu: safe_sep,
+                min_sep_wu: active_sep,
                 preferred_lateral_sign: preferred_sign,
                 forbid_deep_media: true,
             },
@@ -845,10 +1160,22 @@ pub(super) fn is_vanguard_flank_worthwhile<W: BotWorldView + ?Sized>(
     let enemy_on_high_ground = dz >= 256;
     let (_, compact_count) = enemy_strength_near(snapshot, target_pos, 8 * WORLD_UNITS_PER_CELL);
     let compact_high_ball = compact_count >= 6 && enemy_on_high_ground;
-    let clear_adv = i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 125;
-    let overwhelming_adv =
-        i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 150;
-    let big_vanguard = vanguard_len >= 10 && (clear_adv || !compact_high_ball);
+    let our_melee_val = snapshot
+        .our_value
+        .saturating_sub(snapshot.our_ranged_value)
+        .max(1);
+    let compact_enemy_ball = compact_count >= 6
+        && (i64::from(target_val) * 100 >= i64::from(snapshot.our_value.max(1)) * 75
+            || i64::from(target_val) * 100 >= i64::from(our_melee_val) * 85);
+    let clear_adv = i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 125
+        && (compact_count < 6
+            || i64::from(our_melee_val) * 100 >= i64::from(target_val.max(1)) * 125);
+    let overwhelming_adv = i64::from(snapshot.our_value) * 100
+        >= i64::from(target_val.max(1)) * 150
+        && (compact_count < 6
+            || i64::from(our_melee_val) * 100 >= i64::from(target_val.max(1)) * 135);
+    let big_vanguard =
+        vanguard_len >= 10 && (clear_adv || (!compact_high_ball && !compact_enemy_ball));
     let min_flank = params.flank_min_vanguard.max(4) as usize;
     let anti_aoe = !snapshot.enemy_aoe_positions.is_empty()
         && vanguard_len >= min_flank
@@ -1001,6 +1328,7 @@ pub(super) fn choose_squad_formation(
     params: &BotParams,
     plan: &StrategicPlan,
     assigned: &AssignedSquadTask,
+    start: (i32, i32),
     goal: (i32, i32),
     unit_count: usize,
 ) -> Option<i16> {
@@ -1010,8 +1338,35 @@ pub(super) fn choose_squad_formation(
     {
         return None;
     }
-    let aoe_hazard = assigned.lookahead.aoe_and_choke_penalty > 0
+    let mut aoe_hazard = assigned.lookahead.aoe_and_choke_penalty > 0
         || is_enemy_aoe_nearby(snapshot, goal, params.aoe_loose_formation_radius_wu);
+    let mut close_melee_clash = false;
+    if assigned.role == UnitRole::MeleeVanguard {
+        let immediate_aoe = snapshot.enemy_aoe_positions.iter().any(|&apos| {
+            distance2d(apos.0 - goal.0, apos.1 - goal.1) <= 4 * WORLD_UNITS_PER_CELL + 256
+                || distance2d(apos.0 - start.0, apos.1 - start.1) <= 4 * WORLD_UNITS_PER_CELL + 256
+        });
+        if !immediate_aoe {
+            let mut near_goal_non_aoe = 0usize;
+            let mut near_start_non_aoe = 0usize;
+            for &(epos, _) in &snapshot.enemy_points {
+                if snapshot.enemy_aoe_positions.contains(&epos) {
+                    continue;
+                }
+                if distance2d(epos.0 - goal.0, epos.1 - goal.1) <= 5 * WORLD_UNITS_PER_CELL {
+                    near_goal_non_aoe += 1;
+                }
+                if distance2d(epos.0 - start.0, epos.1 - start.1) <= 4 * WORLD_UNITS_PER_CELL + 256
+                {
+                    near_start_non_aoe += 1;
+                }
+            }
+            if near_goal_non_aoe >= 4 || near_start_non_aoe >= 4 {
+                close_melee_clash = true;
+                aoe_hazard = false;
+            }
+        }
+    }
     let form = match assigned.role {
         UnitRole::ExplosiveArtillery | UnitRole::HealerSupport | UnitRole::Detonator => {
             FORMATION_LOOSE_LINE
@@ -1026,7 +1381,13 @@ pub(super) fn choose_squad_formation(
             }
         }
         UnitRole::MeleeVanguard => {
-            if aoe_hazard && !assigned.task.tight_ring {
+            if close_melee_clash {
+                if unit_count <= 8 {
+                    FORMATION_SHORT_LINE
+                } else {
+                    FORMATION_LONG_LINE
+                }
+            } else if aoe_hazard && !assigned.task.tight_ring {
                 let want_staggered = (assigned.slot == SquadSlot::VanguardFlank
                     && plan.recommended_formation != Some(FORMATION_LOOSE_LINE))
                     || plan.recommended_formation == Some(FORMATION_STAGGERED_LINE);

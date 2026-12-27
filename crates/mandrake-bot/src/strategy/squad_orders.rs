@@ -5,11 +5,12 @@ use mandrake_sim::formations::FormationDefinition;
 
 use super::allocator::AssignedSquadTask;
 use super::formation_spacing::{
-    DetonatorGoalSpec, GoalSeparationSpec, SupportGoalSpec, choose_detonator_goal,
-    choose_squad_formation, is_enemy_aoe_nearby, is_melee_locked_in_close_combat,
-    is_overextended_vanguard_unit, merge_unsafe_flank_wings, offset_relative_to_axis,
-    partition_stretched_vanguard, record_squad_move, resolve_support_squad_goal, ring_rim_goal,
-    separate_squad_goal, should_send_squad_move, squad_center_for_indices,
+    DetonatorGoalSpec, DetonatorPocketQuery, GoalSeparationSpec, SquadMoveProposal,
+    SupportGoalSpec, best_detonator_strike_pocket, choose_detonator_goal, choose_squad_formation,
+    is_enemy_aoe_nearby, is_melee_locked_in_close_combat, is_overextended_vanguard_unit,
+    merge_unsafe_flank_wings, offset_relative_to_axis, partition_stretched_vanguard,
+    record_squad_move, resolve_support_squad_goal, ring_rim_goal, separate_squad_goal,
+    should_send_squad_move, squad_center_for_indices,
 };
 use super::posture_bridge::synthesize_assignments_from_posture;
 use super::tasks::{SquadSlot, SquadTaskKind};
@@ -213,16 +214,26 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 mem.task_entered_tick = ctx.tick;
             }
         }
-        let should_move = in_deep_water
-            || should_send_squad_move(
-                ctx.memory.slot(assigned.slot),
-                start,
-                goal,
-                facing,
-                unit_ids.len(),
-                ctx.tick,
-                hysteresis_wu,
-            );
+        let formation = choose_squad_formation(
+            ctx.snapshot,
+            ctx.params,
+            ctx.plan,
+            assigned,
+            start,
+            goal,
+            unit_ids.len(),
+        );
+        let proposal = SquadMoveProposal {
+            squad_center: start,
+            goal,
+            facing,
+            formation,
+            unit_count: unit_ids.len(),
+            tick: ctx.tick,
+            hysteresis_wu,
+        };
+        let should_move =
+            in_deep_water || should_send_squad_move(ctx.memory.slot(assigned.slot), &proposal);
         if !should_move {
             continue;
         }
@@ -245,14 +256,6 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             });
 
         if emitted_pkt.is_none() {
-            let formation = choose_squad_formation(
-                ctx.snapshot,
-                ctx.params,
-                ctx.plan,
-                assigned,
-                goal,
-                unit_ids.len(),
-            );
             let (use_inf, path_opts) = path_options_for_assignment(assigned);
             let waypoints = ctx.terrain.plan_waypoints(
                 start,
@@ -269,13 +272,7 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             );
         }
         if let Some(pkt) = emitted_pkt {
-            record_squad_move(
-                ctx.memory.slot_mut(assigned.slot),
-                goal,
-                facing,
-                unit_ids.len(),
-                ctx.tick,
-            );
+            record_squad_move(ctx.memory.slot_mut(assigned.slot), &proposal);
             out.push(pkt);
         }
     }
@@ -336,6 +333,7 @@ fn handle_vanguard_cohesion_and_regroup<W: BotWorldView + ?Sized, E: BotCommandE
                 && u.alive
                 && u.id != 0
                 && !ctx.micro_memory.is_unit_micro_moving(u.id, ctx.tick)
+                && !ctx.micro_memory.is_unit_melee_focusing(u.id, ctx.tick)
                 && !ctx.micro_memory.is_unit_held_for_wight_pop(u.id)
                 && !is_melee_locked_in_close_combat(
                     ctx.world,
@@ -447,15 +445,16 @@ fn emit_regroup_move<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
     );
     let start = squad_center_for_indices(ctx.world, indices, ctx.snapshot.army_center);
     let hyst = ctx.params.move_hysteresis_wu.max(WORLD_UNITS_PER_CELL);
-    if should_send_squad_move(
-        &ctx.memory.vanguard_regroup,
-        start,
+    let proposal = SquadMoveProposal {
+        squad_center: start,
         goal,
         facing,
-        ids.len(),
-        ctx.tick,
-        hyst,
-    ) {
+        formation: Some(formation),
+        unit_count: ids.len(),
+        tick: ctx.tick,
+        hysteresis_wu: hyst,
+    };
+    if should_send_squad_move(&ctx.memory.vanguard_regroup, &proposal) {
         let waypoints =
             ctx.terrain
                 .plan_waypoints(start, goal, path.0.then_some(ctx.influence), path.1);
@@ -466,13 +465,7 @@ fn emit_regroup_move<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Sized>(
             Some(formation),
             Some(facing),
         ) {
-            record_squad_move(
-                &mut ctx.memory.vanguard_regroup,
-                goal,
-                facing,
-                ids.len(),
-                ctx.tick,
-            );
+            record_squad_move(&mut ctx.memory.vanguard_regroup, &proposal);
             out.push(pkt);
         }
     }
@@ -534,6 +527,8 @@ fn filter_executable_units<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             match assigned.role {
                 UnitRole::MeleeVanguard => {
                     !held_wight
+                        && (urgent_ring_commit
+                            || !ctx.micro_memory.is_unit_melee_focusing(u.id, ctx.tick))
                         && !is_melee_locked_in_close_combat(
                             ctx.world,
                             ctx.roles,
@@ -659,19 +654,73 @@ fn resolve_assignment_goal<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 ctx.terrain,
             )
         }
-        UnitRole::Detonator => choose_detonator_goal(
-            ctx.world,
-            ctx.roles,
-            ctx.snapshot,
-            ctx.terrain,
-            &DetonatorGoalSpec {
-                front_anchor: layout.front_anchor.unwrap_or(ctx.snapshot.army_center),
-                threat_pos,
-                friendly_anchors: layout.friendly_anchors,
-                hold_detonators: !matches!(assigned.task.kind, SquadTaskKind::AttackCluster),
-            },
-        ),
+        UnitRole::Detonator => {
+            let bot_team = resolve_order_bot_team(ctx.world, ctx.bot_net_id, ctx.snapshot);
+            let f_anchor = layout.front_anchor.unwrap_or(ctx.snapshot.army_center);
+            let has_strike_pocket = active_indices.first().copied().is_some_and(|det_idx| {
+                let det_pos = ctx.world.unit(det_idx).map_or(start, |u| u.position);
+                let det_profile = ctx.roles.unit_profile(ctx.world, det_idx);
+                let cost = i64::from(det_profile.unit_weight.max(100));
+                best_detonator_strike_pocket(
+                    ctx.world,
+                    ctx.roles,
+                    &DetonatorPocketQuery {
+                        det_slot: Some(det_idx),
+                        det_pos,
+                        det_profile,
+                        bot_team,
+                        friendly_anchor: f_anchor,
+                        worth_ratio_pct: ctx.params.detonator_worth_ratio_pct,
+                        max_dist_from_anchor_wu: 18 * WORLD_UNITS_PER_CELL,
+                        snapshot: ctx.snapshot,
+                        terrain: ctx.terrain,
+                    },
+                )
+                .is_some_and(|p| p.enemy_count >= 2 || i64::from(p.enemy_val) >= cost * 2)
+            });
+            let hold_detonators =
+                !matches!(assigned.task.kind, SquadTaskKind::AttackCluster) && !has_strike_pocket;
+            choose_detonator_goal(
+                ctx.world,
+                ctx.roles,
+                ctx.snapshot,
+                ctx.terrain,
+                &DetonatorGoalSpec {
+                    bot_team,
+                    worth_ratio_pct: ctx.params.detonator_worth_ratio_pct,
+                    front_anchor: f_anchor,
+                    threat_pos,
+                    friendly_anchors: layout.friendly_anchors,
+                    hold_detonators,
+                },
+            )
+        }
     }
+}
+
+fn resolve_order_bot_team<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_net_id: u8,
+    snapshot: &WorldSnapshot,
+) -> i16 {
+    if let Some(info) = world.resolve_player(bot_net_id) {
+        return info.team;
+    }
+    for group in [
+        &snapshot.friendly_detonators,
+        &snapshot.friendly_vanguard,
+        &snapshot.friendly_ranged,
+        &snapshot.friendly_artillery,
+        &snapshot.friendly_healers,
+        &snapshot.friendly_vips,
+    ] {
+        for &idx in group {
+            if let Some(u) = world.unit(idx) {
+                return u.team;
+            }
+        }
+    }
+    0
 }
 
 fn path_options_for_assignment(assigned: &AssignedSquadTask) -> (bool, PathOptions) {

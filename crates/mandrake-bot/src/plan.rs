@@ -21,6 +21,7 @@ pub const FFA_CLASH_PAIR_DIST_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
 pub const FFA_CLASH_VALUE_LOSS_MIN: i32 = 150;
 pub const FFA_MULTI_CLASH_VALUE_LOSS_MIN: i32 = 300;
 pub const BODY_COUNT_STALEMATE_TICKS: u32 = 1_200;
+pub const BODY_COUNT_TRAILING_STALEMATE_TICKS: u32 = 540;
 pub const KOTH_STALEMATE_TICKS: u32 = 1_200;
 pub const KOTH_APPROACH_RADIUS_WU: i32 = KOTH_CAPTURE_RADIUS + 12 * WORLD_UNITS_PER_CELL;
 pub const UNRETURNED_LOSS_WINDOW_TICKS: u32 = 180;
@@ -299,8 +300,38 @@ fn choose_doctrine_anchor<W: BotWorldView + ?Sized>(
     )
 }
 
+pub(crate) fn body_count_1v1_net_lead<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    snapshot: &WorldSnapshot,
+) -> Option<(i32, bool)> {
+    if world.game_type() != GAME_TYPE_BODY_COUNT || snapshot.enemy_by_team.len() != 1 {
+        return None;
+    }
+    let (&enemy_team, _) = snapshot.enemy_by_team.iter().next()?;
+    let (our_inflicted, our_suffered) = world.team_damage_score(bot_team)?;
+    let (enemy_inflicted, enemy_suffered) = world.team_damage_score(enemy_team)?;
+    let any_damage =
+        our_inflicted != 0 || enemy_inflicted != 0 || our_suffered != 0 || enemy_suffered != 0;
+    Some((our_inflicted.saturating_sub(enemy_inflicted), any_damage))
+}
+
+pub(crate) fn effective_body_count_stalemate_ticks<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    snapshot: &WorldSnapshot,
+) -> u32 {
+    if let Some((bc_net_lead, _)) = body_count_1v1_net_lead(world, bot_team, snapshot)
+        && bc_net_lead < -50
+    {
+        return BODY_COUNT_TRAILING_STALEMATE_TICKS;
+    }
+    BODY_COUNT_STALEMATE_TICKS
+}
+
 fn is_protect_lead_eligible<W: BotWorldView + ?Sized>(
     world: &W,
+    bot_team: i16,
     snapshot: &WorldSnapshot,
     strongest_enemy: i32,
 ) -> bool {
@@ -315,8 +346,19 @@ fn is_protect_lead_eligible<W: BotWorldView + ?Sized>(
         && world.game_time() > 0
         && world.game_timer() > 0
         && (world.game_timer() <= world.game_time() / 3 || world.game_timer() <= 3_600);
-    let clear_lead = i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 120;
-    late_clock && clear_lead
+    if !late_clock {
+        return false;
+    }
+    let clear_value_lead = i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 120;
+    if let Some((bc_net_lead, any_damage)) = body_count_1v1_net_lead(world, bot_team, snapshot) {
+        let final_third = world.game_timer() <= world.game_time() / 3;
+        let score_lead_hold = final_third
+            && bc_net_lead >= 250
+            && i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 95;
+        let value_and_score_lead = clear_value_lead && (!any_damage || bc_net_lead > 0);
+        return value_and_score_lead || score_lead_hold;
+    }
+    clear_value_lead
 }
 
 pub(crate) fn healthy_enemy_team_count(snapshot: &WorldSnapshot) -> usize {
@@ -470,7 +512,7 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         && strongest_enemy > 0
         && i64::from(snapshot.our_value) * 100 < i64::from(strongest_enemy) * 140;
     let lmoth_endgame = is_lmoth_endgame_override_view(world, bot_team, snapshot.army_center);
-    let protect_lead = is_protect_lead_eligible(world, snapshot, strongest_enemy);
+    let protect_lead = is_protect_lead_eligible(world, bot_team, snapshot, strongest_enemy);
 
     if lmoth_endgame {
         plan.transition(GamePhase::DecisiveCommit { target_team: None }, tick);
@@ -580,9 +622,10 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
     }
 
     let committed = plan.is_committed(tick);
+    let stale_window = effective_body_count_stalemate_ticks(world, bot_team, snapshot);
     let body_count_stale = world.game_type() == GAME_TYPE_BODY_COUNT
         && !protect_lead
-        && plan.is_combat_stale(tick, BODY_COUNT_STALEMATE_TICKS);
+        && plan.is_combat_stale(tick, stale_window);
 
     match plan.phase {
         GamePhase::OpeningFormUp => {}

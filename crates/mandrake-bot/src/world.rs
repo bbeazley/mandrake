@@ -389,6 +389,10 @@ pub trait BotWorldView {
     fn unit_trading_view(&self, _bot_team: i16) -> Option<UnitTradingView> {
         None
     }
+
+    fn team_damage_score(&self, _team: i16) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 pub trait BotCommandEncoder {

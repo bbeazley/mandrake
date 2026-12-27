@@ -8,8 +8,8 @@ use super::{
     TaskEmitCtx, TaskKey, clamp_to_map_bounds, push_or_upgrade_task,
 };
 use crate::plan::{
-    BODY_COUNT_STALEMATE_TICKS, EMERGENCY_CONTACT_DIST_WU, FFA_CLASH_PAIR_DIST_WU,
-    FFA_CLASH_VALUE_LOSS_MIN, GameDoctrine, GamePhase, healthy_enemy_team_count,
+    EMERGENCY_CONTACT_DIST_WU, FFA_CLASH_PAIR_DIST_WU, FFA_CLASH_VALUE_LOSS_MIN, GameDoctrine,
+    GamePhase, effective_body_count_stalemate_ticks, healthy_enemy_team_count,
 };
 use crate::policy::is_lmoth_endgame_override_view;
 use crate::roles::MELEE_RANGE_THRESHOLD_WU;
@@ -49,6 +49,12 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
         )
     };
     let has_obj_tasks = tasks.iter().any(|t| t.kind.is_objective());
+    let has_active_obj_zone = tasks.iter().any(|t| {
+        matches!(
+            t.kind,
+            SquadTaskKind::HoldZone | SquadTaskKind::FetchObject | SquadTaskKind::EscortTarget
+        )
+    });
     let base_combat_urgency = if has_obj_tasks { 510 } else { 740 };
     let holding_secure_zone = has_obj_tasks
         && tasks.iter().any(|t| {
@@ -59,9 +65,10 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
         GamePhase::DecisiveCommit { target_team } => target_team,
         _ => None,
     });
+    let stale_window = effective_body_count_stalemate_ticks(ctx.world, ctx.bot_team, ctx.snapshot);
     let combat_stale = ctx
         .game_plan
-        .is_some_and(|gp| gp.is_combat_stale(ctx.tick, BODY_COUNT_STALEMATE_TICKS));
+        .is_some_and(|gp| gp.is_combat_stale(ctx.tick, stale_window));
 
     let mut by_team_ord: BTreeMap<i16, Vec<&EnemyCluster>> = BTreeMap::new();
     for c in &ctx.snapshot.enemy_clusters {
@@ -83,10 +90,20 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
     } else {
         EMERGENCY_CONTACT_DIST_WU
     };
-    let mut scored_clusters: Vec<(&EnemyCluster, u8, i32)> = Vec::new();
+    let mut scored_clusters: Vec<(&EnemyCluster, u8, i32, bool)> = Vec::new();
     let mut any_human_in_reach = false;
     for (&team, list) in &by_team_ord {
         for (ord, &cluster) in list.iter().enumerate().take(8) {
+            let team_total = ctx
+                .snapshot
+                .enemy_by_team
+                .get(&team)
+                .copied()
+                .unwrap_or(cluster.combat_value);
+            let is_minor_decoy = has_obj_tasks
+                && cluster.members.len() <= 2
+                && (i64::from(cluster.combat_value) * 3 < i64::from(team_total)
+                    || i64::from(cluster.combat_value) * 4 < i64::from(ctx.snapshot.our_value));
             let dist = distance2d(
                 cluster.center.0 - ctx.snapshot.army_center.0,
                 cluster.center.1 - ctx.snapshot.army_center.1,
@@ -151,7 +168,14 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
                             cluster.center.1 - t.goal_pos.1,
                         ) <= t.zone_radius_wu + 4 * WORLD_UNITS_PER_CELL
                 });
-                if !on_held_zone {
+                let near_active_obj = tasks.iter().any(|t| {
+                    matches!(t.kind, SquadTaskKind::HoldZone | SquadTaskKind::FetchObject)
+                        && distance2d(
+                            cluster.center.0 - t.goal_pos.0,
+                            cluster.center.1 - t.goal_pos.1,
+                        ) <= t.zone_radius_wu + 5 * WORLD_UNITS_PER_CELL
+                });
+                if !on_held_zone && (!is_minor_decoy || near_active_obj) {
                     let (local_enemy_val, _) = enemy_strength_near(
                         ctx.snapshot,
                         cluster.center,
@@ -163,14 +187,14 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
                     }
                 }
             }
-            scored_clusters.push((cluster, ord as u8, u));
+            scored_clusters.push((cluster, ord as u8, u, is_minor_decoy));
         }
     }
     scored_clusters.sort_by_key(|a| std::cmp::Reverse(a.2));
 
     let watch_target_opt = scored_clusters
         .first()
-        .map(|&(c, ord, _)| (c.center, c.combat_value, Some((c.team, ord))))
+        .map(|&(c, ord, _, _)| (c.center, c.combat_value, Some((c.team, ord))))
         .or_else(|| (!ctx.snapshot.enemy_points.is_empty()).then_some((primary_threat, 0, None)));
 
     let stage_intruder_pressure = if has_obj_tasks
@@ -198,17 +222,40 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
     let min_flank = ctx.params.flank_min_vanguard.max(3) as usize;
     let vanguard_len = ctx.snapshot.friendly_vanguard.len();
     let r3 = 3 * WORLD_UNITS_PER_CELL;
+    let primary_ball_allows_flank = ctx
+        .snapshot
+        .enemy_clusters
+        .iter()
+        .max_by_key(|c| c.combat_value)
+        .is_none_or(|primary| {
+            is_vanguard_flank_worthwhile(
+                ctx.world,
+                ctx.snapshot,
+                ctx.terrain,
+                ctx.params,
+                vanguard_len,
+                primary.center,
+                primary.combat_value,
+            )
+        });
 
-    for &(cluster, ord, raw_urgency) in scored_clusters.iter().take(4) {
+    for &(cluster, ord, raw_urgency, is_minor_decoy) in scored_clusters.iter().take(4) {
         let direct_urgency = if poke_preferred {
             raw_urgency - 85
         } else {
             raw_urgency
         };
-        let sat = our_val
-            .saturating_add(our_val / 4)
-            .max((cluster.combat_value * 130) / 100)
-            .max(400);
+        let (sat, max_direct_assignees) = if is_minor_decoy {
+            (((cluster.combat_value * 220) / 100).max(350), 1)
+        } else {
+            (
+                our_val
+                    .saturating_add(our_val / 4)
+                    .max((cluster.combat_value * 130) / 100)
+                    .max(400),
+                8,
+            )
+        };
         let t_team = (cluster.team >= 0).then_some(cluster.team);
         push_or_upgrade_task(
             tasks,
@@ -225,20 +272,22 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
                 direct_urgency,
                 sat,
             )
-            .with_assignees(0, 8)
+            .with_assignees(0, max_direct_assignees)
             .with_target_team(t_team),
         );
 
-        let van_can_flank = is_vanguard_flank_worthwhile(
-            ctx.world,
-            ctx.snapshot,
-            ctx.terrain,
-            ctx.params,
-            vanguard_len,
-            cluster.center,
-            cluster.combat_value,
-        );
-        let can_emit_flank = van_can_flank || !ctx.snapshot.friendly_detonators.is_empty();
+        let van_can_flank = primary_ball_allows_flank
+            && is_vanguard_flank_worthwhile(
+                ctx.world,
+                ctx.snapshot,
+                ctx.terrain,
+                ctx.params,
+                vanguard_len,
+                cluster.center,
+                cluster.combat_value,
+            );
+        let can_emit_flank =
+            !is_minor_decoy && (van_can_flank || !ctx.snapshot.friendly_detonators.is_empty());
         let can_emit_scout = van_can_flank
             && ctx.params.enable_scout_decoy
             && !ctx.snapshot.enemy_aoe_positions.is_empty()
@@ -301,7 +350,8 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
     let mut chosen_perch = None;
     if ctx.snapshot.our_max_range_wu > MELEE_RANGE_THRESHOLD_WU
         && let Some((watch_pos, _, cluster_tag)) = watch_target_opt
-        && let Some((perch_pos, elev_gain)) = choose_overwatch_perch(ctx, watch_pos, true)
+        && let Some((perch_pos, elev_gain)) =
+            choose_overwatch_perch(ctx, watch_pos, has_active_obj_zone, true)
     {
         chosen_perch = Some((perch_pos, watch_pos, cluster_tag));
         let key = match cluster_tag {
@@ -679,6 +729,7 @@ fn compute_flank_and_scout_goals<W: BotWorldView + ?Sized>(
 fn choose_overwatch_perch<W: BotWorldView + ?Sized>(
     ctx: &TaskEmitCtx<'_, W>,
     target_pos: (i32, i32),
+    has_active_obj_zone: bool,
     allow_staging_fallback: bool,
 ) -> Option<((i32, i32), i32)> {
     let max_range = ctx.snapshot.our_max_range_wu;
@@ -687,7 +738,18 @@ fn choose_overwatch_perch<W: BotWorldView + ?Sized>(
     }
     if let Some(GamePhase::ClaimPosition { anchor }) = ctx.game_plan.map(|gp| gp.phase) {
         let d = distance2d(anchor.0 - target_pos.0, anchor.1 - target_pos.1);
-        if d <= max_range + 4 * WORLD_UNITS_PER_CELL {
+        let d_army = distance2d(
+            anchor.0 - ctx.snapshot.army_center.0,
+            anchor.1 - ctx.snapshot.army_center.1,
+        );
+        let ax = i64::from(ctx.snapshot.army_center.0 - target_pos.0);
+        let ay = i64::from(ctx.snapshot.army_center.1 - target_pos.1);
+        let tx = i64::from(anchor.0 - target_pos.0);
+        let ty = i64::from(anchor.1 - target_pos.1);
+        let on_friendly_side = ax * tx + ay * ty > 0;
+        let allow_claim_shortcut =
+            !has_active_obj_zone || (d_army <= 12 * WORLD_UNITS_PER_CELL && on_friendly_side);
+        if allow_claim_shortcut && d <= max_range + 4 * WORLD_UNITS_PER_CELL {
             let az = if ctx.world.has_terrain_heights() {
                 ctx.world.sample_ground_z(anchor) - ctx.world.sample_ground_z(target_pos)
             } else {

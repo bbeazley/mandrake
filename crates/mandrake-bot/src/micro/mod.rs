@@ -86,6 +86,7 @@ pub(super) const ARTILLERY_ATKLOC_COOLDOWN_TICKS: u32 = 25;
 pub(super) const FOCUS_HYSTERESIS_TICKS: u32 = 20;
 pub(super) const MELEE_POUNCE_GLOBAL_COOLDOWN_TICKS: u32 = 45;
 pub(super) const MELEE_POUNCE_SAME_TARGET_COOLDOWN_TICKS: u32 = 90;
+pub(super) const MELEE_FOCUS_PROTECT_TICKS: u32 = 45;
 pub(super) const SCAVENGE_MAX_DIST_WU: i32 = 12 * WORLD_UNITS_PER_CELL;
 pub(super) const SCAVENGE_EXPLOSIVE_MAX_DIST_WU: i32 = 20 * WORLD_UNITS_PER_CELL;
 pub(super) const SCAVENGE_EXPLOSIVE_PRIORITY_THRESHOLD: i32 = 700;
@@ -185,6 +186,7 @@ pub struct MicroMemoryState {
     pub(super) pickup_unit_recent_spots: BTreeMap<u16, Vec<PickupSpotCooldown>>,
     pub(super) last_ranged_target: Option<(u16, u32)>,
     pub(super) last_melee_target: Option<(u16, u32)>,
+    pub(super) melee_focus_until: BTreeMap<u16, u32>,
     pub(super) first_seen_flight_tick: BTreeMap<i32, u32>,
     pub(super) flight_juke_rolls: BTreeMap<(u16, i32), bool>,
     pub(super) focus_pos: Option<(i32, i32)>,
@@ -246,6 +248,10 @@ impl MicroMemoryState {
         } else {
             active.carrier_ids.contains(&unit_id)
         }
+    }
+
+    pub fn is_unit_melee_focusing(&self, unit_id: u16, tick: u32) -> bool {
+        tick < self.melee_focus_until.get(&unit_id).copied().unwrap_or(0)
     }
 
     pub fn is_unit_micro_moving(&self, unit_id: u16, tick: u32) -> bool {

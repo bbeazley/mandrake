@@ -10,9 +10,10 @@ use super::kiting::{
     is_urgent_explosive_threat, objective_advance_goal,
 };
 use super::{
-    MELEE_POUNCE_GLOBAL_COOLDOWN_TICKS, MELEE_POUNCE_SAME_TARGET_COOLDOWN_TICKS, MicroTickCtx,
-    RANGED_FOCUS_SAME_TARGET_COOLDOWN_TICKS, RANGED_FOCUS_STICKINESS_BONUS,
-    RANGED_FOCUS_SWITCH_COOLDOWN_TICKS, URGENT_EXPLOSIVE_THREAT_BONUS,
+    MELEE_FOCUS_PROTECT_TICKS, MELEE_POUNCE_GLOBAL_COOLDOWN_TICKS,
+    MELEE_POUNCE_SAME_TARGET_COOLDOWN_TICKS, MicroTickCtx, RANGED_FOCUS_SAME_TARGET_COOLDOWN_TICKS,
+    RANGED_FOCUS_STICKINESS_BONUS, RANGED_FOCUS_SWITCH_COOLDOWN_TICKS,
+    URGENT_EXPLOSIVE_THREAT_BONUS,
 };
 use crate::policy::extract_target_features_view;
 use crate::roles::{UnitRole, effective_damage_modifier};
@@ -361,7 +362,11 @@ pub(super) fn handle_melee_assault_focus<
                 let mask = roles.unit_profile(world, idx).primary_damage_mod_mask;
                 let cur_mod = effective_damage_modifier(mask, &world.unit_damage_modifiers(t));
                 let d = distance2d(tu.position.0 - u.position.0, tu.position.1 - u.position.1);
-                if cur_mod > 0 && d <= 4 * WORLD_UNITS_PER_CELL {
+                let can_switch_from_healthy_melee = roles.unit_profile(world, t).role
+                    == UnitRole::MeleeVanguard
+                    && tu.hp_percent() > 80
+                    && enemy_vip_bonus(world, tu.is_vip, 1) == 0;
+                if cur_mod > 0 && d <= 4 * WORLD_UNITS_PER_CELL && !can_switch_from_healthy_melee {
                     return false;
                 }
             }
@@ -375,19 +380,42 @@ pub(super) fn handle_melee_assault_focus<
     let melee_center = unit_centerpoint(world, &ready_melee);
     let melee_z = world.sample_ground_z(melee_center);
     let pounce_window = 5 * WORLD_UNITS_PER_CELL + 256;
+    let max_line_reach = 10 * WORLD_UNITS_PER_CELL;
     let explosive_hazards: Vec<FlightHazard> = (0..world.flight_count())
         .filter_map(|idx| world.flight(idx))
         .filter(|proj| proj.explosive_blast_radius.is_some())
         .filter_map(|proj| inspect_flight_hazard(world, &proj))
         .collect();
-    let mut best_target: Option<(i32, usize)> = None;
+    let enemy_melee_positions: Vec<(i32, i32)> = (0..world.unit_count())
+        .filter_map(|e_idx| {
+            let eu = world.unit(e_idx)?;
+            (eu.is_enemy_perceivable(world, bot_team)
+                && roles.unit_profile(world, e_idx).role == UnitRole::MeleeVanguard)
+                .then_some(eu.position)
+        })
+        .collect();
+    let friendly_clash_active = snapshot
+        .friendly_vanguard
+        .iter()
+        .filter(|&&f_idx| {
+            world.unit(f_idx).is_some_and(|fu| {
+                fu.alive
+                    && enemy_melee_positions.iter().any(|&epos| {
+                        distance2d(fu.position.0 - epos.0, fu.position.1 - epos.1)
+                            <= 2 * WORLD_UNITS_PER_CELL + 256
+                    })
+            })
+        })
+        .count()
+        >= 2;
+    let mut best_target: Option<(i32, usize, bool)> = None;
     for idx in 0..world.unit_count() {
         let Some(enemy) = world.unit(idx) else {
             continue;
         };
         if !enemy.is_enemy_perceivable(world, bot_team) {
             continue;
-        }
+        };
         let target_mods = world.unit_damage_modifiers(idx);
         let mut can_damage_count = 0i32;
         let mut mod_sum = 0i32;
@@ -414,14 +442,45 @@ pub(super) fn handle_melee_assault_focus<
             enemy.position.0 - melee_center.0,
             enemy.position.1 - melee_center.1,
         );
-        if dist > pounce_window {
+        if dist > max_line_reach {
+            continue;
+        }
+        let mut nearest_ready: Option<(i32, (i32, i32))> = None;
+        let mut close_ready_4c = 0usize;
+        for &m_idx in &ready_melee {
+            if let Some(u) = world.unit(m_idx) {
+                let d = distance2d(
+                    enemy.position.0 - u.position.0,
+                    enemy.position.1 - u.position.1,
+                );
+                if d <= 4 * WORLD_UNITS_PER_CELL {
+                    close_ready_4c += 1;
+                }
+                if nearest_ready.is_none_or(|(bd, _)| d < bd) {
+                    nearest_ready = Some((d, u.position));
+                }
+            }
+        }
+        let Some((min_ready_dist, nearest_ready_pos)) = nearest_ready else {
+            continue;
+        };
+        if min_ready_dist > pounce_window {
             continue;
         }
         let local_enemy_value =
             local_enemy_value_near(snapshot, enemy.position, 8 * WORLD_UNITS_PER_CELL);
         let any_safe_attacker = ready_melee.iter().any(|&m_idx| {
             world.unit(m_idx).is_some_and(|u| {
-                !is_isolated_melee_suicide(u.position, enemy.position, local_enemy_value, snapshot)
+                distance2d(
+                    enemy.position.0 - u.position.0,
+                    enemy.position.1 - u.position.1,
+                ) <= 6 * WORLD_UNITS_PER_CELL
+                    && !is_isolated_melee_suicide(
+                        u.position,
+                        enemy.position,
+                        local_enemy_value,
+                        snapshot,
+                    )
             })
         });
         if !any_safe_attacker {
@@ -435,35 +494,81 @@ pub(super) fn handle_melee_assault_focus<
         let objective_bonus = prey_bonus
             + enemy_vip_bonus(world, enemy.is_vip, 2_500)
             + enemy_ball_carrier_bonus(world, bot_team, enemy.position, 1_200);
-        if ep.role == UnitRole::MeleeVanguard && objective_bonus == 0 {
+        if ep.role != UnitRole::MeleeVanguard
+            && objective_bonus == 0
+            && friendly_clash_active
+            && min_ready_dist > 3 * WORLD_UNITS_PER_CELL + 256
+        {
+            let blockers = enemy_melee_positions
+                .iter()
+                .filter(|&&epos| {
+                    distance2d(epos.0 - nearest_ready_pos.0, epos.1 - nearest_ready_pos.1)
+                        + WORLD_UNITS_PER_CELL / 2
+                        < min_ready_dist
+                        && super::evasion::point_to_segment_distance(
+                            epos,
+                            nearest_ready_pos,
+                            enemy.position,
+                        ) <= 2 * WORLD_UNITS_PER_CELL + 256
+                })
+                .count();
+            if blockers >= 2 {
+                continue;
+            }
+        }
+        let adjacent_friendly_melee = snapshot
+            .friendly_vanguard
+            .iter()
+            .filter(|&&f_idx| {
+                world.unit(f_idx).is_some_and(|fu| {
+                    fu.alive
+                        && distance2d(
+                            fu.position.0 - enemy.position.0,
+                            fu.position.1 - enemy.position.1,
+                        ) <= 3 * WORLD_UNITS_PER_CELL + 256
+                })
+            })
+            .count() as i32;
+        let engaged_front_rank = ep.role == UnitRole::MeleeVanguard
+            && objective_bonus == 0
+            && adjacent_friendly_melee >= 2
+            && close_ready_4c >= 2
+            && (enemy.hp_percent() <= 85 || enemy.in_melee_swing);
+        if ep.role == UnitRole::MeleeVanguard && objective_bonus == 0 && !engaged_front_rank {
             if enemy.hp_percent() > 40 {
                 continue;
             }
-            let in_melee_ball = (0..world.unit_count()).any(|other_idx| {
-                other_idx != idx
-                    && world.unit(other_idx).is_some_and(|other| {
-                        other.is_enemy_perceivable(world, bot_team)
-                            && roles.unit_profile(world, other_idx).role == UnitRole::MeleeVanguard
-                            && distance2d(
-                                other.position.0 - enemy.position.0,
-                                other.position.1 - enemy.position.1,
-                            ) <= 3 * WORLD_UNITS_PER_CELL
-                    })
+            let in_melee_ball = enemy_melee_positions.iter().any(|&other_pos| {
+                other_pos != enemy.position
+                    && distance2d(
+                        other_pos.0 - enemy.position.0,
+                        other_pos.1 - enemy.position.1,
+                    ) <= 3 * WORLD_UNITS_PER_CELL
             });
             if in_melee_ball {
                 continue;
             }
         }
-        let role_bonus = match ep.role {
-            UnitRole::ExplosiveArtillery => 1_400,
-            UnitRole::HealerSupport => 1_100,
-            UnitRole::RangedDirect => 850,
-            UnitRole::MeleeVanguard => 250,
-            UnitRole::Detonator => -5_000,
-        } + objective_bonus;
-        let wounded_bonus = (100 - enemy.hp_percent()).clamp(0, 100) * 5;
+        let (role_bonus, wounded_bonus) = if engaged_front_rank {
+            (
+                320 + adjacent_friendly_melee.min(4) * 110,
+                (100 - enemy.hp_percent()).clamp(0, 100) * 6,
+            )
+        } else {
+            (
+                match ep.role {
+                    UnitRole::ExplosiveArtillery => 1_400,
+                    UnitRole::HealerSupport => 1_100,
+                    UnitRole::RangedDirect => 850,
+                    UnitRole::MeleeVanguard => 250,
+                    UnitRole::Detonator => -5_000,
+                } + objective_bonus,
+                (100 - enemy.hp_percent()).clamp(0, 100) * 5,
+            )
+        };
         let heuristic_score =
-            role_bonus + wounded_bonus + damage_modifier_score_adjustment(avg_dmg_mod) - (dist / 4);
+            role_bonus + wounded_bonus + damage_modifier_score_adjustment(avg_dmg_mod)
+                - (min_ready_dist / 4);
         let score = if params.use_learned_policy && params.policy_weight_pct > 0 {
             let w = params.policy_weight_pct.clamp(0, 100);
             let t_feats = extract_target_features_view(
@@ -480,12 +585,12 @@ pub(super) fn handle_melee_assault_focus<
         } else {
             heuristic_score
         };
-        if best_target.is_none_or(|(b, _)| score > b) {
-            best_target = Some((score, idx));
+        if best_target.is_none_or(|(b, _, _)| score > b) {
+            best_target = Some((score, idx, engaged_front_rank));
         }
     }
 
-    let Some((_, target_idx)) = best_target else {
+    let Some((_, target_idx, target_engaged_front_rank)) = best_target else {
         return Vec::new();
     };
     let Some(target) = world.unit(target_idx) else {
@@ -507,10 +612,19 @@ pub(super) fn handle_melee_assault_focus<
     ) || (world.game_type() == GAME_TYPE_HUNTING && target.is_prey)
         || enemy_vip_bonus(world, target.is_vip, 1) > 0
         || enemy_ball_carrier_bonus(world, bot_team, target_pos, 1) > 0;
-    let max_attackers = if target_is_high_value { 3 } else { 2 };
+    let max_attackers = if target_is_high_value || target_engaged_front_rank {
+        3
+    } else {
+        2
+    };
+    let max_attacker_dist = if target_engaged_front_rank {
+        4 * WORLD_UNITS_PER_CELL
+    } else {
+        6 * WORLD_UNITS_PER_CELL
+    };
     let target_mods = world.unit_damage_modifiers(target_idx);
     let local_enemy_value = local_enemy_value_near(snapshot, target_pos, 8 * WORLD_UNITS_PER_CELL);
-    let mut ranked_attackers: Vec<(i32, u16)> = ready_melee
+    let mut ranked_attackers: Vec<(i32, u16, bool)> = ready_melee
         .into_iter()
         .filter_map(|idx| {
             let u = world.unit(idx)?;
@@ -519,7 +633,7 @@ pub(super) fn handle_melee_assault_focus<
                 return None;
             }
             let d = distance2d(u.position.0 - target_pos.0, u.position.1 - target_pos.1);
-            if d > 6 * WORLD_UNITS_PER_CELL {
+            if d > max_attacker_dist {
                 return None;
             }
             if is_isolated_melee_suicide(u.position, target_pos, local_enemy_value, snapshot) {
@@ -528,21 +642,28 @@ pub(super) fn handle_melee_assault_focus<
             if segment_hits_any_hazard(u.position, target_pos, &explosive_hazards) {
                 return None;
             }
-            Some((d, u.id))
+            let already_on_target = u.has_target_order && u.target_slot == Some(target_idx);
+            Some((d, u.id, already_on_target))
         })
         .collect();
-    ranked_attackers.sort_by_key(|&(d, id)| (d, id));
-    let attackers: Vec<u16> = ranked_attackers
+    ranked_attackers.sort_by_key(|&(d, id, _)| (d, id));
+    let chosen: Vec<(u16, bool)> = ranked_attackers
         .into_iter()
         .take(max_attackers)
-        .map(|(_, id)| id)
+        .map(|(_, id, already)| (id, already))
         .collect();
-    if attackers.is_empty() {
+    if chosen.is_empty() || chosen.iter().all(|&(_, already)| already) {
         return Vec::new();
     }
+    let attackers: Vec<u16> = chosen.into_iter().map(|(id, _)| id).collect();
 
     if let Some(pkt) = encoder.encode_target(bot_net_id, 0, &attackers, &[target_id]) {
         memory.last_melee_target = Some((target_id, tick));
+        for &uid in &attackers {
+            memory
+                .melee_focus_until
+                .insert(uid, tick + MELEE_FOCUS_PROTECT_TICKS);
+        }
         return vec![pkt];
     }
     Vec::new()

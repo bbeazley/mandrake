@@ -325,6 +325,10 @@ impl BotWorldView for Myth2WorldView<'_> {
     fn unit_trading_view(&self, bot_team: i16) -> Option<UnitTradingView> {
         engine_unit_trading_view(&self.sim.engine, bot_team)
     }
+
+    fn team_damage_score(&self, team: i16) -> Option<(i32, i32)> {
+        engine_team_damage_score(&self.sim.engine, team)
+    }
 }
 
 impl BotCommandEncoder for Myth2WorldView<'_> {
@@ -595,6 +599,65 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
     fn unit_trading_view(&self, bot_team: i16) -> Option<UnitTradingView> {
         engine_unit_trading_view(self.world, bot_team)
     }
+
+    fn team_damage_score(&self, team: i16) -> Option<(i32, i32)> {
+        engine_team_damage_score(self.world, team)
+    }
+}
+
+fn engine_team_damage_score(world: &EngineWorld, team: i16) -> Option<(i32, i32)> {
+    let team_idx = usize::try_from(team).ok()?;
+    if team_idx >= world.players.teams.len() {
+        return None;
+    }
+    if !world.statistics.units.is_empty() {
+        let mut inflicted = 0i32;
+        let mut suffered = 0i32;
+        for (p_idx, pl) in world.players.players.iter().enumerate() {
+            if pl.field_09 != 0 || pl.flags & 0x40 != 0 {
+                continue;
+            }
+            let p_team = if pl.field_0b >= 0 {
+                i16::from(pl.field_0b)
+            } else {
+                i16::from(pl.team)
+            };
+            if p_team != team {
+                continue;
+            }
+            for u in world.statistics.units.iter().filter(|u| !u.deleted) {
+                if u.owner != p_idx as i16 {
+                    continue;
+                }
+                if let Some(costs) = u.costs
+                    && (costs.class.wrapping_sub(5) as u16) < 2
+                {
+                    continue;
+                }
+                inflicted = inflicted.wrapping_add(u.totals.damage_dealt);
+                suffered = suffered.wrapping_add(u.totals.damage_taken);
+            }
+            if pl.flags & 0x44 == 0 {
+                let own_dmg = world
+                    .statistics
+                    .totals
+                    .players
+                    .get(p_idx)
+                    .map_or(0, |p| p.own_damage);
+                inflicted = inflicted.wrapping_sub(own_dmg);
+            }
+        }
+        return Some((inflicted, suffered));
+    }
+    if let Some(tr) = world
+        .statistics
+        .team_rankings
+        .iter()
+        .find(|r| r.team == team)
+    {
+        return Some((tr.damage_dealt, tr.damage_taken));
+    }
+    Some((0, 0))
 }
 
 fn engine_unit_trading_view(world: &EngineWorld, bot_team: i16) -> Option<UnitTradingView> {

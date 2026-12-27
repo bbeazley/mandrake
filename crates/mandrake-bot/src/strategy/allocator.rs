@@ -713,6 +713,7 @@ pub fn allocate_squad_tasks_view<W: BotWorldView + ?Sized>(
     let mut allocated_value = vec![0i32; candidates.len()];
     let mut assignee_count = vec![0u8; candidates.len()];
     let mut vanguard_covered = vec![false; candidates.len()];
+    let mut vanguard_anchor: Option<((i32, i32), (i32, i32))> = None;
     let mut assignments: Vec<AssignedSquadTask> = Vec::with_capacity(squads.len());
 
     for si in squad_order {
@@ -727,6 +728,24 @@ pub fn allocate_squad_tasks_view<W: BotWorldView + ?Sized>(
             && carried_balls.iter().any(|&bp| {
                 distance2d(squad.center.0 - bp.0, squad.center.1 - bp.1) <= 2 * WORLD_UNITS_PER_CELL
             });
+        let has_screened_perch = vanguard_anchor.is_some_and(|(van_goal, van_facing)| {
+            let van_threat_dist = distance2d(van_goal.0 - van_facing.0, van_goal.1 - van_facing.1);
+            candidates.iter().any(|cand| {
+                if !matches!(
+                    cand.kind,
+                    SquadTaskKind::PerchOverwatch | SquadTaskKind::StageHighGround
+                ) {
+                    return false;
+                }
+                let d_van = distance2d(cand.goal_pos.0 - van_goal.0, cand.goal_pos.1 - van_goal.1);
+                let d_threat = distance2d(
+                    cand.goal_pos.0 - van_facing.0,
+                    cand.goal_pos.1 - van_facing.1,
+                );
+                d_van <= 14 * WORLD_UNITS_PER_CELL
+                    && d_threat + 2 * WORLD_UNITS_PER_CELL >= van_threat_dist
+            })
+        });
 
         let mut best_choice: Option<(usize, i32)> = None;
         for (ti, task) in candidates.iter().enumerate() {
@@ -737,6 +756,8 @@ pub fn allocate_squad_tasks_view<W: BotWorldView + ?Sized>(
                 allocated_val: allocated_value[ti],
                 vanguard_present,
                 covered_by_vanguard: vanguard_covered[ti],
+                has_screened_perch,
+                vanguard_anchor,
                 is_vip_runner,
                 is_ball_carrier,
             };
@@ -763,6 +784,14 @@ pub fn allocate_squad_tasks_view<W: BotWorldView + ?Sized>(
         }
         if squad.role == UnitRole::MeleeVanguard && squad.slot != SquadSlot::VipSelf {
             vanguard_covered[chosen_ti] = true;
+            if !is_vip_runner
+                && (squad.slot == SquadSlot::VanguardCenter || vanguard_anchor.is_none())
+            {
+                vanguard_anchor = Some((
+                    candidates[chosen_ti].goal_pos,
+                    candidates[chosen_ti].facing_pos,
+                ));
+            }
         }
 
         assignments.push(AssignedSquadTask {
@@ -788,6 +817,8 @@ struct PairScoreState {
     allocated_val: i32,
     vanguard_present: bool,
     covered_by_vanguard: bool,
+    has_screened_perch: bool,
+    vanguard_anchor: Option<((i32, i32), (i32, i32))>,
     is_vip_runner: bool,
     is_ball_carrier: bool,
 }
@@ -831,6 +862,7 @@ fn score_squad_task_pair<W: BotWorldView + ?Sized>(
         UnitRole::RangedDirect | UnitRole::ExplosiveArtillery
     ) && state.vanguard_present
         && state.covered_by_vanguard
+        && state.has_screened_perch
         && matches!(
             task.kind,
             SquadTaskKind::HoldZone | SquadTaskKind::FetchObject | SquadTaskKind::EscortTarget
@@ -838,6 +870,26 @@ fn score_squad_task_pair<W: BotWorldView + ?Sized>(
         && !(task.forbid_kiting_exit && task.base_urgency >= 990)
     {
         affinity -= 190;
+    }
+    if matches!(squad.slot, SquadSlot::RangedMain | SquadSlot::ArtilleryMain)
+        && !state.covered_by_vanguard
+        && let Some((van_goal, van_facing)) = state.vanguard_anchor
+    {
+        let dist_van = distance2d(task.goal_pos.0 - van_goal.0, task.goal_pos.1 - van_goal.1);
+        if dist_van > 14 * WORLD_UNITS_PER_CELL {
+            let over = dist_van - 14 * WORLD_UNITS_PER_CELL;
+            let split_pen =
+                180 + ((i64::from(over) * 16) / i64::from(WORLD_UNITS_PER_CELL)).min(340) as i32;
+            affinity -= split_pen;
+        }
+        let task_threat_dist = distance2d(
+            task.goal_pos.0 - van_facing.0,
+            task.goal_pos.1 - van_facing.1,
+        );
+        let van_threat_dist = distance2d(van_goal.0 - van_facing.0, van_goal.1 - van_facing.1);
+        if task_threat_dist + 3 * WORLD_UNITS_PER_CELL < van_threat_dist {
+            affinity -= 240;
+        }
     }
     if squad.role == UnitRole::HealerSupport && state.covered_by_vanguard {
         affinity += 120;
