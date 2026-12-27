@@ -1274,6 +1274,7 @@ fn ranged_focus_fire_respects_max_range_and_control_hill_advance() {
             capture_radius: KOTH_CAPTURE_RADIUS,
             threat_pos: enemy_far.position,
         },
+        allocation: None,
         our_value: 300,
         total_enemy_value: 300,
         active_enemy_teams: 1,
@@ -1785,5 +1786,158 @@ fn velocity_projected_friendly_splash_rejects_artillery_shot_into_charging_ally(
     assert!(
         target.is_none(),
         "artillery target search must reject enemy when friendly melee is charging into impact zone: {target:?}"
+    );
+}
+
+#[test]
+fn kiting_forbid_kiting_exit_in_allocation_keeps_ranged_unit_inside_objective_ring() {
+    use super::kiting::handle_ranged_kiting;
+    use crate::rng::BotRng;
+    use crate::strategy::{
+        AssignedSquadTask, GameModeKind, LookaheadOutcome, SquadSlot, SquadTask, SquadTaskKind,
+        TacticalAllocation, TaskKey,
+    };
+
+    let ring_center = (
+        20 * WORLD_UNITS_PER_CELL + 256,
+        20 * WORLD_UNITS_PER_CELL + 256,
+    );
+    let ring_radius = 2 * WORLD_UNITS_PER_CELL;
+
+    let mut archer = PickupTestWorld::unit(0, 101, 0, (19, 20));
+    archer.definition = 1;
+    let enemy = PickupTestWorld::unit(1, 201, 1, (21, 20));
+
+    let world = PickupTestWorld {
+        units: vec![archer, enemy],
+        items: Vec::new(),
+        flights: Vec::new(),
+        profiles: vec![default_melee_profile(), PickupTestWorld::ranged_profile(10)],
+        scavenged_actions: BTreeMap::new(),
+        combat_special_actions: BTreeMap::new(),
+    };
+    let terrain = TerrainGrid::from_world_view(&world);
+    let mut roles = RoleCache::default();
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+
+    let make_plan = |forbid_exit: bool| -> StrategicPlan {
+        let task = SquadTask::new(
+            TaskKey::for_flag(SquadTaskKind::HoldZone, 0),
+            ring_center,
+            enemy.position,
+            ring_radius,
+            950,
+            400,
+        )
+        .with_ring(true, forbid_exit);
+        let lookahead = LookaheadOutcome {
+            travel_ticks: 0,
+            projected_pos: ring_center,
+            projected_elev_delta: 0,
+            has_clear_los: true,
+            target_is_wet_for_explosives: false,
+            expected_damage_dealt: 0,
+            expected_damage_taken: 0,
+            unreturned_poke_penalty: 0,
+            aoe_and_choke_penalty: 0,
+            wet_dud_penalty: 0,
+            ffa_crossfire_penalty: 0,
+            third_party_bonus: 0,
+            ffa_exposure_penalty: 0,
+            net_trade_score: 0,
+        };
+        let alloc = TacticalAllocation {
+            candidates: vec![task],
+            assignments: vec![AssignedSquadTask {
+                slot: SquadSlot::RangedMain,
+                role: UnitRole::RangedDirect,
+                unit_indices: vec![0],
+                task,
+                lookahead,
+                utility_score: 950,
+            }],
+            primary_task: Some(task),
+        };
+        StrategicPlan {
+            mode: GameModeKind::BodyCount,
+            posture: StrategicPosture::Advance {
+                target_pos: enemy.position,
+            },
+            allocation: Some(alloc),
+            our_value: 300,
+            total_enemy_value: 300,
+            active_enemy_teams: 1,
+            learned_macro: None,
+            recommended_formation: None,
+            doctrine: None,
+            phase: None,
+            updated_tick: 0,
+        }
+    };
+
+    let unlocked_plan = make_plan(false);
+    let mut mem_unlocked = MicroMemoryState::default();
+    let mut rng_a = BotRng::new(77, 1);
+    let unlocked_orders = handle_ranged_kiting(
+        &mut MicroTickCtx {
+            world: &world,
+            encoder: &world,
+            tick: 60,
+            bot_net_id: 1,
+            bot_team: 0,
+            params: &BotParams::HARD,
+            focus_pos: archer.position,
+            terrain: &terrain,
+            roles: &mut roles,
+            policy: &TacticalPolicyNet::TRAINED_V3,
+            snapshot: &snapshot,
+            strategic_plan: Some(&unlocked_plan),
+            memory: &mut mem_unlocked,
+            rng: &mut rng_a,
+        },
+        4,
+    );
+    assert!(
+        unlocked_orders.iter().any(|p| match &p.payload {
+            CommandPayload::Movement(m) => m.waypoints.first().is_some_and(|wp| {
+                distance2d(wp.x - ring_center.0, wp.y - ring_center.1) > ring_radius
+            }),
+            _ => false,
+        }),
+        "without forbid_kiting_exit, archer near ring edge should kite outside ring: {unlocked_orders:?}"
+    );
+
+    let locked_plan = make_plan(true);
+    let mut mem_locked = MicroMemoryState::default();
+    let mut rng_b = BotRng::new(77, 1);
+    let locked_orders = handle_ranged_kiting(
+        &mut MicroTickCtx {
+            world: &world,
+            encoder: &world,
+            tick: 60,
+            bot_net_id: 1,
+            bot_team: 0,
+            params: &BotParams::HARD,
+            focus_pos: archer.position,
+            terrain: &terrain,
+            roles: &mut roles,
+            policy: &TacticalPolicyNet::TRAINED_V3,
+            snapshot: &snapshot,
+            strategic_plan: Some(&locked_plan),
+            memory: &mut mem_locked,
+            rng: &mut rng_b,
+        },
+        4,
+    );
+    let exited_ring = locked_orders.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => m
+            .waypoints
+            .first()
+            .is_some_and(|wp| distance2d(wp.x - ring_center.0, wp.y - ring_center.1) > ring_radius),
+        _ => false,
+    });
+    assert!(
+        !exited_ring,
+        "forbid_kiting_exit on allocated SquadTask must prevent kiting outside capture ring even with generic posture: {locked_orders:?}"
     );
 }

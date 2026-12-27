@@ -1,6 +1,5 @@
 use super::*;
 use crate::micro::MicroMemoryState;
-use crate::plan::{BODY_COUNT_POSTURE_HOLD_TICKS, LMOTH_STAGE_POKE_HOLD_TICKS};
 use crate::roles::{UnitProfile, default_melee_profile};
 use crate::terrain::MediaDepth;
 use crate::world::{
@@ -276,6 +275,7 @@ fn eval_lmoth(world: &LmothTestWorld, params: &BotParams) -> StrategicPosture {
         roles: &mut roles,
         policy: &TacticalPolicyNet::TRAINED_V3,
         game_plan: None,
+        squad_memory: None,
         rng: &mut rng,
     });
     plan.posture
@@ -441,6 +441,7 @@ fn lmoth_multi_team_empty_hill_early_game_does_not_deadlock() {
             roles: &mut roles,
             policy: &TacticalPolicyNet::TRAINED_V3,
             game_plan: Some(&game_plan),
+            squad_memory: None,
             rng: &mut rng,
         })
         .posture
@@ -515,6 +516,16 @@ fn eval_with_game_plan(
     params: &BotParams,
     game_plan: &GamePlan,
 ) -> StrategicPosture {
+    eval_with_plan_and_memory(world, tick, params, game_plan, None).posture
+}
+
+fn eval_with_plan_and_memory(
+    world: &LmothTestWorld,
+    tick: u32,
+    params: &BotParams,
+    game_plan: &GamePlan,
+    squad_memory: Option<&SquadMemoryState>,
+) -> StrategicPlan {
     let mut roles = RoleCache::default();
     let terrain = TerrainGrid::from_world_view(world);
     let snapshot = build_world_snapshot_view(world, &mut roles, 0, 0);
@@ -531,9 +542,9 @@ fn eval_with_game_plan(
         roles: &mut roles,
         policy: &TacticalPolicyNet::TRAINED_V3,
         game_plan: Some(game_plan),
+        squad_memory,
         rng: &mut rng,
     })
-    .posture
 }
 
 #[test]
@@ -547,67 +558,69 @@ fn lmoth_stage_hysteresis_prevents_border_yoyo_and_allows_urgent_bypasses() {
     let mut gp = GamePlan::new(GameDoctrine::WideFlankPincer, 0, 480);
     gp.active_play_start_tick = Some(0);
     gp.phase = GamePhase::DecisiveCommit { target_team: None };
+    let mut mem = SquadMemoryState::default();
 
     let t0 = LMOTH_OPENING_STAGE_TICKS + 60;
-    let initial = eval_with_game_plan(&world, t0, &BotParams::HARD, &gp);
+    let initial_plan = eval_with_plan_and_memory(&world, t0, &BotParams::HARD, &gp, Some(&mem));
     assert!(
-        matches!(initial, StrategicPosture::StageOutsideHill { .. }),
-        "expected initial StageOutsideHill with 2 rivals inside watch radius, got {initial:?}"
+        matches!(
+            initial_plan.posture,
+            StrategicPosture::StageOutsideHill { .. }
+        ),
+        "expected initial StageOutsideHill with 2 rivals inside watch radius, got {:?}",
+        initial_plan.posture
     );
-    gp.record_posture(initial, t0);
+    mem.record_allocation(initial_plan.allocation.as_ref().unwrap(), t0);
+    assert_eq!(
+        mem.vanguard.last_task_key.map(|k| k.kind),
+        Some(SquadTaskKind::StageHighGround)
+    );
 
     world.units[3].position = (
         36 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
         24 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
     );
-    let after_hold = eval_with_game_plan(
-        &world,
-        t0 + LMOTH_STAGE_HOLD_TICKS + 60,
-        &BotParams::HARD,
-        &gp,
-    );
+    let border_plan =
+        eval_with_plan_and_memory(&world, t0 + 360, &BotParams::HARD, &gp, Some(&mem));
     assert!(
-        matches!(after_hold, StrategicPosture::StageOutsideHill { .. }),
-        "wider exit hysteresis radius must keep bot staged instead of yo-yoing, got {after_hold:?}"
+        matches!(
+            border_plan.posture,
+            StrategicPosture::StageOutsideHill { .. }
+        ),
+        "wider exit hysteresis + universal task inertia must keep bot staged instead of yo-yoing, got {:?}",
+        border_plan.posture
     );
 
     world.units[2].position = (44 * WORLD_UNITS_PER_CELL, 8 * WORLD_UNITS_PER_CELL);
     world.units[3].position = (44 * WORLD_UNITS_PER_CELL, 40 * WORLD_UNITS_PER_CELL);
-    let during_hold = eval_with_game_plan(&world, t0 + 60, &BotParams::HARD, &gp);
-    assert!(
-        matches!(during_hold, StrategicPosture::StageOutsideHill { .. }),
-        "minimum hold window must suppress immediate flip to ControlHill, got {during_hold:?}"
-    );
-
-    let after_clear = eval_with_game_plan(
-        &world,
-        t0 + LMOTH_STAGE_HOLD_TICKS + 60,
-        &BotParams::HARD,
-        &gp,
-    );
+    let after_clear =
+        eval_with_plan_and_memory(&world, t0 + 420, &BotParams::HARD, &gp, Some(&mem)).posture;
     assert!(
         matches!(after_clear, StrategicPosture::ControlHill { .. }),
-        "expected clean transition to ControlHill once hold expires and rivals clear, got {after_clear:?}"
+        "expected clean transition to ControlHill once rivals clear hill, got {after_clear:?}"
     );
 
     let mut endgame_world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS - 100, hill_center(), -1);
     endgame_world.add_unit(0, (4, 24), 400);
     endgame_world.add_unit(1, (24, 24), 400);
     endgame_world.add_unit(2, (25, 24), 400);
-    let endgame_posture = eval_with_game_plan(&endgame_world, t0 + 60, &BotParams::HARD, &gp);
+    let endgame_posture =
+        eval_with_plan_and_memory(&endgame_world, t0 + 60, &BotParams::HARD, &gp, Some(&mem))
+            .posture;
     assert!(
         matches!(endgame_posture, StrategicPosture::CommitHill { .. }),
-        "endgame must bypass staging hold, got {endgame_posture:?}"
+        "endgame must immediately override staging task inertia, got {endgame_posture:?}"
     );
 
     let mut held_world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS * 2 + 4_000, hill_center(), 0);
     held_world.add_unit(0, (24, 24), 400);
     held_world.add_unit(1, (44, 8), 400);
     held_world.add_unit(2, (44, 40), 400);
-    let held_posture = eval_with_game_plan(&held_world, t0 + 60, &BotParams::HARD, &gp);
+    let held_posture =
+        eval_with_plan_and_memory(&held_world, t0 + 60, &BotParams::HARD, &gp, Some(&mem)).posture;
     assert!(
         matches!(held_posture, StrategicPosture::ControlHill { .. }),
-        "holding the hill must bypass staging hold, got {held_posture:?}"
+        "holding the hill must immediately override staging task inertia, got {held_posture:?}"
     );
 }
 
@@ -888,6 +901,7 @@ fn ctf_ranged_splits_defense_and_attack_with_separate_memory_and_widened_threat(
         roles: &mut roles,
         policy: &TacticalPolicyNet::TRAINED_V3,
         game_plan: None,
+        squad_memory: None,
         rng: &mut rng,
     });
     assert!(
@@ -948,6 +962,7 @@ fn ctf_ranged_splits_defense_and_attack_with_separate_memory_and_widened_threat(
         roles: &mut roles,
         policy: &TacticalPolicyNet::TRAINED_V3,
         game_plan: None,
+        squad_memory: None,
         rng: &mut rng,
     });
     assert!(
@@ -982,29 +997,30 @@ fn body_count_posture_hold_hysteresis_and_close_combat_guard_stop_thrashing() {
     gp.phase = GamePhase::DecisiveCommit {
         target_team: Some(1),
     };
+    let mut mem = SquadMemoryState::default();
+    mem.vanguard.last_task_key = Some(TaskKey::for_cluster(
+        SquadTaskKind::AttackCluster,
+        1,
+        0,
+        CLUSTER_AXIS_DIRECT,
+    ));
+    mem.vanguard.task_entered_tick = 300;
+    mem.vanguard_flank.last_task_key = Some(TaskKey::for_cluster(
+        SquadTaskKind::AttackCluster,
+        1,
+        0,
+        CLUSTER_AXIS_FLANK,
+    ));
+    mem.vanguard_flank.task_entered_tick = 300;
 
-    gp.record_posture(
-        StrategicPosture::FlankAttack {
-            center_goal: (20 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
-            flank_goal: (26 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
-            scout_goal: None,
-            threat_pos: (20 * WORLD_UNITS_PER_CELL, 22 * WORLD_UNITS_PER_CELL),
-        },
-        300,
-    );
-
-    let during_hold = eval_with_game_plan(
-        &world,
-        300 + BODY_COUNT_POSTURE_HOLD_TICKS - 60,
-        &BotParams::HARD,
-        &gp,
-    );
+    let during_hold =
+        eval_with_plan_and_memory(&world, 420, &BotParams::HARD, &gp, Some(&mem)).posture;
     assert!(
         matches!(
             during_hold,
             StrategicPosture::FlankAttack { .. } | StrategicPosture::Advance { .. }
         ),
-        "committed FlankAttack must not bounce back to PokeAndScreen during hold window, got {during_hold:?}"
+        "committed FlankAttack task inertia must not bounce back to PokeAndScreen, got {during_hold:?}"
     );
 
     let mut close_world = LmothTestWorld::body_count(12_000);
@@ -1044,10 +1060,11 @@ fn lmoth_stage_poke_hysteresis_and_long_range_staging_ring_scaling() {
     let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
     gp.active_play_start_tick = Some(0);
     gp.phase = GamePhase::SkirmishAndTrade;
+    let mut mem = SquadMemoryState::default();
 
     let t0 = LMOTH_OPENING_STAGE_TICKS + 60;
-    let staged = eval_with_game_plan(&world, t0, &BotParams::HARD, &gp);
-    match staged {
+    let staged_plan = eval_with_plan_and_memory(&world, t0, &BotParams::HARD, &gp, Some(&mem));
+    match staged_plan.posture {
         StrategicPosture::StageOutsideHill { stage_pos, .. } => {
             let dist =
                 mandrake_sim::engine_move::distance2d(stage_pos.0 - hill.0, stage_pos.1 - hill.1);
@@ -1058,41 +1075,42 @@ fn lmoth_stage_poke_hysteresis_and_long_range_staging_ring_scaling() {
         }
         other => panic!("expected StageOutsideHill, got {other:?}"),
     }
-    gp.record_posture(staged, t0);
+    mem.record_allocation(staged_plan.allocation.as_ref().unwrap(), t0);
 
     world.add_unit_with_def(1, (27, 48), 400, long_rifle);
-    let entered_poke = eval_with_game_plan(&world, t0 + 60, &BotParams::HARD, &gp);
+    let poke_plan = eval_with_plan_and_memory(&world, t0 + 60, &BotParams::HARD, &gp, Some(&mem));
     assert!(
-        matches!(entered_poke, StrategicPosture::PokeAndScreen { .. }),
-        "closing enemy within 10 cells should transition to PokeAndScreen, got {entered_poke:?}"
+        matches!(
+            poke_plan.posture,
+            StrategicPosture::PokeAndScreen { .. } | StrategicPosture::Advance { .. }
+        ),
+        "closing enemy within 10 cells should transition to active combat, got {:?}",
+        poke_plan.posture
     );
-    gp.record_posture(entered_poke, t0 + 60);
-    assert_eq!(gp.lmoth_stage_entered_tick, Some(t0));
-    assert_eq!(gp.lmoth_stage_poke_entered_tick, Some(t0 + 60));
+    mem.record_allocation(poke_plan.allocation.as_ref().unwrap(), t0 + 60);
+    let engaged_key = mem.ranged.last_task_key;
+    assert!(engaged_key.is_some());
 
     world.units[4].position = (
         30 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
         48 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
     );
-    let stay_poke = eval_with_game_plan(&world, t0 + 120, &BotParams::HARD, &gp);
-    assert!(
-        matches!(stay_poke, StrategicPosture::PokeAndScreen { .. }),
-        "enemy backing off to ~11.5 cells must keep PokeAndScreen instead of oscillating, got {stay_poke:?}"
+    let stay_plan = eval_with_plan_and_memory(&world, t0 + 120, &BotParams::HARD, &gp, Some(&mem));
+    assert_eq!(
+        stay_plan
+            .allocation
+            .as_ref()
+            .and_then(|a| a.assignments.first().map(|s| s.task.key)),
+        engaged_key,
+        "enemy backing off slightly to ~11.5 cells must retain task via universal inertia instead of oscillating"
     );
 
-    world.units[4].position = (
-        35 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
-        48 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
-    );
-    let back_to_stage = eval_with_game_plan(
-        &world,
-        t0 + 60 + LMOTH_STAGE_POKE_HOLD_TICKS + 60,
-        &BotParams::HARD,
-        &gp,
-    );
+    world.units.pop();
+    let back_to_stage =
+        eval_with_plan_and_memory(&world, t0 + 300, &BotParams::HARD, &gp, Some(&mem)).posture;
     assert!(
         matches!(back_to_stage, StrategicPosture::StageOutsideHill { .. }),
-        "once hold expires and enemy backs beyond 13 cells, should return to StageOutsideHill, got {back_to_stage:?}"
+        "once closing threat withdraws to the distant hill brawl, should return to StageOutsideHill, got {back_to_stage:?}"
     );
 }
 
@@ -1113,6 +1131,7 @@ fn lone_unit_stalled_far_from_goal_reissues_move_while_unit_at_goal_does_not_spa
             capture_radius: KOTH_CAPTURE_RADIUS,
             threat_pos: world.units[1].position,
         },
+        allocation: None,
         our_value: 400,
         total_enemy_value: 400,
         active_enemy_teams: 1,
@@ -1382,6 +1401,7 @@ fn body_count_multi_ffa_patient_hold_does_not_freeze_when_healthy_unengaged_huma
             roles: &mut roles,
             policy: &TacticalPolicyNet::TRAINED_V3,
             game_plan: Some(&gp),
+            squad_memory: None,
             rng: &mut rng,
         })
         .posture
@@ -2572,5 +2592,262 @@ fn lookahead_penalizes_narrow_choke_near_aoe_and_scores_ffa_sandwich_vs_healthy_
     assert_eq!(
         easy_human_out.third_party_bonus, 0,
         "Easy difficulty (human_target_bias_pct=0) must remain neutral toward humans"
+    );
+}
+
+#[test]
+fn marginal_utility_allocator_splits_squads_emergently_and_honors_role_affinity() {
+    assert_eq!(marginal_objective_utility(800, 600, 0), 800);
+    let half_sat = marginal_objective_utility(800, 600, 300);
+    assert!(
+        (420..500).contains(&half_sat),
+        "50% saturated objective must scale smoothly, got {half_sat}"
+    );
+    let full_sat = marginal_objective_utility(800, 600, 600);
+    assert!(
+        (80..=120).contains(&full_sat),
+        "100% saturated objective must drop to overflow floor, got {full_sat}"
+    );
+
+    let hold_home = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::HoldZone, 0),
+        V4TestWorld::cell_center(10, 24),
+        V4TestWorld::cell_center(36, 24),
+        LMOTH_CAPTURE_RADIUS,
+        840,
+        380,
+    )
+    .with_assignees(1, 3)
+    .with_ring(true, false);
+    let fetch_enemy = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::FetchObject, 1),
+        V4TestWorld::cell_center(36, 24),
+        V4TestWorld::cell_center(36, 24),
+        2 * WORLD_UNITS_PER_CELL,
+        790,
+        800,
+    )
+    .with_assignees(1, 4)
+    .with_ring(true, false);
+    let perch = SquadTask::new(
+        TaskKey::new(SquadTaskKind::PerchOverwatch, 1),
+        V4TestWorld::cell_center(16, 24),
+        V4TestWorld::cell_center(36, 24),
+        3 * WORLD_UNITS_PER_CELL,
+        730,
+        500,
+    );
+    let vip_retreat = SquadTask::new(
+        TaskKey::new(SquadTaskKind::RetreatSafe, 0x0f00),
+        V4TestWorld::cell_center(6, 24),
+        V4TestWorld::cell_center(36, 24),
+        3 * WORLD_UNITS_PER_CELL,
+        820,
+        300,
+    )
+    .with_assignees(0, 1);
+    let flank_atk = SquadTask::new(
+        TaskKey::for_cluster(SquadTaskKind::AttackCluster, 1, 0, CLUSTER_AXIS_FLANK),
+        V4TestWorld::cell_center(34, 28),
+        V4TestWorld::cell_center(36, 24),
+        3 * WORLD_UNITS_PER_CELL,
+        720,
+        400,
+    );
+
+    assert!(
+        role_task_affinity(UnitRole::MeleeVanguard, SquadSlot::VipSelf, &vip_retreat)
+            > role_task_affinity(UnitRole::MeleeVanguard, SquadSlot::VipSelf, &fetch_enemy) + 1_500
+    );
+    assert!(
+        role_task_affinity(UnitRole::RangedDirect, SquadSlot::RangedMain, &perch)
+            > role_task_affinity(UnitRole::RangedDirect, SquadSlot::RangedMain, &hold_home)
+    );
+    assert!(
+        role_task_affinity(UnitRole::Detonator, SquadSlot::DetonatorStrike, &flank_atk)
+            > role_task_affinity(UnitRole::Detonator, SquadSlot::DetonatorStrike, &hold_home)
+    );
+
+    let mut world = V4TestWorld::new(GAME_TYPE_CAPTURE_THE_FLAG);
+    let melee = world.add_profile(default_melee_profile());
+    let bow = world.add_profile(ranged_profile(12));
+    let v0 = world.add_unit(0, (12, 24), melee);
+    let v1 = world.add_unit(0, (13, 24), melee);
+    let v2 = world.add_unit(0, (10, 24), melee);
+    let r0 = world.add_unit(0, (14, 24), bow);
+    world.add_unit(1, (38, 24), melee);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snap = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+
+    let sq_center =
+        build_squad_group_from_units_view(&world, &mut roles, SquadSlot::VanguardCenter, &[v0, v1])
+            .unwrap();
+    let sq_guard =
+        build_squad_group_from_units_view(&world, &mut roles, SquadSlot::VanguardFlank, &[v2])
+            .unwrap();
+    let sq_bow =
+        build_squad_group_from_units_view(&world, &mut roles, SquadSlot::RangedMain, &[r0])
+            .unwrap();
+
+    let candidates = [hold_home, fetch_enemy, perch];
+    let mut alloc_ctx = AllocationCtx {
+        world: &world,
+        tick: 120,
+        bot_team: 0,
+        params: &BotParams::HARD,
+        snapshot: &snap,
+        terrain: &terrain,
+        influence: &inf,
+        roles: &mut roles,
+        policy: None,
+        policy_eval: None,
+        game_plan: None,
+        squad_memory: None,
+    };
+    let alloc =
+        allocate_squad_tasks_view(&mut alloc_ctx, &[sq_center, sq_guard, sq_bow], &candidates);
+    assert_eq!(alloc.assignments.len(), 3);
+
+    let center_task = alloc
+        .assignments
+        .iter()
+        .find(|a| a.slot == SquadSlot::VanguardCenter)
+        .unwrap()
+        .task;
+    let guard_task = alloc
+        .assignments
+        .iter()
+        .find(|a| a.slot == SquadSlot::VanguardFlank)
+        .unwrap()
+        .task;
+    let bow_task = alloc
+        .assignments
+        .iter()
+        .find(|a| a.slot == SquadSlot::RangedMain)
+        .unwrap()
+        .task;
+
+    assert_ne!(
+        center_task.key, guard_task.key,
+        "saturating HoldZone must emergently split second vanguard group onto FetchObject"
+    );
+    assert!(
+        [center_task.kind, guard_task.kind].contains(&SquadTaskKind::HoldZone)
+            && [center_task.kind, guard_task.kind].contains(&SquadTaskKind::FetchObject)
+    );
+    assert_eq!(bow_task.kind, SquadTaskKind::PerchOverwatch);
+}
+
+#[test]
+fn universal_task_continuity_inertia_holds_against_minor_noise_and_yields_to_endgame_urgency() {
+    let mut world = V4TestWorld::new(GAME_TYPE_TERRITORIES);
+    let melee = world.add_profile(default_melee_profile());
+    let u0 = world.add_unit(0, (24, 24), melee);
+    let u1 = world.add_unit(0, (24, 25), melee);
+    world.add_unit(1, (44, 24), melee);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snap = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+    let squad =
+        build_squad_group_from_units_view(&world, &mut roles, SquadSlot::VanguardCenter, &[u0, u1])
+            .unwrap();
+
+    let zone_a = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::HoldZone, 0),
+        V4TestWorld::cell_center(20, 24),
+        V4TestWorld::cell_center(44, 24),
+        LMOTH_CAPTURE_RADIUS,
+        760,
+        800,
+    );
+    let zone_b_slightly_higher = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::HoldZone, 1),
+        V4TestWorld::cell_center(28, 24),
+        V4TestWorld::cell_center(44, 24),
+        LMOTH_CAPTURE_RADIUS,
+        830,
+        800,
+    );
+
+    let mut mem = SquadMemoryState::default();
+    let mut ctx0 = AllocationCtx {
+        world: &world,
+        tick: 100,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &snap,
+        terrain: &terrain,
+        influence: &inf,
+        roles: &mut roles,
+        policy: None,
+        policy_eval: None,
+        game_plan: None,
+        squad_memory: Some(&mem),
+    };
+    let init_alloc = allocate_squad_tasks_view(&mut ctx0, std::slice::from_ref(&squad), &[zone_a]);
+    mem.record_allocation(&init_alloc, 100);
+    assert_eq!(mem.vanguard.last_task_key, Some(zone_a.key));
+    assert_eq!(mem.vanguard.task_entered_tick, 100);
+
+    let mut ctx1 = AllocationCtx {
+        world: &world,
+        tick: 130,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &snap,
+        terrain: &terrain,
+        influence: &inf,
+        roles: &mut roles,
+        policy: None,
+        policy_eval: None,
+        game_plan: None,
+        squad_memory: Some(&mem),
+    };
+    let held_alloc = allocate_squad_tasks_view(
+        &mut ctx1,
+        std::slice::from_ref(&squad),
+        &[zone_a, zone_b_slightly_higher],
+    );
+    assert_eq!(
+        held_alloc.assignments[0].task.key, zone_a.key,
+        "+180 universal inertia must hold zone_a against a 70-point fluctuation"
+    );
+
+    let zone_b_endgame = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::HoldZone, 1),
+        V4TestWorld::cell_center(28, 24),
+        V4TestWorld::cell_center(44, 24),
+        LMOTH_CAPTURE_RADIUS,
+        1_000,
+        800,
+    )
+    .with_ring(true, true);
+    let mut ctx2 = AllocationCtx {
+        world: &world,
+        tick: 160,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &snap,
+        terrain: &terrain,
+        influence: &inf,
+        roles: &mut roles,
+        policy: None,
+        policy_eval: None,
+        game_plan: None,
+        squad_memory: Some(&mem),
+    };
+    let endgame_alloc = allocate_squad_tasks_view(
+        &mut ctx2,
+        std::slice::from_ref(&squad),
+        &[zone_a, zone_b_endgame],
+    );
+    assert_eq!(
+        endgame_alloc.assignments[0].task.key, zone_b_endgame.key,
+        "endgame must-hold urgency must override universal task inertia"
     );
 }

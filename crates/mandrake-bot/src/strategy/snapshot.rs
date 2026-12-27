@@ -372,6 +372,7 @@ pub(super) fn rivals_closer_to_each_other_than_us(snapshot: &WorldSnapshot) -> b
     rival_dist <= our_nearest + 4 * WORLD_UNITS_PER_CELL
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SelectedEnemyCluster {
     pub center: (i32, i32),
@@ -399,6 +400,7 @@ pub(super) fn is_healthy_unengaged_human_cluster(
     i64::from(team_val) * 100 >= i64::from(strongest_enemy) * 85
 }
 
+#[cfg(test)]
 pub(super) fn select_target_enemy_cluster_detail(
     snapshot: &WorldSnapshot,
     params: &BotParams,
@@ -462,7 +464,7 @@ pub(super) fn select_target_enemy_cluster_detail(
     best.map(|(_, selected)| selected)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn select_target_enemy_cluster_for_team(
     snapshot: &WorldSnapshot,
     params: &BotParams,

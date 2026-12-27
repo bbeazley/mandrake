@@ -1,10 +1,15 @@
 use mandrake_rec::WORLD_UNITS_PER_CELL;
 use mandrake_sim::engine_move::distance2d;
 
+use super::allocator::AssignedSquadTask;
 use super::snapshot::nearest_enemy_position;
-use super::{SquadOrderMemory, StrategicPlan, StrategicPosture};
-use crate::rng::BotRng;
-use crate::roles::RoleCache;
+use super::tasks::{SquadSlot, SquadTaskKind};
+use super::{MAX_ADVANCE_STEP_WU, SquadOrderMemory, StrategicPlan};
+use crate::commands::{
+    FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, FORMATION_STAGGERED_LINE,
+};
+use crate::params::BotParams;
+use crate::roles::{RoleCache, UnitRole};
 use crate::strategy::WorldSnapshot;
 use crate::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
 use crate::world::BotWorldView;
@@ -119,7 +124,7 @@ pub(super) fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
     idx: usize,
-    plan: &StrategicPlan,
+    urgent_ring_goal: Option<((i32, i32), i32)>,
     snapshot: &WorldSnapshot,
     move_goal: (i32, i32),
 ) -> bool {
@@ -129,13 +134,9 @@ pub(super) fn is_melee_locked_in_close_combat<W: BotWorldView + ?Sized>(
     if u.in_melee_swing {
         return true;
     }
-    if let StrategicPosture::CommitHill {
-        hill_pos,
-        capture_radius,
-        ..
-    } = plan.posture
-        && distance2d(u.position.0 - hill_pos.0, u.position.1 - hill_pos.1)
-            > capture_radius + WORLD_UNITS_PER_CELL
+    if let Some((ring_pos, ring_radius)) = urgent_ring_goal
+        && distance2d(u.position.0 - ring_pos.0, u.position.1 - ring_pos.1)
+            > ring_radius + WORLD_UNITS_PER_CELL
     {
         return false;
     }
@@ -751,17 +752,349 @@ pub(super) fn best_detonator_target_point(
     best.map_or(friendly_anchor, |(_, pos)| pos)
 }
 
-pub(super) fn roam_waypoint<W: BotWorldView + ?Sized>(
-    world: &W,
-    origin: (i32, i32),
-    rng: &mut BotRng,
+pub(super) fn compute_screen_position(
+    perch_pos: (i32, i32),
+    threat_pos: (i32, i32),
+    terrain: &TerrainGrid,
 ) -> (i32, i32) {
-    let center = world.map_center();
-    let jitter_x = rng.next_range(-4 * WORLD_UNITS_PER_CELL, 4 * WORLD_UNITS_PER_CELL);
-    let jitter_y = rng.next_range(-4 * WORLD_UNITS_PER_CELL, 4 * WORLD_UNITS_PER_CELL);
-    if distance2d(center.0 - origin.0, center.1 - origin.1) < 5 * WORLD_UNITS_PER_CELL {
-        (center.0 + jitter_x, center.1 + jitter_y)
+    let dx = threat_pos.0 - perch_pos.0;
+    let dy = threat_pos.1 - perch_pos.1;
+    let d = distance2d(dx, dy).max(1);
+    let screen_lead = (3 * WORLD_UNITS_PER_CELL).min(d / 2);
+    let raw = (
+        perch_pos.0 + ((i64::from(dx) * i64::from(screen_lead)) / i64::from(d)) as i32,
+        perch_pos.1 + ((i64::from(dy) * i64::from(screen_lead)) / i64::from(d)) as i32,
+    );
+    if terrain.tile_at_world(raw.0, raw.1).is_walkable() {
+        raw
     } else {
-        center
+        perch_pos
     }
+}
+
+pub(super) fn is_enemy_aoe_nearby(
+    snapshot: &WorldSnapshot,
+    pos: (i32, i32),
+    radius_wu: i32,
+) -> bool {
+    let check = radius_wu.max(4 * WORLD_UNITS_PER_CELL);
+    snapshot.enemy_aoe_positions.iter().any(|&epos| {
+        distance2d(epos.0 - pos.0, epos.1 - pos.1) <= check
+            || distance2d(
+                epos.0 - snapshot.army_center.0,
+                epos.1 - snapshot.army_center.1,
+            ) <= check
+    })
+}
+
+pub(super) fn ring_rim_goal(center: (i32, i32), threat: (i32, i32), radius: i32) -> (i32, i32) {
+    let dx = threat.0 - center.0;
+    let dy = threat.1 - center.1;
+    let d = distance2d(dx, dy).max(1);
+    let offset = (radius / 3).min(WORLD_UNITS_PER_CELL + 256);
+    (
+        center.0 + ((i64::from(dx) * i64::from(offset)) / i64::from(d)) as i32,
+        center.1 + ((i64::from(dy) * i64::from(offset)) / i64::from(d)) as i32,
+    )
+}
+
+pub(super) fn squad_center_for_indices<W: BotWorldView + ?Sized>(
+    world: &W,
+    indices: &[usize],
+    fallback: (i32, i32),
+) -> (i32, i32) {
+    let (mut sx, mut sy, mut count) = (0i64, 0i64, 0i64);
+    for &idx in indices {
+        if let Some(u) = world.unit(idx)
+            && u.alive
+        {
+            sx += i64::from(u.position.0);
+            sy += i64::from(u.position.1);
+            count += 1;
+        }
+    }
+    if count > 0 {
+        ((sx / count) as i32, (sy / count) as i32)
+    } else {
+        fallback
+    }
+}
+
+pub(super) fn is_vanguard_flank_worthwhile<W: BotWorldView + ?Sized>(
+    world: &W,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    params: &BotParams,
+    vanguard_len: usize,
+    target_pos: (i32, i32),
+    target_val: i32,
+) -> bool {
+    if !params.enable_flanking {
+        return false;
+    }
+    let sample_dz = world.sample_ground_z(target_pos) - world.sample_ground_z(snapshot.army_center);
+    let terrain_dz = terrain.tile_at_world(target_pos.0, target_pos.1).mean_z
+        - terrain
+            .tile_at_world(snapshot.army_center.0, snapshot.army_center.1)
+            .mean_z;
+    let dz = if sample_dz != 0 {
+        sample_dz
+    } else {
+        terrain_dz
+    };
+    let enemy_on_high_ground = dz >= 256;
+    let (_, compact_count) = enemy_strength_near(snapshot, target_pos, 8 * WORLD_UNITS_PER_CELL);
+    let compact_high_ball = compact_count >= 6 && enemy_on_high_ground;
+    let clear_adv = i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 125;
+    let overwhelming_adv =
+        i64::from(snapshot.our_value) * 100 >= i64::from(target_val.max(1)) * 150;
+    let big_vanguard = vanguard_len >= 10 && (clear_adv || !compact_high_ball);
+    let min_flank = params.flank_min_vanguard.max(4) as usize;
+    let anti_aoe = !snapshot.enemy_aoe_positions.is_empty()
+        && vanguard_len >= min_flank
+        && overwhelming_adv
+        && !compact_high_ball;
+    big_vanguard || anti_aoe
+}
+
+pub(super) struct SupportGoalSpec<'a> {
+    pub assigned: &'a AssignedSquadTask,
+    pub active_indices: &'a [usize],
+    pub start: (i32, i32),
+    pub front_anchor: Option<(i32, i32)>,
+    pub friendly_anchors: &'a [(i32, i32)],
+    pub urgent_ring_commit: bool,
+}
+
+pub(super) fn resolve_support_squad_goal<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    params: &BotParams,
+    snapshot: &WorldSnapshot,
+    terrain: &TerrainGrid,
+    influence: &InfluenceGrid,
+    spec: &SupportGoalSpec<'_>,
+) -> (i32, i32) {
+    let assigned = spec.assigned;
+    let threat_pos = assigned.task.facing_pos;
+    let is_art = assigned.role == UnitRole::ExplosiveArtillery;
+    let max_range = spec
+        .active_indices
+        .iter()
+        .map(|&idx| roles.unit_profile(world, idx).max_range)
+        .max()
+        .unwrap_or(8 * WORLD_UNITS_PER_CELL);
+    let standoff = if is_art {
+        (params.support_standoff_wu + 2 * WORLD_UNITS_PER_CELL)
+            .clamp(6 * WORLD_UNITS_PER_CELL, 9 * WORLD_UNITS_PER_CELL)
+    } else {
+        params.support_standoff_wu.max(4 * WORLD_UNITS_PER_CELL)
+    };
+    let los_world = params.enable_ballistic_los.then_some(world);
+    let has_both = !snapshot.friendly_ranged.is_empty() && !snapshot.friendly_artillery.is_empty();
+    let lat_sign = if is_art { -1 } else { 1 };
+
+    let raw_perch = if spec.urgent_ring_commit
+        && assigned.task.kind == SquadTaskKind::HoldZone
+        && assigned.task.zone_radius_wu > 0
+    {
+        ring_rim_goal(
+            assigned.task.goal_pos,
+            threat_pos,
+            assigned.task.zone_radius_wu,
+        )
+    } else if assigned.task.kind == SquadTaskKind::PerchOverwatch {
+        if has_both {
+            let back = if is_art { WORLD_UNITS_PER_CELL } else { 0 };
+            offset_relative_to_axis(
+                assigned.task.goal_pos,
+                threat_pos,
+                back,
+                lat_sign * (2 * WORLD_UNITS_PER_CELL + 256),
+            )
+        } else {
+            assigned.task.goal_pos
+        }
+    } else {
+        let base_anchor = if matches!(
+            assigned.slot,
+            SquadSlot::RangedSecondary | SquadSlot::ArtillerySecondary
+        ) {
+            terrain.choose_vanguard_anchor(
+                spec.start,
+                assigned.task.goal_pos,
+                MAX_ADVANCE_STEP_WU,
+                influence,
+            )
+        } else if let Some(fa) = spec.front_anchor {
+            fa
+        } else if assigned.task.tight_ring
+            || matches!(
+                assigned.task.kind,
+                SquadTaskKind::HoldZone
+                    | SquadTaskKind::StageHighGround
+                    | SquadTaskKind::RetreatSafe
+            )
+        {
+            assigned.task.goal_pos
+        } else {
+            terrain.choose_high_ground_staging(
+                spec.start,
+                threat_pos,
+                5 * WORLD_UNITS_PER_CELL,
+                10 * WORLD_UNITS_PER_CELL,
+                influence,
+            )
+        };
+        let shifted = if has_both {
+            offset_relative_to_axis(
+                base_anchor,
+                threat_pos,
+                0,
+                lat_sign * 3 * WORLD_UNITS_PER_CELL,
+            )
+        } else {
+            base_anchor
+        };
+        if !snapshot.friendly_vanguard.is_empty() || is_art {
+            terrain.choose_support_perch_with_los_view(
+                los_world,
+                shifted,
+                threat_pos,
+                is_art,
+                max_range,
+                is_art,
+                standoff,
+                params.perch_elevation_weight,
+                influence,
+            )
+        } else if assigned.task.kind == SquadTaskKind::HoldZone
+            && assigned.task.tight_ring
+            && assigned.task.zone_radius_wu > 0
+        {
+            ring_rim_goal(
+                assigned.task.goal_pos,
+                threat_pos,
+                assigned.task.zone_radius_wu,
+            )
+        } else {
+            shifted
+        }
+    };
+
+    separate_squad_goal(
+        &GoalSeparationSpec {
+            goal: raw_perch,
+            anchor: spec.front_anchor.unwrap_or(assigned.task.goal_pos),
+            threat: threat_pos,
+            avoid: spec.friendly_anchors,
+            min_sep_wu: 3 * WORLD_UNITS_PER_CELL,
+            preferred_lateral_sign: lat_sign,
+            forbid_deep_media: is_art,
+        },
+        terrain,
+    )
+}
+
+pub(super) fn choose_squad_formation(
+    snapshot: &WorldSnapshot,
+    params: &BotParams,
+    plan: &StrategicPlan,
+    assigned: &AssignedSquadTask,
+    goal: (i32, i32),
+    unit_count: usize,
+) -> Option<i16> {
+    if unit_count <= 1
+        && (matches!(assigned.slot, SquadSlot::VipSelf | SquadSlot::VanguardScout)
+            || assigned.task.pickup_object.is_some())
+    {
+        return None;
+    }
+    let aoe_hazard = assigned.lookahead.aoe_and_choke_penalty > 0
+        || is_enemy_aoe_nearby(snapshot, goal, params.aoe_loose_formation_radius_wu);
+    let form = match assigned.role {
+        UnitRole::ExplosiveArtillery | UnitRole::HealerSupport | UnitRole::Detonator => {
+            FORMATION_LOOSE_LINE
+        }
+        UnitRole::RangedDirect => {
+            if aoe_hazard {
+                FORMATION_LOOSE_LINE
+            } else {
+                plan.recommended_formation
+                    .filter(|&f| f != FORMATION_SHORT_LINE)
+                    .unwrap_or(FORMATION_STAGGERED_LINE)
+            }
+        }
+        UnitRole::MeleeVanguard => {
+            if aoe_hazard && !assigned.task.tight_ring {
+                let want_staggered = (assigned.slot == SquadSlot::VanguardFlank
+                    && plan.recommended_formation != Some(FORMATION_LOOSE_LINE))
+                    || plan.recommended_formation == Some(FORMATION_STAGGERED_LINE);
+                if want_staggered {
+                    FORMATION_STAGGERED_LINE
+                } else {
+                    FORMATION_LOOSE_LINE
+                }
+            } else if assigned.task.tight_ring || unit_count <= 2 {
+                FORMATION_SHORT_LINE
+            } else {
+                plan.recommended_formation.unwrap_or(if unit_count <= 5 {
+                    FORMATION_SHORT_LINE
+                } else {
+                    FORMATION_LONG_LINE
+                })
+            }
+        }
+    };
+    Some(form)
+}
+
+pub(super) fn merge_unsafe_flank_wings<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    raw: &[AssignedSquadTask],
+) -> Vec<AssignedSquadTask> {
+    let mut list = raw.to_vec();
+    let Some(center_pos) = list
+        .iter()
+        .position(|a| a.slot == SquadSlot::VanguardCenter)
+    else {
+        return list;
+    };
+    let mut absorbed = Vec::new();
+    for (idx, a) in list.iter_mut().enumerate() {
+        let is_small_wing = matches!(a.slot, SquadSlot::VanguardFlank | SquadSlot::VanguardScout)
+            && a.task.kind == SquadTaskKind::AttackCluster
+            && a.task.pickup_object.is_none()
+            && a.unit_indices.len() <= 2;
+        if !is_small_wing || idx == center_pos {
+            continue;
+        }
+        let ids: Vec<u16> = a
+            .unit_indices
+            .iter()
+            .filter_map(|&i| world.unit(i).map(|u| u.id))
+            .collect();
+        let wing_val = unit_ids_combat_value(world, roles, &a.unit_indices, &ids);
+        let (enemy_val, enemy_count) =
+            enemy_strength_near(snapshot, a.task.goal_pos, 7 * WORLD_UNITS_PER_CELL);
+        let (min_e, mult) = if a.slot == SquadSlot::VanguardScout {
+            (4, 3)
+        } else {
+            (3, 2)
+        };
+        if enemy_count >= min_e
+            && enemy_val > wing_val.saturating_mul(mult)
+            && snapshot.our_value > wing_val.saturating_mul(2)
+        {
+            absorbed.extend_from_slice(&a.unit_indices);
+            a.unit_indices.clear();
+        }
+    }
+    if !absorbed.is_empty() {
+        list[center_pos].unit_indices.extend(absorbed);
+    }
+    list.retain(|a| !a.unit_indices.is_empty());
+    list
 }

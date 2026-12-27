@@ -9,7 +9,8 @@ use super::{
 use crate::commands::FORMATION_LOOSE_LINE;
 use crate::roles::{RoleCache, UnitRole};
 use crate::strategy::{
-    GAME_TYPE_HUNTING, KOTH_CAPTURE_RADIUS, StrategicPlan, StrategicPosture, WorldSnapshot,
+    GAME_TYPE_HUNTING, KOTH_CAPTURE_RADIUS, SquadTaskKind, StrategicPlan, StrategicPosture,
+    WorldSnapshot,
 };
 use crate::terrain::{MediaDepth, TerrainGrid};
 use crate::world::{BotCommandEncoder, BotWorldView, UnitSpecialAction, unit_centerpoint};
@@ -29,20 +30,33 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
         terrain,
         roles,
         snapshot,
+        strategic_plan,
         memory,
         ..
     } = ctx;
     let (tick, bot_net_id, bot_team, focus_pos) = (*tick, *bot_net_id, *bot_team, *focus_pos);
-    let (world, encoder, params, terrain, snapshot) =
-        (*world, *encoder, *params, *terrain, *snapshot);
+    let (world, encoder, params, terrain, snapshot, strategic_plan) = (
+        *world,
+        *encoder,
+        *params,
+        *terrain,
+        *snapshot,
+        *strategic_plan,
+    );
 
     if budget_left == 0
         || (snapshot.friendly_ranged.is_empty() && snapshot.friendly_artillery.is_empty())
     {
         return Vec::new();
     }
+    struct ThreatenedRangedUnit {
+        unit_idx: usize,
+        threat_pos: (i32, i32),
+        locked_zone: Option<((i32, i32), i32)>,
+    }
+
     let trigger_wu = params.kite_trigger_wu.max(2 * WORLD_UNITS_PER_CELL);
-    let mut threatened: Vec<(usize, (i32, i32))> = Vec::new();
+    let mut threatened: Vec<ThreatenedRangedUnit> = Vec::new();
 
     for &f_idx in snapshot
         .friendly_ranged
@@ -110,7 +124,12 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
             }
         }
         if let Some((_, epos)) = nearest_melee {
-            threatened.push((f_idx, epos));
+            let locked_zone = unit_forbidden_kiting_zone(strategic_plan, f_idx);
+            threatened.push(ThreatenedRangedUnit {
+                unit_idx: f_idx,
+                threat_pos: epos,
+                locked_zone,
+            });
         }
     }
 
@@ -118,9 +137,10 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
         return Vec::new();
     }
 
-    let unit_indices: Vec<usize> = threatened.iter().map(|&(idx, _)| idx).collect();
+    let restricted_zone = threatened.iter().find_map(|t| t.locked_zone);
+    let unit_indices: Vec<usize> = threatened.iter().map(|t| t.unit_idx).collect();
     let group_center = unit_centerpoint(world, &unit_indices);
-    let threat_pos = threatened[0].1;
+    let threat_pos = threatened[0].threat_pos;
     let mut retreat_dx = group_center.0 - threat_pos.0;
     let mut retreat_dy = group_center.1 - threat_pos.1;
 
@@ -142,7 +162,21 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
                 + ((i64::from(retreat_dy) * i64::from(step_wu)) / i64::from(rlen)) as i32,
         )
     };
-    let dest = choose_best_kite_destination(terrain, group_center, raw_dest, threat_pos);
+    let dest = match restricted_zone {
+        Some((zone_center, zone_radius)) => {
+            match choose_best_kite_destination_in_zone(
+                terrain,
+                group_center,
+                raw_dest,
+                threat_pos,
+                Some((zone_center, zone_radius)),
+            ) {
+                Some(in_zone) => in_zone,
+                None => return Vec::new(),
+            }
+        }
+        None => choose_best_kite_destination(terrain, group_center, raw_dest, threat_pos),
+    };
     if distance2d(dest.0 - group_center.0, dest.1 - group_center.1) < WORLD_UNITS_PER_CELL {
         return Vec::new();
     }
@@ -283,9 +317,26 @@ pub(super) fn choose_best_kite_destination(
     desired: (i32, i32),
     threat_pos: (i32, i32),
 ) -> (i32, i32) {
+    choose_best_kite_destination_in_zone(terrain, origin, desired, threat_pos, None)
+        .unwrap_or(desired)
+}
+
+fn choose_best_kite_destination_in_zone(
+    terrain: &TerrainGrid,
+    origin: (i32, i32),
+    desired: (i32, i32),
+    threat_pos: (i32, i32),
+    zone_limit: Option<((i32, i32), i32)>,
+) -> Option<(i32, i32)> {
     let mut best: Option<(i64, (i32, i32))> = None;
     for tile in terrain.tiles() {
         if !tile.is_walkable() || tile.media == MediaDepth::Deep {
+            continue;
+        }
+        if let Some((zone_center, zone_radius)) = zone_limit
+            && distance2d(tile.center.0 - zone_center.0, tile.center.1 - zone_center.1)
+                > zone_radius
+        {
             continue;
         }
         let d_desired = distance2d(tile.center.0 - desired.0, tile.center.1 - desired.1);
@@ -308,7 +359,45 @@ pub(super) fn choose_best_kite_destination(
             best = Some((score, tile.center));
         }
     }
-    best.map_or(desired, |(_, pos)| pos)
+    if let Some((_, pos)) = best {
+        return Some(pos);
+    }
+    if let Some((zone_center, zone_radius)) = zone_limit {
+        let d_zone = distance2d(desired.0 - zone_center.0, desired.1 - zone_center.1);
+        let d_threat = distance2d(desired.0 - threat_pos.0, desired.1 - threat_pos.1);
+        let d_origin_threat = distance2d(origin.0 - threat_pos.0, origin.1 - threat_pos.1);
+        if d_zone <= zone_radius && d_threat > d_origin_threat {
+            return Some(desired);
+        }
+        return None;
+    }
+    Some(desired)
+}
+
+fn unit_forbidden_kiting_zone(
+    plan: Option<&StrategicPlan>,
+    unit_idx: usize,
+) -> Option<((i32, i32), i32)> {
+    let plan = plan?;
+    if let Some(alloc) = plan.allocation.as_ref() {
+        return alloc
+            .assignments
+            .iter()
+            .find(|a| {
+                a.unit_indices.contains(&unit_idx)
+                    && a.task.forbid_kiting_exit
+                    && a.task.zone_radius_wu > 0
+            })
+            .map(|a| (a.task.goal_pos, a.task.zone_radius_wu));
+    }
+    match plan.posture {
+        StrategicPosture::CommitHill {
+            hill_pos,
+            capture_radius,
+            ..
+        } => Some((hill_pos, capture_radius)),
+        _ => None,
+    }
 }
 
 pub(super) fn explosive_carrier_blast_radius(action: UnitSpecialAction) -> i32 {
@@ -350,7 +439,29 @@ pub(super) fn is_urgent_explosive_threat<W: BotWorldView + ?Sized>(
 }
 
 pub(super) fn objective_advance_goal(plan: Option<&StrategicPlan>) -> Option<((i32, i32), i32)> {
-    match plan?.posture {
+    let plan = plan?;
+    if let Some(alloc) = plan.allocation.as_ref() {
+        let obj_task = alloc
+            .primary_task
+            .filter(|t| {
+                matches!(
+                    t.kind,
+                    SquadTaskKind::HoldZone
+                        | SquadTaskKind::StageHighGround
+                        | SquadTaskKind::EscortTarget
+                        | SquadTaskKind::FetchObject
+                )
+            })
+            .or_else(|| {
+                alloc
+                    .assignments
+                    .iter()
+                    .map(|a| a.task)
+                    .find(|t| t.kind.is_objective())
+            });
+        return obj_task.map(|t| (t.goal_pos, t.zone_radius_wu.max(KOTH_CAPTURE_RADIUS)));
+    }
+    match plan.posture {
         StrategicPosture::ControlHill {
             hill_pos,
             capture_radius,

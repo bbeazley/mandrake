@@ -66,16 +66,19 @@ pub use roles::{
     is_high_damage_linear_projectile, is_projectile_extinguished_by_media, monster_combat_value,
 };
 pub use strategy::{
-    EnemyCluster, EngagementTrade, GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE,
-    GAME_TYPE_BODY_COUNT, GAME_TYPE_CAPTURE_THE_FLAG, GAME_TYPE_CAPTURES, GAME_TYPE_FLAG_RALLY,
-    GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL,
-    GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STAMPEDE, GAME_TYPE_STEAL_THE_BACON, GAME_TYPE_TERRITORIES,
-    GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
-    LOOKAHEAD_HORIZON_TICKS, LookaheadCtx, LookaheadOutcome, MOVE_HYSTERESIS_WU,
-    STAMPEDE_CAPTURE_RADIUS, SquadGroup, SquadGroupBuildCtx, SquadSlot, SquadTask, SquadTaskKind,
-    StrategicPlan, StrategicPosture, TaskEmitCtx, TaskKey, build_squad_group_from_units_view,
-    build_squad_groups_view, compute_clock_urgency_pct, emit_candidate_tasks_view,
-    estimate_engagement_trade, evaluate_squad_task_lookahead_view,
+    AllocationCtx, AssignedSquadTask, DEFAULT_TASK_INERTIA_BONUS, EnemyCluster, EngagementTrade,
+    GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE, GAME_TYPE_BODY_COUNT,
+    GAME_TYPE_CAPTURE_THE_FLAG, GAME_TYPE_CAPTURES, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING,
+    GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_SCAVENGER_HUNT,
+    GAME_TYPE_STAMPEDE, GAME_TYPE_STEAL_THE_BACON, GAME_TYPE_TERRITORIES, GameModeKind,
+    KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS, LOOKAHEAD_HORIZON_TICKS,
+    LookaheadCtx, LookaheadOutcome, MOVE_HYSTERESIS_WU, STAMPEDE_CAPTURE_RADIUS, SquadGroup,
+    SquadGroupBuildCtx, SquadMemoryState, SquadOrderMemory, SquadSlot, SquadTask, SquadTaskKind,
+    StrategicPlan, StrategicPosture, TacticalAllocation, TaskEmitCtx, TaskKey,
+    allocate_squad_tasks_view, build_allocator_squads_view, build_squad_group_from_units_view,
+    build_squad_groups_view, compute_clock_urgency_pct, derive_posture_from_allocation,
+    emit_candidate_tasks_view, estimate_engagement_trade, evaluate_squad_task_lookahead_view,
+    marginal_objective_utility, role_task_affinity,
 };
 pub use terrain::{
     CoarseTile, InfluenceGrid, MediaDepth, PathOptions, TILE_CELLS, TILE_WORLD_UNITS, TerrainGrid,
@@ -501,10 +504,11 @@ impl BotBrain {
                     roles: &mut self.roles,
                     policy: &self.policy,
                     game_plan: self.game_plan.as_ref(),
+                    squad_memory: Some(&self.squad_memory),
                     rng: &mut self.rng,
                 });
-            if let Some(gp) = self.game_plan.as_mut() {
-                gp.record_posture(evaluated.posture, tick);
+            if let Some(alloc) = evaluated.allocation.as_ref() {
+                self.squad_memory.record_allocation(alloc, tick);
             }
             self.strategic_plan = Some(evaluated);
         }

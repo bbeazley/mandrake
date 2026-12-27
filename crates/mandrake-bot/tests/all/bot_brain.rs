@@ -3977,6 +3977,7 @@ fn squad_orders_plan_dry_bridge_for_artillery_and_flank_arc_around_threat() {
             screen_pos: terrain.tile(13, 8).unwrap().center,
             threat_pos: terrain.tile(14, 8).unwrap().center,
         },
+        allocation: None,
         our_value: snapshot.our_value,
         total_enemy_value: snapshot.enemy_by_team.values().sum(),
         active_enemy_teams: 1,
@@ -4075,6 +4076,7 @@ fn squad_orders_plan_dry_bridge_for_artillery_and_flank_arc_around_threat() {
             scout_goal: None,
             threat_pos,
         },
+        allocation: None,
         our_value: flank_snap.our_value,
         total_enemy_value: flank_snap.enemy_by_team.values().sum(),
         active_enemy_teams: 1,
@@ -4837,6 +4839,7 @@ fn game_plan_phase_commitment_prevents_sixty_tick_posture_whiplash() {
             roles: &mut roles,
             policy: &policy,
             game_plan: Some(&gp),
+            squad_memory: None,
             rng: &mut rng,
         });
         postures.push(sp.posture);
@@ -4934,6 +4937,7 @@ fn game_plan_ffa_clash_detection_triggers_decisive_commit_on_weakened_team() {
         roles: &mut roles,
         policy: &policy,
         game_plan: Some(&gp),
+        squad_memory: None,
         rng: &mut rng,
     });
     match sp.posture {
@@ -5277,6 +5281,7 @@ fn four_plus_team_ffa_patience_holds_even_early_brawl_and_third_parties_weakened
             roles: &mut roles,
             policy: &policy,
             game_plan: Some(&gp),
+            squad_memory: None,
             rng: &mut rng,
         });
         assert!(
@@ -5304,6 +5309,7 @@ fn four_plus_team_ffa_patience_holds_even_early_brawl_and_third_parties_weakened
         roles: &mut roles,
         policy: &policy,
         game_plan: Some(&tempo_gp),
+        squad_memory: None,
         rng: &mut rng,
     });
     assert!(

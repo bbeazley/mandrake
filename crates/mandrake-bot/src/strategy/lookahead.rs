@@ -637,7 +637,8 @@ fn compute_unreturned_poke_penalty<W: BotWorldView + ?Sized>(
         return 0;
     }
 
-    let mut penalty = 220 + (ranged_damage_taken * 3) / 2;
+    let bleed_pct = ((ranged_damage_taken * 100) / squad.combat_value.max(1)).clamp(0, 125);
+    let mut penalty = 240 + ((ranged_damage_taken * 3) / 2).max(bleed_pct * 8);
     let recent_unreturned = ctx
         .game_plan
         .is_some_and(|gp| gp.took_recent_unreturned_loss(ctx.tick, ctx.snapshot.our_value));

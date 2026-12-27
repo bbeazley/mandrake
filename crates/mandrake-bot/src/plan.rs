@@ -7,8 +7,7 @@ use crate::policy::{is_lmoth_endgame_override_view, select_primary_objective_fla
 use crate::rng::BotRng;
 use crate::strategy::{
     GAME_TYPE_ASSASSIN, GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL,
-    GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_TERRITORIES, KOTH_CAPTURE_RADIUS, StrategicPosture,
-    WorldSnapshot,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_TERRITORIES, KOTH_CAPTURE_RADIUS, WorldSnapshot,
 };
 use crate::terrain::{InfluenceGrid, TerrainGrid};
 use crate::world::BotWorldView;
@@ -24,20 +23,8 @@ pub const FFA_MULTI_CLASH_VALUE_LOSS_MIN: i32 = 300;
 pub const BODY_COUNT_STALEMATE_TICKS: u32 = 1_200;
 pub const KOTH_STALEMATE_TICKS: u32 = 1_200;
 pub const KOTH_APPROACH_RADIUS_WU: i32 = KOTH_CAPTURE_RADIUS + 12 * WORLD_UNITS_PER_CELL;
-pub const LMOTH_STAGE_HOLD_TICKS: u32 = 300;
-pub const LMOTH_STAGE_POKE_HOLD_TICKS: u32 = 180;
-pub const LMOTH_CONTROL_HOLD_TICKS: u32 = 180;
-pub const BODY_COUNT_POSTURE_HOLD_TICKS: u32 = 180;
 pub const UNRETURNED_LOSS_WINDOW_TICKS: u32 = 180;
 const MAJOR_ARMY_LOSS_PCT: i32 = 25;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BodyCountPostureKind {
-    Advance,
-    FlankAttack,
-    PokeAndScreen,
-    HoldHighGround,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GameDoctrine {
@@ -97,11 +84,6 @@ pub struct GamePlan {
     pub last_update_tick: Option<u32>,
     pub last_combat_tick: Option<u32>,
     pub last_unreturned_loss_tick: Option<u32>,
-    pub lmoth_stage_entered_tick: Option<u32>,
-    pub lmoth_stage_poke_entered_tick: Option<u32>,
-    pub lmoth_control_entered_tick: Option<u32>,
-    pub body_count_posture: Option<BodyCountPostureKind>,
-    pub body_count_posture_entered_tick: Option<u32>,
     pub koth_our_hold_ticks: u32,
     pub koth_enemy_hold_ticks: u32,
     pub koth_uncontested_since_tick: Option<u32>,
@@ -120,11 +102,6 @@ impl GamePlan {
             last_update_tick: None,
             last_combat_tick: None,
             last_unreturned_loss_tick: None,
-            lmoth_stage_entered_tick: None,
-            lmoth_stage_poke_entered_tick: None,
-            lmoth_control_entered_tick: None,
-            body_count_posture: None,
-            body_count_posture_entered_tick: None,
             koth_our_hold_ticks: 0,
             koth_enemy_hold_ticks: 0,
             koth_uncontested_since_tick: None,
@@ -147,56 +124,6 @@ impl GamePlan {
             .last_unreturned_loss_tick
             .is_some_and(|t| tick.saturating_sub(t) <= UNRETURNED_LOSS_WINDOW_TICKS);
         direct_drop || recent_window
-    }
-
-    pub fn record_posture(&mut self, posture: StrategicPosture, tick: u32) {
-        match posture {
-            StrategicPosture::StageOutsideHill { .. } => {
-                if self.lmoth_stage_entered_tick.is_none() {
-                    self.lmoth_stage_entered_tick = Some(tick);
-                }
-                self.lmoth_stage_poke_entered_tick = None;
-                self.lmoth_control_entered_tick = None;
-            }
-            StrategicPosture::PokeAndScreen { .. } => {
-                if self.lmoth_stage_entered_tick.is_some() {
-                    if self.lmoth_stage_poke_entered_tick.is_none() {
-                        self.lmoth_stage_poke_entered_tick = Some(tick);
-                    }
-                } else {
-                    self.lmoth_control_entered_tick = None;
-                }
-            }
-            StrategicPosture::ControlHill { .. } => {
-                if self.lmoth_control_entered_tick.is_none() {
-                    self.lmoth_control_entered_tick = Some(tick);
-                }
-                self.lmoth_stage_entered_tick = None;
-                self.lmoth_stage_poke_entered_tick = None;
-            }
-            _ => {
-                self.lmoth_stage_entered_tick = None;
-                self.lmoth_stage_poke_entered_tick = None;
-                self.lmoth_control_entered_tick = None;
-            }
-        }
-
-        let next_bc = match posture {
-            StrategicPosture::Advance { .. } => Some(BodyCountPostureKind::Advance),
-            StrategicPosture::FlankAttack { .. } => Some(BodyCountPostureKind::FlankAttack),
-            StrategicPosture::PokeAndScreen { .. } => Some(BodyCountPostureKind::PokeAndScreen),
-            StrategicPosture::HoldHighGround { .. } => Some(BodyCountPostureKind::HoldHighGround),
-            _ => None,
-        };
-        if let Some(kind) = next_bc {
-            if self.body_count_posture != Some(kind) {
-                self.body_count_posture = Some(kind);
-                self.body_count_posture_entered_tick = Some(tick);
-            }
-        } else {
-            self.body_count_posture = None;
-            self.body_count_posture_entered_tick = None;
-        }
     }
 
     fn transition(&mut self, next: GamePhase, tick: u32) {
@@ -788,62 +715,6 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn record_posture_preserves_lmoth_stage_across_poke_and_tracks_body_count_posture() {
-        let mut gp = GamePlan::new(GameDoctrine::WideFlankPincer, 0, DEFAULT_MIN_COMMIT_TICKS);
-
-        gp.record_posture(
-            StrategicPosture::StageOutsideHill {
-                hill_pos: (1000, 1000),
-                stage_pos: (2000, 1000),
-                capture_radius: 2560,
-            },
-            100,
-        );
-        assert_eq!(gp.lmoth_stage_entered_tick, Some(100));
-        assert_eq!(gp.lmoth_stage_poke_entered_tick, None);
-
-        gp.record_posture(
-            StrategicPosture::PokeAndScreen {
-                perch_pos: (2000, 1000),
-                screen_pos: (1800, 1000),
-                threat_pos: (1200, 1000),
-            },
-            160,
-        );
-        assert_eq!(gp.lmoth_stage_entered_tick, Some(100));
-        assert_eq!(gp.lmoth_stage_poke_entered_tick, Some(160));
-        assert_eq!(
-            gp.body_count_posture,
-            Some(BodyCountPostureKind::PokeAndScreen)
-        );
-        assert_eq!(gp.body_count_posture_entered_tick, Some(160));
-
-        gp.record_posture(
-            StrategicPosture::StageOutsideHill {
-                hill_pos: (1000, 1000),
-                stage_pos: (2000, 1000),
-                capture_radius: 2560,
-            },
-            400,
-        );
-        assert_eq!(gp.lmoth_stage_entered_tick, Some(100));
-        assert_eq!(gp.lmoth_stage_poke_entered_tick, None);
-
-        gp.record_posture(
-            StrategicPosture::ControlHill {
-                hill_pos: (1000, 1000),
-                capture_radius: 2560,
-                threat_pos: (3000, 1000),
-            },
-            460,
-        );
-        assert_eq!(gp.lmoth_stage_entered_tick, None);
-        assert_eq!(gp.lmoth_stage_poke_entered_tick, None);
-        assert_eq!(gp.lmoth_control_entered_tick, Some(460));
-        assert_eq!(gp.body_count_posture, None);
-    }
 
     #[test]
     fn took_recent_unreturned_loss_checks_direct_drop_and_window() {
