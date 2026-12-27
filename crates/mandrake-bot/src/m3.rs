@@ -5,7 +5,7 @@ use mandrake_m3_sim::data::{
     ATTACK_FLAG_ALWAYS_IN_RANGE, ATTACK_FLAG_USES_AMMO, DAMAGE_FLAG_AREA,
     DAMAGE_FLAG_DELAYED_EXPLOSION, DAMAGE_TYPE_HEALING, M3Data, MONS_DEF_FLAG_UNDEAD,
     MonsterAttackDef, PROJ_FLAG_DETONATES_AT_CREATION, PROJ_FLAG_DETONATES_WITHOUT_TARGET,
-    PROJ_FLAG_LIGHTNING, ProjectileDef,
+    PROJ_FLAG_GUIDED, PROJ_FLAG_LIGHTNING, ProjectileDef,
 };
 use mandrake_m3_sim::formations::FormationDefinition;
 use mandrake_m3_sim::monsters::{
@@ -30,6 +30,7 @@ use crate::roles::{
     MAX_PROJ_TREE_DEPTH, MELEE_RANGE_THRESHOLD_WU, MIN_SIGNIFICANT_AOE_RADIUS_WU,
     NORMAL_DAMAGE_MODIFIER, UnitProfile, UnitRole, damage_modifier_index, default_melee_profile,
 };
+use crate::strategy::GAME_TYPE_KING_OF_THE_HILL;
 use crate::terrain::MediaDepth;
 use crate::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
@@ -857,6 +858,28 @@ impl BotWorldView for M3WorldView<'_> {
         }
         Some((inflicted, suffered))
     }
+
+    fn team_objective_clock_lead(&self, bot_team: i16) -> Option<i32> {
+        if self.game_type() != GAME_TYPE_KING_OF_THE_HILL
+            || bot_team < 0
+            || self.sim.mp_state.teams.is_empty()
+        {
+            return None;
+        }
+        let mut our_max: Option<i32> = None;
+        let mut rival_max: Option<i32> = None;
+        for rec in &self.sim.mp_state.teams {
+            if !rec.occupied || rec.team < 0 {
+                continue;
+            }
+            if rec.team == bot_team || self.teams_are_allied(bot_team, rec.team) {
+                our_max = Some(our_max.map_or(rec.flag_time, |cur| cur.max(rec.flag_time)));
+            } else {
+                rival_max = Some(rival_max.map_or(rec.flag_time, |cur| cur.max(rec.flag_time)));
+            }
+        }
+        Some(our_max?.saturating_sub(rival_max?))
+    }
 }
 
 impl BotCommandEncoder for M3WorldView<'_> {
@@ -1147,6 +1170,7 @@ struct M3ProjectileTraits {
     has_chain_lightning: bool,
     has_bouncing_submunitions: bool,
     detonates_without_target: bool,
+    is_homing: bool,
     speed: i32,
     damage_mod_mask: u16,
 }
@@ -1175,6 +1199,7 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
 
     let mut has_explosive = false;
     let mut explosive_duds_in_water = false;
+    let mut explosive_homing = false;
     let mut max_blast = 0i32;
 
     let mut best_combat_max_range = 0i32;
@@ -1254,6 +1279,9 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
         if traits.is_explosive() {
             has_explosive = true;
             explosive_duds_in_water |= media_extinguished;
+            if atk_max > MELEE_RANGE_THRESHOLD_WU {
+                explosive_homing |= traits.is_homing;
+            }
             max_blast = max_blast.max(traits.blast_radius.max(DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU));
         }
     }
@@ -1293,7 +1321,8 @@ fn classify_m3_definition(data: &M3Data, mons_tag: FourCC) -> UnitProfile {
         base_speed,
         attack_recovery_ticks: best_recovery_ticks,
         duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
-        flat_trajectory_explosive: false,
+        flat_trajectory_explosive: role == UnitRole::ExplosiveArtillery && explosive_homing,
+        homing_explosive: role == UnitRole::ExplosiveArtillery && explosive_homing,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
         is_undead: mons.flags & MONS_DEF_FLAG_UNDEAD != 0,
@@ -1521,6 +1550,7 @@ fn direct_m3_projectile_traits(data: &M3Data, proj: &ProjectileDef) -> M3Project
         has_chain_lightning: has_lightning,
         has_bouncing_submunitions: false,
         detonates_without_target: flags & PROJ_FLAG_DETONATES_WITHOUT_TARGET != 0,
+        is_homing: flags & PROJ_FLAG_GUIDED != 0,
         speed: i32::from(proj.i16_at(0x20)).max(0),
         damage_mod_mask,
     }
@@ -1538,6 +1568,9 @@ fn merge_m3_sub_traits(
     dst.has_chain_lightning |= sub.has_chain_lightning;
     dst.detonates_without_target |= sub.detonates_without_target;
     dst.damage_mod_mask |= sub.damage_mod_mask;
+    if is_mobile_sub {
+        dst.is_homing |= sub.is_homing;
+    }
     if is_mobile_sub
         && sub.deals_positive_damage
         && (spawn_count > 1 || sub.blast_radius > 0 || sub.area_flag)

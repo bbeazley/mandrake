@@ -15,6 +15,7 @@ use crate::roles::{
     MAX_PROJ_TREE_DEPTH, MELEE_RANGE_THRESHOLD_WU, MIN_SIGNIFICANT_AOE_RADIUS_WU,
     NORMAL_DAMAGE_MODIFIER, UnitProfile, UnitRole, damage_modifier_index, default_melee_profile,
 };
+use crate::strategy::GAME_TYPE_KING_OF_THE_HILL;
 use crate::terrain::MediaDepth;
 use crate::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
@@ -911,6 +912,26 @@ impl BotWorldView for TflWorldView<'_> {
         }
         Some((inflicted, suffered))
     }
+
+    fn team_objective_clock_lead(&self, bot_team: i16) -> Option<i32> {
+        if self.game_type() != GAME_TYPE_KING_OF_THE_HILL
+            || bot_team < 0
+            || self.sim.statistics.team_data.is_empty()
+        {
+            return None;
+        }
+        let mut our_max: Option<i32> = None;
+        let mut rival_max: Option<i32> = None;
+        for (idx, td) in self.sim.statistics.team_data.iter().enumerate() {
+            let team = idx as i16;
+            if team == bot_team || self.teams_are_allied(bot_team, team) {
+                our_max = Some(our_max.map_or(td.flag_time, |cur| cur.max(td.flag_time)));
+            } else {
+                rival_max = Some(rival_max.map_or(td.flag_time, |cur| cur.max(td.flag_time)));
+            }
+        }
+        Some(our_max?.saturating_sub(rival_max?))
+    }
 }
 
 impl BotCommandEncoder for TflWorldView<'_> {
@@ -1342,6 +1363,7 @@ fn classify_tfl_definition(sim: &TflSim, mons_id: FourCC) -> UnitProfile {
         attack_recovery_ticks: best_recovery_ticks,
         duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
         flat_trajectory_explosive: false,
+        homing_explosive: false,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
         is_undead: mons.u32(0) & TFL_MONSTER_DEF_FLAG_UNDEAD != 0,

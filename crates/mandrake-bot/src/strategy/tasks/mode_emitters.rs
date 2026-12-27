@@ -500,6 +500,34 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
     }
 }
 
+pub(super) fn koth_urgent_catchup_floor<W: BotWorldView + ?Sized>(
+    ctx: &TaskEmitCtx<'_, W>,
+) -> Option<i32> {
+    let lead = ctx.world.team_objective_clock_lead(ctx.bot_team)?;
+    if lead >= 0 {
+        return None;
+    }
+    let deficit = -i64::from(lead);
+    let timer = i64::from(ctx.world.game_timer());
+    let timed_clock_urgent = ctx.world.game_state() == 2 && timer > 0 && deficit * 2 >= timer;
+    let alive_enemy_holds_any_flag = (0..ctx.world.objective_flag_count())
+        .filter_map(|i| ctx.world.objective_flag(i))
+        .any(|f| {
+            f.holder_team >= 0
+                && !is_team_ours_or_allied(ctx.world, ctx.bot_team, f.holder_team)
+                && ctx.snapshot.enemy_by_team.contains_key(&f.holder_team)
+        });
+    if timed_clock_urgent || !alive_enemy_holds_any_flag {
+        Some(if deficit * 3 >= timer.max(1) {
+            980
+        } else {
+            930
+        })
+    } else {
+        None
+    }
+}
+
 pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
     ctx: &TaskEmitCtx<'_, W>,
     clock_pct: i32,
@@ -522,20 +550,29 @@ pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
         _ => false,
     };
 
-    let hold_deficit_bonus = ctx.game_plan.map_or(0, |gp| {
-        let deficit = gp
-            .koth_enemy_hold_ticks
-            .saturating_sub(gp.koth_our_hold_ticks)
-            .min(900) as i32;
-        (deficit * 120) / 900
-    });
+    let koth_clock_lead = ctx.world.team_objective_clock_lead(ctx.bot_team);
+    let urgent_catchup_floor = koth_urgent_catchup_floor(ctx);
+    let (hold_deficit_bonus, behind_or_tied) = match koth_clock_lead {
+        Some(lead) => {
+            let deficit_ticks = (-i64::from(lead)).clamp(0, 1_200) as i32;
+            ((deficit_ticks * 180) / 1_200, lead <= 0)
+        }
+        None => (
+            ctx.game_plan.map_or(0, |gp| {
+                let deficit = gp
+                    .koth_enemy_hold_ticks
+                    .saturating_sub(gp.koth_our_hold_ticks)
+                    .min(900) as i32;
+                (deficit * 120) / 900
+            }),
+            ctx.game_plan
+                .is_some_and(|gp| gp.koth_our_hold_ticks <= gp.koth_enemy_hold_ticks),
+        ),
+    };
     let uncontested_ticks = ctx
         .game_plan
         .and_then(|gp| gp.koth_uncontested_since_tick)
         .map_or(0, |since| ctx.tick.saturating_sub(since));
-    let behind_or_tied = ctx
-        .game_plan
-        .is_some_and(|gp| gp.koth_our_hold_ticks <= gp.koth_enemy_hold_ticks);
 
     let crowded_ffa_patient = active_enemy_teams >= 3
         && healthy_enemy_team_count(ctx.snapshot) >= 3
@@ -562,6 +599,7 @@ pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
         let enemy_far = distance2d(threat_pos.0 - hill_pos.0, threat_pos.1 - hill_pos.1)
             > KOTH_APPROACH_RADIUS_WU;
         let uncontested_stale = we_hold
+            && urgent_catchup_floor.is_none()
             && active_enemy_teams == 1
             && enemy_far
             && uncontested_ticks > KOTH_STALEMATE_TICKS
@@ -572,7 +610,8 @@ pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
             hill_pos,
             KOTH_CAPTURE_RADIUS + 4 * WORLD_UNITS_PER_CELL,
         );
-        let prefer_stage = !we_hold
+        let prefer_stage = urgent_catchup_floor.is_none()
+            && !we_hold
             && active_enemy_teams >= 2
             && contested_rivals >= 2
             && (crowded_ffa_patient || patient_skirmish);
@@ -604,7 +643,7 @@ pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
                     && d_enemy <= d_hill_army + 4 * WORLD_UNITS_PER_CELL
             });
 
-        let hold_urgency = if we_hold && is_endgame {
+        let mut hold_urgency = if we_hold && is_endgame {
             1_000
         } else if uncontested_stale {
             220
@@ -617,6 +656,9 @@ pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
         } else {
             750 + hold_deficit_bonus + (clock_pct * 180) / 100
         };
+        if let Some(floor) = urgent_catchup_floor {
+            hold_urgency = hold_urgency.max(floor);
+        }
 
         push_or_upgrade_task(
             tasks,
@@ -639,13 +681,16 @@ pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
 
         if !we_hold && active_enemy_teams >= 2 && contested_rivals >= 2 {
             let stage_pos = choose_hill_staging_pos(ctx, hill_pos, KOTH_CAPTURE_RADIUS);
-            let stage_urgency = if prefer_stage {
+            let mut stage_urgency = if prefer_stage {
                 810
             } else if outnumbered {
                 720
             } else {
                 540
             };
+            if urgent_catchup_floor.is_some() {
+                stage_urgency = stage_urgency.min(320);
+            }
             push_or_upgrade_task(
                 tasks,
                 SquadTask::new(

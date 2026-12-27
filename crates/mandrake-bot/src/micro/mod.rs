@@ -81,6 +81,9 @@ pub(super) const SATCHEL_RETREAT_DELAY_TICKS: u32 = 10;
 pub(super) const COMBAT_SPECIAL_COOLDOWN_TICKS: u32 = 90;
 pub(super) const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
 pub(super) const FF_STOP_COOLDOWN_TICKS: u32 = 15;
+pub(super) const FF_PASSIVE_STOP_COOLDOWN_TICKS: u32 = 90;
+pub(super) const ARTILLERY_FALLBACK_MOVE_PROTECT_TICKS: u32 = 45;
+pub(super) const ARTILLERY_REPOSITION_COOLDOWN_TICKS: u32 = 60;
 pub(super) const CORRIDOR_LEAD_TICKS: i32 = 15;
 pub(super) const ARTILLERY_ATKLOC_COOLDOWN_TICKS: u32 = 25;
 pub(super) const ARTILLERY_FIRE_PROTECT_TICKS: u32 = 36;
@@ -180,6 +183,9 @@ pub struct MicroMemoryState {
     pub(super) ff_stop_until: BTreeMap<u16, u32>,
     pub(super) artillery_atkloc_until: BTreeMap<u16, u32>,
     pub(super) artillery_fire_until: BTreeMap<u16, u32>,
+    pub(super) artillery_reposition_until: BTreeMap<u16, u32>,
+    pub(super) micro_move_until: BTreeMap<u16, u32>,
+    pub(super) micro_move_dest: BTreeMap<u16, (i32, i32)>,
     pub(super) pickup_until: BTreeMap<(i16, i16), u32>,
     pub(super) pickup_move_until: BTreeMap<u16, PickupReservation>,
     pub(super) pickup_attempts: BTreeMap<(i16, i16), u8>,
@@ -275,7 +281,27 @@ impl MicroMemoryState {
         tick < self.melee_focus_until.get(&unit_id).copied().unwrap_or(0)
     }
 
-    pub fn is_unit_micro_moving(&self, unit_id: u16, tick: u32) -> bool {
+    pub fn record_micro_move(&mut self, unit_id: u16, dest: (i32, i32), until: u32) {
+        self.micro_move_until.insert(unit_id, until);
+        self.micro_move_dest.insert(unit_id, dest);
+    }
+
+    pub fn micro_move_destination(&self, unit_id: u16, tick: u32) -> Option<(i32, i32)> {
+        (tick < self.micro_move_until.get(&unit_id).copied().unwrap_or(0))
+            .then(|| self.micro_move_dest.get(&unit_id).copied())
+            .flatten()
+    }
+
+    pub(super) fn clear_recorded_micro_move(&mut self, unit_id: u16) {
+        self.micro_move_until.remove(&unit_id);
+        self.micro_move_dest.remove(&unit_id);
+    }
+
+    pub(super) fn is_artillery_fallback_moving(&self, unit_id: u16, tick: u32) -> bool {
+        tick < self.micro_move_until.get(&unit_id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn is_non_fallback_micro_moving(&self, unit_id: u16, tick: u32) -> bool {
         tick < self.evasion_move_until.get(&unit_id).copied().unwrap_or(0)
             || tick
                 < self
@@ -301,6 +327,11 @@ impl MicroMemoryState {
                 .pending_satchel_retreat
                 .get(&unit_id)
                 .is_some_and(|r| tick <= r.execute_at)
+    }
+
+    pub fn is_unit_micro_moving(&self, unit_id: u16, tick: u32) -> bool {
+        self.is_non_fallback_micro_moving(unit_id, tick)
+            || self.is_artillery_fallback_moving(unit_id, tick)
     }
 
     pub(super) fn is_unit_picking_up_near(&self, unit_id: u16, pos: (i32, i32), tick: u32) -> bool {
@@ -571,6 +602,10 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
         ));
     }
 
+    if ctx.params.max_commands_per_second >= 2 && out.len() < budget_left {
+        out.extend(specials::handle_satchel_traps(ctx, budget_left - out.len()));
+    }
+
     if ctx.params.enable_kiting && out.len() < budget_left {
         out.extend(kiting::handle_ranged_kiting(ctx, budget_left - out.len()));
     }
@@ -597,10 +632,6 @@ pub fn issue_micro_orders_view<W: BotWorldView + ?Sized, E: BotCommandEncoder + 
             ctx,
             budget_left - out.len(),
         ));
-    }
-
-    if ctx.params.max_commands_per_second >= 2 && out.len() < budget_left {
-        out.extend(specials::handle_satchel_traps(ctx, budget_left - out.len()));
     }
 
     if out.len() < budget_left {

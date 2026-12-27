@@ -27,13 +27,17 @@ const MAX_SUPER_UNIT_HEALER_COUNT: i32 = 2;
 const MAX_LARGE_ARMY_SUPER_UNIT_HEALER_COUNT: i32 = 3;
 const MAX_UTILITY_SKIRMISHER_COUNT: i32 = 2;
 const MAX_HEAVY_ARTILLERY_COUNT: i32 = 2;
+const MAX_HOMING_ARTILLERY_COUNT: i32 = 1;
+const MIN_MELEE_BEFORE_HOMING_ARTILLERY: i32 = 6;
 const MAX_TOTAL_ARTILLERY_COUNT: i32 = 3;
 
 const SUPER_UNIT_MIN_COST: i64 = 6;
 const HIGH_TIER_SUPER_UNIT_MIN_COST: i64 = 10;
 const HEALER_SCALING_SUPER_UNIT_MIN_COST: i64 = 8;
-const RARE_ELITE_MAX_COUNT: i16 = 2;
+const GIANT_SUPER_UNIT_MIN_COST: i64 = 12;
+const MEDIUM_SUPER_UNIT_HEALER_BUDGET: i64 = 65;
 const LARGE_ARMY_HEALER_BUDGET: i64 = 80;
+const MIN_FRONTLINE_FOR_MULTI_HEALERS: i32 = 8;
 const SUPER_UNIT_HEALER_ROLE_SHARE: i64 = 160;
 
 fn role_index(role: UnitRole) -> usize {
@@ -69,21 +73,13 @@ fn is_heavy_artillery(profile: &UnitProfile) -> bool {
             || profile.min_range >= HEAVY_ARTILLERY_MIN_RANGE_WU)
 }
 
-fn is_super_unit(profile: &UnitProfile, cost: i64, max_count: i16) -> bool {
-    if profile.can_throw_carried {
-        return false;
-    }
-    if cost >= SUPER_UNIT_MIN_COST
+fn is_super_unit(profile: &UnitProfile, cost: i64, _max_count: i16) -> bool {
+    !profile.can_throw_carried
+        && cost >= SUPER_UNIT_MIN_COST
         && matches!(
             profile.role,
             UnitRole::MeleeVanguard | UnitRole::RangedDirect
         )
-    {
-        return true;
-    }
-    cost >= HIGH_TIER_SUPER_UNIT_MIN_COST
-        && max_count <= RARE_ELITE_MAX_COUNT
-        && !matches!(profile.role, UnitRole::Detonator | UnitRole::HealerSupport)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +94,7 @@ struct EvaluatedRow {
     is_undead_detonator: bool,
     is_true_long_range: bool,
     is_heavy_artillery: bool,
+    is_homing_artillery: bool,
     is_super_unit: bool,
     efficiency: i64,
     tie_break: u32,
@@ -174,6 +171,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
     let mut has_non_utility_combat = false;
     let mut has_frontline = false;
     let mut has_healer_scaling_super_unit = false;
+    let mut has_giant_super_unit = false;
 
     for row in &view.rows {
         let cost = i64::from(row.cost.max(0));
@@ -195,6 +193,9 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
                 && cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST
             {
                 has_healer_scaling_super_unit = true;
+                if cost >= GIANT_SUPER_UNIT_MIN_COST {
+                    has_giant_super_unit = true;
+                }
             }
         }
         if can_trade && !profile.can_throw_carried {
@@ -308,6 +309,9 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
                         quality_mult = (quality_mult * 88) / 100;
                     }
                 }
+                if profile.homing_explosive {
+                    quality_mult = (quality_mult * 72) / 100;
+                }
                 if role_max_speed[ROLE_ARTILLERY] > 0 && profile.base_speed > 0 {
                     let speed_ratio = ((i64::from(profile.base_speed) * 100)
                         / i64::from(role_max_speed[ROLE_ARTILLERY]))
@@ -343,6 +347,8 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             is_undead_detonator: profile.role == UnitRole::Detonator && profile.is_undead,
             is_true_long_range: is_true_long_range(profile),
             is_heavy_artillery: is_heavy_artillery(profile),
+            is_homing_artillery: profile.role == UnitRole::ExplosiveArtillery
+                && profile.homing_explosive,
             is_super_unit: super_unit,
             efficiency,
             tie_break: rng.next_u32(),
@@ -358,7 +364,9 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
     let mut utility_skirmisher_count = 0i32;
     let mut undead_detonator_count = 0i32;
     let mut heavy_artillery_count = 0i32;
-    let mut healer_scaling_super_unit_count = 0i32;
+    let mut homing_artillery_count = 0i32;
+    let mut healer_scaling_super_unit_spend = 0i64;
+    let mut giant_super_unit_count = 0i32;
 
     for (row, eval) in view.rows.iter().zip(&evaluated) {
         let start = if eval.tradable {
@@ -387,9 +395,15 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         if eval.is_heavy_artillery {
             heavy_artillery_count = heavy_artillery_count.saturating_add(start_i32);
         }
+        if eval.is_homing_artillery {
+            homing_artillery_count = homing_artillery_count.saturating_add(start_i32);
+        }
         if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
-            healer_scaling_super_unit_count =
-                healer_scaling_super_unit_count.saturating_add(start_i32);
+            healer_scaling_super_unit_spend =
+                healer_scaling_super_unit_spend.saturating_add(row_spend);
+            if eval.cost >= GIANT_SUPER_UNIT_MIN_COST {
+                giant_super_unit_count = giant_super_unit_count.saturating_add(start_i32);
+            }
         }
         counts.push(start);
     }
@@ -411,13 +425,19 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             role_spend[eval.role_idx] = role_spend[eval.role_idx].saturating_add(eval.cost);
             role_count[eval.role_idx] = role_count[eval.role_idx].saturating_add(1);
             if eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
-                healer_scaling_super_unit_count = healer_scaling_super_unit_count.saturating_add(1);
+                healer_scaling_super_unit_spend =
+                    healer_scaling_super_unit_spend.saturating_add(eval.cost);
+                if eval.cost >= GIANT_SUPER_UNIT_MIN_COST {
+                    giant_super_unit_count = giant_super_unit_count.saturating_add(1);
+                }
             }
         }
     }
 
     let mut base_shares = apply_doctrine_role_shifts(base_role_shares(world.game_type()), doctrine);
-    if has_healer_scaling_super_unit {
+    if (total_budget >= MEDIUM_SUPER_UNIT_HEALER_BUDGET && has_giant_super_unit)
+        || (total_budget >= LARGE_ARMY_HEALER_BUDGET && has_healer_scaling_super_unit)
+    {
         base_shares[ROLE_HEALER] = base_shares[ROLE_HEALER].max(SUPER_UNIT_HEALER_ROLE_SHARE);
     }
     let present_sum: i64 = (0..ROLE_COUNT)
@@ -451,12 +471,18 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         let mut best_score = i64::MIN;
         let mut best_tie = 0u32;
 
-        let healer_cap = if healer_scaling_super_unit_count > 0 {
-            if total_budget >= LARGE_ARMY_HEALER_BUDGET {
-                MAX_LARGE_ARMY_SUPER_UNIT_HEALER_COUNT
-            } else {
-                MAX_SUPER_UNIT_HEALER_COUNT
-            }
+        let frontline_count = role_count[ROLE_MELEE] + role_count[ROLE_RANGED];
+        let healer_cap = if total_budget < MEDIUM_SUPER_UNIT_HEALER_BUDGET {
+            MAX_HEALER_COUNT
+        } else if total_budget >= LARGE_ARMY_HEALER_BUDGET
+            && healer_scaling_super_unit_spend >= 24
+            && frontline_count >= MIN_FRONTLINE_FOR_MULTI_HEALERS
+        {
+            MAX_LARGE_ARMY_SUPER_UNIT_HEALER_COUNT
+        } else if (healer_scaling_super_unit_spend >= 16 || giant_super_unit_count > 0)
+            && frontline_count >= MIN_FRONTLINE_FOR_MULTI_HEALERS
+        {
+            MAX_SUPER_UNIT_HEALER_COUNT
         } else {
             MAX_HEALER_COUNT
         };
@@ -486,6 +512,16 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
                 && heavy_artillery_count >= MAX_HEAVY_ARTILLERY_COUNT
             {
                 continue;
+            }
+            if eval.is_homing_artillery {
+                if has_frontline && homing_artillery_count >= MAX_HOMING_ARTILLERY_COUNT {
+                    continue;
+                }
+                if has_non_utility_melee
+                    && role_count[ROLE_MELEE] < MIN_MELEE_BEFORE_HOMING_ARTILLERY
+                {
+                    continue;
+                }
             }
 
             let cur_r = role_spend[r];
@@ -540,22 +576,30 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         if eval.is_heavy_artillery {
             heavy_artillery_count = heavy_artillery_count.saturating_add(1);
         }
+        if eval.is_homing_artillery {
+            homing_artillery_count = homing_artillery_count.saturating_add(1);
+        }
         if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
-            healer_scaling_super_unit_count = healer_scaling_super_unit_count.saturating_add(1);
+            healer_scaling_super_unit_spend =
+                healer_scaling_super_unit_spend.saturating_add(eval.cost);
+            if eval.cost >= GIANT_SUPER_UNIT_MIN_COST {
+                giant_super_unit_count = giant_super_unit_count.saturating_add(1);
+            }
         }
     }
 
-    if difficulty == BotDifficulty::Hard {
-        let mut state = HardPostTradeState {
+    if matches!(difficulty, BotDifficulty::Normal | BotDifficulty::Hard) {
+        let mut state = PostTradeState {
             counts: &mut counts,
             remaining: &mut remaining,
             role_spend: &mut role_spend,
             role_count: &mut role_count,
             utility_skirmisher_count: &mut utility_skirmisher_count,
             undead_detonator_count: &mut undead_detonator_count,
-            healer_scaling_super_unit_count: &mut healer_scaling_super_unit_count,
+            healer_scaling_super_unit_spend: &mut healer_scaling_super_unit_spend,
+            giant_super_unit_count: &mut giant_super_unit_count,
         };
-        upgrade_slow_fodder_on_hard(
+        upgrade_slow_fodder(
             &evaluated,
             &target_spend,
             total_budget,
@@ -563,7 +607,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
             max_iterations,
             &mut state,
         );
-        ensure_wight_pop_trio_on_hard(
+        ensure_wight_pop_trio(
             view,
             &evaluated,
             &target_spend,
@@ -583,17 +627,18 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
     changed.then_some(counts)
 }
 
-struct HardPostTradeState<'a> {
+struct PostTradeState<'a> {
     counts: &'a mut [i16],
     remaining: &'a mut i64,
     role_spend: &'a mut [i64; ROLE_COUNT],
     role_count: &'a mut [i32; ROLE_COUNT],
     utility_skirmisher_count: &'a mut i32,
     undead_detonator_count: &'a mut i32,
-    healer_scaling_super_unit_count: &'a mut i32,
+    healer_scaling_super_unit_spend: &'a mut i64,
+    giant_super_unit_count: &'a mut i32,
 }
 
-impl HardPostTradeState<'_> {
+impl PostTradeState<'_> {
     fn sell_one(&mut self, idx: usize, eval: &EvaluatedRow) {
         self.counts[idx] = self.counts[idx].saturating_sub(1);
         *self.remaining = self.remaining.saturating_add(eval.cost);
@@ -606,8 +651,12 @@ impl HardPostTradeState<'_> {
             *self.undead_detonator_count = self.undead_detonator_count.saturating_sub(1);
         }
         if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
-            *self.healer_scaling_super_unit_count =
-                self.healer_scaling_super_unit_count.saturating_sub(1);
+            *self.healer_scaling_super_unit_spend = self
+                .healer_scaling_super_unit_spend
+                .saturating_sub(eval.cost);
+            if eval.cost >= GIANT_SUPER_UNIT_MIN_COST {
+                *self.giant_super_unit_count = self.giant_super_unit_count.saturating_sub(1);
+            }
         }
     }
 
@@ -623,8 +672,12 @@ impl HardPostTradeState<'_> {
             *self.undead_detonator_count = self.undead_detonator_count.saturating_add(1);
         }
         if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
-            *self.healer_scaling_super_unit_count =
-                self.healer_scaling_super_unit_count.saturating_add(1);
+            *self.healer_scaling_super_unit_spend = self
+                .healer_scaling_super_unit_spend
+                .saturating_add(eval.cost);
+            if eval.cost >= GIANT_SUPER_UNIT_MIN_COST {
+                *self.giant_super_unit_count = self.giant_super_unit_count.saturating_add(1);
+            }
         }
     }
 }
@@ -639,13 +692,13 @@ fn is_slow_melee_fodder(eval: &EvaluatedRow) -> bool {
         && !eval.is_utility_skirmisher
 }
 
-fn upgrade_slow_fodder_on_hard(
+fn upgrade_slow_fodder(
     evaluated: &[EvaluatedRow],
     target_spend: &[i64; ROLE_COUNT],
     total_budget: i64,
     has_true_long_range: bool,
     max_iterations: usize,
-    state: &mut HardPostTradeState<'_>,
+    state: &mut PostTradeState<'_>,
 ) {
     let min_melee_floor = target_spend[ROLE_MELEE].min(total_budget / 3);
     for _ in 0..max_iterations {
@@ -727,13 +780,13 @@ fn upgrade_slow_fodder_on_hard(
     }
 }
 
-fn ensure_wight_pop_trio_on_hard(
+fn ensure_wight_pop_trio(
     view: &UnitTradingView,
     evaluated: &[EvaluatedRow],
     target_spend: &[i64; ROLE_COUNT],
     has_true_long_range: bool,
     has_non_utility_combat: bool,
-    state: &mut HardPostTradeState<'_>,
+    state: &mut PostTradeState<'_>,
 ) {
     let has_healer_row = view.rows.iter().zip(evaluated).any(|(r, e)| {
         e.role_idx == ROLE_HEALER && e.max_count >= 1 && (e.tradable || r.initial_count > 0)
@@ -836,7 +889,7 @@ fn try_wight_pop_swap(
     has_true_long_range: bool,
     min_donor_floor: i16,
     want: impl Fn(&EvaluatedRow) -> bool,
-    state: &mut HardPostTradeState<'_>,
+    state: &mut PostTradeState<'_>,
 ) -> bool {
     let Some((target_idx, target_eval)) = evaluated
         .iter()

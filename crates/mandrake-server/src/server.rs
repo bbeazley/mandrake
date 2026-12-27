@@ -74,6 +74,7 @@ pub struct Server {
     pub room_signal: Option<Arc<RoomSignal>>,
     pub room_invite: Option<RoomInviteInfo>,
     pub bot_difficulty: crate::bot::BotDifficulty,
+    pub(crate) bot_fill_max: bool,
     /// The program that owns the game in place of a player.
     pub control: Option<Control>,
     pub(crate) peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
@@ -352,6 +353,7 @@ impl Server {
             room_signal: None,
             room_invite: None,
             bot_difficulty: crate::bot::BotDifficulty::Normal,
+            bot_fill_max: false,
             control: None,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
             rotation_index: 0,
@@ -384,6 +386,7 @@ impl Server {
             room_signal: None,
             room_invite: None,
             bot_difficulty: crate::bot::BotDifficulty::Normal,
+            bot_fill_max: false,
             control: None,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
             rotation_index: 0,

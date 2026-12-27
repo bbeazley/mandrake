@@ -350,6 +350,18 @@ fn is_protect_lead_eligible<W: BotWorldView + ?Sized>(
     if !late_clock {
         return false;
     }
+    if world.game_type() == GAME_TYPE_KING_OF_THE_HILL
+        && let Some(lead) = world.team_objective_clock_lead(bot_team)
+    {
+        if lead <= 0 {
+            return false;
+        }
+        let uncatchable =
+            world.game_state() == 2 && world.game_timer() > 0 && lead > world.game_timer();
+        if !we_hold_any_objective_flag(world, bot_team) && !uncatchable {
+            return false;
+        }
+    }
     let clear_value_lead = i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 120;
     if let Some((bc_net_lead, any_damage)) = body_count_1v1_net_lead(world, bot_team, snapshot) {
         let final_third = world.game_timer() <= world.game_time() / 3;

@@ -164,9 +164,27 @@ fn friendly_fire_score_core_view<W: BotWorldView + ?Sized>(
             continue;
         };
         let d_now = distance2d(u.position.0 - impact_pos.0, u.position.1 - impact_pos.1);
-        if d_now <= enemy_radius && u.is_enemy_perceivable(world, bot_team) {
-            let profile = roles.unit_profile(world, idx);
-            enemy_value = enemy_value.saturating_add(u.combat_value(&profile));
+        if u.is_enemy_perceivable(world, bot_team) {
+            let d_enemy = if tof_ticks > 0 && u.velocity != (0, 0) {
+                let proj_pos = (
+                    u.position
+                        .0
+                        .saturating_add(u.velocity.0.saturating_mul(tof_ticks)),
+                    u.position
+                        .1
+                        .saturating_add(u.velocity.1.saturating_mul(tof_ticks)),
+                );
+                d_now.min(distance2d(
+                    proj_pos.0 - impact_pos.0,
+                    proj_pos.1 - impact_pos.1,
+                ))
+            } else {
+                d_now
+            };
+            if d_enemy <= enemy_radius {
+                let profile = roles.unit_profile(world, idx);
+                enemy_value = enemy_value.saturating_add(u.combat_value(&profile));
+            }
         } else if u.is_friendly_or_allied_present(world, bot_team) {
             let d_ally = if tof_ticks > 0 && u.velocity != (0, 0) {
                 let proj_pos = (

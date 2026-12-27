@@ -8,8 +8,9 @@ use super::ballistics::{friendly_fire_score_projected_view, projected_impact_poi
 use super::evasion::point_to_segment_distance;
 use super::focus_fire::{enemy_ball_carrier_bonus, enemy_vip_bonus};
 use super::{
-    ARTILLERY_ATKLOC_COOLDOWN_TICKS, ARTILLERY_FIRE_PROTECT_TICKS, CORRIDOR_LEAD_TICKS,
-    FF_STOP_COOLDOWN_TICKS, MicroTickCtx,
+    ARTILLERY_ATKLOC_COOLDOWN_TICKS, ARTILLERY_FALLBACK_MOVE_PROTECT_TICKS,
+    ARTILLERY_FIRE_PROTECT_TICKS, ARTILLERY_REPOSITION_COOLDOWN_TICKS, CORRIDOR_LEAD_TICKS,
+    FF_PASSIVE_STOP_COOLDOWN_TICKS, FF_STOP_COOLDOWN_TICKS, MicroTickCtx,
 };
 use crate::commands::GENERAL_STOP;
 use crate::myth2::Myth2EngineWorldView;
@@ -19,6 +20,7 @@ use crate::roles::{
     NORMAL_DAMAGE_MODIFIER, RoleCache, UnitProfile, UnitRole, effective_damage_modifier,
 };
 use crate::strategy::GAME_TYPE_HUNTING;
+use crate::terrain::{MediaDepth, TerrainGrid};
 use crate::world::{BotCommandEncoder, BotWorldView};
 
 pub(super) fn handle_friendly_fire_gate_and_artillery<
@@ -36,14 +38,15 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
         bot_team,
         params,
         policy,
+        terrain,
         roles,
         snapshot,
         memory,
         ..
     } = ctx;
     let (tick, bot_net_id, bot_team) = (*tick, *bot_net_id, *bot_team);
-    let (world, encoder, params, policy, snapshot) =
-        (*world, *encoder, *params, *policy, *snapshot);
+    let (world, encoder, params, policy, terrain, snapshot) =
+        (*world, *encoder, *params, *policy, *terrain, *snapshot);
 
     if budget_left == 0 || snapshot.friendly_artillery.is_empty() {
         return Vec::new();
@@ -52,8 +55,19 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
         .artillery_atkloc_until
         .retain(|_, until| tick < *until);
     memory.artillery_fire_until.retain(|_, until| tick < *until);
+    memory
+        .artillery_reposition_until
+        .retain(|_, until| tick < *until);
+    memory.micro_move_until.retain(|uid, until| {
+        let keep = tick < *until;
+        if !keep {
+            memory.micro_move_dest.remove(uid);
+        }
+        keep
+    });
     let mut out = Vec::new();
-    let mut stop_units: Vec<u16> = Vec::new();
+    let mut stop_units: Vec<(u16, u32)> = Vec::new();
+    let mut fallback_cmds: Vec<(u16, (i32, i32), bool)> = Vec::new();
     let mut atkloc_cmds: Vec<(u16, (i32, i32))> = Vec::new();
     let mut retarget_groups: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
 
@@ -62,10 +76,12 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
             continue;
         };
         let art_id = art.id;
-        if memory.is_unit_micro_moving(art_id, tick) {
+        if memory.is_non_fallback_micro_moving(art_id, tick) {
             continue;
         }
+        let on_fallback_move = memory.is_artillery_fallback_moving(art_id, tick);
         let profile = roles.unit_profile(world, art_idx);
+        let ff_margin_wu = effective_artillery_ff_margin_wu(&profile, params);
         let art_pos = art.position;
         let art_z = art.z.max(world.sample_ground_z(art_pos));
         let check_wet = params.enable_wet_dud_gate && profile.duds_in_water;
@@ -78,8 +94,9 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
 
         let active_aim_unsafe =
             is_active_artillery_aim_unsafe(world, roles, bot_team, art_idx, &profile, params);
-        let current_unsafe = active_aim_unsafe
-            || is_auto_engage_artillery_unsafe(world, roles, bot_team, art_idx, &profile, params);
+        let unsafe_auto_enemy_pos =
+            unsafe_auto_engage_enemy_pos(world, roles, bot_team, art_idx, &profile, params);
+        let current_unsafe = active_aim_unsafe || unsafe_auto_enemy_pos.is_some();
         let best_safe_target = find_best_safe_artillery_target_view(
             world, roles, bot_team, art_idx, &profile, params, policy,
         );
@@ -89,6 +106,9 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
                 let Some(safe_target) = world.unit(safe_target_idx) else {
                     continue;
                 };
+                if on_fallback_move {
+                    memory.clear_recorded_micro_move(art_id);
+                }
                 let impact = projected_impact_point_view(
                     art_pos,
                     safe_target.position,
@@ -100,19 +120,14 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
                     impact.1 - safe_target.position.1,
                 );
                 let impact_dist = distance2d(impact.0 - art_pos.0, impact.1 - art_pos.1);
-                let lead_point_valid = lead_dist >= WORLD_UNITS_PER_CELL
+                let lead_point_valid = !profile.homing_explosive
+                    && lead_dist >= WORLD_UNITS_PER_CELL
                     && impact_dist >= profile.min_range
                     && impact_dist <= profile.max_range
                     && !(check_wet && is_impact_wet_with_roll(world, art_pos, impact))
-                    && !(profile.flat_trajectory_explosive
-                        && has_friendly_in_firing_corridor_view(
-                            world,
-                            bot_team,
-                            art_idx,
-                            art_pos,
-                            impact,
-                            profile.blast_radius,
-                        ))
+                    && !artillery_corridor_blocked(
+                        world, bot_team, art_idx, art_pos, impact, &profile,
+                    )
                     && (!params.enable_ballistic_los
                         || world.has_clear_ballistic_los(
                             art_pos,
@@ -129,7 +144,7 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
                         impact,
                         profile.projectile_speed,
                         profile.blast_radius,
-                        params.ff_margin_wu,
+                        ff_margin_wu,
                         params.ff_ally_weight_pct,
                     ) > 0;
                 if lead_point_valid {
@@ -156,32 +171,79 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
                     }
                 }
             }
-        } else if (params.enable_focus_fire || current_unsafe)
+        } else if !profile.homing_explosive
+            && (params.enable_focus_fire || current_unsafe)
             && atkloc_ready
             && (!art.has_attack_location_order || active_aim_unsafe)
             && let Some(edge_pt) =
                 find_best_edge_blast_point_view(world, roles, bot_team, art_idx, &profile, params)
         {
+            if on_fallback_move {
+                memory.clear_recorded_micro_move(art_id);
+            }
             atkloc_cmds.push((art_id, edge_pt));
-        } else if current_unsafe {
-            let cooldown_end = memory.ff_stop_until.get(&art_id).copied().unwrap_or(0);
-            if tick >= cooldown_end {
-                stop_units.push(art_id);
-                memory
-                    .ff_stop_until
-                    .insert(art_id, tick + FF_STOP_COOLDOWN_TICKS);
+        } else if current_unsafe && !on_fallback_move {
+            let has_active_attack =
+                art.has_target_order || art.has_attack_location_order || art.in_melee_swing;
+            let has_passive_target = !has_active_attack && art.target_slot.is_some();
+            let reposition_ready = tick
+                >= memory
+                    .artillery_reposition_until
+                    .get(&art_id)
+                    .copied()
+                    .unwrap_or(0)
+                && tick >= memory.kite_until.get(&art_id).copied().unwrap_or(0);
+            let fallback_dest = if !has_active_attack && reposition_ready {
+                unsafe_auto_enemy_pos.and_then(|enemy_pos| {
+                    choose_artillery_fallback_point(world, terrain, art_pos, enemy_pos, check_wet)
+                })
+            } else {
+                None
+            };
+
+            if let Some(dest) = fallback_dest {
+                fallback_cmds.push((art_id, dest, has_passive_target));
+            } else if has_active_attack || has_passive_target {
+                let cooldown_end = memory.ff_stop_until.get(&art_id).copied().unwrap_or(0);
+                if tick >= cooldown_end {
+                    let stop_cooldown = if has_active_attack {
+                        FF_STOP_COOLDOWN_TICKS
+                    } else {
+                        FF_PASSIVE_STOP_COOLDOWN_TICKS
+                    };
+                    stop_units.push((art_id, stop_cooldown));
+                }
             }
         }
     }
 
-    if !stop_units.is_empty()
-        && out.len() < budget_left
-        && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_STOP, &stop_units)
-    {
-        for &uid in &stop_units {
-            memory.artillery_fire_until.remove(&uid);
+    for (art_id, dest, has_passive_target) in fallback_cmds {
+        if out.len() < budget_left
+            && let Some(pkt) = encoder.encode_movement(bot_net_id, &[art_id], &[dest], None, None)
+        {
+            memory.record_micro_move(art_id, dest, tick + ARTILLERY_FALLBACK_MOVE_PROTECT_TICKS);
+            memory
+                .artillery_reposition_until
+                .insert(art_id, tick + ARTILLERY_REPOSITION_COOLDOWN_TICKS);
+            memory.artillery_fire_until.remove(&art_id);
+            out.push(pkt);
+        } else if has_passive_target {
+            let cooldown_end = memory.ff_stop_until.get(&art_id).copied().unwrap_or(0);
+            if tick >= cooldown_end {
+                stop_units.push((art_id, FF_PASSIVE_STOP_COOLDOWN_TICKS));
+            }
         }
-        out.push(pkt);
+    }
+
+    if !stop_units.is_empty() && out.len() < budget_left {
+        let stop_ids: Vec<u16> = stop_units.iter().map(|&(uid, _)| uid).collect();
+        if let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_STOP, &stop_ids) {
+            for &(uid, cooldown) in &stop_units {
+                memory.ff_stop_until.insert(uid, tick + cooldown);
+                memory.artillery_fire_until.remove(&uid);
+            }
+            out.push(pkt);
+        }
     }
 
     for (art_id, point) in atkloc_cmds {
@@ -229,6 +291,129 @@ fn clamp_point_to_range(origin: (i32, i32), pt: (i32, i32), max_range: i32) -> (
     )
 }
 
+fn effective_artillery_ff_margin_wu(profile: &UnitProfile, params: &BotParams) -> i32 {
+    if profile.homing_explosive {
+        params.ff_margin_wu.saturating_add(2 * WORLD_UNITS_PER_CELL)
+    } else {
+        params.ff_margin_wu
+    }
+}
+
+fn artillery_corridor_radius_wu(profile: &UnitProfile) -> i32 {
+    if profile.homing_explosive {
+        (profile.blast_radius + WORLD_UNITS_PER_CELL)
+            .clamp(2 * WORLD_UNITS_PER_CELL, 3 * WORLD_UNITS_PER_CELL)
+    } else {
+        profile
+            .blast_radius
+            .clamp(WORLD_UNITS_PER_CELL, 2 * WORLD_UNITS_PER_CELL)
+    }
+}
+
+fn artillery_corridor_blocked<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    art_idx: usize,
+    art_pos: (i32, i32),
+    impact: (i32, i32),
+    profile: &UnitProfile,
+) -> bool {
+    (profile.flat_trajectory_explosive || profile.homing_explosive)
+        && has_friendly_in_firing_corridor_with_radius_view(
+            world,
+            bot_team,
+            art_idx,
+            art_pos,
+            impact,
+            artillery_corridor_radius_wu(profile),
+        )
+}
+
+fn choose_artillery_fallback_point<W: BotWorldView + ?Sized>(
+    world: &W,
+    terrain: &TerrainGrid,
+    art_pos: (i32, i32),
+    enemy_pos: (i32, i32),
+    prefer_dry: bool,
+) -> Option<(i32, i32)> {
+    let mut dx = art_pos.0 - enemy_pos.0;
+    let dy = art_pos.1 - enemy_pos.1;
+    if dx == 0 && dy == 0 {
+        dx = WORLD_UNITS_PER_CELL;
+    }
+    let cur_dist = distance2d(art_pos.0 - enemy_pos.0, art_pos.1 - enemy_pos.1);
+    let (cw, ch) = world.map_cells();
+    let min_wu = WORLD_UNITS_PER_CELL;
+    let max_x = ((cw.max(4) - 1) * WORLD_UNITS_PER_CELL).max(min_wu);
+    let max_y = ((ch.max(4) - 1) * WORLD_UNITS_PER_CELL).max(min_wu);
+
+    let rays = [
+        (dx, dy, 400i64),
+        (dx - dy / 2, dy + dx / 2, 220),
+        (dx + dy / 2, dy - dx / 2, 220),
+        (-dy, dx, 0),
+        (dy, -dx, 0),
+    ];
+    let steps = [
+        4 * WORLD_UNITS_PER_CELL,
+        3 * WORLD_UNITS_PER_CELL,
+        5 * WORLD_UNITS_PER_CELL,
+    ];
+
+    let mut best: Option<(i64, (i32, i32))> = None;
+    for &(rx, ry, ray_bonus) in &rays {
+        let rlen = distance2d(rx, ry);
+        if rlen <= 0 {
+            continue;
+        }
+        for &step in &steps {
+            let cand = (
+                (art_pos.0 + ((i64::from(rx) * i64::from(step)) / i64::from(rlen)) as i32)
+                    .clamp(min_wu, max_x),
+                (art_pos.1 + ((i64::from(ry) * i64::from(step)) / i64::from(rlen)) as i32)
+                    .clamp(min_wu, max_y),
+            );
+            let move_dist = distance2d(cand.0 - art_pos.0, cand.1 - art_pos.1);
+            let new_enemy_dist = distance2d(cand.0 - enemy_pos.0, cand.1 - enemy_pos.1);
+            if move_dist < 2 * WORLD_UNITS_PER_CELL
+                || new_enemy_dist <= cur_dist + WORLD_UNITS_PER_CELL
+            {
+                continue;
+            }
+            let tile = terrain.tile_at_world(cand.0, cand.1);
+            if !tile.is_walkable() || tile.media == MediaDepth::Deep {
+                continue;
+            }
+            let mut media = tile.media;
+            if world.has_terrain_cells() {
+                let cx = (cand.0 / WORLD_UNITS_PER_CELL).clamp(0, cw.max(1) - 1);
+                let cy = (cand.1 / WORLD_UNITS_PER_CELL).clamp(0, ch.max(1) - 1);
+                let cell = world.sample_cell_terrain(cx, cy);
+                if cell.killed || cell.walkable_halves == 0 || cell.media == MediaDepth::Deep {
+                    continue;
+                }
+                if cell.media > media {
+                    media = cell.media;
+                }
+            }
+            let dry_score = match (prefer_dry, media) {
+                (true, MediaDepth::Dry) => 2_400i64,
+                (true, _) => -1_200,
+                (false, MediaDepth::Dry) => 600,
+                (false, _) => 0,
+            };
+            let score = dry_score
+                + ray_bonus
+                + i64::from(new_enemy_dist - cur_dist)
+                + i64::from(tile.mean_z);
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, cand));
+            }
+        }
+    }
+    best.map(|(_, pt)| pt)
+}
+
 fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
@@ -238,9 +423,10 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
     params: &BotParams,
 ) -> Option<(i32, i32)> {
     let blast = profile.blast_radius;
-    if blast <= 0 {
+    if profile.homing_explosive || blast <= 0 {
         return None;
     }
+    let ff_margin_wu = effective_artillery_ff_margin_wu(profile, params);
     let art = world.unit(art_idx)?;
     let art_pos = art.position;
     let art_z = art.z.max(world.sample_ground_z(art_pos));
@@ -315,16 +501,7 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
                 if check_wet && is_impact_wet_with_roll(world, art_pos, pt) {
                     continue;
                 }
-                if profile.flat_trajectory_explosive
-                    && has_friendly_in_firing_corridor_view(
-                        world,
-                        bot_team,
-                        art_idx,
-                        art_pos,
-                        pt,
-                        profile.blast_radius,
-                    )
-                {
+                if artillery_corridor_blocked(world, bot_team, art_idx, art_pos, pt, profile) {
                     continue;
                 }
                 if params.enable_ballistic_los {
@@ -341,7 +518,7 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
                     pt,
                     profile.projectile_speed,
                     profile.blast_radius,
-                    params.ff_margin_wu,
+                    ff_margin_wu,
                     params.ff_ally_weight_pct,
                 );
                 if ff <= 0 {
@@ -386,8 +563,30 @@ pub(super) fn has_friendly_in_firing_corridor_view<W: BotWorldView + ?Sized>(
     blast_radius: i32,
 ) -> bool {
     let corridor_radius = blast_radius.clamp(WORLD_UNITS_PER_CELL, 2 * WORLD_UNITS_PER_CELL);
+    has_friendly_in_firing_corridor_with_radius_view(
+        world,
+        bot_team,
+        art_idx,
+        art_pos,
+        impact,
+        corridor_radius,
+    )
+}
+
+fn has_friendly_in_firing_corridor_with_radius_view<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    art_idx: usize,
+    art_pos: (i32, i32),
+    impact: (i32, i32),
+    corridor_radius: i32,
+) -> bool {
     let min_shooter_dist = WORLD_UNITS_PER_CELL;
-    let close_corridor_radius = WORLD_UNITS_PER_CELL / 2;
+    let close_corridor_radius = if corridor_radius > 2 * WORLD_UNITS_PER_CELL {
+        WORLD_UNITS_PER_CELL
+    } else {
+        WORLD_UNITS_PER_CELL / 2
+    };
     let abx = i64::from(impact.0 - art_pos.0);
     let aby = i64::from(impact.1 - art_pos.1);
     let blocks_point = |p: (i32, i32)| -> bool {
@@ -446,21 +645,23 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
         return false;
     };
     let check_wet = params.enable_wet_dud_gate && profile.duds_in_water;
+    let ff_margin_wu = effective_artillery_ff_margin_wu(profile, params);
 
     if art.has_attack_location_order {
+        if profile.homing_explosive {
+            return true;
+        }
         if check_wet && is_impact_wet_with_roll(world, art.position, art.attack_location) {
             return true;
         }
-        if profile.flat_trajectory_explosive
-            && has_friendly_in_firing_corridor_view(
-                world,
-                bot_team,
-                art_idx,
-                art.position,
-                art.attack_location,
-                profile.blast_radius,
-            )
-        {
+        if artillery_corridor_blocked(
+            world,
+            bot_team,
+            art_idx,
+            art.position,
+            art.attack_location,
+            profile,
+        ) {
             return true;
         }
         let score = friendly_fire_score_projected_view(
@@ -471,7 +672,7 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
             art.attack_location,
             profile.projectile_speed,
             profile.blast_radius,
-            params.ff_margin_wu,
+            ff_margin_wu,
             params.ff_ally_weight_pct,
         );
         return score <= 0;
@@ -491,16 +692,7 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
         if check_wet && is_impact_wet_with_roll(world, art.position, impact) {
             return true;
         }
-        if profile.flat_trajectory_explosive
-            && has_friendly_in_firing_corridor_view(
-                world,
-                bot_team,
-                art_idx,
-                art.position,
-                impact,
-                profile.blast_radius,
-            )
-        {
+        if artillery_corridor_blocked(world, bot_team, art_idx, art.position, impact, profile) {
             return true;
         }
         let score = friendly_fire_score_projected_view(
@@ -511,7 +703,7 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
             impact,
             profile.projectile_speed,
             profile.blast_radius,
-            params.ff_margin_wu,
+            ff_margin_wu,
             params.ff_ally_weight_pct,
         );
         return score <= 0;
@@ -520,19 +712,18 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
     false
 }
 
-fn is_auto_engage_artillery_unsafe<W: BotWorldView + ?Sized>(
+fn unsafe_auto_engage_enemy_pos<W: BotWorldView + ?Sized>(
     world: &W,
     roles: &mut RoleCache,
     bot_team: i16,
     art_idx: usize,
     profile: &UnitProfile,
     params: &BotParams,
-) -> bool {
-    let Some(art) = world.unit(art_idx) else {
-        return false;
-    };
+) -> Option<(i32, i32)> {
+    let art = world.unit(art_idx)?;
     let check_wet = params.enable_wet_dud_gate && profile.duds_in_water;
     let auto_engage_range = art.auto_engage_range.max(profile.max_range);
+    let ff_margin_wu = effective_artillery_ff_margin_wu(profile, params);
     let mut nearest_enemy: Option<(i32, usize)> = None;
     for idx in 0..world.unit_count() {
         let Some(u) = world.unit(idx) else {
@@ -546,31 +737,17 @@ fn is_auto_engage_artillery_unsafe<W: BotWorldView + ?Sized>(
             nearest_enemy = Some((d, idx));
         }
     }
-    if let Some((_, enemy_idx)) = nearest_enemy
-        && let Some(enemy) = world.unit(enemy_idx)
-    {
-        let impact = projected_impact_point_view(
-            art.position,
-            enemy.position,
-            enemy.velocity,
-            profile.projectile_speed,
-        );
-        if check_wet && is_impact_wet_with_roll(world, art.position, impact) {
-            return true;
-        }
-        if profile.flat_trajectory_explosive
-            && has_friendly_in_firing_corridor_view(
-                world,
-                bot_team,
-                art_idx,
-                art.position,
-                impact,
-                profile.blast_radius,
-            )
-        {
-            return true;
-        }
-        return friendly_fire_score_projected_view(
+    let (_, enemy_idx) = nearest_enemy?;
+    let enemy = world.unit(enemy_idx)?;
+    let impact = projected_impact_point_view(
+        art.position,
+        enemy.position,
+        enemy.velocity,
+        profile.projectile_speed,
+    );
+    let is_unsafe = (check_wet && is_impact_wet_with_roll(world, art.position, impact))
+        || artillery_corridor_blocked(world, bot_team, art_idx, art.position, impact, profile)
+        || friendly_fire_score_projected_view(
             world,
             roles,
             bot_team,
@@ -578,12 +755,10 @@ fn is_auto_engage_artillery_unsafe<W: BotWorldView + ?Sized>(
             impact,
             profile.projectile_speed,
             profile.blast_radius,
-            params.ff_margin_wu,
+            ff_margin_wu,
             params.ff_ally_weight_pct,
         ) <= 0;
-    }
-
-    false
+    is_unsafe.then_some(enemy.position)
 }
 
 pub fn find_best_safe_artillery_target(
@@ -651,6 +826,7 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
     let art_z = art.z.max(world.sample_ground_z(art_pos));
     let max_reach = profile.max_range + 2 * WORLD_UNITS_PER_CELL;
     let check_wet = params.enable_wet_dud_gate && profile.duds_in_water;
+    let ff_margin_wu = effective_artillery_ff_margin_wu(profile, params);
     let mut best: Option<(i32, usize)> = None;
 
     for idx in 0..world.unit_count() {
@@ -679,16 +855,7 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
         if impact_wet && params.wet_dud_penalty >= 2_000 {
             continue;
         }
-        if profile.flat_trajectory_explosive
-            && has_friendly_in_firing_corridor_view(
-                world,
-                bot_team,
-                art_idx,
-                art_pos,
-                impact,
-                profile.blast_radius,
-            )
-        {
+        if artillery_corridor_blocked(world, bot_team, art_idx, art_pos, impact, profile) {
             continue;
         }
         if params.enable_ballistic_los {
@@ -705,7 +872,7 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
             impact,
             profile.projectile_speed,
             profile.blast_radius,
-            params.ff_margin_wu,
+            ff_margin_wu,
             params.ff_ally_weight_pct,
         );
         if ff <= 0 {

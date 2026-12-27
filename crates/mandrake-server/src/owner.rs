@@ -112,6 +112,21 @@ impl Owner {
         from: u8,
         ours: Ours,
     ) -> bool {
+        let mut fill_max = false;
+        self.request_with_bot_fill(host, game_dir, policy, from, ours, &mut fill_max, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_with_bot_fill(
+        &mut self,
+        host: &mut Host,
+        game_dir: &Path,
+        policy: &Policy,
+        from: u8,
+        ours: Ours,
+        bot_fill_max: &mut bool,
+        now_ms: u64,
+    ) -> bool {
         if !self.is(from) {
             warn!("lobby: player {from} isn't the owner: {ours:?} ignored");
             return false;
@@ -181,7 +196,15 @@ impl Owner {
                         d.parameters.max_players
                     );
                     host.set_options(d.clone());
-                    reconcile_bots_for_description(host, game_dir, &d, policy, true);
+                    reconcile_bots_for_description_with_fill(
+                        host,
+                        game_dir,
+                        &d,
+                        policy,
+                        bot_fill_max,
+                        now_ms,
+                        true,
+                    );
                     true
                 }
                 Err(e) => {
@@ -194,6 +217,7 @@ impl Owner {
                 Ok(id) if id != 0 && id != from && host.topology().player(id).is_some() => {
                     if host.is_bot(id) {
                         info!("lobby: the owner removes bot {id}");
+                        *bot_fill_max = false;
                         host.remove_bot(id);
                         if host.bot_ids().is_empty() {
                             host.set_bot_evict_cap(None);
@@ -430,14 +454,17 @@ pub fn max_bots_for_lobby(
     }
 }
 
-pub(crate) fn reconcile_bots_for_description(
+pub(crate) fn reconcile_bots_for_description_with_fill(
     host: &mut Host,
     game_dir: &Path,
     d: &GameDescription,
     policy: &Policy,
+    bot_fill_max: &mut bool,
+    now_ms: u64,
     announce: bool,
 ) -> bool {
     if !bots_supported_for_kind(host.kind()) || !bots_mode_supported(d) {
+        *bot_fill_max = false;
         let ids = host.bot_ids();
         host.set_bot_evict_cap(None);
         host.set_bot_team_mode(false);
@@ -455,18 +482,31 @@ pub(crate) fn reconcile_bots_for_description(
     if d.parameters.options & TEAMS == 0 && host.bot_team_mode() {
         host.set_bot_team_mode(false);
     }
-    if host.bot_ids().is_empty() {
+    let humans = human_count_on_host(host);
+    if humans == 0 {
+        *bot_fill_max = false;
+    }
+    if host.bot_ids().is_empty() && !(*bot_fill_max && humans > 0) {
         host.set_bot_evict_cap(None);
         return false;
     }
-    let humans = human_count_on_host(host);
     let max_bots = max_bots_for_lobby(host, game_dir, d, policy, host.bot_team_mode());
     let before = host.bot_ids().len();
-    while host.bot_ids().len() > max_bots {
-        let Some(&id) = host.bot_ids().last() else {
-            break;
-        };
-        host.remove_bot(id);
+    if before > max_bots {
+        while host.bot_ids().len() > max_bots {
+            let Some(&id) = host.bot_ids().last() else {
+                break;
+            };
+            host.remove_bot(id);
+        }
+    } else if *bot_fill_max && humans > 0 && before < max_bots {
+        host.set_bot_evict_cap(Some(1 + humans + max_bots));
+        while host.bot_ids().len() < max_bots {
+            let (name, colors) = crate::lobby::next_bot_appearance(host);
+            if host.add_bot(name, colors, now_ms).is_none() {
+                break;
+            }
+        }
     }
     let after = host.bot_ids().len();
     if after == 0 {
@@ -474,9 +514,14 @@ pub(crate) fn reconcile_bots_for_description(
     } else {
         host.set_bot_evict_cap(Some(1 + humans + max_bots));
     }
-    if announce && after < before {
-        let line = format!("Bots reduced to {after} (max {max_bots}).");
-        host.chat_as(SERVER_NAME, line.as_bytes());
+    if announce {
+        if after < before {
+            let line = format!("Bots reduced to {after} (max {max_bots}).");
+            host.chat_as(SERVER_NAME, line.as_bytes());
+        } else if after > before {
+            let line = format!("Bots filled to {after} (max {max_bots}).");
+            host.chat_as(SERVER_NAME, line.as_bytes());
+        }
     }
     after != before
 }

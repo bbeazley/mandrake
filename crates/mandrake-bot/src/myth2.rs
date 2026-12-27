@@ -28,7 +28,7 @@ use crate::roles::{
     MAX_PROJ_TREE_DEPTH, MELEE_RANGE_THRESHOLD_WU, MIN_SIGNIFICANT_AOE_RADIUS_WU,
     NORMAL_DAMAGE_MODIFIER, UnitProfile, UnitRole, damage_modifier_index, default_melee_profile,
 };
-use crate::strategy::{GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING};
+use crate::strategy::{GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL};
 use crate::terrain::MediaDepth;
 use crate::world::{
     BotCommandEncoder, BotPlayerInfo, BotWorldView, CellTerrainSample, HealerAction,
@@ -329,6 +329,10 @@ impl BotWorldView for Myth2WorldView<'_> {
     fn team_damage_score(&self, team: i16) -> Option<(i32, i32)> {
         engine_team_damage_score(&self.sim.engine, team)
     }
+
+    fn team_objective_clock_lead(&self, bot_team: i16) -> Option<i32> {
+        engine_team_objective_clock_lead(&self.sim.engine, self.game_type(), bot_team)
+    }
 }
 
 impl BotCommandEncoder for Myth2WorldView<'_> {
@@ -603,6 +607,34 @@ impl BotWorldView for Myth2EngineWorldView<'_> {
     fn team_damage_score(&self, team: i16) -> Option<(i32, i32)> {
         engine_team_damage_score(self.world, team)
     }
+
+    fn team_objective_clock_lead(&self, bot_team: i16) -> Option<i32> {
+        engine_team_objective_clock_lead(self.world, self.game_type(), bot_team)
+    }
+}
+
+fn engine_team_objective_clock_lead(
+    world: &EngineWorld,
+    game_type: i16,
+    bot_team: i16,
+) -> Option<i32> {
+    if game_type != GAME_TYPE_KING_OF_THE_HILL
+        || bot_team < 0
+        || world.statistics.team_scores.is_empty()
+    {
+        return None;
+    }
+    let mut our_max: Option<i32> = None;
+    let mut rival_max: Option<i32> = None;
+    for (idx, score) in world.statistics.team_scores.iter().enumerate() {
+        let team = idx as i16;
+        if team == bot_team || world.teams_are_allied(bot_team, team) {
+            our_max = Some(our_max.map_or(score.flag_time, |cur| cur.max(score.flag_time)));
+        } else {
+            rival_max = Some(rival_max.map_or(score.flag_time, |cur| cur.max(score.flag_time)));
+        }
+    }
+    Some(our_max?.saturating_sub(rival_max?))
 }
 
 fn engine_team_damage_score(world: &EngineWorld, team: i16) -> Option<(i32, i32)> {
@@ -1893,6 +1925,7 @@ fn classify_from_attacks(
     let mut has_special_explosive = false;
     let mut explosive_duds_in_water = false;
     let mut explosive_flat_trajectory = false;
+    let mut explosive_homing = false;
     let mut max_blast = 0i32;
 
     let mut best_combat_max_range = 0i32;
@@ -1987,6 +2020,7 @@ fn classify_from_attacks(
             explosive_flat_trajectory |= atk
                 .projectile
                 .is_some_and(|p| is_projectile_flat_trajectory(catalog, p));
+            explosive_homing |= traits.is_homing;
             max_blast = max_blast.max(traits.blast_radius.max(DEFAULT_EXPLOSIVE_BLAST_RADIUS_WU));
         }
     }
@@ -2029,6 +2063,7 @@ fn classify_from_attacks(
         duds_in_water: role == UnitRole::ExplosiveArtillery && explosive_duds_in_water,
         flat_trajectory_explosive: role == UnitRole::ExplosiveArtillery
             && explosive_flat_trajectory,
+        homing_explosive: role == UnitRole::ExplosiveArtillery && explosive_homing,
         self_detonation_untargeted: det_untargeted,
         heal_untargeted,
         is_undead: def.flags & MONSTER_DEF_FLAG_UNDEAD != 0,
@@ -2115,6 +2150,7 @@ struct ProjectileTraits {
     has_chain_lightning: bool,
     has_bouncing_submunitions: bool,
     detonates_without_target: bool,
+    is_homing: bool,
     speed: i32,
     damage_mod_mask: u16,
 }
@@ -2148,8 +2184,12 @@ fn inspect_projectile_tree(
         .into_iter()
         .flatten()
     {
+        let is_mobile_sub = catalog
+            .projectiles
+            .get(&child_proj)
+            .is_some_and(|sp| !sp.detonates_at_creation());
         let sub = inspect_projectile_tree(catalog, child_proj, depth + 1, visited);
-        merge_sub_traits(&mut out, &sub, 1, false);
+        merge_sub_traits(&mut out, &sub, 1, is_mobile_sub);
     }
 
     for group_tag in [proj.detonation_group]
@@ -2208,6 +2248,7 @@ fn direct_projectile_traits(
         has_chain_lightning: has_lightning,
         has_bouncing_submunitions: false,
         detonates_without_target: proj.flags & PROJECTILE_FLAG_DETONATES_WITHOUT_TARGET != 0,
+        is_homing: proj.flags & PROJECTILE_FLAG_HOMING != 0,
         speed: i32::from(proj.speed).max(0),
         damage_mod_mask,
     }
@@ -2225,6 +2266,9 @@ fn merge_sub_traits(
     dst.has_chain_lightning |= sub.has_chain_lightning;
     dst.detonates_without_target |= sub.detonates_without_target;
     dst.damage_mod_mask |= sub.damage_mod_mask;
+    if is_mobile_sub {
+        dst.is_homing |= sub.is_homing;
+    }
     if is_mobile_sub
         && sub.deals_positive_damage
         && (spawn_count > 1 || sub.blast_radius > 0 || sub.area_flag)

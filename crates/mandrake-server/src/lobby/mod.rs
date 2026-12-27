@@ -15,12 +15,12 @@ mod control_dispatch;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use commands::parse_bot_chat_command;
 #[cfg(test)]
 pub(crate) use commands::{
     BotCountArg, parse_help_chat_command, parse_map_chat_command, parse_mode_chat_command,
     parse_next_chat_command,
 };
+pub(crate) use commands::{next_bot_appearance, parse_bot_chat_command};
 
 use crate::autohost::{self, Action, Autohost, Seat};
 use crate::control::{self, Control};
@@ -37,6 +37,9 @@ use control_dispatch::LobbyControlCtx;
 
 pub const BOT_WELCOME_CHAT: &str = "AI Bots: type .bot 3 (or .bot 3 hard team, .bot 0 to clear).";
 pub const BOT_USAGE_CHAT: &str = "Usage: .bot <num> (easy/normal/hard) (team/ffa)";
+pub const BOT_READY_UP_AUTOHOST_CHAT: &str =
+    "Ready Up! Click Ready to start the 20s Autohost countdown.";
+pub const BOT_READY_UP_OWNER_CHAT: &str = "Ready Up!";
 pub const LOBBY_HELP_CHAT: &str = "Commands: .bot <num/max> (easy/normal/hard) (team/ffa), .mode <bc/koth/lmoth/stb/ter/ctf/...>, .map <4cc>, .next (or !bot, !mode, !map, !next).";
 
 impl Server {
@@ -79,20 +82,25 @@ impl Server {
         {
             let host = endpoint.as_host_mut().expect("a host");
             if !carry.start_now {
-                if crate::owner::human_count_on_host(host) == 0 && !host.bot_ids().is_empty() {
-                    for id in host.bot_ids() {
-                        host.remove_bot(id);
+                if crate::owner::human_count_on_host(host) == 0 {
+                    self.bot_fill_max = false;
+                    if !host.bot_ids().is_empty() {
+                        for id in host.bot_ids() {
+                            host.remove_bot(id);
+                        }
+                        host.set_bot_evict_cap(None);
+                        host.set_bot_team_mode(false);
+                        self.bot_difficulty = crate::bot::BotDifficulty::Normal;
                     }
-                    host.set_bot_evict_cap(None);
-                    host.set_bot_team_mode(false);
-                    self.bot_difficulty = crate::bot::BotDifficulty::Normal;
                 } else {
                     let current_desc = host.lobby().description().clone();
-                    crate::owner::reconcile_bots_for_description(
+                    crate::owner::reconcile_bots_for_description_with_fill(
                         host,
                         &self.game_dir,
                         &current_desc,
                         &policy,
+                        &mut self.bot_fill_max,
+                        opened.as_millis() as u64,
                         false,
                     );
                 }
@@ -219,7 +227,15 @@ impl Server {
                         }
                     }
                     HostEvent::Ours { from, ours } => {
-                        if owner.request(host, &self.game_dir, &policy, from, ours) {
+                        if owner.request_with_bot_fill(
+                            host,
+                            &self.game_dir,
+                            &policy,
+                            from,
+                            ours,
+                            &mut self.bot_fill_max,
+                            now,
+                        ) {
                             meta_dirty = true;
                             plugins_dirty = true;
                         }
@@ -263,11 +279,13 @@ impl Server {
                             self.send_lobby_welcome(host, id);
                             if id != 0 && !host.is_bot(id) && !host.bot_ids().is_empty() {
                                 let current_desc = host.lobby().description().clone();
-                                crate::owner::reconcile_bots_for_description(
+                                crate::owner::reconcile_bots_for_description_with_fill(
                                     host,
                                     &self.game_dir,
                                     &current_desc,
                                     &policy,
+                                    &mut self.bot_fill_max,
+                                    now,
                                     true,
                                 );
                             }
@@ -275,13 +293,19 @@ impl Server {
                         log_host_event("", &e, None);
                     }
                     HostEvent::PlayerChanged { id } => {
-                        if !started && id != 0 && !host.is_bot(id) && !host.bot_ids().is_empty() {
+                        if !started
+                            && id != 0
+                            && !host.is_bot(id)
+                            && (!host.bot_ids().is_empty() || self.bot_fill_max)
+                        {
                             let current_desc = host.lobby().description().clone();
-                            if crate::owner::reconcile_bots_for_description(
+                            if crate::owner::reconcile_bots_for_description_with_fill(
                                 host,
                                 &self.game_dir,
                                 &current_desc,
                                 &policy,
+                                &mut self.bot_fill_max,
+                                now,
                                 true,
                             ) {
                                 meta_dirty = true;
@@ -297,13 +321,18 @@ impl Server {
                         }
                         if joined {
                             meta_dirty = true;
-                            if !started && id != 0 && !host.bot_ids().is_empty() {
+                            if !started
+                                && id != 0
+                                && (!host.bot_ids().is_empty() || self.bot_fill_max)
+                            {
                                 let current_desc = host.lobby().description().clone();
-                                crate::owner::reconcile_bots_for_description(
+                                crate::owner::reconcile_bots_for_description_with_fill(
                                     host,
                                     &self.game_dir,
                                     &current_desc,
                                     &policy,
+                                    &mut self.bot_fill_max,
+                                    now,
                                     false,
                                 );
                             }
@@ -365,19 +394,19 @@ impl Server {
                     other => log_host_event("", &other, None),
                 }
             }
-            if !started
-                && crate::owner::human_count_on_host(host) == 0
-                && !host.bot_ids().is_empty()
-            {
-                for bot_id in host.bot_ids() {
-                    host.remove_bot(bot_id);
+            if !started && crate::owner::human_count_on_host(host) == 0 {
+                self.bot_fill_max = false;
+                if !host.bot_ids().is_empty() {
+                    for bot_id in host.bot_ids() {
+                        host.remove_bot(bot_id);
+                    }
+                    host.set_bot_evict_cap(None);
+                    host.set_bot_team_mode(false);
+                    self.bot_difficulty = crate::bot::BotDifficulty::Normal;
+                    let _ = rule.abort();
+                    autohost_start = None;
+                    meta_dirty = true;
                 }
-                host.set_bot_evict_cap(None);
-                host.set_bot_team_mode(false);
-                self.bot_difficulty = crate::bot::BotDifficulty::Normal;
-                let _ = rule.abort();
-                autohost_start = None;
-                meta_dirty = true;
             }
             if host.bot_ids().is_empty() && host.bot_evict_cap().is_some() {
                 host.set_bot_evict_cap(None);

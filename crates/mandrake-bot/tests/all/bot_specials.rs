@@ -1220,11 +1220,22 @@ fn artillery_prefers_flank_edge_blast_over_stop_and_respects_long_stop_cooldown(
     boxed.units[art_slot].target_slot = None;
     let p120 = stop_brain.tick_view(&boxed, &MockEncoder);
     assert!(
-        p120.iter().any(|p| matches!(
+        !p120.iter().any(|p| matches!(
             &p.payload,
             CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
         )),
-        "idle artillery with an unsafe enemy in auto-engage range must emit STOP: {p120:?}"
+        "completely idle artillery must emit zero GENERAL_STOP orders: {p120:?}"
+    );
+    assert!(
+        p120.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::Movement(m)
+                if m.unit_ids == vec![10]
+                    && m.waypoints
+                        .first()
+                        .is_some_and(|wp| wp.x <= 7 * WORLD_UNITS_PER_CELL + 256)
+        )),
+        "idle artillery with an unsafe enemy in auto-engage range must step back 3..5 cells: {p120:?}"
     );
 }
 
@@ -1748,14 +1759,17 @@ fn melee_aoe_classifies_as_vanguard_and_homing_ranged_aoe_sets_flat_trajectory()
     let trow = view.classify_definition(0);
     assert_eq!(trow.role, UnitRole::MeleeVanguard);
     assert!(!trow.flat_trajectory_explosive);
+    assert!(!trow.homing_explosive);
 
     let warlock = view.classify_definition(1);
     assert_eq!(warlock.role, UnitRole::ExplosiveArtillery);
     assert!(warlock.flat_trajectory_explosive);
+    assert!(warlock.homing_explosive);
 
     let mortar = view.classify_definition(2);
     assert_eq!(mortar.role, UnitRole::ExplosiveArtillery);
     assert!(!mortar.flat_trajectory_explosive);
+    assert!(!mortar.homing_explosive);
 }
 
 #[test]
@@ -2391,5 +2405,208 @@ fn immovable_zero_attack_script_markers_are_excluded_from_enemy_perception() {
     assert!(
         mandrake_bot::myth2::is_enemy_perceivable(&eng, 1, 0),
         "normal combat soldier must remain perceivable as an enemy"
+    );
+}
+
+#[test]
+fn homing_artillery_skips_ground_attack_location_widens_ff_clearance_and_throttles_passive_stop() {
+    struct NoMoveEncoder;
+    impl BotCommandEncoder for NoMoveEncoder {
+        fn encode_movement(
+            &self,
+            _bot_net_id: u8,
+            _unit_ids: &[u16],
+            _waypoints: &[(i32, i32)],
+            _formation: Option<i16>,
+            _facing: Option<u16>,
+        ) -> Option<mandrake_rec::CommandPacket> {
+            None
+        }
+        fn encode_target(
+            &self,
+            bot_net_id: u8,
+            flags: u16,
+            attacker_ids: &[u16],
+            target_ids: &[u16],
+        ) -> Option<mandrake_rec::CommandPacket> {
+            MockEncoder.encode_target(bot_net_id, flags, attacker_ids, target_ids)
+        }
+        fn encode_attack_location(
+            &self,
+            bot_net_id: u8,
+            point: (i32, i32),
+            special: bool,
+            unit_ids: &[u16],
+        ) -> Option<mandrake_rec::CommandPacket> {
+            MockEncoder.encode_attack_location(bot_net_id, point, special, unit_ids)
+        }
+        fn encode_general(
+            &self,
+            bot_net_id: u8,
+            action: u16,
+            unit_ids: &[u16],
+        ) -> Option<mandrake_rec::CommandPacket> {
+            MockEncoder.encode_general(bot_net_id, action, unit_ids)
+        }
+        fn encode_inventory(
+            &self,
+            bot_net_id: u8,
+            projectile_definition: i16,
+            slot: i16,
+            unit_ids: &[u16],
+        ) -> Option<mandrake_rec::CommandPacket> {
+            MockEncoder.encode_inventory(bot_net_id, projectile_definition, slot, unit_ids)
+        }
+    }
+
+    let homing_profile = UnitProfile {
+        role: UnitRole::ExplosiveArtillery,
+        min_range: 2 * WORLD_UNITS_PER_CELL,
+        max_range: 14 * WORLD_UNITS_PER_CELL,
+        blast_radius: 2 * WORLD_UNITS_PER_CELL,
+        projectile_speed: 256,
+        unit_weight: 500,
+        base_speed: 12,
+        attack_recovery_ticks: 45,
+        flat_trajectory_explosive: true,
+        homing_explosive: true,
+        ..default_melee_profile()
+    };
+
+    let mut lead_world = MockWorld::new(60);
+    let wrlk_def = lead_world.profiles.len();
+    lead_world.profiles.push(homing_profile);
+    lead_world.add_unit(10, wrlk_def, 0, 0, (10, 20), 200);
+    let fast_enemy = lead_world.add_unit(20, 0, 1, 1, (18, 20), 200);
+    lead_world.units[fast_enemy].velocity = (0, 96);
+
+    let mut lead_brain = BotBrain::with_difficulty(910, 1, 0, BotDifficulty::Hard);
+    let lead_pkts = lead_brain.tick_view(&lead_world, &MockEncoder);
+    assert!(
+        !lead_pkts
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::AttackLocation(_))),
+        "homing artillery must never emit ground AttackLocation lead orders: {lead_pkts:?}"
+    );
+    assert!(
+        lead_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::Target(t) if t.unit_ids == vec![10] && t.target_ids == vec![20]
+        )),
+        "homing artillery must target safe isolated enemy directly: {lead_pkts:?}"
+    );
+
+    let mut corridor_world = MockWorld::new(60);
+    let wrlk_def = corridor_world.profiles.len();
+    corridor_world.profiles.push(homing_profile);
+    let art_slot = corridor_world.add_unit(10, wrlk_def, 0, 0, (10, 20), 200);
+    let flank_ally = corridor_world.add_unit(11, 0, 0, 0, (15, 22), 200);
+    corridor_world.units[flank_ally].position.1 = 22 * WORLD_UNITS_PER_CELL + 256;
+    corridor_world.add_unit(20, 0, 1, 1, (20, 20), 200);
+    let mut roles = mandrake_bot::RoleCache::default();
+    assert_eq!(
+        mandrake_bot::micro::find_best_safe_artillery_target_view(
+            &corridor_world,
+            &mut roles,
+            0,
+            art_slot,
+            &homing_profile,
+            &mandrake_bot::BotParams::HARD,
+            &mandrake_bot::TacticalPolicyNet::TRAINED_V3,
+        ),
+        None,
+        "wider 3-cell homing corridor must reject firing past an ally 2.5 cells off the line"
+    );
+
+    let mut margin_world = MockWorld::new(60);
+    let wrlk_def = margin_world.profiles.len();
+    margin_world.profiles.push(homing_profile);
+    let art_slot = margin_world.add_unit(10, wrlk_def, 0, 0, (10, 20), 200);
+    margin_world.add_unit(11, 0, 0, 0, (23, 20), 200);
+    margin_world.add_unit(20, 0, 1, 1, (20, 20), 200);
+    assert_eq!(
+        mandrake_bot::micro::find_best_safe_artillery_target_view(
+            &margin_world,
+            &mut roles,
+            0,
+            art_slot,
+            &homing_profile,
+            &mandrake_bot::BotParams::HARD,
+            &mandrake_bot::TacticalPolicyNet::TRAINED_V3,
+        ),
+        None,
+        "wider +2-cell homing ff_margin_wu must reject firing into an enemy within 3 cells of friendly melee"
+    );
+
+    let mut clash_world = MockWorld::new(60);
+    let wrlk_def = clash_world.profiles.len();
+    clash_world.profiles.push(homing_profile);
+    let art_slot = clash_world.add_unit(10, wrlk_def, 0, 0, (10, 20), 200);
+    clash_world.units[art_slot].auto_engage_range = 12 * WORLD_UNITS_PER_CELL;
+    clash_world.add_unit(11, 0, 0, 0, (17, 20), 200);
+    let enemy_slot = clash_world.add_unit(20, 0, 1, 1, (18, 20), 200);
+
+    let mut step_brain = BotBrain::with_difficulty(911, 1, 0, BotDifficulty::Hard);
+    let step_pkts = step_brain.tick_view(&clash_world, &MockEncoder);
+    assert!(
+        !step_pkts
+            .iter()
+            .any(|p| matches!(&p.payload, CommandPayload::AttackLocation(_))),
+        "homing artillery must never emit flank edge-blast AttackLocation: {step_pkts:?}"
+    );
+    assert!(
+        !step_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "completely idle homing artillery must emit zero GENERAL_STOP orders: {step_pkts:?}"
+    );
+    assert!(
+        step_pkts.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::Movement(m)
+                if m.unit_ids == vec![10]
+                    && m.waypoints
+                        .first()
+                        .is_some_and(|wp| wp.x <= 7 * WORLD_UNITS_PER_CELL + 256)
+        )),
+        "homing artillery inside unsafe auto-engage range must step back 3..5 cells: {step_pkts:?}"
+    );
+    assert!(
+        step_brain.micro_memory().is_unit_micro_moving(10, 60)
+            && step_brain.micro_memory().is_unit_micro_moving(10, 104)
+            && !step_brain.micro_memory().is_unit_micro_moving(10, 105),
+        "fallback micro move must protect artillery for 45 ticks"
+    );
+
+    clash_world.units[art_slot].target_slot = Some(enemy_slot);
+    let mut passive_brain = BotBrain::with_difficulty(912, 1, 0, BotDifficulty::Hard);
+    let p60 = passive_brain.tick_view(&clash_world, &NoMoveEncoder);
+    assert!(
+        p60.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "passive target_slot when unable to reposition emits one initial GENERAL_STOP: {p60:?}"
+    );
+    for tick in [75u32, 105, 135, 149] {
+        clash_world.tick = tick;
+        let pkts = passive_brain.tick_view(&clash_world, &NoMoveEncoder);
+        assert!(
+            !pkts.iter().any(|p| matches!(
+                &p.payload,
+                CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+            )),
+            "passive target_slot GENERAL_STOP must be throttled for at least 90 ticks (tick {tick}): {pkts:?}"
+        );
+    }
+    clash_world.tick = 150;
+    let p150 = passive_brain.tick_view(&clash_world, &NoMoveEncoder);
+    assert!(
+        p150.iter().any(|p| matches!(
+            &p.payload,
+            CommandPayload::General(g) if g.action == GENERAL_STOP && g.unit_ids.contains(&10)
+        )),
+        "passive target_slot GENERAL_STOP resumes only after 90 ticks: {p150:?}"
     );
 }

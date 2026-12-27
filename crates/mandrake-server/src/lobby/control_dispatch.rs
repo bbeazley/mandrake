@@ -142,16 +142,22 @@ impl Server {
                 self.set_password_flag();
                 host.set_options(self.description.clone());
                 let policy = self.policy();
-                crate::owner::reconcile_bots_for_description(
+                crate::owner::reconcile_bots_for_description_with_fill(
                     host,
                     &self.game_dir,
                     &self.description,
                     &policy,
+                    &mut self.bot_fill_max,
+                    0,
                     true,
                 );
             }
             Command::Boot { player } => {
+                let was_bot = host.is_bot(*player);
                 boot(host, *player)?;
+                if was_bot {
+                    self.bot_fill_max = false;
+                }
             }
             Command::Lock { locked } => host.set_accepting(!locked),
             Command::Password { password } => {

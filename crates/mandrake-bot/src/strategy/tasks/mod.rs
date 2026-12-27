@@ -702,6 +702,16 @@ pub fn emit_candidate_tasks_view<W: BotWorldView + ?Sized>(
 
     combat_emitters::emit_combat_and_terrain_tasks(ctx, clock_pct, primary_threat, &mut tasks);
 
+    if ctx.world.game_type() == GAME_TYPE_KING_OF_THE_HILL
+        && mode_emitters::koth_urgent_catchup_floor(ctx).is_some()
+    {
+        for task in &mut tasks {
+            if task.kind == SquadTaskKind::StageHighGround {
+                task.base_urgency = task.base_urgency.min(320);
+            }
+        }
+    }
+
     if tasks.is_empty()
         || (ctx.snapshot.enemy_clusters.is_empty()
             && ctx.snapshot.prey_clusters.is_empty()

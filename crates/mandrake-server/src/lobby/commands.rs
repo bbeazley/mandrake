@@ -4,7 +4,7 @@ use mandrake_net::lobby::{ChatTo, chat as lobby_chat};
 use mandrake_net::ours::is_bot_record;
 use tracing::{info, warn};
 
-use super::{BOT_USAGE_CHAT, LOBBY_HELP_CHAT};
+use super::{BOT_READY_UP_AUTOHOST_CHAT, BOT_READY_UP_OWNER_CHAT, BOT_USAGE_CHAT, LOBBY_HELP_CHAT};
 use crate::autohost::{self, Action, Autohost};
 use crate::owner::Owner;
 use crate::server::Server;
@@ -127,11 +127,13 @@ impl Server {
                 self.set_password_flag();
                 host.set_options(self.description.clone());
                 let policy = self.policy();
-                crate::owner::reconcile_bots_for_description(
+                crate::owner::reconcile_bots_for_description_with_fill(
                     host,
                     &self.game_dir,
                     &self.description,
                     &policy,
+                    &mut self.bot_fill_max,
+                    0,
                     true,
                 );
                 if let Some(Action::Say(text)) = autohost.abort() {
@@ -216,11 +218,13 @@ impl Server {
                 self.set_password_flag();
                 host.set_options(self.description.clone());
                 let policy = self.policy();
-                crate::owner::reconcile_bots_for_description(
+                crate::owner::reconcile_bots_for_description_with_fill(
                     host,
                     &self.game_dir,
                     &self.description,
                     &policy,
+                    &mut self.bot_fill_max,
+                    0,
                     true,
                 );
                 if let Some(Action::Say(text)) = autohost.abort() {
@@ -286,11 +290,13 @@ impl Server {
         self.set_password_flag();
         host.set_options(self.description.clone());
         let policy = self.policy();
-        crate::owner::reconcile_bots_for_description(
+        crate::owner::reconcile_bots_for_description_with_fill(
             host,
             &self.game_dir,
             &self.description,
             &policy,
+            &mut self.bot_fill_max,
+            0,
             true,
         );
         let summary = if display_name.is_empty() {
@@ -531,7 +537,9 @@ impl Server {
             Some(BotCountArg::Add(delta)) => before.saturating_add(delta),
             Some(BotCountArg::Sub(delta)) => before.saturating_sub(delta),
             None => {
-                if before == 0 && requested_diff.is_some() && max_bots >= 1 {
+                if self.bot_fill_max {
+                    max_bots
+                } else if before == 0 && requested_diff.is_some() && max_bots >= 1 {
                     1
                 } else {
                     before
@@ -568,6 +576,20 @@ impl Server {
             host.set_bot_evict_cap(None);
         } else {
             host.set_bot_evict_cap(Some(1 + humans + max_bots));
+        }
+        match count_arg {
+            Some(BotCountArg::Max) => {
+                self.bot_fill_max = actual > 0;
+            }
+            Some(
+                BotCountArg::Exact(_)
+                | BotCountArg::Clear
+                | BotCountArg::Add(_)
+                | BotCountArg::Sub(_),
+            ) => {
+                self.bot_fill_max = false;
+            }
+            None => {}
         }
 
         let teamed = host.bot_team_mode();
@@ -621,6 +643,38 @@ impl Server {
         } else {
             let line = format_bot_status_chat(actual, max_bots, self.bot_difficulty, teamed);
             host.chat_as_to(crate::owner::SERVER_NAME, whisper, line.as_bytes());
+        }
+        if self.control.is_none() && actual > 0 {
+            match owner.id() {
+                None if actual > before || diff_changed || team_changed => {
+                    let has_unready_human = host.topology().joined().any(|p| {
+                        p.id != 0
+                            && !is_bot_record(&p.data)
+                            && !autohost::counts_ready(self.config.kind, p.data.ready)
+                    });
+                    if has_unready_human {
+                        host.chat_as(
+                            crate::owner::SERVER_NAME,
+                            BOT_READY_UP_AUTOHOST_CHAT.as_bytes(),
+                        );
+                    }
+                }
+                Some(owner_id) if actual > before => {
+                    let has_unready_guest = host.topology().joined().any(|p| {
+                        p.id != 0
+                            && p.id != u16::from(owner_id)
+                            && !is_bot_record(&p.data)
+                            && !autohost::counts_ready(self.config.kind, p.data.ready)
+                    });
+                    if has_unready_guest {
+                        host.chat_as(
+                            crate::owner::SERVER_NAME,
+                            BOT_READY_UP_OWNER_CHAT.as_bytes(),
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(actual != before || team_changed)
     }
@@ -733,7 +787,9 @@ fn strip_myth2_font_codes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn next_bot_appearance(host: &mandrake_net::endpoint::Host) -> (&'static [u8], [u16; 8]) {
+pub(crate) fn next_bot_appearance(
+    host: &mandrake_net::endpoint::Host,
+) -> (&'static [u8], [u16; 8]) {
     for (idx, &candidate) in BOT_NAMES.iter().enumerate() {
         let taken = host.topology().joined().any(|p| {
             mandrake_net::player_data::until_nul(&p.data.appearance.name) == candidate

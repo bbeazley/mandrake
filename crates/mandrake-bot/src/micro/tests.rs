@@ -44,6 +44,7 @@ impl PickupTestWorld {
             attack_recovery_ticks: 20,
             duds_in_water: false,
             flat_trajectory_explosive: false,
+            homing_explosive: false,
             self_detonation_untargeted: false,
             heal_untargeted: false,
             is_undead: false,
@@ -64,6 +65,7 @@ impl PickupTestWorld {
             attack_recovery_ticks: 20,
             duds_in_water: false,
             flat_trajectory_explosive: false,
+            homing_explosive: false,
             self_detonation_untargeted: true,
             heal_untargeted: false,
             is_undead: true,
@@ -84,6 +86,7 @@ impl PickupTestWorld {
             attack_recovery_ticks: 30,
             duds_in_water: true,
             flat_trajectory_explosive: false,
+            homing_explosive: false,
             self_detonation_untargeted: false,
             heal_untargeted: false,
             is_undead: false,
@@ -1695,30 +1698,39 @@ fn auto_engage_unsafe_artillery_is_stopped_when_no_safe_or_edge_target_exists() 
     assert!(
         matches!(
             first[0].payload,
-            CommandPayload::General(ref g)
-                if g.action == crate::commands::GENERAL_STOP && g.unit_ids == vec![101]
+            CommandPayload::Movement(ref m)
+                if m.unit_ids == vec![101]
+                    && m.waypoints
+                        .first()
+                        .is_some_and(|wp| wp.x <= 9 * WORLD_UNITS_PER_CELL + 256)
         ),
-        "idle artillery about to auto-engage into surrounded friendlies must receive GENERAL_STOP: {first:?}"
+        "idle artillery inside unsafe auto-engage range must step back 3..5 cells instead of spamming GENERAL_STOP: {first:?}"
     );
-
-    let during_cooldown = run_at(100 + FF_STOP_COOLDOWN_TICKS - 1, &mut roles, &mut memory);
     assert!(
-        during_cooldown.is_empty(),
-        "must respect FF_STOP_COOLDOWN_TICKS: {during_cooldown:?}"
+        memory.is_unit_micro_moving(101, 100),
+        "fallback move must mark artillery micro-moving"
     );
 
-    const {
-        assert!(FF_STOP_COOLDOWN_TICKS <= 20);
-    }
-    let after_cooldown = run_at(100 + FF_STOP_COOLDOWN_TICKS, &mut roles, &mut memory);
-    assert_eq!(after_cooldown.len(), 1);
+    let during_move = run_at(120, &mut roles, &mut memory);
+    assert!(
+        during_move.is_empty(),
+        "must not emit GENERAL_STOP or duplicate move while fallback move is protected: {during_move:?}"
+    );
+
+    let during_reposition_cd = run_at(150, &mut roles, &mut memory);
+    assert!(
+        during_reposition_cd.is_empty(),
+        "completely idle artillery on reposition cooldown must emit zero GENERAL_STOP orders: {during_reposition_cd:?}"
+    );
+
+    let after_reposition_cd = run_at(160, &mut roles, &mut memory);
+    assert_eq!(after_reposition_cd.len(), 1);
     assert!(
         matches!(
-            after_cooldown[0].payload,
-            CommandPayload::General(ref g)
-                if g.action == crate::commands::GENERAL_STOP && g.unit_ids == vec![101]
+            after_reposition_cd[0].payload,
+            CommandPayload::Movement(ref m) if m.unit_ids == vec![101]
         ),
-        "artillery must be stopped again once the short cooldown expires: {after_cooldown:?}"
+        "artillery still inside unsafe auto-engage range steps back again once reposition cooldown expires: {after_reposition_cd:?}"
     );
 }
 

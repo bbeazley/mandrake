@@ -2058,3 +2058,250 @@ fn lobby_next_command_cycles_rotation_wraps_and_whispers_when_unconfigured() {
     guest.leave();
     assert!(handle.join().unwrap().is_ok());
 }
+
+#[test]
+fn sticky_bot_max_refills_across_map_switches_rotations_and_clears_on_manual_override_or_boot() {
+    let dir = SynthGameDir::new("sticky-bot-max");
+    let rot_cfg = Config::parse(
+        &format!(
+            "data_dir = {:?}\nfilms_dir = {:?}\nname = \"Dedicated\"\n\
+             [game]\ngame_type = 0\nmax_players = 16\ntime_limit_minutes = 5\n\
+             [[game.rotation]]\nmap = \"2arm\"\ngame_type = 0\ntime_limit_minutes = 5\n\
+             [[game.rotation]]\nmap = \"4arm\"\ngame_type = 0\ntime_limit_minutes = 5\n",
+            dir.root.display(),
+            dir.films.display()
+        ),
+        Path::new("/"),
+    )
+    .unwrap();
+    let server = Server::new(rot_cfg).unwrap();
+    let (addr, signal, handle) = spawn_lobby_server(server, Duration::from_secs(20));
+    let clock = Instant::now();
+
+    let mut owner = Endpoint::join(addr, join_request(b"Owner", b""), 0).unwrap();
+    wait_joined_and_described(&mut owner, clock, true);
+    let _ = drain_events_for(&mut [&mut owner], clock, Duration::from_millis(40));
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot fill"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots set to 1 (normal).");
+    wait_for_bot_count(&mut owner, clock, 1);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot hard"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| {
+        t == "Bot difficulty set to hard (1 / 1 bots)."
+    });
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".next"));
+    owner.flush();
+    let filled_rot =
+        wait_for_chat_matching(&mut owner, clock, |t| t == "Bots filled to 3 (max 3).");
+    assert_eq!(filled_rot, "Bots filled to 3 (max 3).");
+    wait_for_bot_count(&mut owner, clock, 3);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".map 2arm"));
+    owner.flush();
+    let reduced = wait_for_chat_matching(&mut owner, clock, |t| t == "Bots reduced to 1 (max 1).");
+    assert_eq!(reduced, "Bots reduced to 1 (max 1).");
+    wait_for_bot_count(&mut owner, clock, 1);
+
+    let mut guest = Endpoint::join(addr, join_request(b"Guest", b""), 0).unwrap();
+    wait_joined_and_described(&mut guest, clock, false);
+    wait_for_bot_count(&mut owner, clock, 0);
+
+    guest.leave();
+    wait_for_bot_count(&mut owner, clock, 1);
+
+    let mut four_army_desc: GameDescription = owner.joiner().description().unwrap().clone();
+    four_army_desc.parameters.mesh = *b"4arm";
+    assert!(
+        owner
+            .joiner_mut()
+            .send_ours(Ours::Description(four_army_desc.to_bytes()))
+    );
+    owner.flush();
+    let refilled_desc =
+        wait_for_chat_matching(&mut owner, clock, |t| t == "Bots filled to 3 (max 3).");
+    assert_eq!(refilled_desc, "Bots filled to 3 (max 3).");
+    wait_for_bot_count(&mut owner, clock, 3);
+
+    let booted_bot_id = listed_bots(&owner)[0].id;
+    assert!(
+        owner
+            .joiner_mut()
+            .send_ours(Ours::Boot { id: booted_bot_id })
+    );
+    owner.flush();
+    wait_for_bot_count(&mut owner, clock, 2);
+
+    let mut two_army_desc: GameDescription = owner.joiner().description().unwrap().clone();
+    two_army_desc.parameters.mesh = *b"2arm";
+    assert!(
+        owner
+            .joiner_mut()
+            .send_ours(Ours::Description(two_army_desc.to_bytes()))
+    );
+    owner.flush();
+    wait_for_bot_count(&mut owner, clock, 1);
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".map 4arm"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Map set to Four Armies (4arm).");
+    let _ = drain_events_for(&mut [&mut owner], clock, Duration::from_millis(60));
+    assert_eq!(
+        listed_bots(&owner).len(),
+        1,
+        "booting a bot must clear sticky bot_fill_max so switching back to 4arm does not auto-fill"
+    );
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot max"));
+    owner.flush();
+    wait_for_bot_count(&mut owner, clock, 3);
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 1"));
+    owner.flush();
+    wait_for_bot_count(&mut owner, clock, 1);
+
+    assert!(
+        owner
+            .joiner_mut()
+            .send_ours(Ours::Description(two_army_desc.to_bytes()))
+    );
+    owner.flush();
+    let _ = drain_events_for(&mut [&mut owner], clock, Duration::from_millis(40));
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".map 4arm"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| t == "Map set to Four Armies (4arm).");
+    let _ = drain_events_for(&mut [&mut owner], clock, Duration::from_millis(60));
+    assert_eq!(
+        listed_bots(&owner).len(),
+        1,
+        "explicit .bot count must clear sticky bot_fill_max"
+    );
+
+    signal.stop.store(true, Ordering::Release);
+    owner.leave();
+    assert!(handle.join().unwrap().is_ok());
+}
+
+fn collect_chats_until(
+    ep: &mut Endpoint,
+    clock: Instant,
+    pred: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while Instant::now() < deadline {
+        for ev in ep.poll(clock.elapsed().as_millis() as u64) {
+            if let Event::Chat { chat, .. } = ev {
+                seen.push(String::from_utf8_lossy(&chat.text).into_owned());
+            }
+        }
+        if pred(&seen) {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    panic!("timed out waiting for expected chats; saw: {seen:?}");
+}
+
+#[test]
+fn ready_up_public_chat_broadcasts_in_autohost_and_unready_guest_owner_lobbies() {
+    use mandrake_server::game::{BOT_READY_UP_AUTOHOST_CHAT, BOT_READY_UP_OWNER_CHAT};
+
+    let dir = SynthGameDir::new("ready-up-chat");
+
+    let mut autohost_server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
+    autohost_server.ownerless = true;
+    let (addr_auto, signal_auto, handle_auto) =
+        spawn_lobby_server(autohost_server, Duration::from_secs(12));
+    let clock_auto = Instant::now();
+
+    let mut p1 = Endpoint::join(addr_auto, join_request(b"PlayerOne", b""), 0).unwrap();
+    wait_joined_and_described(&mut p1, clock_auto, false);
+    let _ = drain_events_for(&mut [&mut p1], clock_auto, Duration::from_millis(40));
+
+    assert!(p1.joiner_mut().chat(ChatTo::All, b"!bot 2"));
+    p1.flush();
+    let auto_chats = collect_chats_until(&mut p1, clock_auto, |chats| {
+        chats.iter().any(|t| t == "Bots set to 2 (normal).")
+            && chats.iter().any(|t| t == BOT_READY_UP_AUTOHOST_CHAT)
+    });
+    assert!(auto_chats.iter().any(|t| t == BOT_READY_UP_AUTOHOST_CHAT));
+    wait_for_bot_count(&mut p1, clock_auto, 2);
+
+    assert!(p1.joiner_mut().set_ready(true));
+    p1.flush();
+    let _ = drain_events_for(&mut [&mut p1], clock_auto, Duration::from_millis(40));
+
+    assert!(p1.joiner_mut().chat(ChatTo::All, b"!bot hard"));
+    p1.flush();
+    let ready_chats = collect_chats_until(&mut p1, clock_auto, |chats| {
+        chats
+            .iter()
+            .any(|t| t == "Bot difficulty set to hard (2 / 3 bots).")
+    });
+    let post_ready_events =
+        drain_events_for(&mut [&mut p1], clock_auto, Duration::from_millis(60)).remove(0);
+    assert!(
+        !ready_chats.iter().any(|t| t.contains("Ready Up!"))
+            && !post_ready_events.iter().any(|ev| matches!(
+                ev,
+                Event::Chat { chat, .. } if String::from_utf8_lossy(&chat.text).contains("Ready Up!")
+            )),
+        "must not emit Ready Up! once all humans in autohost lobby are already ready"
+    );
+
+    signal_auto.stop.store(true, Ordering::Release);
+    p1.leave();
+    assert!(handle_auto.join().unwrap().is_ok());
+
+    let owner_server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
+    let (addr_own, signal_own, handle_own) =
+        spawn_lobby_server(owner_server, Duration::from_secs(12));
+    let clock_own = Instant::now();
+
+    let mut owner = Endpoint::join(addr_own, join_request(b"Owner", b""), 0).unwrap();
+    wait_joined_and_described(&mut owner, clock_own, true);
+    let _ = drain_events_for(&mut [&mut owner], clock_own, Duration::from_millis(40));
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 1"));
+    owner.flush();
+    let solo_chats = collect_chats_until(&mut owner, clock_own, |chats| {
+        chats.iter().any(|t| t == "Bots set to 1 (normal).")
+    });
+    let solo_owner_events =
+        drain_events_for(&mut [&mut owner], clock_own, Duration::from_millis(60)).remove(0);
+    assert!(
+        !solo_chats.iter().any(|t| t.contains("Ready Up!"))
+            && !solo_owner_events.iter().any(|ev| matches!(
+                ev,
+                Event::Chat { chat, .. } if String::from_utf8_lossy(&chat.text).contains("Ready Up!")
+            )),
+        "solo owner needs no Ready click and must not receive Ready Up!"
+    );
+
+    let mut guest = Endpoint::join(addr_own, join_request(b"Guest", b""), 0).unwrap();
+    wait_joined_and_described(&mut guest, clock_own, false);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock_own,
+        Duration::from_millis(40),
+    );
+
+    assert!(owner.joiner_mut().chat(ChatTo::Player(0), b".bot 2"));
+    owner.flush();
+    let owner_chats = collect_chats_until(&mut owner, clock_own, |chats| {
+        chats.iter().any(|t| t == "Bots set to 2 (normal).")
+            && chats.iter().any(|t| t == BOT_READY_UP_OWNER_CHAT)
+    });
+    assert!(owner_chats.iter().any(|t| t == BOT_READY_UP_OWNER_CHAT));
+    let guest_ready_chat =
+        wait_for_chat_matching(&mut guest, clock_own, |t| t == BOT_READY_UP_OWNER_CHAT);
+    assert_eq!(guest_ready_chat, BOT_READY_UP_OWNER_CHAT);
+
+    signal_own.stop.store(true, Ordering::Release);
+    owner.leave();
+    guest.leave();
+    assert!(handle_own.join().unwrap().is_ok());
+}

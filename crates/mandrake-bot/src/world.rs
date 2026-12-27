@@ -393,6 +393,10 @@ pub trait BotWorldView {
     fn team_damage_score(&self, _team: i16) -> Option<(i32, i32)> {
         None
     }
+
+    fn team_objective_clock_lead(&self, _bot_team: i16) -> Option<i32> {
+        None
+    }
 }
 
 pub trait BotCommandEncoder {

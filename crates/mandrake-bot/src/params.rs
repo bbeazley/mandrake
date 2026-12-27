@@ -472,18 +472,18 @@ impl BotParams {
     };
 
     pub const NORMAL: Self = Self {
-        max_commands_per_second: 2,
+        max_commands_per_second: 3,
         reaction_delay_ticks: 21,
         attention_radius_wu: 10 * WORLD_UNITS_PER_CELL,
         juke_chance_pct: 35,
         enable_focus_fire: true,
         enable_melee_pounce: false,
-        enable_kiting: false,
+        enable_kiting: true,
         enable_wet_dud_gate: true,
         enable_ballistic_los: true,
         enable_flanking: true,
         enable_scout_decoy: false,
-        enable_poke_and_screen: false,
+        enable_poke_and_screen: true,
         use_learned_policy: true,
         policy_weight_pct: 45,
         human_target_bias_pct: 20,

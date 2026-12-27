@@ -283,9 +283,15 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
     capacity, also accepting `max`/`fill`, `clear`/`off`, and relative `+N`/`-N`), optional lobby
     bot difficulty (`normal` by default; aliases `medium`/`norm` and `vet`/`veteran` are also
     accepted), and optional team mode (`ffa`/`solo` by default, or `team`/`teams` when the **Teams**
-    game option is enabled). `.bot (easy/normal/hard)` switches difficulty and `.bot team` / `.bot
+    game option is enabled). `.bot max` / `.bot fill` enters sticky fill-to-max mode across map/mode
+    switches, map rotations, and player departures (preserved by difficulty/team-only `.bot`
+    commands and cleared on an explicit count, `clear`/`off`, `+N`/`-N`, bot boot, unsupported/co-op
+    mode, or an empty lobby). `.bot (easy/normal/hard)` switches difficulty and `.bot team` / `.bot
     ffa` toggles bot teaming without changing the count, `.bot 0` clears all bots, and bare `.bot`
     / `.bots` (or `.bot help` / `.bot ?`) reports the active count, cap, difficulty, and team mode.
+    When bots are added or configured while human players still need to ready up, the server
+    broadcasts `"Ready Up! Click Ready to start the 20s Autohost countdown."` in ownerless autohost
+    lobbies (or `"Ready Up!"` in owner lobbies with unready guests).
   - **`.help` (and `!help`)**: whispers `LOBBY_HELP_CHAT` listing the server's lobby chat commands.
   - **`.mode [mode]` / `.modes` (and `!mode` / `!modes`)**: with no argument (or `help`/`?`),
     whispers the active game type and supported mode tokens (`bc`, `stb`, `lmoth`, `scav`, `rally`,
@@ -350,7 +356,7 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
   (`Myth2WorldView`, `TflWorldView`, or `M3WorldView`) with a private `BotRng` (never mutating sim
   state or drawing from the sim RNG). Myth II and Myth III emit a tick-0 `SyncFormation` (TFL uses
   built-in formations without `SyncFormation`), followed by staggered (`bot_slot * 5` ticks),
-  rate-limited (`1/s` Easy, `2/s` Normal, `3/s` Hard) wire commands stamped by `Host` and recorded
+  rate-limited (`1/s` Easy, `3/s` Normal and Hard) wire commands stamped by `Host` and recorded
   into `.m2rec`, `.tflrec`, or `.m3rec`:
   tag-driven unit classification (`MeleeVanguard`, `RangedDirect`, `ExplosiveArtillery`,
   `Detonator`, `HealerSupport`, including `duds_in_water` for media-extinguished explosives and
@@ -380,8 +386,8 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
   anti-AoE loose formations with close-clash line snapping, anti-ball vanguard cohesion and
   front-rank melee gang-focus, squad spacing, wet-dud and friendly-fire splash gating, artillery
   throw-windup lock protection, dry-ground shoot-step ranged and unscreened artillery kiting
-  (`Hard`), `Hard` pre-game slow-fodder upgrades and opening Wight-pop roster synergy, `PickUp`
-  scavenging (pus packets, explosives, and artifacts),
+  (`Normal` and `Hard`), `Normal`/`Hard` pre-game slow-fodder upgrades and opening Wight-pop roster
+  synergy, `PickUp` scavenging (pus packets, explosives, and artifacts),
   undead-safe non-duplicate healing, satchel/bottle avoidance, and distance-weighted detonator
   flank-strikes, last-stand specials, and 1v1 lone-Wight concede etiquette.
 - **Runtime bot overrides and sidecar discovery (`resolve_bot_overrides`)**: mapmakers and server

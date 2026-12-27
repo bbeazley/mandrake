@@ -735,10 +735,16 @@ fn fair_perception_ignores_invisible_dead_and_uncontrollable_units() {
     sim.engine.monsters[submerged_enemy].flags &= !MONSTER_FLAG_INVISIBLE;
     assert!(is_enemy_perceivable(&sim.engine, submerged_enemy, 0));
 
-    let tick10_rate_limited = bot.tick_at(&sim, 10);
+    let tick10 = bot.tick_at(&sim, 10);
     assert!(
-        tick10_rate_limited.is_empty(),
-        "default Normal bot (2 cmds/sec) must enforce rate limit after tick-0 SyncFormation + Movement"
+        !tick10.is_empty(),
+        "surfaced enemy within kite range uses the 3rd command slot at tick 10"
+    );
+
+    let tick25_rate_limited = bot.tick_at(&sim, 25);
+    assert!(
+        tick25_rate_limited.is_empty(),
+        "default Normal bot (3 cmds/sec) must enforce rate limit after 3 commands within 30 ticks"
     );
 
     let tick30 = bot.tick_at(&sim, 30);
@@ -1203,12 +1209,19 @@ fn ranged_focus_fire_hazard_scatter_healer_inventory_heal_and_detonator_burst() 
     );
 
     let step10 = heal_bot.tick_at(&heal_sim, 10);
-    assert!(
-        step10.is_empty(),
-        "Normal 2-cmd/sec rate cap must defer third command within the first 30 ticks"
+    assert_eq!(
+        step0.len() + step10.len(),
+        3,
+        "Normal 3-cmd/sec cap allows up to 3 commands across step0 + step10"
     );
-    let step30 = heal_bot.tick_at(&heal_sim, 30);
-    let heal_target = step30.iter().any(|pkt| match &pkt.payload {
+    let step20 = heal_bot.tick_at(&heal_sim, 20);
+    assert!(
+        step20.is_empty(),
+        "Normal 3-cmd/sec rate cap must defer fourth command within the first 30 ticks"
+    );
+    let mut heal_pkts = step10;
+    heal_pkts.extend(heal_bot.tick_at(&heal_sim, 30));
+    let heal_target = heal_pkts.iter().any(|pkt| match &pkt.payload {
         CommandPayload::Target(t) => {
             t.flags & TARGET_FLAG_SPECIAL != 0
                 && t.unit_ids == vec![healer_id]
@@ -1218,7 +1231,7 @@ fn ranged_focus_fire_hazard_scatter_healer_inventory_heal_and_detonator_burst() 
     });
     assert!(
         heal_target,
-        "equipped healer must emit special Target (flags=2) on ally below 60% HP: step30={step30:?} game_state={} healer_flags={:#x} carried={} wounded_hp={}",
+        "equipped healer must emit special Target (flags=2) on ally below 60% HP: pkts={heal_pkts:?} game_state={} healer_flags={:#x} carried={} wounded_hp={}",
         heal_sim.engine.game.state,
         heal_sim.engine.monsters[healer_idx].flags,
         heal_sim.engine.combat(healer_idx).carried,
@@ -1610,7 +1623,7 @@ fn difficulty_tiers_enforce_apm_caps_and_humanization_bounds() {
 
     for (diff, expected_cap) in [
         (BotDifficulty::Easy, 1usize),
-        (BotDifficulty::Normal, 2usize),
+        (BotDifficulty::Normal, 3usize),
         (BotDifficulty::Hard, 3usize),
     ] {
         let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
@@ -2124,6 +2137,17 @@ fn flank_attack_wings_bottle_baiting_scout_loose_aoe_formations_poke_and_screen_
     spawn_unit(&mut poke_sim, p_defs.warrior, 2, 1, (25, 20), 400, 400);
     spawn_unit(&mut poke_sim, p_defs.warrior, 2, 1, (25, 21), 400, 400);
 
+    let mut norm_poke_bot = BotBrain::with_difficulty(703, 1, 0, BotDifficulty::Normal);
+    let _ = norm_poke_bot.tick_at(&poke_sim, 0);
+    assert!(
+        matches!(
+            norm_poke_bot.strategic_plan().unwrap().posture,
+            StrategicPosture::PokeAndScreen { .. }
+        ),
+        "Normal bot with enable_poke_and_screen must also enter PokeAndScreen, got {:?}",
+        norm_poke_bot.strategic_plan().unwrap().posture
+    );
+
     let mut poke_bot = BotBrain::with_difficulty(703, 1, 0, BotDifficulty::Hard);
     let _ = poke_bot.tick_at(&poke_sim, 0);
     assert!(
@@ -2142,6 +2166,20 @@ fn flank_attack_wings_bottle_baiting_scout_loose_aoe_formations_poke_and_screen_
         (k_sim, aid)
     };
 
+    let (easy_kite_sim, easy_aid) = make_kite_scene();
+    let mut easy_kite_bot = BotBrain::with_difficulty(704, 1, 0, BotDifficulty::Easy);
+    let easy_k_orders = easy_kite_bot.tick_at(&easy_kite_sim, 0);
+    let easy_kited = easy_k_orders.iter().any(|p| match &p.payload {
+        CommandPayload::Movement(m) => {
+            m.unit_ids == vec![easy_aid]
+                && m.waypoints
+                    .first()
+                    .is_some_and(|wp| wp.x < 19 * WORLD_UNITS_PER_CELL)
+        }
+        _ => false,
+    });
+    assert!(!easy_kited, "Easy bot must have archer kiting disabled");
+
     let (norm_kite_sim, norm_aid) = make_kite_scene();
     let mut norm_kite_bot = BotBrain::with_difficulty(704, 1, 0, BotDifficulty::Normal);
     let norm_k_orders = norm_kite_bot.tick_at(&norm_kite_sim, 0);
@@ -2154,7 +2192,10 @@ fn flank_attack_wings_bottle_baiting_scout_loose_aoe_formations_poke_and_screen_
         }
         _ => false,
     });
-    assert!(!norm_kited, "Normal bot must have archer kiting disabled");
+    assert!(
+        norm_kited,
+        "Normal bot must kite unscreened archer away from closing melee: {norm_k_orders:?}"
+    );
 
     let (hard_kite_sim, hard_aid) = make_kite_scene();
     let mut hard_kite_bot = BotBrain::with_difficulty(705, 1, 0, BotDifficulty::Hard);
@@ -2196,11 +2237,16 @@ fn learned_policy_v3_features_body_count_masking_lmoth_endgame_override_and_tier
 
     let normal_p = BotDifficulty::Normal.params();
     assert!(normal_p.use_learned_policy);
-    assert_eq!(normal_p.max_commands_per_second, 2);
+    assert_eq!(normal_p.max_commands_per_second, 3);
     assert_eq!(normal_p.reaction_delay_ticks, 21);
     assert_eq!(normal_p.attention_radius_wu, 10 * WORLD_UNITS_PER_CELL);
     assert_eq!(normal_p.juke_chance_pct, 35);
-    assert!(!normal_p.enable_kiting);
+    assert!(normal_p.enable_kiting);
+    assert!(normal_p.enable_poke_and_screen);
+    assert!(!normal_p.enable_melee_pounce);
+    assert!(!normal_p.enable_scout_decoy);
+    assert_eq!(normal_p.policy_weight_pct, 45);
+    assert_eq!(normal_p.kite_cooldown_ticks, 40);
 
     let hard_p = BotDifficulty::Hard.params();
     assert!(hard_p.use_learned_policy);
@@ -5661,4 +5707,131 @@ fn allocator_integrates_pairwise_q8_task_policy_tunable_inertia_and_lookahead_tr
         ),
         "LMOTH endgame hard override must enforce CommitHill even against adversarial task_w2"
     );
+}
+
+#[test]
+fn koth_banked_hill_clock_and_eliminated_leader_prevent_protect_lead_and_force_hill_capture() {
+    use mandrake_bot::plan::{GameDoctrine, GamePhase, GamePlan, update_game_plan};
+    use mandrake_bot::strategy::{
+        SquadTaskKind, TaskEmitCtx, build_world_snapshot_view, emit_candidate_tasks_view,
+    };
+    use mandrake_bot::{BotWorldView, Myth2WorldView, RoleCache};
+
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1), (3, 2)]);
+    sim.engine.game_type = GAME_TYPE_KING_OF_THE_HILL;
+    sim.engine.game.state = 2;
+    sim.engine.game.game_time = 9_000;
+    sim.engine.game.timer = 2_400;
+    sim.engine
+        .flag_data
+        .new_flag(9201, None, -1, -1, 0, 0, hill_pos);
+    sim.engine.statistics.team_scores = vec![Default::default(); 3];
+    sim.engine.statistics.team_scores[0].flag_time = 600;
+    sim.engine.statistics.team_scores[1].flag_time = 300;
+    sim.engine.statistics.team_scores[2].flag_time = 1_800;
+
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (12, 12), 400, 400);
+    spawn_unit(&mut sim, defs.warrior, 1, 0, (13, 12), 400, 400);
+    spawn_unit(&mut sim, defs.archer, 1, 0, (11, 12), 300, 300);
+    spawn_unit(&mut sim, defs.warrior, 2, 1, (36, 36), 400, 400);
+
+    {
+        let view = Myth2WorldView::new(&sim);
+        assert_eq!(
+            view.team_objective_clock_lead(0),
+            Some(-1_200),
+            "team_objective_clock_lead must count eliminated team 2's banked 1800 flag_time"
+        );
+    }
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world(&sim.engine);
+    let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+    gp.phase = GamePhase::SkirmishAndTrade;
+    gp.active_play_start_tick = Some(0);
+    gp.phase_entered_tick = 0;
+
+    {
+        let view = Myth2WorldView::new(&sim);
+        let snap = build_world_snapshot_view(&view, &mut roles, 1, 0);
+        let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+        let _ = update_game_plan(&mut gp, &view, 600, 0, &snap, &terrain, &inf);
+        assert_ne!(
+            gp.phase,
+            GamePhase::ProtectLead,
+            "must never enter ProtectLead in KOTH when trailing an eliminated team's banked hill clock"
+        );
+
+        let tasks = emit_candidate_tasks_view(&TaskEmitCtx {
+            world: &view,
+            tick: 600,
+            bot_team: 0,
+            params: &BotParams::HARD,
+            snapshot: &snap,
+            terrain: &terrain,
+            influence: &inf,
+            game_plan: Some(&gp),
+        });
+        let hold = tasks
+            .iter()
+            .find(|t| t.kind == SquadTaskKind::HoldZone)
+            .expect("KOTH HoldZone task");
+        assert!(
+            hold.base_urgency >= 980,
+            "deficit*3 >= timer with eliminated off-hill leader must boost HoldZone urgency >= 980, got {}",
+            hold.base_urgency
+        );
+        assert!(
+            tasks
+                .iter()
+                .filter(|t| t.kind == SquadTaskKind::StageHighGround)
+                .all(|t| t.base_urgency <= 320),
+            "all KOTH StageHighGround tasks must be capped <= 320 during urgent catch-up: {tasks:?}"
+        );
+    }
+
+    sim.engine.statistics.team_scores[0].flag_time = 2_100;
+    {
+        let view = Myth2WorldView::new(&sim);
+        assert_eq!(view.team_objective_clock_lead(0), Some(300));
+        let snap = build_world_snapshot_view(&view, &mut roles, 1, 0);
+        let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+        let _ = update_game_plan(&mut gp, &view, 1_200, 0, &snap, &terrain, &inf);
+        assert_ne!(
+            gp.phase,
+            GamePhase::ProtectLead,
+            "catchable KOTH lead (300 <= timer 2400) while not holding the hill must not enter ProtectLead"
+        );
+    }
+
+    sim.engine.flag_data.records[0].as_mut().unwrap().team = 0;
+    {
+        let view = Myth2WorldView::new(&sim);
+        let snap = build_world_snapshot_view(&view, &mut roles, 1, 0);
+        let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+        let _ = update_game_plan(&mut gp, &view, 1_800, 0, &snap, &terrain, &inf);
+        assert_eq!(
+            gp.phase,
+            GamePhase::ProtectLead,
+            "holding the KOTH hill with a positive clock lead and clear value lead allows ProtectLead"
+        );
+    }
+
+    gp.phase = GamePhase::SkirmishAndTrade;
+    gp.phase_entered_tick = 1_800;
+    sim.engine.flag_data.records[0].as_mut().unwrap().team = -1;
+    sim.engine.statistics.team_scores[0].flag_time = 4_500;
+    {
+        let view = Myth2WorldView::new(&sim);
+        assert_eq!(view.team_objective_clock_lead(0), Some(2_700));
+        let snap = build_world_snapshot_view(&view, &mut roles, 1, 0);
+        let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+        let _ = update_game_plan(&mut gp, &view, 2_400, 0, &snap, &terrain, &inf);
+        assert_eq!(
+            gp.phase,
+            GamePhase::ProtectLead,
+            "mathematically uncatchable KOTH lead (2700 > timer 2400) allows ProtectLead even off-hill"
+        );
+    }
 }
