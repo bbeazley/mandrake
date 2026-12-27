@@ -12,7 +12,10 @@ use super::tasks::{
 };
 use crate::params::BotParams;
 use crate::plan::GamePlan;
-use crate::policy::{MASKED_LOGIT, MacroAction, PolicyEvaluation, TacticalPolicyNet};
+use crate::policy::{
+    PolicyEvaluation, TacticalPolicyNet, TaskFeatureCtx, extract_task_features_view,
+    is_lmoth_endgame_override_view,
+};
 use crate::roles::{RoleCache, UnitRole};
 use crate::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
 use crate::world::BotWorldView;
@@ -866,13 +869,15 @@ fn score_squad_task_pair<W: BotWorldView + ?Sized>(
     let is_endgame_must_hold =
         task.kind == SquadTaskKind::HoldZone && task.forbid_kiting_exit && task.base_urgency >= 990;
     let endgame_bonus = if is_endgame_must_hold { 750 } else { 0 };
-    let trade_score = if is_endgame_must_hold {
+    let raw_trade_score = if is_endgame_must_hold {
         lookahead
             .net_trade_score
             .saturating_add(lookahead.unreturned_poke_penalty)
     } else {
         lookahead.net_trade_score
     };
+    let trade_weight_pct = ctx.params.lookahead_trade_weight_pct.clamp(25, 250);
+    let trade_score = ((i64::from(raw_trade_score) * i64::from(trade_weight_pct)) / 100) as i32;
 
     let dist_weight = if task.kind == SquadTaskKind::AttackCluster {
         ctx.params.cluster_distance_weight.clamp(1, 6)
@@ -881,22 +886,31 @@ fn score_squad_task_pair<W: BotWorldView + ?Sized>(
     };
     let travel_cost = ((lookahead.travel_ticks * dist_weight) / 9).clamp(0, 260);
 
-    let inertia_bonus = if ctx
+    let has_task_continuity = ctx
         .squad_memory
-        .is_some_and(|mem| mem.slot(squad.slot).last_task_key == Some(task.key))
-    {
-        DEFAULT_TASK_INERTIA_BONUS
+        .is_some_and(|mem| mem.slot(squad.slot).last_task_key == Some(task.key));
+    let inertia_bonus = if has_task_continuity {
+        ctx.params.task_inertia_bonus.clamp(0, 600)
     } else {
         0
     };
 
-    let policy_bonus = if ctx.params.use_learned_policy && ctx.params.policy_weight_pct > 0 {
-        policy_task_prior_bonus(
-            ctx.policy,
-            ctx.policy_eval,
-            ctx.params.policy_weight_pct,
+    let policy_bonus = if ctx.params.use_learned_policy
+        && ctx.params.policy_weight_pct > 0
+        && !is_lmoth_endgame_override_view(ctx.world, ctx.bot_team, ctx.snapshot.army_center)
+        && let Some(policy) = ctx.policy
+    {
+        let task_feats = extract_task_features_view(&TaskFeatureCtx {
+            squad,
             task,
-        )
+            lookahead,
+            allocated_value: effective_alloc,
+            role_affinity: affinity,
+            has_task_continuity,
+        });
+        let raw_task_score = policy.score_task(&task_feats);
+        ((i64::from(raw_task_score) * i64::from(ctx.params.policy_weight_pct.clamp(0, 100))) / 100)
+            as i32
     } else {
         0
     };
@@ -908,69 +922,6 @@ fn score_squad_task_pair<W: BotWorldView + ?Sized>(
         .saturating_sub(travel_cost)
         .saturating_add(inertia_bonus)
         .saturating_add(policy_bonus)
-}
-
-fn policy_task_prior_bonus(
-    policy: Option<&TacticalPolicyNet>,
-    policy_eval: Option<&PolicyEvaluation>,
-    weight_pct: i32,
-    task: &SquadTask,
-) -> i32 {
-    let Some(eval) = policy_eval else {
-        return 0;
-    };
-    let obj_unmasked = eval.macro_logits[MacroAction::ContestObjective.index()] > MASKED_LOGIT / 2;
-    let action = match task.kind {
-        SquadTaskKind::HoldZone | SquadTaskKind::FetchObject | SquadTaskKind::EscortTarget => {
-            if obj_unmasked {
-                MacroAction::ContestObjective
-            } else {
-                MacroAction::DirectAdvance
-            }
-        }
-        SquadTaskKind::StageHighGround => {
-            if obj_unmasked {
-                MacroAction::StageNearObjective
-            } else {
-                MacroAction::HoldOrCrestPerch
-            }
-        }
-        SquadTaskKind::PerchOverwatch | SquadTaskKind::ScreenBetween => {
-            MacroAction::HoldOrCrestPerch
-        }
-        SquadTaskKind::RetreatSafe => MacroAction::RetreatOrDisengage,
-        SquadTaskKind::AttackCluster => {
-            if task.key.cluster_sub_axis() == Some(CLUSTER_AXIS_FLANK) {
-                MacroAction::FlankMove
-            } else {
-                MacroAction::DirectAdvance
-            }
-        }
-        SquadTaskKind::RoamExplore => MacroAction::DirectAdvance,
-    };
-
-    let debias = |idx: usize, logit: i32| -> i32 {
-        logit.saturating_sub(policy.map_or(0, |p| p.macro_b[idx] >> 8))
-    };
-    let mut sum = 0i64;
-    let mut count = 0i64;
-    for (idx, &logit) in eval.macro_logits.iter().enumerate() {
-        if logit > MASKED_LOGIT / 2 {
-            sum += i64::from(debias(idx, logit));
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return 0;
-    }
-    let mean = (sum / count) as i32;
-    let raw_logit = eval.macro_logits[action.index()];
-    if raw_logit <= MASKED_LOGIT / 2 {
-        return 0;
-    }
-    let debiased = debias(action.index(), raw_logit);
-    let centered = ((debiased.saturating_sub(mean)) / 5).clamp(-75, 75);
-    (centered * weight_pct.clamp(0, 100)) / 100
 }
 
 fn choose_primary_allocated_task(

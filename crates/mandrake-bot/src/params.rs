@@ -114,6 +114,8 @@ pub struct BotParams {
     pub juke_step_wu: i32,
     pub heal_hp_threshold_pct: i32,
     pub detonator_worth_ratio_pct: i32,
+    pub task_inertia_bonus: i32,
+    pub lookahead_trade_weight_pct: i32,
 }
 
 impl Default for BotParams {
@@ -403,6 +405,24 @@ pub const TUNABLE_I32_PARAMS: &[ParamSpec] = &[
         get: |p| p.human_target_bias_pct,
         set: |p, v| p.human_target_bias_pct = v,
     },
+    ParamSpec {
+        name: "task_inertia_bonus",
+        min: 0,
+        max: 600,
+        train_min: 80,
+        train_max: 320,
+        get: |p| p.task_inertia_bonus,
+        set: |p, v| p.task_inertia_bonus = v,
+    },
+    ParamSpec {
+        name: "lookahead_trade_weight_pct",
+        min: 25,
+        max: 250,
+        train_min: 70,
+        train_max: 180,
+        get: |p| p.lookahead_trade_weight_pct,
+        set: |p, v| p.lookahead_trade_weight_pct = v,
+    },
 ];
 
 impl BotParams {
@@ -447,6 +467,8 @@ impl BotParams {
         juke_step_wu: 3 * WORLD_UNITS_PER_CELL,
         heal_hp_threshold_pct: 55,
         detonator_worth_ratio_pct: 150,
+        task_inertia_bonus: 220,
+        lookahead_trade_weight_pct: 70,
     };
 
     pub const NORMAL: Self = Self {
@@ -490,6 +512,8 @@ impl BotParams {
         juke_step_wu: 3 * WORLD_UNITS_PER_CELL + 256,
         heal_hp_threshold_pct: 60,
         detonator_worth_ratio_pct: 150,
+        task_inertia_bonus: 180,
+        lookahead_trade_weight_pct: 100,
     };
 
     pub const HARD: Self = Self {
@@ -533,6 +557,8 @@ impl BotParams {
         juke_step_wu: 1860,
         heal_hp_threshold_pct: 55,
         detonator_worth_ratio_pct: 162,
+        task_inertia_bonus: 180,
+        lookahead_trade_weight_pct: 100,
     };
 
     pub const TFL_EASY: Self = Self::EASY;
@@ -578,6 +604,8 @@ impl BotParams {
         juke_step_wu: 1331,
         heal_hp_threshold_pct: 59,
         detonator_worth_ratio_pct: 179,
+        task_inertia_bonus: 180,
+        lookahead_trade_weight_pct: 100,
     };
 
     pub const M3_EASY: Self = Self::EASY;
@@ -623,6 +651,8 @@ impl BotParams {
         juke_step_wu: 1951,
         heal_hp_threshold_pct: 46,
         detonator_worth_ratio_pct: 197,
+        task_inertia_bonus: 180,
+        lookahead_trade_weight_pct: 100,
     };
 
     pub const fn for_game(game: GameKind, difficulty: BotDifficulty) -> Self {
@@ -814,6 +844,8 @@ impl BotParams {
              \x20       juke_step_wu: {},\n\
              \x20       heal_hp_threshold_pct: {},\n\
              \x20       detonator_worth_ratio_pct: {},\n\
+             \x20       task_inertia_bonus: {},\n\
+             \x20       lookahead_trade_weight_pct: {},\n\
              \x20   }};",
             self.max_commands_per_second,
             self.reaction_delay_ticks,
@@ -855,6 +887,8 @@ impl BotParams {
             self.juke_step_wu,
             self.heal_hp_threshold_pct,
             self.detonator_worth_ratio_pct,
+            self.task_inertia_bonus,
+            self.lookahead_trade_weight_pct,
         )
     }
 }
@@ -984,5 +1018,47 @@ mod tests {
         let clamped_lo =
             BotParams::from_toml_str("human_target_bias_pct = -10\n").expect("parse -10");
         assert_eq!(clamped_lo.human_target_bias_pct, 0);
+    }
+
+    #[test]
+    fn task_inertia_and_lookahead_trade_weight_presets_clamps_and_legacy_toml_compat() {
+        assert_eq!(BotParams::EASY.task_inertia_bonus, 220);
+        assert_eq!(BotParams::EASY.lookahead_trade_weight_pct, 70);
+        for p in [
+            BotParams::NORMAL,
+            BotParams::HARD,
+            BotParams::TFL_HARD,
+            BotParams::M3_HARD,
+        ] {
+            assert_eq!(p.task_inertia_bonus, 180);
+            assert_eq!(p.lookahead_trade_weight_pct, 100);
+        }
+
+        let legacy_toml = "\
+            max_commands_per_second = 2\n\
+            reaction_delay_ticks = 21\n\
+            use_learned_policy = true\n\
+            policy_weight_pct = 65\n";
+        let loaded_legacy =
+            BotParams::from_toml_str(legacy_toml).expect("legacy .bot.toml without v4 keys loads");
+        assert_eq!(loaded_legacy.task_inertia_bonus, 180);
+        assert_eq!(loaded_legacy.lookahead_trade_weight_pct, 100);
+
+        let custom = BotParams::from_toml_str(
+            "task_inertia_bonus = 275\nlookahead_trade_weight_pct = 145\n",
+        )
+        .expect("parse v4 keys");
+        assert_eq!(custom.task_inertia_bonus, 275);
+        assert_eq!(custom.lookahead_trade_weight_pct, 145);
+
+        let clamped =
+            BotParams::from_toml_str("task_inertia_bonus = 9999\nlookahead_trade_weight_pct = 5\n")
+                .expect("clamp v4 keys");
+        assert_eq!(clamped.task_inertia_bonus, 600);
+        assert_eq!(clamped.lookahead_trade_weight_pct, 25);
+
+        let train_clamped = clamped.clamped_for_hard_training();
+        assert_eq!(train_clamped.task_inertia_bonus, 320);
+        assert_eq!(train_clamped.lookahead_trade_weight_pct, 70);
     }
 }

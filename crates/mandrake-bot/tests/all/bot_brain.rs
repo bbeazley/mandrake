@@ -5397,3 +5397,268 @@ fn four_plus_team_lmoth_early_game_stages_instead_of_piling_onto_weak_holder() {
         "early 4-team LMOTH must stage outside hill rather than piling onto a lone scout holder, got {posture:?}"
     );
 }
+
+#[test]
+fn allocator_integrates_pairwise_q8_task_policy_tunable_inertia_and_lookahead_trade_weight() {
+    use mandrake_bot::{
+        AllocationCtx, POLICY_TASK_FEATURES, POLICY_TASK_HIDDEN, RoleCache, SquadMemoryState,
+        SquadSlot, SquadTask, SquadTaskKind, TacticalPolicyNet, TaskKey, allocate_squad_tasks_view,
+        build_squad_group_from_units_view,
+    };
+
+    let (mut sim, defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    sim.engine.game_type = GAME_TYPE_TERRITORIES;
+    let (u0, _) = spawn_unit(&mut sim, defs.warrior, 1, 0, (24, 24), 400, 400);
+    let (u1, _) = spawn_unit(&mut sim, defs.warrior, 1, 0, (24, 25), 400, 400);
+    spawn_unit(&mut sim, defs.archer, 2, 1, (20, 14), 300, 300);
+    spawn_unit(&mut sim, defs.archer, 2, 1, (21, 14), 300, 300);
+
+    let view = Myth2WorldView::new(&sim);
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world(&sim.engine);
+    let snap = mandrake_bot::strategy::build_world_snapshot(&sim, &mut roles, 1, 0);
+    let inf = terrain.build_influence(&snap.friendly_points, &snap.enemy_points);
+    let squad =
+        build_squad_group_from_units_view(&view, &mut roles, SquadSlot::VanguardCenter, &[u0, u1])
+            .expect("vanguard squad");
+
+    let exposed_zone = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::HoldZone, 0),
+        (20 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+        (20 * WORLD_UNITS_PER_CELL, 14 * WORLD_UNITS_PER_CELL),
+        KOTH_CAPTURE_RADIUS,
+        880,
+        800,
+    );
+    let safe_zone = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::HoldZone, 1),
+        (28 * WORLD_UNITS_PER_CELL, 34 * WORLD_UNITS_PER_CELL),
+        (20 * WORLD_UNITS_PER_CELL, 14 * WORLD_UNITS_PER_CELL),
+        KOTH_CAPTURE_RADIUS,
+        480,
+        800,
+    );
+    let candidates = [exposed_zone, safe_zone];
+
+    let low_trade_params = BotParams {
+        use_learned_policy: false,
+        policy_weight_pct: 0,
+        lookahead_trade_weight_pct: 25,
+        ..BotParams::NORMAL
+    };
+    let high_trade_params = BotParams {
+        use_learned_policy: false,
+        policy_weight_pct: 0,
+        lookahead_trade_weight_pct: 240,
+        ..BotParams::NORMAL
+    };
+
+    let alloc_low = allocate_squad_tasks_view(
+        &mut AllocationCtx {
+            world: &view,
+            tick: 120,
+            bot_team: 0,
+            params: &low_trade_params,
+            snapshot: &snap,
+            terrain: &terrain,
+            influence: &inf,
+            roles: &mut roles,
+            policy: None,
+            policy_eval: None,
+            game_plan: None,
+            squad_memory: None,
+        },
+        std::slice::from_ref(&squad),
+        &candidates,
+    );
+    let alloc_high = allocate_squad_tasks_view(
+        &mut AllocationCtx {
+            world: &view,
+            tick: 120,
+            bot_team: 0,
+            params: &high_trade_params,
+            snapshot: &snap,
+            terrain: &terrain,
+            influence: &inf,
+            roles: &mut roles,
+            policy: None,
+            policy_eval: None,
+            game_plan: None,
+            squad_memory: None,
+        },
+        std::slice::from_ref(&squad),
+        &candidates,
+    );
+    assert_eq!(alloc_low.assignments[0].task.key, exposed_zone.key);
+    assert_eq!(alloc_high.assignments[0].task.key, safe_zone.key);
+
+    let zone_left = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::HoldZone, 2),
+        (18 * WORLD_UNITS_PER_CELL, 36 * WORLD_UNITS_PER_CELL),
+        (20 * WORLD_UNITS_PER_CELL, 14 * WORLD_UNITS_PER_CELL),
+        KOTH_CAPTURE_RADIUS,
+        740,
+        800,
+    );
+    let zone_right = SquadTask::new(
+        TaskKey::for_flag(SquadTaskKind::HoldZone, 3),
+        (30 * WORLD_UNITS_PER_CELL, 36 * WORLD_UNITS_PER_CELL),
+        (20 * WORLD_UNITS_PER_CELL, 14 * WORLD_UNITS_PER_CELL),
+        KOTH_CAPTURE_RADIUS,
+        830,
+        800,
+    );
+    let mut mem = SquadMemoryState::default();
+    mem.vanguard.last_task_key = Some(zone_left.key);
+    mem.vanguard.task_entered_tick = 60;
+
+    let zero_inertia = BotParams {
+        use_learned_policy: false,
+        policy_weight_pct: 0,
+        task_inertia_bonus: 0,
+        ..BotParams::NORMAL
+    };
+    let strong_inertia = BotParams {
+        use_learned_policy: false,
+        policy_weight_pct: 0,
+        task_inertia_bonus: 240,
+        ..BotParams::NORMAL
+    };
+    let switched = allocate_squad_tasks_view(
+        &mut AllocationCtx {
+            world: &view,
+            tick: 120,
+            bot_team: 0,
+            params: &zero_inertia,
+            snapshot: &snap,
+            terrain: &terrain,
+            influence: &inf,
+            roles: &mut roles,
+            policy: None,
+            policy_eval: None,
+            game_plan: None,
+            squad_memory: Some(&mem),
+        },
+        std::slice::from_ref(&squad),
+        &[zone_left, zone_right],
+    );
+    let held = allocate_squad_tasks_view(
+        &mut AllocationCtx {
+            world: &view,
+            tick: 120,
+            bot_team: 0,
+            params: &strong_inertia,
+            snapshot: &snap,
+            terrain: &terrain,
+            influence: &inf,
+            roles: &mut roles,
+            policy: None,
+            policy_eval: None,
+            game_plan: None,
+            squad_memory: Some(&mem),
+        },
+        std::slice::from_ref(&squad),
+        &[zone_left, zone_right],
+    );
+    assert_eq!(switched.assignments[0].task.key, zone_right.key);
+    assert_eq!(held.assignments[0].task.key, zone_left.key);
+
+    let mut continuity_policy = TacticalPolicyNet::ZERO;
+    continuity_policy.task_w1 = [[0; POLICY_TASK_FEATURES]; POLICY_TASK_HIDDEN];
+    continuity_policy.task_b1 = [0; POLICY_TASK_HIDDEN];
+    continuity_policy.task_w2 = [0; POLICY_TASK_HIDDEN];
+    continuity_policy.task_w1[0][13] = 512;
+    continuity_policy.task_w2[0] = 256;
+
+    let policy_params = BotParams {
+        use_learned_policy: true,
+        policy_weight_pct: 100,
+        task_inertia_bonus: 0,
+        ..BotParams::HARD
+    };
+    let easy_params = BotParams {
+        task_inertia_bonus: 0,
+        ..BotParams::EASY
+    };
+    let policy_steered = allocate_squad_tasks_view(
+        &mut AllocationCtx {
+            world: &view,
+            tick: 120,
+            bot_team: 0,
+            params: &policy_params,
+            snapshot: &snap,
+            terrain: &terrain,
+            influence: &inf,
+            roles: &mut roles,
+            policy: Some(&continuity_policy),
+            policy_eval: None,
+            game_plan: None,
+            squad_memory: Some(&mem),
+        },
+        std::slice::from_ref(&squad),
+        &[zone_left, zone_right],
+    );
+    let easy_unsteered = allocate_squad_tasks_view(
+        &mut AllocationCtx {
+            world: &view,
+            tick: 120,
+            bot_team: 0,
+            params: &easy_params,
+            snapshot: &snap,
+            terrain: &terrain,
+            influence: &inf,
+            roles: &mut roles,
+            policy: Some(&continuity_policy),
+            policy_eval: None,
+            game_plan: None,
+            squad_memory: Some(&mem),
+        },
+        std::slice::from_ref(&squad),
+        &[zone_left, zone_right],
+    );
+    assert_eq!(
+        policy_steered.assignments[0].task.key, zone_left.key,
+        "learned Q8 score_task head must steer allocation when use_learned_policy is enabled"
+    );
+    assert_eq!(
+        easy_unsteered.assignments[0].task.key, zone_right.key,
+        "Easy difficulty (use_learned_policy=false) must ignore learned score_task head"
+    );
+
+    let hill_pos = (24 * WORLD_UNITS_PER_CELL, 24 * WORLD_UNITS_PER_CELL);
+    let (mut lmoth_sim, lm_defs) = build_base_sim(48, 48, &[(1, 0), (2, 1)]);
+    lmoth_sim.engine.game_type = GAME_TYPE_LAST_MAN_ON_THE_HILL;
+    lmoth_sim.engine.game.state = 2;
+    lmoth_sim.engine.game.timer = LMOTH_ENDGAME_TICKS - 50;
+    lmoth_sim
+        .engine
+        .flag_data
+        .new_flag(9199, None, -1, -1, 0, 0, hill_pos);
+    spawn_unit(&mut lmoth_sim, lm_defs.warrior, 1, 0, (12, 24), 400, 400);
+    spawn_unit(&mut lmoth_sim, lm_defs.warrior, 2, 1, (24, 24), 400, 400);
+
+    let mut anti_obj_task_policy = TacticalPolicyNet::ZERO;
+    anti_obj_task_policy.task_w1[0][0] = 2_048;
+    anti_obj_task_policy.task_w2[0] = -4_096;
+    let mut lmoth_bot = BotBrain::with_params_and_policy(
+        999,
+        1,
+        0,
+        BotParams {
+            policy_weight_pct: 100,
+            ..BotParams::HARD
+        },
+        anti_obj_task_policy,
+    );
+    let _ = lmoth_bot.tick_at(&lmoth_sim, 0);
+    assert!(
+        matches!(
+            lmoth_bot.strategic_plan().unwrap().posture,
+            StrategicPosture::CommitHill {
+                capture_radius: LMOTH_CAPTURE_RADIUS,
+                ..
+            }
+        ),
+        "LMOTH endgame hard override must enforce CommitHill even against adversarial task_w2"
+    );
+}

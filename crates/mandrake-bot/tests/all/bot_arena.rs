@@ -1114,3 +1114,41 @@ fn arena_missing_plugin_errors_cleanly() {
         );
     }
 }
+
+#[test]
+fn legacy_v3_policy_and_legacy_bot_sidecars_load_cleanly_via_override_resolver() {
+    use mandrake_bot::{DEFAULT_TASK_B1, DEFAULT_TASK_W1, DEFAULT_TASK_W2};
+
+    let dir = TempOverrideDir::new("legacy_v3_sidecars");
+    let bots_dir = dir.game.join("bots");
+    std::fs::create_dir_all(&bots_dir).unwrap();
+
+    let v4_toml = TacticalPolicyNet::TRAINED_V3.to_toml_string();
+    let task_start = v4_toml
+        .find("task_w1 = [")
+        .expect("v4 TOML includes task_w1");
+    let legacy_v3_toml = v4_toml[..task_start].replace("version = 4\n", "version = 3\n");
+    assert!(!legacy_v3_toml.contains("task_w1"));
+
+    let legacy_bot_toml = "\
+        max_commands_per_second = 3\n\
+        reaction_delay_ticks = 12\n\
+        use_learned_policy = true\n\
+        policy_weight_pct = 80\n";
+
+    let mesh = FourCC::new(*b"85gi");
+    std::fs::write(bots_dir.join("85gi.policy.toml"), &legacy_v3_toml).unwrap();
+    std::fs::write(bots_dir.join("85gi.bot.toml"), legacy_bot_toml).unwrap();
+
+    let resolved = resolve_bot_overrides(&dir.game, mesh, &[], None, None);
+    let loaded_policy = resolved.policy.expect("legacy v3 policy sidecar loaded");
+    assert_eq!(loaded_policy.task_w1, DEFAULT_TASK_W1);
+    assert_eq!(loaded_policy.task_b1, DEFAULT_TASK_B1);
+    assert_eq!(loaded_policy.task_w2, DEFAULT_TASK_W2);
+
+    let loaded_params = resolved.params.expect("legacy bot sidecar loaded");
+    assert_eq!(loaded_params.reaction_delay_ticks, 12);
+    assert_eq!(loaded_params.policy_weight_pct, 80);
+    assert_eq!(loaded_params.task_inertia_bonus, 180);
+    assert_eq!(loaded_params.lookahead_trade_weight_pct, 100);
+}

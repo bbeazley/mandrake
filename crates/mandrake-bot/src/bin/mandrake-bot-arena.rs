@@ -406,7 +406,8 @@ fn cmd_imitate(args: &[String]) -> anyhow::Result<()> {
         "Extraction summary:\n\
          \x20 Films found / replayed:  {} / {}  (skipped: {} missing plugin, {} stop, {} other)\n\
          \x20 Movement samples:        {}  (with 4-class formation: {})\n\
-         \x20 Pairwise target samples: {}",
+         \x20 Pairwise target samples: {}\n\
+         \x20 Pairwise task samples:   {}",
         st.total_films_found,
         st.films_replayed,
         st.films_skipped_missing_plugin,
@@ -415,6 +416,7 @@ fn cmd_imitate(args: &[String]) -> anyhow::Result<()> {
         st.total_movement_samples,
         st.total_formation_samples,
         st.total_target_pairs,
+        st.total_task_pairs,
     );
     print!("  Macro distribution:     ");
     for action in MacroAction::ALL {
@@ -451,7 +453,8 @@ fn cmd_imitate(args: &[String]) -> anyhow::Result<()> {
         "Quantized Q8 Train metrics:\n\
          \x20 Macro posture:  loss {:.4} (uniform {:.4}) | top-1 {:.2}% ({} samples)\n\
          \x20 Formation:      loss {:.4} (uniform {:.4}) | top-1 {:.2}% ({} samples)\n\
-         \x20 Target ranking: loss {:.4} (uniform {:.4}) | pair-acc {:.2}% ({} pairs)",
+         \x20 Target ranking: loss {:.4} (uniform {:.4}) | pair-acc {:.2}% ({} pairs)\n\
+         \x20 Task ranking:   loss {:.4} (uniform {:.4}) | pair-acc {:.2}% ({} pairs)",
         outcome.train_metrics.macro_loss,
         outcome.train_metrics.uniform_macro_loss,
         outcome.train_metrics.macro_top1_pct,
@@ -464,12 +467,17 @@ fn cmd_imitate(args: &[String]) -> anyhow::Result<()> {
         outcome.train_metrics.uniform_target_loss,
         outcome.train_metrics.target_pair_acc_pct,
         outcome.train_metrics.target_pairs,
+        outcome.train_metrics.task_loss,
+        outcome.train_metrics.uniform_task_loss,
+        outcome.train_metrics.task_pair_acc_pct,
+        outcome.train_metrics.task_pairs,
     );
     println!(
         "Quantized Q8 Held-Out Validation metrics:\n\
          \x20 Macro posture:  loss {:.4} (uniform {:.4}) | top-1 {:.2}% ({} samples)\n\
          \x20 Formation:      loss {:.4} (uniform {:.4}) | top-1 {:.2}% ({} samples)\n\
-         \x20 Target ranking: loss {:.4} (uniform {:.4}) | pair-acc {:.2}% ({} pairs)",
+         \x20 Target ranking: loss {:.4} (uniform {:.4}) | pair-acc {:.2}% ({} pairs)\n\
+         \x20 Task ranking:   loss {:.4} (uniform {:.4}) | pair-acc {:.2}% ({} pairs)",
         outcome.val_metrics.macro_loss,
         outcome.val_metrics.uniform_macro_loss,
         outcome.val_metrics.macro_top1_pct,
@@ -482,6 +490,10 @@ fn cmd_imitate(args: &[String]) -> anyhow::Result<()> {
         outcome.val_metrics.uniform_target_loss,
         outcome.val_metrics.target_pair_acc_pct,
         outcome.val_metrics.target_pairs,
+        outcome.val_metrics.task_loss,
+        outcome.val_metrics.uniform_task_loss,
+        outcome.val_metrics.task_pair_acc_pct,
+        outcome.val_metrics.task_pairs,
     );
 
     if let Some(path) = &out_path {

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{anyhow, bail};
 use mandrake_common::{FourCC, NativeVfs, game_options};
-use mandrake_rec::command::{CommandPayload, MovementCommand, TargetCommand};
+use mandrake_rec::command::{
+    AttackLocationCommand, CommandPayload, MovementCommand, PickUpCommand, TargetCommand,
+};
 use mandrake_rec::{Recording, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::distance2d;
 use mandrake_sim::engine_rng::GameParameters;
@@ -20,19 +22,27 @@ use mandrake_tag::tagset::chosen_metaserver;
 use mandrake_tag::{MeshTag, SBMonoHeader, TagArchive, decode_c_string};
 
 use crate::commands::TARGET_FLAG_SPECIAL;
+use crate::myth2::Myth2WorldView;
+use crate::params::BotParams;
 use crate::policy::{
-    FormationChoice, MacroAction, POLICY_FEATURES, POLICY_FORMATIONS, POLICY_HIDDEN,
-    POLICY_MACRO_ACTIONS, POLICY_TARGET_FEATURES, TacticalPolicyNet, effective_game_type,
-    extract_policy_features, extract_target_features, select_primary_objective_flag,
+    DEFAULT_TASK_B1, DEFAULT_TASK_W1, DEFAULT_TASK_W2, FormationChoice, MacroAction,
+    POLICY_FEATURES, POLICY_FORMATIONS, POLICY_HIDDEN, POLICY_MACRO_ACTIONS,
+    POLICY_TARGET_FEATURES, POLICY_TASK_FEATURES, POLICY_TASK_HIDDEN, TacticalPolicyNet,
+    TaskFeatureCtx, effective_game_type, extract_policy_features, extract_target_features,
+    extract_task_features_view, select_primary_objective_flag,
 };
 use crate::roles::{
     RoleCache, UnitRole, is_enemy_perceivable, is_monster_alive_and_present, monster_combat_value,
 };
 use crate::strategy::{
-    GAME_TYPE_LAST_MAN_ON_THE_HILL, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, build_world_snapshot,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LookaheadCtx,
+    SquadGroup, SquadSlot, SquadTask, SquadTaskKind, TaskEmitCtx, TaskKey, WorldSnapshot,
+    build_squad_group_from_units_view, build_world_snapshot, build_world_snapshot_view,
+    emit_candidate_tasks_view, evaluate_squad_task_lookahead_view, role_task_affinity,
 };
 use crate::terrain::{InfluenceGrid, TerrainGrid, sample_ground_z};
 use crate::trace::{detect_bot_net_ids, extract_player_infos};
+use crate::world::BotWorldView;
 
 const MAX_REPLAY_TICKS: u32 = 60_000;
 const SNAPSHOT_EVERY: u32 = 512;
@@ -40,6 +50,8 @@ const MOVE_DEDUP_TICKS: u32 = 15;
 const TARGET_DEDUP_TICKS: u32 = 10;
 const MOVEMENT_FLAG_FORMATION: u16 = 0x0008;
 const MAX_RIVAL_TARGETS: usize = 4;
+const MAX_RIVAL_TASKS: usize = 4;
+const MAX_TASK_MATCH_DIST_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
 pub const MAX_DIR_WALK_DEPTH: usize = 16;
 
 const IGNORED_PLUGIN_EXTENSIONS: &[&str] = &[
@@ -64,11 +76,19 @@ pub struct TargetPairSample {
 }
 
 #[derive(Debug, Clone)]
+pub struct TaskPairSample {
+    pub chosen: [i16; POLICY_TASK_FEATURES],
+    pub rival: [i16; POLICY_TASK_FEATURES],
+    pub weight: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct FilmDemonstrations {
     pub film_key: String,
     pub game_type: i16,
     pub movements: Vec<MovementSample>,
     pub target_pairs: Vec<TargetPairSample>,
+    pub task_pairs: Vec<TaskPairSample>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,6 +101,7 @@ pub struct DatasetExtractStats {
     pub total_movement_samples: usize,
     pub total_formation_samples: usize,
     pub total_target_pairs: usize,
+    pub total_task_pairs: usize,
     pub macro_counts: [usize; POLICY_MACRO_ACTIONS],
     pub formation_counts: [usize; POLICY_FORMATIONS],
 }
@@ -128,6 +149,10 @@ pub struct PolicyEvalMetrics {
     pub uniform_target_loss: f64,
     pub target_pair_acc_pct: f64,
     pub target_pairs: usize,
+    pub task_loss: f64,
+    pub uniform_task_loss: f64,
+    pub task_pair_acc_pct: f64,
+    pub task_pairs: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +197,40 @@ struct PendingTargetPair {
     chosen: [i16; POLICY_TARGET_FEATURES],
     rival: [i16; POLICY_TARGET_FEATURES],
     team: i16,
+}
+
+struct PendingTaskPair {
+    chosen: [i16; POLICY_TASK_FEATURES],
+    rival: [i16; POLICY_TASK_FEATURES],
+    team: i16,
+}
+
+enum HumanTaskOrder<'a> {
+    Move {
+        unit_ids: &'a [u16],
+        dest: (i32, i32),
+    },
+    PickUp {
+        unit_ids: &'a [u16],
+        object: (i16, i16),
+    },
+    AttackLocation {
+        unit_ids: &'a [u16],
+        target: (i32, i32),
+    },
+}
+
+struct FilmCommandExtractor {
+    terrain: TerrainGrid,
+    roles: RoleCache,
+    bot_net_id_list: Vec<u8>,
+    pending_moves: Vec<PendingMove>,
+    pending_targets: Vec<PendingTargetPair>,
+    pending_tasks: Vec<PendingTaskPair>,
+    last_move_tick: BTreeMap<(u8, i16), u32>,
+    last_target_tick: BTreeMap<(u8, i16), u32>,
+    last_task_tick: BTreeMap<(u8, i16), u32>,
+    last_matched_task: BTreeMap<(u8, i16, SquadSlot), TaskKey>,
 }
 
 pub fn extract_imitation_dataset(
@@ -250,6 +309,7 @@ pub fn extract_imitation_dataset(
                 stats.films_replayed += 1;
                 stats.total_movement_samples += demo.movements.len();
                 stats.total_target_pairs += demo.target_pairs.len();
+                stats.total_task_pairs += demo.task_pairs.len();
                 for m in &demo.movements {
                     stats.macro_counts[m.macro_label.index()] += 1;
                     if let Some(f) = m.formation_label {
@@ -257,7 +317,10 @@ pub fn extract_imitation_dataset(
                         stats.formation_counts[f.index()] += 1;
                     }
                 }
-                if !demo.movements.is_empty() || !demo.target_pairs.is_empty() {
+                if !demo.movements.is_empty()
+                    || !demo.target_pairs.is_empty()
+                    || !demo.task_pairs.is_empty()
+                {
                     films.push(demo);
                 }
             }
@@ -661,12 +724,18 @@ fn replay_and_extract_film(
         }
     }
 
-    let terrain = TerrainGrid::from_world(&sim.engine);
-    let mut roles = RoleCache::default();
-    let mut pending_moves: Vec<PendingMove> = Vec::new();
-    let mut pending_targets: Vec<PendingTargetPair> = Vec::new();
-    let mut last_move_tick: BTreeMap<(u8, i16), u32> = BTreeMap::new();
-    let mut last_target_tick: BTreeMap<(u8, i16), u32> = BTreeMap::new();
+    let mut extractor = FilmCommandExtractor {
+        terrain: TerrainGrid::from_world(&sim.engine),
+        roles: RoleCache::default(),
+        bot_net_id_list: bot_net_ids.iter().copied().collect(),
+        pending_moves: Vec::new(),
+        pending_targets: Vec::new(),
+        pending_tasks: Vec::new(),
+        last_move_tick: BTreeMap::new(),
+        last_target_tick: BTreeMap::new(),
+        last_task_tick: BTreeMap::new(),
+        last_matched_task: BTreeMap::new(),
+    };
 
     let film_last = rec.tick_commands.iter().map(|t| t.tick).max().unwrap_or(0);
     let tick_limit = film_last.saturating_add(400).min(MAX_REPLAY_TICKS);
@@ -706,27 +775,53 @@ fn replay_and_extract_film(
                 }
                 match &cmd.payload {
                     CommandPayload::Movement(mov) => {
-                        extract_movement_command(
+                        extractor.extract_movement_command(&sim, t, cmd.player_index, mov);
+                        if !mov.waypoints.is_empty() {
+                            extractor.extract_task_demonstration(
+                                &sim,
+                                t,
+                                cmd.player_index,
+                                HumanTaskOrder::Move {
+                                    unit_ids: &mov.unit_ids,
+                                    dest: (mov.waypoints[0].x, mov.waypoints[0].y),
+                                },
+                            );
+                        }
+                    }
+                    CommandPayload::PickUp(PickUpCommand {
+                        object_index,
+                        object_identifier,
+                        unit_ids,
+                        ..
+                    }) => {
+                        extractor.extract_task_demonstration(
                             &sim,
-                            &terrain,
-                            &mut roles,
                             t,
                             cmd.player_index,
-                            mov,
-                            &mut last_move_tick,
-                            &mut pending_moves,
+                            HumanTaskOrder::PickUp {
+                                unit_ids,
+                                object: (*object_index, *object_identifier),
+                            },
+                        );
+                    }
+                    CommandPayload::AttackLocation(AttackLocationCommand {
+                        target_x,
+                        target_y,
+                        unit_ids,
+                        ..
+                    }) => {
+                        extractor.extract_task_demonstration(
+                            &sim,
+                            t,
+                            cmd.player_index,
+                            HumanTaskOrder::AttackLocation {
+                                unit_ids,
+                                target: (*target_x, *target_y),
+                            },
                         );
                     }
                     CommandPayload::Target(tgt) => {
-                        extract_target_command(
-                            &sim,
-                            &mut roles,
-                            t,
-                            cmd.player_index,
-                            tgt,
-                            &mut last_target_tick,
-                            &mut pending_targets,
-                        );
+                        extractor.extract_target_command(&sim, t, cmd.player_index, tgt);
                     }
                     _ => {}
                 }
@@ -743,7 +838,7 @@ fn replay_and_extract_film(
         return FilmOutcome::SkippedStop;
     }
 
-    let favored_teams = identify_winning_or_leading_teams(&sim, &mut roles);
+    let favored_teams = identify_winning_or_leading_teams(&sim, &mut extractor.roles);
     let team_weight = |team: i16| -> f32 {
         if favored_teams.contains(&team) {
             1.5
@@ -752,7 +847,8 @@ fn replay_and_extract_film(
         }
     };
 
-    let movements = pending_moves
+    let movements = extractor
+        .pending_moves
         .into_iter()
         .map(|pm| MovementSample {
             features: pm.features,
@@ -762,12 +858,22 @@ fn replay_and_extract_film(
             weight: team_weight(pm.team),
         })
         .collect();
-    let target_pairs = pending_targets
+    let target_pairs = extractor
+        .pending_targets
         .into_iter()
         .map(|pt| TargetPairSample {
             chosen: pt.chosen,
             rival: pt.rival,
             weight: team_weight(pt.team),
+        })
+        .collect();
+    let task_pairs = extractor
+        .pending_tasks
+        .into_iter()
+        .map(|pk| TaskPairSample {
+            chosen: pk.chosen,
+            rival: pk.rival,
+            weight: team_weight(pk.team),
         })
         .collect();
 
@@ -776,6 +882,7 @@ fn replay_and_extract_film(
         game_type: rec.header.game_type,
         movements,
         target_pairs,
+        task_pairs,
     })
 }
 
@@ -811,23 +918,326 @@ fn is_bot_command(
     net_id.is_some_and(|id| bot_net_ids.contains(&id))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_movement_command(
-    sim: &Simulation,
-    terrain: &TerrainGrid,
-    roles: &mut RoleCache,
-    tick: u32,
-    player_key: u8,
-    mov: &MovementCommand,
-    last_move_tick: &mut BTreeMap<(u8, i16), u32>,
-    out: &mut Vec<PendingMove>,
-) {
-    if mov.waypoints.is_empty() || mov.unit_ids.is_empty() {
-        return;
+impl FilmCommandExtractor {
+    fn extract_movement_command(
+        &mut self,
+        sim: &Simulation,
+        tick: u32,
+        player_key: u8,
+        mov: &MovementCommand,
+    ) {
+        if mov.waypoints.is_empty() || mov.unit_ids.is_empty() {
+            return;
+        }
+        let world = &sim.engine;
+        let unit_indices = resolve_alive_unit_indices(world, &mov.unit_ids);
+        if unit_indices.is_empty() {
+            return;
+        }
+
+        let first = &world.monsters[unit_indices[0]];
+        let owner = first.owner;
+        let team = first.team;
+        if let Some(&prev) = self.last_move_tick.get(&(player_key, team))
+            && tick.saturating_sub(prev) < MOVE_DEDUP_TICKS
+        {
+            return;
+        }
+        self.last_move_tick.insert((player_key, team), tick);
+
+        let snapshot = build_world_snapshot(sim, &mut self.roles, owner, team);
+        if snapshot.our_value <= 0 {
+            return;
+        }
+        let empty_influence = InfluenceGrid::default();
+        let features = extract_policy_features(
+            sim,
+            team,
+            &snapshot,
+            &self.terrain,
+            &empty_influence,
+            &mut self.roles,
+        );
+
+        let group_center = world.centerpoint(&unit_indices);
+        let dest = (mov.waypoints[0].x, mov.waypoints[0].y);
+
+        let threat_pos = snapshot
+            .enemy_clusters
+            .iter()
+            .map(|c| c.center)
+            .min_by_key(|&c| distance2d(c.0 - group_center.0, c.1 - group_center.1))
+            .or_else(|| {
+                snapshot
+                    .enemy_points
+                    .iter()
+                    .map(|&(p, _)| p)
+                    .min_by_key(|&p| distance2d(p.0 - group_center.0, p.1 - group_center.1))
+            });
+
+        let game_type = effective_game_type(sim);
+        let cap_radius = if game_type == GAME_TYPE_LAST_MAN_ON_THE_HILL {
+            LMOTH_CAPTURE_RADIUS
+        } else {
+            KOTH_CAPTURE_RADIUS
+        };
+        let obj_flag = select_primary_objective_flag(sim, team, snapshot.army_center)
+            .map(|(pos, _)| (pos, cap_radius));
+        let has_objective_flag = obj_flag.is_some();
+
+        let macro_label =
+            classify_human_macro_action(group_center, dest, threat_pos, obj_flag, &self.terrain);
+        let formation_label = if unit_indices.len() >= 2 && mov.flags & MOVEMENT_FLAG_FORMATION != 0
+        {
+            FormationChoice::from_formation_id(mov.formation)
+        } else {
+            None
+        };
+
+        self.pending_moves.push(PendingMove {
+            features,
+            has_objective_flag,
+            macro_label,
+            formation_label,
+            team,
+        });
     }
-    let world = &sim.engine;
-    let unit_indices: Vec<usize> = mov
-        .unit_ids
+
+    fn extract_task_demonstration(
+        &mut self,
+        sim: &Simulation,
+        tick: u32,
+        player_key: u8,
+        order: HumanTaskOrder<'_>,
+    ) {
+        let unit_ids = match &order {
+            HumanTaskOrder::Move { unit_ids, .. }
+            | HumanTaskOrder::PickUp { unit_ids, .. }
+            | HumanTaskOrder::AttackLocation { unit_ids, .. } => *unit_ids,
+        };
+        if unit_ids.is_empty() {
+            return;
+        }
+        let unit_indices = resolve_alive_unit_indices(&sim.engine, unit_ids);
+        if unit_indices.is_empty() {
+            return;
+        }
+        let first = &sim.engine.monsters[unit_indices[0]];
+        let owner = first.owner;
+        let team = first.team;
+        if let Some(&prev) = self.last_task_tick.get(&(player_key, team))
+            && tick.saturating_sub(prev) < MOVE_DEDUP_TICKS
+        {
+            return;
+        }
+
+        let view = Myth2WorldView::new(sim);
+        let mut snapshot = build_world_snapshot_view(&view, &mut self.roles, owner, team);
+        if snapshot.our_value <= 0 {
+            return;
+        }
+        snapshot.populate_human_enemy_teams(&view, &self.bot_net_id_list);
+        let influence = self
+            .terrain
+            .build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+
+        let slot = infer_commanded_squad_slot(&view, &mut self.roles, &snapshot, &unit_indices);
+        let Some(squad) =
+            build_squad_group_from_units_view(&view, &mut self.roles, slot, &unit_indices)
+        else {
+            return;
+        };
+
+        let candidates = emit_candidate_tasks_view(&TaskEmitCtx {
+            world: &view,
+            tick,
+            bot_team: team,
+            params: &BotParams::HARD,
+            snapshot: &snapshot,
+            terrain: &self.terrain,
+            influence: &influence,
+            game_plan: None,
+        });
+        if candidates.len() < 2 {
+            return;
+        }
+
+        let Some(chosen_idx) = match_human_order_to_candidate(&view, &squad, &candidates, &order)
+        else {
+            return;
+        };
+
+        let mut all_feats = Vec::with_capacity(candidates.len());
+        let mut prior_scores = Vec::with_capacity(candidates.len());
+        let prev_key = self
+            .last_matched_task
+            .get(&(player_key, team, squad.slot))
+            .copied();
+
+        let mut la_ctx = LookaheadCtx {
+            world: &view,
+            tick,
+            bot_team: team,
+            params: &BotParams::HARD,
+            snapshot: &snapshot,
+            terrain: &self.terrain,
+            influence: &influence,
+            roles: &mut self.roles,
+            game_plan: None,
+        };
+        for task in &candidates {
+            let lookahead = evaluate_squad_task_lookahead_view(&mut la_ctx, &squad, task);
+            let affinity = role_task_affinity(squad.role, squad.slot, task);
+            let has_task_continuity = prev_key == Some(task.key);
+            let feats = extract_task_features_view(&TaskFeatureCtx {
+                squad: &squad,
+                task,
+                lookahead: &lookahead,
+                allocated_value: 0,
+                role_affinity: affinity,
+                has_task_continuity,
+            });
+            let prior = task
+                .base_urgency
+                .saturating_add(affinity)
+                .saturating_add(lookahead.net_trade_score)
+                .saturating_sub((lookahead.travel_ticks * 2) / 9);
+            all_feats.push(feats);
+            prior_scores.push(prior);
+        }
+
+        let chosen_feats = all_feats[chosen_idx];
+        let mut rivals: Vec<(i32, usize)> = (0..candidates.len())
+            .filter(|&ti| ti != chosen_idx && all_feats[ti] != chosen_feats)
+            .map(|ti| (prior_scores[ti], ti))
+            .collect();
+        rivals.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut added = 0usize;
+        for (_, rival_idx) in rivals {
+            if added >= MAX_RIVAL_TASKS {
+                break;
+            }
+            self.pending_tasks.push(PendingTaskPair {
+                chosen: chosen_feats,
+                rival: all_feats[rival_idx],
+                team,
+            });
+            added += 1;
+        }
+
+        if added > 0 {
+            self.last_task_tick.insert((player_key, team), tick);
+            self.last_matched_task
+                .insert((player_key, team, squad.slot), candidates[chosen_idx].key);
+        }
+    }
+
+    fn extract_target_command(
+        &mut self,
+        sim: &Simulation,
+        tick: u32,
+        player_key: u8,
+        tgt: &TargetCommand,
+    ) {
+        if tgt.flags & TARGET_FLAG_SPECIAL != 0
+            || tgt.unit_ids.is_empty()
+            || tgt.target_ids.is_empty()
+        {
+            return;
+        }
+        let world = &sim.engine;
+        let attackers = resolve_alive_unit_indices(world, &tgt.unit_ids);
+        if attackers.is_empty() {
+            return;
+        }
+
+        let team = world.monsters[attackers[0]].team;
+        if let Some(&prev) = self.last_target_tick.get(&(player_key, team))
+            && tick.saturating_sub(prev) < TARGET_DEDUP_TICKS
+        {
+            return;
+        }
+
+        let Some(chosen_idx) = world
+            .monster_index_by_identifier(tgt.target_ids[0])
+            .filter(|&idx| is_enemy_perceivable(world, idx, team))
+        else {
+            return;
+        };
+        self.last_target_tick.insert((player_key, team), tick);
+
+        let shooter_center = world.centerpoint(&attackers);
+        let shooter_z = sample_ground_z(world, shooter_center);
+        let raw_max_range = attackers
+            .iter()
+            .map(|&idx| self.roles.monster_profile(world, idx).max_range)
+            .max()
+            .unwrap_or(8 * WORLD_UNITS_PER_CELL);
+        let max_range_wu = raw_max_range.max(8 * WORLD_UNITS_PER_CELL);
+        let high_arc = attackers.iter().any(|&idx| {
+            self.roles.monster_profile(world, idx).role == UnitRole::ExplosiveArtillery
+        });
+
+        let chosen_feats = extract_target_features(
+            world,
+            &mut self.roles,
+            shooter_center,
+            shooter_z,
+            max_range_wu,
+            high_arc,
+            chosen_idx,
+        );
+
+        let candidate_window =
+            (max_range_wu + 6 * WORLD_UNITS_PER_CELL).max(12 * WORLD_UNITS_PER_CELL);
+        let mut candidates: Vec<(i32, usize)> = Vec::new();
+        for idx in 0..world.monsters.len() {
+            if idx == chosen_idx || !is_enemy_perceivable(world, idx, team) {
+                continue;
+            }
+            let d = distance2d(
+                world.monsters[idx].position.0 - shooter_center.0,
+                world.monsters[idx].position.1 - shooter_center.1,
+            );
+            if d <= candidate_window {
+                candidates.push((d, idx));
+            }
+        }
+        candidates.sort_by_key(|&(d, idx)| (d, idx));
+
+        let mut added = 0usize;
+        for (_, rival_idx) in candidates {
+            if added >= MAX_RIVAL_TARGETS {
+                break;
+            }
+            let rival_feats = extract_target_features(
+                world,
+                &mut self.roles,
+                shooter_center,
+                shooter_z,
+                max_range_wu,
+                high_arc,
+                rival_idx,
+            );
+            if rival_feats == chosen_feats {
+                continue;
+            }
+            self.pending_targets.push(PendingTargetPair {
+                chosen: chosen_feats,
+                rival: rival_feats,
+                team,
+            });
+            added += 1;
+        }
+    }
+}
+
+fn resolve_alive_unit_indices(
+    world: &mandrake_sim::engine_rng::EngineWorld,
+    unit_ids: &[u16],
+) -> Vec<usize> {
+    unit_ids
         .iter()
         .filter_map(|&id| world.monster_index_by_identifier(id))
         .filter(|&idx| {
@@ -837,69 +1247,173 @@ fn extract_movement_command(
                 .get(m.definition)
                 .is_some_and(|def| is_monster_alive_and_present(m, def) && m.team >= 0)
         })
-        .collect();
-    if unit_indices.is_empty() {
-        return;
-    }
+        .collect()
+}
 
-    let first = &world.monsters[unit_indices[0]];
-    let owner = first.owner;
-    let team = first.team;
-    if let Some(&prev) = last_move_tick.get(&(player_key, team))
-        && tick.saturating_sub(prev) < MOVE_DEDUP_TICKS
+fn infer_commanded_squad_slot<W: BotWorldView + ?Sized>(
+    world: &W,
+    roles: &mut RoleCache,
+    snapshot: &WorldSnapshot,
+    unit_indices: &[usize],
+) -> SquadSlot {
+    if !snapshot.friendly_vips.is_empty()
+        && unit_indices
+            .iter()
+            .all(|idx| snapshot.friendly_vips.contains(idx))
     {
-        return;
+        return SquadSlot::VipSelf;
     }
-    last_move_tick.insert((player_key, team), tick);
 
-    let snapshot = build_world_snapshot(sim, roles, owner, team);
-    if snapshot.our_value <= 0 {
-        return;
+    let mut counts = [0usize; 5];
+    for &idx in unit_indices {
+        match roles.unit_profile(world, idx).role {
+            UnitRole::MeleeVanguard => counts[0] += 1,
+            UnitRole::RangedDirect => counts[1] += 1,
+            UnitRole::ExplosiveArtillery => counts[2] += 1,
+            UnitRole::Detonator => counts[3] += 1,
+            UnitRole::HealerSupport => counts[4] += 1,
+        }
     }
-    let empty_influence = InfluenceGrid::default();
-    let features = extract_policy_features(sim, team, &snapshot, terrain, &empty_influence, roles);
-
-    let group_center = world.centerpoint(&unit_indices);
-    let dest = (mov.waypoints[0].x, mov.waypoints[0].y);
-
-    let threat_pos = snapshot
-        .enemy_clusters
+    let dominant = counts
         .iter()
-        .map(|c| c.center)
-        .min_by_key(|&c| distance2d(c.0 - group_center.0, c.1 - group_center.1))
-        .or_else(|| {
-            snapshot
-                .enemy_points
+        .enumerate()
+        .max_by_key(|&(_, &c)| c)
+        .map_or(0, |(i, _)| i);
+    match dominant {
+        0 => {
+            let total_vanguard = snapshot.friendly_vanguard.len();
+            if unit_indices.len() == 1 && total_vanguard >= 3 {
+                SquadSlot::VanguardScout
+            } else if unit_indices.len() * 2 <= total_vanguard && total_vanguard >= 4 {
+                SquadSlot::VanguardFlank
+            } else {
+                SquadSlot::VanguardCenter
+            }
+        }
+        1 => SquadSlot::RangedMain,
+        2 => SquadSlot::ArtilleryMain,
+        3 => SquadSlot::DetonatorStrike,
+        _ => SquadSlot::HealerSupport,
+    }
+}
+
+fn match_human_order_to_candidate<W: BotWorldView + ?Sized>(
+    world: &W,
+    squad: &SquadGroup,
+    candidates: &[SquadTask],
+    order: &HumanTaskOrder<'_>,
+) -> Option<usize> {
+    match *order {
+        HumanTaskOrder::PickUp {
+            object: (obj_idx, obj_id),
+            ..
+        } => {
+            let direct = candidates
                 .iter()
-                .map(|&(p, _)| p)
-                .min_by_key(|&p| distance2d(p.0 - group_center.0, p.1 - group_center.1))
-        });
+                .enumerate()
+                .filter(|(_, t)| {
+                    t.pickup_object == Some((obj_idx, obj_id))
+                        || (obj_id != 0 && t.pickup_object.is_some_and(|(_, id)| id == obj_id))
+                })
+                .max_by_key(|(_, t)| t.base_urgency)
+                .map(|(i, _)| i);
+            if direct.is_some() {
+                return direct;
+            }
+            let mut obj_pos = None;
+            for fi in 0..world.objective_flag_count() {
+                if let Some(flag) = world.objective_flag(fi)
+                    && ((obj_id != 0 && flag.object_identifier == obj_id)
+                        || (obj_idx >= 0 && flag.object_index == obj_idx))
+                {
+                    obj_pos = Some(flag.position);
+                    break;
+                }
+            }
+            let pos = obj_pos?;
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    matches!(t.kind, SquadTaskKind::FetchObject | SquadTaskKind::HoldZone)
+                })
+                .filter_map(|(i, t)| {
+                    let d = distance2d(t.goal_pos.0 - pos.0, t.goal_pos.1 - pos.1);
+                    (d <= 6 * WORLD_UNITS_PER_CELL).then_some(((d, -t.base_urgency), i))
+                })
+                .min_by_key(|&(k, _)| k)
+                .map(|(_, i)| i)
+        }
+        HumanTaskOrder::AttackLocation { target, .. } => candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let eff_dist = match t.kind {
+                    SquadTaskKind::AttackCluster => {
+                        distance2d(t.facing_pos.0 - target.0, t.facing_pos.1 - target.1)
+                            .min(distance2d(t.goal_pos.0 - target.0, t.goal_pos.1 - target.1))
+                    }
+                    SquadTaskKind::PerchOverwatch => {
+                        let d_perch = distance2d(
+                            squad.center.0 - t.goal_pos.0,
+                            squad.center.1 - t.goal_pos.1,
+                        );
+                        if d_perch <= 8 * WORLD_UNITS_PER_CELL {
+                            distance2d(t.facing_pos.0 - target.0, t.facing_pos.1 - target.1)
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => distance2d(t.goal_pos.0 - target.0, t.goal_pos.1 - target.1)
+                        .saturating_add(2 * WORLD_UNITS_PER_CELL),
+                };
+                (eff_dist <= MAX_TASK_MATCH_DIST_WU).then_some(((eff_dist, -t.base_urgency), i))
+            })
+            .min_by_key(|&(k, _)| k)
+            .map(|(_, i)| i),
+        HumanTaskOrder::Move { dest, .. } => {
+            let step_dist = distance2d(dest.0 - squad.center.0, dest.1 - squad.center.1);
+            let best = candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    let goal_dist = distance2d(t.goal_pos.0 - dest.0, t.goal_pos.1 - dest.1);
+                    let eff_dist = match t.kind {
+                        SquadTaskKind::AttackCluster => {
+                            let facing_dist =
+                                distance2d(t.facing_pos.0 - dest.0, t.facing_pos.1 - dest.1);
+                            goal_dist.min(facing_dist.saturating_add(2 * WORLD_UNITS_PER_CELL))
+                        }
+                        SquadTaskKind::HoldZone
+                        | SquadTaskKind::FetchObject
+                        | SquadTaskKind::EscortTarget => {
+                            let ring = t
+                                .zone_radius_wu
+                                .clamp(WORLD_UNITS_PER_CELL, 5 * WORLD_UNITS_PER_CELL);
+                            if goal_dist <= ring {
+                                goal_dist / 2
+                            } else {
+                                goal_dist
+                            }
+                        }
+                        _ => goal_dist,
+                    };
+                    (eff_dist <= MAX_TASK_MATCH_DIST_WU).then_some(((eff_dist, -t.base_urgency), i))
+                })
+                .min_by_key(|&(k, _)| k)
+                .map(|(_, i)| i)?;
 
-    let game_type = effective_game_type(sim);
-    let cap_radius = if game_type == GAME_TYPE_LAST_MAN_ON_THE_HILL {
-        LMOTH_CAPTURE_RADIUS
-    } else {
-        KOTH_CAPTURE_RADIUS
-    };
-    let obj_flag = select_primary_objective_flag(sim, team, snapshot.army_center)
-        .map(|(pos, _)| (pos, cap_radius));
-    let has_objective_flag = obj_flag.is_some();
-
-    let macro_label =
-        classify_human_macro_action(group_center, dest, threat_pos, obj_flag, terrain);
-    let formation_label = if unit_indices.len() >= 2 && mov.flags & MOVEMENT_FLAG_FORMATION != 0 {
-        FormationChoice::from_formation_id(mov.formation)
-    } else {
-        None
-    };
-
-    out.push(PendingMove {
-        features,
-        has_objective_flag,
-        macro_label,
-        formation_label,
-        team,
-    });
+            let chosen = &candidates[best];
+            let chosen_goal_dist =
+                distance2d(chosen.goal_pos.0 - dest.0, chosen.goal_pos.1 - dest.1);
+            if step_dist < WORLD_UNITS_PER_CELL
+                && chosen_goal_dist > chosen.zone_radius_wu.max(2 * WORLD_UNITS_PER_CELL)
+            {
+                return None;
+            }
+            Some(best)
+        }
+    }
 }
 
 pub fn classify_human_macro_action(
@@ -964,115 +1478,6 @@ pub fn classify_human_macro_action(
     MacroAction::DirectAdvance
 }
 
-fn extract_target_command(
-    sim: &Simulation,
-    roles: &mut RoleCache,
-    tick: u32,
-    player_key: u8,
-    tgt: &TargetCommand,
-    last_target_tick: &mut BTreeMap<(u8, i16), u32>,
-    out: &mut Vec<PendingTargetPair>,
-) {
-    if tgt.flags & TARGET_FLAG_SPECIAL != 0 || tgt.unit_ids.is_empty() || tgt.target_ids.is_empty()
-    {
-        return;
-    }
-    let world = &sim.engine;
-    let attackers: Vec<usize> = tgt
-        .unit_ids
-        .iter()
-        .filter_map(|&id| world.monster_index_by_identifier(id))
-        .filter(|&idx| {
-            let m = &world.monsters[idx];
-            world
-                .monster_definitions
-                .get(m.definition)
-                .is_some_and(|def| is_monster_alive_and_present(m, def) && m.team >= 0)
-        })
-        .collect();
-    if attackers.is_empty() {
-        return;
-    }
-
-    let team = world.monsters[attackers[0]].team;
-    if let Some(&prev) = last_target_tick.get(&(player_key, team))
-        && tick.saturating_sub(prev) < TARGET_DEDUP_TICKS
-    {
-        return;
-    }
-
-    let Some(chosen_idx) = world
-        .monster_index_by_identifier(tgt.target_ids[0])
-        .filter(|&idx| is_enemy_perceivable(world, idx, team))
-    else {
-        return;
-    };
-    last_target_tick.insert((player_key, team), tick);
-
-    let shooter_center = world.centerpoint(&attackers);
-    let shooter_z = sample_ground_z(world, shooter_center);
-    let raw_max_range = attackers
-        .iter()
-        .map(|&idx| roles.monster_profile(world, idx).max_range)
-        .max()
-        .unwrap_or(8 * WORLD_UNITS_PER_CELL);
-    let max_range_wu = raw_max_range.max(8 * WORLD_UNITS_PER_CELL);
-    let high_arc = attackers
-        .iter()
-        .any(|&idx| roles.monster_profile(world, idx).role == UnitRole::ExplosiveArtillery);
-
-    let chosen_feats = extract_target_features(
-        world,
-        roles,
-        shooter_center,
-        shooter_z,
-        max_range_wu,
-        high_arc,
-        chosen_idx,
-    );
-
-    let candidate_window = (max_range_wu + 6 * WORLD_UNITS_PER_CELL).max(12 * WORLD_UNITS_PER_CELL);
-    let mut candidates: Vec<(i32, usize)> = Vec::new();
-    for idx in 0..world.monsters.len() {
-        if idx == chosen_idx || !is_enemy_perceivable(world, idx, team) {
-            continue;
-        }
-        let d = distance2d(
-            world.monsters[idx].position.0 - shooter_center.0,
-            world.monsters[idx].position.1 - shooter_center.1,
-        );
-        if d <= candidate_window {
-            candidates.push((d, idx));
-        }
-    }
-    candidates.sort_by_key(|&(d, idx)| (d, idx));
-
-    let mut added = 0usize;
-    for (_, rival_idx) in candidates {
-        if added >= MAX_RIVAL_TARGETS {
-            break;
-        }
-        let rival_feats = extract_target_features(
-            world,
-            roles,
-            shooter_center,
-            shooter_z,
-            max_range_wu,
-            high_arc,
-            rival_idx,
-        );
-        if rival_feats == chosen_feats {
-            continue;
-        }
-        out.push(PendingTargetPair {
-            chosen: chosen_feats,
-            rival: rival_feats,
-            team,
-        });
-        added += 1;
-    }
-}
-
 fn identify_winning_or_leading_teams(sim: &Simulation, roles: &mut RoleCache) -> Vec<i16> {
     let world = &sim.engine;
     let explicit_winner = if world.game.winner >= 0 {
@@ -1130,10 +1535,13 @@ struct FloatPolicyNet {
     form_w: [[f32; POLICY_HIDDEN]; POLICY_FORMATIONS],
     form_b: [f32; POLICY_FORMATIONS],
     target_w: [f32; POLICY_TARGET_FEATURES],
+    task_w1: [[f32; POLICY_TASK_FEATURES]; POLICY_TASK_HIDDEN],
+    task_b1: [f32; POLICY_TASK_HIDDEN],
+    task_w2: [f32; POLICY_TASK_HIDDEN],
 }
 
 impl FloatPolicyNet {
-    fn new_he(rng: &mut OfflineRng) -> Self {
+    fn new_he(rng: &mut OfflineRng, has_task_samples: bool) -> Self {
         let s1 = (2.0f32 / (POLICY_FEATURES as f32)).sqrt();
         let s2 = (1.0f32 / (POLICY_HIDDEN as f32)).sqrt();
         let mut w1 = [[0.0f32; POLICY_FEATURES]; POLICY_HIDDEN];
@@ -1158,6 +1566,31 @@ impl FloatPolicyNet {
         for w in &mut target_w {
             *w = rng.next_normal() * 0.25;
         }
+
+        let mut task_w1 = [[0.0f32; POLICY_TASK_FEATURES]; POLICY_TASK_HIDDEN];
+        let mut task_b1 = [0.05f32; POLICY_TASK_HIDDEN];
+        let mut task_w2 = [0.0f32; POLICY_TASK_HIDDEN];
+        if has_task_samples {
+            let st1 = (2.0f32 / (POLICY_TASK_FEATURES as f32)).sqrt();
+            let st2 = (1.0f32 / (POLICY_TASK_HIDDEN as f32)).sqrt();
+            for row in &mut task_w1 {
+                for w in row.iter_mut() {
+                    *w = rng.next_normal() * st1;
+                }
+            }
+            for w in &mut task_w2 {
+                *w = rng.next_normal() * st2;
+            }
+        } else {
+            for h in 0..POLICY_TASK_HIDDEN {
+                task_b1[h] = (DEFAULT_TASK_B1[h] as f32) / 65_536.0;
+                task_w2[h] = f32::from(DEFAULT_TASK_W2[h]) / 256.0;
+                for j in 0..POLICY_TASK_FEATURES {
+                    task_w1[h][j] = f32::from(DEFAULT_TASK_W1[h][j]) / 256.0;
+                }
+            }
+        }
+
         Self {
             w1,
             b1: [0.05; POLICY_HIDDEN],
@@ -1166,6 +1599,9 @@ impl FloatPolicyNet {
             form_w,
             form_b: [0.0; POLICY_FORMATIONS],
             target_w,
+            task_w1,
+            task_b1,
+            task_w2,
         }
     }
 
@@ -1194,6 +1630,13 @@ impl FloatPolicyNet {
         }
         for k in 0..POLICY_TARGET_FEATURES {
             net.target_w[k] = q_i16(self.target_w[k]);
+        }
+        for h in 0..POLICY_TASK_HIDDEN {
+            net.task_b1[h] = q_b32(self.task_b1[h]);
+            net.task_w2[h] = q_i16(self.task_w2[h]);
+            for j in 0..POLICY_TASK_FEATURES {
+                net.task_w1[h][j] = q_i16(self.task_w1[h][j]);
+            }
         }
         net
     }
@@ -1238,7 +1681,7 @@ impl AdamState {
     }
 }
 
-const TOTAL_FLOAT_PARAMS: usize = POLICY_HIDDEN * POLICY_FEATURES
+const BASE_FLOAT_PARAMS: usize = POLICY_HIDDEN * POLICY_FEATURES
     + POLICY_HIDDEN
     + POLICY_MACRO_ACTIONS * POLICY_HIDDEN
     + POLICY_MACRO_ACTIONS
@@ -1246,29 +1689,52 @@ const TOTAL_FLOAT_PARAMS: usize = POLICY_HIDDEN * POLICY_FEATURES
     + POLICY_FORMATIONS
     + POLICY_TARGET_FEATURES;
 
-fn flatten_net(net: &FloatPolicyNet) -> (Vec<f32>, Vec<bool>) {
+const TASK_FLOAT_PARAMS: usize =
+    POLICY_TASK_HIDDEN * POLICY_TASK_FEATURES + POLICY_TASK_HIDDEN + POLICY_TASK_HIDDEN;
+
+const TOTAL_FLOAT_PARAMS: usize = BASE_FLOAT_PARAMS + TASK_FLOAT_PARAMS;
+
+fn flatten_net(
+    net: &FloatPolicyNet,
+    has_move_samples: bool,
+    has_target_samples: bool,
+    has_task_samples: bool,
+) -> (Vec<f32>, Vec<bool>) {
     let mut p = Vec::with_capacity(TOTAL_FLOAT_PARAMS);
     let mut mask = Vec::with_capacity(TOTAL_FLOAT_PARAMS);
     for row in &net.w1 {
         p.extend_from_slice(row);
-        mask.extend(std::iter::repeat_n(true, POLICY_FEATURES));
+        mask.extend(std::iter::repeat_n(has_move_samples, POLICY_FEATURES));
     }
     p.extend_from_slice(&net.b1);
     mask.extend(std::iter::repeat_n(false, POLICY_HIDDEN));
     for row in &net.macro_w {
         p.extend_from_slice(row);
-        mask.extend(std::iter::repeat_n(true, POLICY_HIDDEN));
+        mask.extend(std::iter::repeat_n(has_move_samples, POLICY_HIDDEN));
     }
     p.extend_from_slice(&net.macro_b);
     mask.extend(std::iter::repeat_n(false, POLICY_MACRO_ACTIONS));
     for row in &net.form_w {
         p.extend_from_slice(row);
-        mask.extend(std::iter::repeat_n(true, POLICY_HIDDEN));
+        mask.extend(std::iter::repeat_n(has_move_samples, POLICY_HIDDEN));
     }
     p.extend_from_slice(&net.form_b);
     mask.extend(std::iter::repeat_n(false, POLICY_FORMATIONS));
     p.extend_from_slice(&net.target_w);
-    mask.extend(std::iter::repeat_n(true, POLICY_TARGET_FEATURES));
+    mask.extend(std::iter::repeat_n(
+        has_target_samples,
+        POLICY_TARGET_FEATURES,
+    ));
+    for row in &net.task_w1 {
+        p.extend_from_slice(row);
+        mask.extend(std::iter::repeat_n(has_task_samples, POLICY_TASK_FEATURES));
+    }
+    p.extend_from_slice(&net.task_b1);
+    mask.extend(std::iter::repeat_n(false, POLICY_TASK_HIDDEN));
+    p.extend_from_slice(&net.task_w2);
+    mask.extend(std::iter::repeat_n(has_task_samples, POLICY_TASK_HIDDEN));
+    debug_assert_eq!(p.len(), TOTAL_FLOAT_PARAMS);
+    debug_assert_eq!(mask.len(), TOTAL_FLOAT_PARAMS);
     (p, mask)
 }
 
@@ -1295,6 +1761,18 @@ fn unflatten_net(p: &[f32], net: &mut FloatPolicyNet) {
     off += POLICY_FORMATIONS;
     net.target_w
         .copy_from_slice(&p[off..off + POLICY_TARGET_FEATURES]);
+    off += POLICY_TARGET_FEATURES;
+    for row in &mut net.task_w1 {
+        row.copy_from_slice(&p[off..off + POLICY_TASK_FEATURES]);
+        off += POLICY_TASK_FEATURES;
+    }
+    net.task_b1
+        .copy_from_slice(&p[off..off + POLICY_TASK_HIDDEN]);
+    off += POLICY_TASK_HIDDEN;
+    net.task_w2
+        .copy_from_slice(&p[off..off + POLICY_TASK_HIDDEN]);
+    off += POLICY_TASK_HIDDEN;
+    debug_assert_eq!(off, TOTAL_FLOAT_PARAMS);
 }
 
 pub fn split_films_train_val(
@@ -1331,16 +1809,26 @@ pub fn train_imitation_policy(
         .iter()
         .flat_map(|f| f.target_pairs.iter())
         .collect();
+    let train_tasks: Vec<&TaskPairSample> = train_films_vec
+        .iter()
+        .flat_map(|f| f.task_pairs.iter())
+        .collect();
 
     let mut rng = OfflineRng::new(cfg.seed);
-    let mut net = FloatPolicyNet::new_he(&mut rng);
-    let (mut flat_params, decay_mask) = flatten_net(&net);
+    let mut net = FloatPolicyNet::new_he(&mut rng, !train_tasks.is_empty());
+    let (mut flat_params, decay_mask) = flatten_net(
+        &net,
+        !train_moves.is_empty(),
+        !train_targets.is_empty(),
+        !train_tasks.is_empty(),
+    );
     let mut adam = AdamState::new(flat_params.len());
 
     let epochs = cfg.epochs.max(1);
     let batch_size = cfg.batch_size.max(8);
     let mut move_order: Vec<usize> = (0..train_moves.len()).collect();
     let mut target_order: Vec<usize> = (0..train_targets.len()).collect();
+    let mut task_order: Vec<usize> = (0..train_tasks.len()).collect();
 
     let mut best_quantized = net.quantize();
     let mut best_score = f64::INFINITY;
@@ -1352,10 +1840,12 @@ pub fn train_imitation_policy(
 
         rng.shuffle(&mut move_order);
         rng.shuffle(&mut target_order);
+        rng.shuffle(&mut task_order);
 
         let move_batches = move_order.len().div_ceil(batch_size);
         let target_batches = target_order.len().div_ceil(batch_size);
-        let steps = move_batches.max(target_batches).max(1);
+        let task_batches = task_order.len().div_ceil(batch_size);
+        let steps = move_batches.max(target_batches).max(task_batches).max(1);
 
         for step_idx in 0..steps {
             unflatten_net(&flat_params, &mut net);
@@ -1377,6 +1867,14 @@ pub fn train_imitation_policy(
                 accumulate_target_batch_grads(&net, &train_targets, slice, &mut grads);
             }
 
+            if !task_order.is_empty() {
+                let k_batch_idx = step_idx % task_batches;
+                let start = k_batch_idx * batch_size;
+                let end = (start + batch_size).min(task_order.len());
+                let slice = &task_order[start..end];
+                accumulate_task_batch_grads(&net, &train_tasks, slice, &mut grads);
+            }
+
             adam.update(&mut flat_params, &grads, &decay_mask, lr, cfg.weight_decay);
         }
 
@@ -1388,8 +1886,10 @@ pub fn train_imitation_policy(
             &val_films_vec
         };
         let metrics = evaluate_quantized_policy(&cand_q, eval_slice);
-        let combined_loss =
-            metrics.macro_loss + 0.75 * metrics.formation_loss + metrics.target_loss;
+        let combined_loss = metrics.macro_loss
+            + 0.75 * metrics.formation_loss
+            + metrics.target_loss
+            + metrics.task_loss;
         if combined_loss <= best_score {
             best_score = combined_loss;
             best_quantized = cand_q;
@@ -1523,7 +2023,7 @@ fn accumulate_target_batch_grads(
         return;
     }
     let inv_n = 1.0f32 / (indices.len() as f32);
-    let off_tw = TOTAL_FLOAT_PARAMS - POLICY_TARGET_FEATURES;
+    let off_tw = BASE_FLOAT_PARAMS - POLICY_TARGET_FEATURES;
 
     for &pair_idx in indices {
         let p = pairs[pair_idx];
@@ -1538,6 +2038,81 @@ fn accumulate_target_batch_grads(
         let scale = -p.weight * inv_n * prob_wrong;
         for k in 0..POLICY_TARGET_FEATURES {
             grads[off_tw + k] += scale * diff_feats[k];
+        }
+    }
+}
+
+fn accumulate_task_batch_grads(
+    net: &FloatPolicyNet,
+    pairs: &[&TaskPairSample],
+    indices: &[usize],
+    grads: &mut [f32],
+) {
+    if indices.is_empty() {
+        return;
+    }
+    let inv_n = 1.0f32 / (indices.len() as f32);
+    let off_tw1 = BASE_FLOAT_PARAMS;
+    let off_tb1 = off_tw1 + POLICY_TASK_HIDDEN * POLICY_TASK_FEATURES;
+    let off_tw2 = off_tb1 + POLICY_TASK_HIDDEN;
+
+    for &pair_idx in indices {
+        let p = pairs[pair_idx];
+        let mut x_c = [0.0f32; POLICY_TASK_FEATURES];
+        let mut x_r = [0.0f32; POLICY_TASK_FEATURES];
+        for j in 0..POLICY_TASK_FEATURES {
+            x_c[j] = f32::from(p.chosen[j]) / 256.0;
+            x_r[j] = f32::from(p.rival[j]) / 256.0;
+        }
+
+        let mut z_c = [0.0f32; POLICY_TASK_HIDDEN];
+        let mut h_c = [0.0f32; POLICY_TASK_HIDDEN];
+        let mut s_c = 0.0f32;
+
+        let mut z_r = [0.0f32; POLICY_TASK_HIDDEN];
+        let mut h_r = [0.0f32; POLICY_TASK_HIDDEN];
+        let mut s_r = 0.0f32;
+
+        for hi in 0..POLICY_TASK_HIDDEN {
+            let mut acc_c = net.task_b1[hi];
+            let mut acc_r = net.task_b1[hi];
+            for j in 0..POLICY_TASK_FEATURES {
+                let w = net.task_w1[hi][j];
+                acc_c += w * x_c[j];
+                acc_r += w * x_r[j];
+            }
+            z_c[hi] = acc_c;
+            h_c[hi] = acc_c.clamp(0.0, 8.0);
+            s_c += net.task_w2[hi] * h_c[hi];
+
+            z_r[hi] = acc_r;
+            h_r[hi] = acc_r.clamp(0.0, 8.0);
+            s_r += net.task_w2[hi] * h_r[hi];
+        }
+
+        let score_diff = s_c - s_r;
+        let prob_wrong = 1.0 / (1.0 + score_diff.clamp(-20.0, 20.0).exp());
+        let g_out = p.weight * inv_n * prob_wrong;
+
+        for hi in 0..POLICY_TASK_HIDDEN {
+            grads[off_tw2 + hi] += g_out * (h_r[hi] - h_c[hi]);
+            let w2 = net.task_w2[hi];
+            if z_c[hi] > 0.0 && z_c[hi] < 8.0 {
+                let dz_c = -g_out * w2;
+                grads[off_tb1 + hi] += dz_c;
+                let row_off = off_tw1 + hi * POLICY_TASK_FEATURES;
+                for j in 0..POLICY_TASK_FEATURES {
+                    grads[row_off + j] += dz_c * x_c[j];
+                }
+            }
+            if z_r[hi] > 0.0 && z_r[hi] < 8.0 {
+                let dz_r = g_out * w2;
+                grads[off_tb1 + hi] += dz_r;
+                let row_off = off_tw1 + hi * POLICY_TASK_FEATURES;
+                for j in 0..POLICY_TASK_FEATURES {
+                    grads[row_off + j] += dz_r * x_r[j];
+                }
+            }
         }
     }
 }
@@ -1561,6 +2136,11 @@ pub fn evaluate_quantized_policy(
     let mut target_correct = 0.0f64;
     let mut target_weight_sum = 0.0f64;
     let mut target_pairs = 0usize;
+
+    let mut task_loss_sum = 0.0f64;
+    let mut task_correct = 0.0f64;
+    let mut task_weight_sum = 0.0f64;
+    let mut task_pairs = 0usize;
 
     for film in films {
         for m in &film.movements {
@@ -1623,6 +2203,26 @@ pub fn evaluate_quantized_policy(
             target_weight_sum += w;
             target_pairs += 1;
         }
+
+        for kp in &film.task_pairs {
+            let w = f64::from(kp.weight);
+            let cs = policy.score_task(&kp.chosen);
+            let rs = policy.score_task(&kp.rival);
+            let diff = f64::from(cs - rs) / 256.0;
+            let loss = if diff >= 0.0 {
+                (-diff).exp().ln_1p()
+            } else {
+                -diff + diff.exp().ln_1p()
+            };
+            task_loss_sum += w * loss;
+            if cs > rs {
+                task_correct += w;
+            } else if cs == rs {
+                task_correct += 0.5 * w;
+            }
+            task_weight_sum += w;
+            task_pairs += 1;
+        }
     }
 
     PolicyEvalMetrics {
@@ -1674,6 +2274,22 @@ pub fn evaluate_quantized_policy(
             0.0
         },
         target_pairs,
+        task_loss: if task_weight_sum > 0.0 {
+            task_loss_sum / task_weight_sum
+        } else {
+            0.0
+        },
+        uniform_task_loss: if task_weight_sum > 0.0 {
+            2.0f64.ln()
+        } else {
+            0.0
+        },
+        task_pair_acc_pct: if task_weight_sum > 0.0 {
+            100.0 * task_correct / task_weight_sum
+        } else {
+            0.0
+        },
+        task_pairs,
     }
 }
 
@@ -1847,6 +2463,53 @@ mod tests {
                 weight: 1.0,
             });
 
+            let task_pairs = vec![
+                TaskPairSample {
+                    chosen: [
+                        256,
+                        220 + jitter,
+                        256,
+                        140,
+                        40,
+                        160,
+                        0,
+                        120,
+                        256,
+                        0,
+                        0,
+                        0,
+                        0,
+                        256,
+                    ],
+                    rival: [
+                        256, 180, 24, -160, 210, -120, 180, -80, -256, 0, 190, 0, 0, 0,
+                    ],
+                    weight: 1.5,
+                },
+                TaskPairSample {
+                    chosen: [
+                        -256,
+                        150,
+                        256,
+                        180 + jitter,
+                        50,
+                        200,
+                        0,
+                        190,
+                        256,
+                        256,
+                        0,
+                        0,
+                        180,
+                        0,
+                    ],
+                    rival: [
+                        -256, 150, 256, -140, 180, -210, 220, -140, -256, -256, 220, 230, 0, 0,
+                    ],
+                    weight: 1.2,
+                },
+            ];
+
             films.push(FilmDemonstrations {
                 film_key: format!("synthetic_match_{film_idx:02}.m2rec"),
                 game_type: if film_idx % 2 == 0 {
@@ -1856,6 +2519,7 @@ mod tests {
                 },
                 movements,
                 target_pairs,
+                task_pairs,
             });
         }
 
@@ -1893,6 +2557,37 @@ mod tests {
             "expected >=95% val target ranking accuracy, got {:.1}%",
             outcome.val_metrics.target_pair_acc_pct
         );
+        assert!(
+            outcome.val_metrics.task_loss < outcome.val_metrics.uniform_task_loss * 0.4,
+            "val task loss {:.3} did not beat uniform {:.3}",
+            outcome.val_metrics.task_loss,
+            outcome.val_metrics.uniform_task_loss
+        );
+        assert!(
+            outcome.val_metrics.task_pair_acc_pct > 85.0,
+            "expected >85% val task pair accuracy, got {:.1}%",
+            outcome.val_metrics.task_pair_acc_pct
+        );
+
+        let mut legacy_only_films = films.clone();
+        for f in &mut legacy_only_films {
+            f.task_pairs.clear();
+        }
+        let legacy_outcome = train_imitation_policy(
+            &legacy_only_films,
+            &ImitationTrainConfig {
+                epochs: 8,
+                batch_size: 16,
+                learning_rate: 0.01,
+                weight_decay: 0.001,
+                val_fraction_pct: 0,
+                seed: 7,
+            },
+        );
+        assert_eq!(legacy_outcome.train_metrics.task_pairs, 0);
+        assert_eq!(legacy_outcome.policy.task_w1, DEFAULT_TASK_W1);
+        assert_eq!(legacy_outcome.policy.task_b1, DEFAULT_TASK_B1);
+        assert_eq!(legacy_outcome.policy.task_w2, DEFAULT_TASK_W2);
     }
 
     fn encode_player_name(s: &str) -> PlayerName {
@@ -1972,5 +2667,119 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found[0].ends_with(format!("film_{}.m2rec", MAX_DIR_WALK_DEPTH - 1)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn match_human_order_to_candidate_handles_move_pickup_attack_location_and_skips_noise() {
+        use crate::strategy::LMOTH_CAPTURE_RADIUS;
+
+        let world = Simulation::new(1);
+        let view = Myth2WorldView::new(&world);
+        let squad = SquadGroup {
+            slot: SquadSlot::VanguardCenter,
+            role: UnitRole::MeleeVanguard,
+            unit_indices: vec![0],
+            unit_ids: vec![10],
+            center: (6 * WORLD_UNITS_PER_CELL, 6 * WORLD_UNITS_PER_CELL),
+            combat_value: 400,
+            mean_speed: 20,
+            min_range_wu: 0,
+            max_range_wu: WORLD_UNITS_PER_CELL,
+            blast_radius_wu: 0,
+            attack_recovery_ticks: 15,
+            duds_in_water_pct: 0,
+            duds_in_water: false,
+            high_arc: false,
+            unit_count: 1,
+        };
+
+        let hold_hill = SquadTask::new(
+            TaskKey::for_flag(SquadTaskKind::HoldZone, 0),
+            (20 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+            (32 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+            LMOTH_CAPTURE_RADIUS,
+            820,
+            600,
+        );
+        let fetch_ball = SquadTask::new(
+            TaskKey::for_object(SquadTaskKind::FetchObject, 444, 1),
+            (14 * WORLD_UNITS_PER_CELL, 26 * WORLD_UNITS_PER_CELL),
+            (14 * WORLD_UNITS_PER_CELL, 26 * WORLD_UNITS_PER_CELL),
+            2 * WORLD_UNITS_PER_CELL,
+            860,
+            400,
+        )
+        .with_pickup(Some((7, 444)));
+        let attack_enemy = SquadTask::new(
+            TaskKey::for_cluster(SquadTaskKind::AttackCluster, 1, 0, 0),
+            (18 * WORLD_UNITS_PER_CELL, 8 * WORLD_UNITS_PER_CELL),
+            (32 * WORLD_UNITS_PER_CELL, 8 * WORLD_UNITS_PER_CELL),
+            3 * WORLD_UNITS_PER_CELL,
+            700,
+            600,
+        );
+        let candidates = [hold_hill, fetch_ball, attack_enemy];
+        let units = [10u16];
+
+        assert_eq!(
+            match_human_order_to_candidate(
+                &view,
+                &squad,
+                &candidates,
+                &HumanTaskOrder::Move {
+                    unit_ids: &units,
+                    dest: (21 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL),
+                },
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            match_human_order_to_candidate(
+                &view,
+                &squad,
+                &candidates,
+                &HumanTaskOrder::PickUp {
+                    unit_ids: &units,
+                    object: (7, 444),
+                },
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            match_human_order_to_candidate(
+                &view,
+                &squad,
+                &candidates,
+                &HumanTaskOrder::AttackLocation {
+                    unit_ids: &units,
+                    target: (31 * WORLD_UNITS_PER_CELL, 8 * WORLD_UNITS_PER_CELL),
+                },
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            match_human_order_to_candidate(
+                &view,
+                &squad,
+                &candidates,
+                &HumanTaskOrder::Move {
+                    unit_ids: &units,
+                    dest: (60 * WORLD_UNITS_PER_CELL, 60 * WORLD_UNITS_PER_CELL),
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            match_human_order_to_candidate(
+                &view,
+                &squad,
+                &candidates,
+                &HumanTaskOrder::PickUp {
+                    unit_ids: &units,
+                    object: (99, 9999),
+                },
+            ),
+            None
+        );
     }
 }

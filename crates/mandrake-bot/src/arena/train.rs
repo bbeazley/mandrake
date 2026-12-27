@@ -13,7 +13,7 @@ use super::runner::ArenaMatchSpec;
 use crate::params::{BotDifficulty, BotParams, TUNABLE_I32_PARAMS};
 use crate::policy::{
     POLICY_FORMATIONS, POLICY_HIDDEN, POLICY_MACRO_ACTIONS, POLICY_TARGET_FEATURES,
-    TacticalPolicyNet,
+    POLICY_TASK_HIDDEN, TacticalPolicyNet,
 };
 
 #[derive(Debug, Clone)]
@@ -303,7 +303,9 @@ const POLICY_HEAD_DIM: usize = POLICY_MACRO_ACTIONS * POLICY_HIDDEN
     + POLICY_MACRO_ACTIONS
     + POLICY_FORMATIONS * POLICY_HIDDEN
     + POLICY_FORMATIONS
-    + POLICY_TARGET_FEATURES;
+    + POLICY_TARGET_FEATURES
+    + POLICY_TASK_HIDDEN
+    + POLICY_TASK_HIDDEN;
 
 #[derive(Debug, Clone)]
 pub struct RefinePolicyConfig {
@@ -637,6 +639,13 @@ fn extract_policy_head_vector(net: &TacticalPolicyNet) -> Vec<f64> {
     for &w in &net.target_w {
         out.push(f64::from(w) / 256.0);
     }
+    for &b in &net.task_b1 {
+        out.push(f64::from(b) / 65_536.0);
+    }
+    for &w in &net.task_w2 {
+        out.push(f64::from(w) / 256.0);
+    }
+    debug_assert_eq!(out.len(), POLICY_HEAD_DIM);
     out
 }
 
@@ -670,6 +679,15 @@ fn apply_policy_head_vector(base: TacticalPolicyNet, vec: &[f64]) -> TacticalPol
         *w = q_i16(vec[off]);
         off += 1;
     }
+    for b in &mut out.task_b1 {
+        *b = q_b32(vec[off]);
+        off += 1;
+    }
+    for w in &mut out.task_w2 {
+        *w = q_i16(vec[off]);
+        off += 1;
+    }
+    debug_assert_eq!(off, POLICY_HEAD_DIM);
     out
 }
 
@@ -686,4 +704,30 @@ fn head_mean_sq_diff(a: &[f64], b: &[f64]) -> f64 {
         })
         .sum();
     sum / (a.len() as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_head_vector_roundtrips_task_b1_and_task_w2_while_anchoring_first_layers() {
+        let base = TacticalPolicyNet::TRAINED_V3;
+        let mut vec = extract_policy_head_vector(&base);
+        assert_eq!(vec.len(), POLICY_HEAD_DIM);
+        let exact_roundtrip = apply_policy_head_vector(base, &vec);
+        assert_eq!(exact_roundtrip, base);
+
+        let task_b1_off = POLICY_HEAD_DIM - 2 * POLICY_TASK_HIDDEN;
+        let task_w2_off = POLICY_HEAD_DIM - POLICY_TASK_HIDDEN;
+        vec[task_b1_off] = -0.375;
+        vec[task_w2_off + 3] = 0.625;
+        let updated = apply_policy_head_vector(base, &vec);
+        assert_eq!(updated.w1, base.w1);
+        assert_eq!(updated.b1, base.b1);
+        assert_eq!(updated.task_w1, base.task_w1);
+        assert_eq!(updated.task_b1[0], -24_576);
+        assert_eq!(updated.task_w2[3], 160);
+        assert!(head_mean_sq_diff(&vec, &extract_policy_head_vector(&base)) > 0.0);
+    }
 }

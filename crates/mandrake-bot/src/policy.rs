@@ -16,7 +16,7 @@ use crate::roles::{RoleCache, UnitRole};
 use crate::strategy::{
     GAME_TYPE_ASSASSIN, GAME_TYPE_BODY_COUNT, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING,
     GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STEAL_THE_BACON,
-    LMOTH_ENDGAME_TICKS, WorldSnapshot,
+    LMOTH_ENDGAME_TICKS, LookaheadOutcome, SquadGroup, SquadTask, WorldSnapshot,
 };
 use crate::terrain::{InfluenceGrid, MediaDepth, TerrainGrid};
 use crate::world::BotWorldView;
@@ -27,9 +27,33 @@ pub const POLICY_HIDDEN: usize = 24;
 pub const POLICY_MACRO_ACTIONS: usize = 6;
 pub const POLICY_FORMATIONS: usize = 4;
 pub const POLICY_TARGET_FEATURES: usize = 8;
+pub const POLICY_TASK_FEATURES: usize = 14;
+pub const POLICY_TASK_HIDDEN: usize = 12;
 pub const MASKED_LOGIT: i32 = i32::MIN / 4;
 
 const RELU_CLAMP_Q8: i32 = 2_048;
+
+pub const DEFAULT_TASK_W1: [[i16; POLICY_TASK_FEATURES]; POLICY_TASK_HIDDEN] = [
+    [96, 160, 128, 0, -16, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [112, 0, -192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 176, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0],
+    [0, 0, 0, -192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 192, 0, 64, 48, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 32, -192, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, -48, 208, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 48, 0, 0, 0, 160, 96, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, -112, -208, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 48, 0, 0, 64, 192, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 176, 192, -48, 0],
+    [0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, -80, 192, 48],
+];
+
+pub const DEFAULT_TASK_B1: [i32; POLICY_TASK_HIDDEN] = [
+    -65_536, 4_096, -8_192, -8_192, 0, -8_192, 0, -20_480, -20_480, -16_384, 0, 0,
+];
+
+pub const DEFAULT_TASK_W2: [i16; POLICY_TASK_HIDDEN] =
+    [40, -44, 36, -48, 52, -52, -64, 40, -76, 36, -64, 48];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MacroAction {
@@ -160,6 +184,9 @@ pub struct TacticalPolicyNet {
     pub form_w: [[i16; POLICY_HIDDEN]; POLICY_FORMATIONS],
     pub form_b: [i32; POLICY_FORMATIONS],
     pub target_w: [i16; POLICY_TARGET_FEATURES],
+    pub task_w1: [[i16; POLICY_TASK_FEATURES]; POLICY_TASK_HIDDEN],
+    pub task_b1: [i32; POLICY_TASK_HIDDEN],
+    pub task_w2: [i16; POLICY_TASK_HIDDEN],
 }
 
 impl Default for TacticalPolicyNet {
@@ -177,6 +204,9 @@ impl TacticalPolicyNet {
         form_w: [[0; POLICY_HIDDEN]; POLICY_FORMATIONS],
         form_b: [0; POLICY_FORMATIONS],
         target_w: [0; POLICY_TARGET_FEATURES],
+        task_w1: [[0; POLICY_TASK_FEATURES]; POLICY_TASK_HIDDEN],
+        task_b1: [0; POLICY_TASK_HIDDEN],
+        task_w2: [0; POLICY_TASK_HIDDEN],
     };
 
     pub const TRAINED_V3: Self = Self {
@@ -330,6 +360,9 @@ impl TacticalPolicyNet {
         ],
         form_b: [40615, -30706, 5967, -29785],
         target_w: [71, 606, 87, 223, 135, 1156, 12, -30],
+        task_w1: DEFAULT_TASK_W1,
+        task_b1: DEFAULT_TASK_B1,
+        task_w2: DEFAULT_TASK_W2,
     };
 
     pub const TFL_TRAINED_V3: Self = Self::TRAINED_V3;
@@ -416,9 +449,25 @@ impl TacticalPolicyNet {
         acc >> 8
     }
 
+    pub fn score_task(&self, feats: &[i16; POLICY_TASK_FEATURES]) -> i32 {
+        let mut hidden = [0i32; POLICY_TASK_HIDDEN];
+        for h in 0..POLICY_TASK_HIDDEN {
+            let mut acc = self.task_b1[h];
+            for j in 0..POLICY_TASK_FEATURES {
+                acc = acc.saturating_add(i32::from(self.task_w1[h][j]) * i32::from(feats[j]));
+            }
+            hidden[h] = (acc >> 8).clamp(0, RELU_CLAMP_Q8);
+        }
+        let mut out_acc = 0i32;
+        for (h, &hv) in hidden.iter().enumerate() {
+            out_acc = out_acc.saturating_add(i32::from(self.task_w2[h]) * hv);
+        }
+        out_acc >> 8
+    }
+
     pub fn to_toml_string(&self) -> String {
-        let mut out = String::with_capacity(6_144);
-        out.push_str("version = 3\n");
+        let mut out = String::with_capacity(8_192);
+        out.push_str("version = 4\n");
         write_i16_matrix_toml(&mut out, "w1", &self.w1);
         write_i32_slice_toml(&mut out, "b1", &self.b1);
         write_i16_matrix_toml(&mut out, "macro_w", &self.macro_w);
@@ -426,6 +475,9 @@ impl TacticalPolicyNet {
         write_i16_matrix_toml(&mut out, "form_w", &self.form_w);
         write_i32_slice_toml(&mut out, "form_b", &self.form_b);
         write_i16_slice_toml(&mut out, "target_w", &self.target_w);
+        write_i16_matrix_toml(&mut out, "task_w1", &self.task_w1);
+        write_i32_slice_toml(&mut out, "task_b1", &self.task_b1);
+        write_i16_slice_toml(&mut out, "task_w2", &self.task_w2);
         out
     }
 
@@ -441,13 +493,16 @@ impl TacticalPolicyNet {
         let mut seen_form_w = false;
         let mut seen_form_b = false;
         let mut seen_target_w = false;
+        let mut seen_task_w1 = false;
+        let mut seen_task_b1 = false;
+        let mut seen_task_w2 = false;
 
         for (key, item) in doc.iter() {
             match key {
                 "version" => {
                     let v = parse_toml_i32(key, item)?;
-                    if v != 3 {
-                        return Err(format!("unsupported policy version {v} (expected 3)"));
+                    if !matches!(v, 3 | 4) {
+                        return Err(format!("unsupported policy version {v} (expected 3 or 4)"));
                     }
                 }
                 "w1" => {
@@ -478,6 +533,18 @@ impl TacticalPolicyNet {
                     net.target_w = parse_i16_array(key, item)?;
                     seen_target_w = true;
                 }
+                "task_w1" => {
+                    net.task_w1 = parse_i16_matrix(key, item)?;
+                    seen_task_w1 = true;
+                }
+                "task_b1" => {
+                    net.task_b1 = parse_i32_array(key, item)?;
+                    seen_task_b1 = true;
+                }
+                "task_w2" => {
+                    net.task_w2 = parse_i16_array(key, item)?;
+                    seen_task_w2 = true;
+                }
                 _ => return Err(format!("unknown tactical policy key {key:?}")),
             }
         }
@@ -495,6 +562,20 @@ impl TacticalPolicyNet {
             ));
         }
 
+        match (seen_task_w1, seen_task_b1, seen_task_w2) {
+            (true, true, true) => {}
+            (false, false, false) => {
+                net.task_w1 = DEFAULT_TASK_W1;
+                net.task_b1 = DEFAULT_TASK_B1;
+                net.task_w2 = DEFAULT_TASK_W2;
+            }
+            _ => {
+                return Err(String::from(
+                    "incomplete tactical policy TOML (partial task_* weight tables)",
+                ));
+            }
+        }
+
         Ok(net)
     }
 
@@ -509,7 +590,7 @@ impl TacticalPolicyNet {
     }
 
     pub fn to_rust_const(&self, const_name: &str) -> String {
-        let mut out = String::with_capacity(6_144);
+        let mut out = String::with_capacity(8_192);
         let _ = writeln!(out, "    pub const {const_name}: Self = Self {{");
         write_i16_matrix_rust(&mut out, "w1", &self.w1);
         write_i32_slice_rust(&mut out, "b1", &self.b1);
@@ -518,6 +599,9 @@ impl TacticalPolicyNet {
         write_i16_matrix_rust(&mut out, "form_w", &self.form_w);
         write_i32_slice_rust(&mut out, "form_b", &self.form_b);
         write_i16_slice_rust(&mut out, "target_w", &self.target_w);
+        write_i16_matrix_rust(&mut out, "task_w1", &self.task_w1);
+        write_i32_slice_rust(&mut out, "task_b1", &self.task_b1);
+        write_i16_slice_rust(&mut out, "task_w2", &self.task_w2);
         out.push_str("    };");
         out
     }
@@ -967,6 +1051,90 @@ pub fn extract_target_features_view<W: BotWorldView + ?Sized>(
     ]
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TaskFeatureCtx<'a> {
+    pub squad: &'a SquadGroup,
+    pub task: &'a SquadTask,
+    pub lookahead: &'a LookaheadOutcome,
+    pub allocated_value: i32,
+    pub role_affinity: i32,
+    pub has_task_continuity: bool,
+}
+
+pub fn extract_task_features_view(ctx: &TaskFeatureCtx<'_>) -> [i16; POLICY_TASK_FEATURES] {
+    let is_objective_q8 = if ctx.task.kind.is_objective() {
+        POLICY_Q8_ONE as i16
+    } else {
+        -(POLICY_Q8_ONE as i16)
+    };
+    let objective_urgency_q8 = scale_unsigned_q8(ctx.task.base_urgency, 1_000);
+
+    let sat = ctx.task.saturation_value.max(1);
+    let effective_alloc = if ctx.squad.role == UnitRole::HealerSupport {
+        0
+    } else {
+        ctx.allocated_value.clamp(0, sat)
+    };
+    let marginal_unfilled_need_q8 = scale_unsigned_q8(sat - effective_alloc, sat);
+    let role_task_affinity_q8 = scale_signed_q8(ctx.role_affinity, 400);
+    let travel_eta_q8 = scale_unsigned_q8(ctx.lookahead.travel_ticks, 360);
+    let lookahead_net_trade_q8 = scale_signed_q8(ctx.lookahead.net_trade_score, 600);
+    let unreturned_poke_q8 = scale_unsigned_q8(ctx.lookahead.unreturned_poke_penalty, 600);
+    let elev_advantage_q8 = scale_signed_q8(ctx.lookahead.projected_elev_delta, 768);
+    let clear_los_q8 = if ctx.lookahead.has_clear_los {
+        POLICY_Q8_ONE as i16
+    } else {
+        -(POLICY_Q8_ONE as i16)
+    };
+
+    let dud_pct = ctx.squad.duds_in_water_pct.clamp(0, 100);
+    let dry_explosive_q8 = if dud_pct == 0 {
+        0
+    } else if ctx.lookahead.target_is_wet_for_explosives || ctx.lookahead.wet_dud_penalty > 0 {
+        -scale_unsigned_q8(dud_pct, 100)
+    } else {
+        scale_unsigned_q8(dud_pct, 100)
+    };
+
+    let aoe_choke_hazard_q8 = scale_unsigned_q8(ctx.lookahead.aoe_and_choke_penalty, 600);
+    let ffa_crossfire_q8 = scale_unsigned_q8(ctx.lookahead.ffa_crossfire_penalty, 600);
+    let third_party_or_human_opp_q8 = scale_unsigned_q8(ctx.lookahead.third_party_bonus, 320);
+    let task_continuity_q8 = if ctx.has_task_continuity {
+        POLICY_Q8_ONE as i16
+    } else {
+        0
+    };
+
+    [
+        is_objective_q8,
+        objective_urgency_q8,
+        marginal_unfilled_need_q8,
+        role_task_affinity_q8,
+        travel_eta_q8,
+        lookahead_net_trade_q8,
+        unreturned_poke_q8,
+        elev_advantage_q8,
+        clear_los_q8,
+        dry_explosive_q8,
+        aoe_choke_hazard_q8,
+        ffa_crossfire_q8,
+        third_party_or_human_opp_q8,
+        task_continuity_q8,
+    ]
+}
+
+fn scale_signed_q8(val: i32, full_scale: i32) -> i16 {
+    let denom = i64::from(full_scale.max(1));
+    let q = (i64::from(val) * i64::from(POLICY_Q8_ONE)) / denom;
+    q.clamp(-i64::from(POLICY_Q8_ONE), i64::from(POLICY_Q8_ONE)) as i16
+}
+
+fn scale_unsigned_q8(val: i32, full_scale: i32) -> i16 {
+    let denom = i64::from(full_scale.max(1));
+    let q = (i64::from(val.max(0)) * i64::from(POLICY_Q8_ONE)) / denom;
+    q.clamp(0, i64::from(POLICY_Q8_ONE)) as i16
+}
+
 fn ratio_q8(a: i32, b: i32) -> i16 {
     let denom = a.saturating_add(b);
     if denom <= 0 {
@@ -1249,5 +1417,188 @@ mod tests {
         let det_target = [256, 0, 0, 0, 80, 220, 256, 256];
         let melee_target = [0, 0, 0, 0, 0, 180, 256, 256];
         assert!(net.score_target(&det_target) > net.score_target(&melee_target));
+    }
+
+    #[test]
+    fn pairwise_task_head_q8_determinism_feature_bounds_and_legacy_v3_toml_compat() {
+        use crate::strategy::{SquadSlot, SquadTaskKind, TaskKey};
+
+        assert_eq!(
+            TacticalPolicyNet::ZERO.score_task(&[256; POLICY_TASK_FEATURES]),
+            0
+        );
+
+        let squad = SquadGroup {
+            slot: SquadSlot::ArtilleryMain,
+            role: UnitRole::ExplosiveArtillery,
+            unit_indices: vec![0, 1],
+            unit_ids: vec![101, 102],
+            center: (4_096, 4_096),
+            combat_value: 600,
+            mean_speed: 20,
+            min_range_wu: 1_024,
+            max_range_wu: 6_144,
+            blast_radius_wu: 1_536,
+            attack_recovery_ticks: 45,
+            duds_in_water_pct: 100,
+            duds_in_water: true,
+            high_arc: true,
+            unit_count: 2,
+        };
+        let dry_perch = SquadTask::new(
+            TaskKey::new(SquadTaskKind::PerchOverwatch, 1),
+            (4_608, 4_096),
+            (8_192, 4_096),
+            1_536,
+            740,
+            600,
+        );
+        let good_la = LookaheadOutcome {
+            travel_ticks: 30,
+            projected_pos: (4_608, 4_096),
+            projected_elev_delta: 512,
+            has_clear_los: true,
+            target_is_wet_for_explosives: false,
+            expected_damage_dealt: 380,
+            expected_damage_taken: 40,
+            unreturned_poke_penalty: 0,
+            aoe_and_choke_penalty: 0,
+            wet_dud_penalty: 0,
+            ffa_crossfire_penalty: 0,
+            third_party_bonus: 180,
+            ffa_exposure_penalty: 0,
+            net_trade_score: 340,
+        };
+        let bad_la = LookaheadOutcome {
+            travel_ticks: 260,
+            projected_pos: (5_120, 4_096),
+            projected_elev_delta: -384,
+            has_clear_los: false,
+            target_is_wet_for_explosives: true,
+            expected_damage_dealt: 0,
+            expected_damage_taken: 280,
+            unreturned_poke_penalty: 320,
+            aoe_and_choke_penalty: 420,
+            wet_dud_penalty: 350,
+            ffa_crossfire_penalty: 380,
+            third_party_bonus: 0,
+            ffa_exposure_penalty: 380,
+            net_trade_score: -1_370,
+        };
+
+        let good_feats = extract_task_features_view(&TaskFeatureCtx {
+            squad: &squad,
+            task: &dry_perch,
+            lookahead: &good_la,
+            allocated_value: 0,
+            role_affinity: 215,
+            has_task_continuity: true,
+        });
+        let bad_feats = extract_task_features_view(&TaskFeatureCtx {
+            squad: &squad,
+            task: &dry_perch,
+            lookahead: &bad_la,
+            allocated_value: 600,
+            role_affinity: -240,
+            has_task_continuity: false,
+        });
+
+        for (i, (&gf, &bf)) in good_feats.iter().zip(bad_feats.iter()).enumerate() {
+            assert!(
+                (-256..=256).contains(&i32::from(gf)),
+                "good_feats[{i}]={gf} out of Q8 range"
+            );
+            assert!(
+                (-256..=256).contains(&i32::from(bf)),
+                "bad_feats[{i}]={bf} out of Q8 range"
+            );
+        }
+        assert_eq!(good_feats[0], -256);
+        assert_eq!(good_feats[2], 256);
+        assert_eq!(bad_feats[2], 0);
+        assert_eq!(good_feats[8], 256);
+        assert_eq!(bad_feats[8], -256);
+        assert_eq!(good_feats[9], 256);
+        assert_eq!(bad_feats[9], -256);
+        assert_eq!(good_feats[13], 256);
+        assert_eq!(bad_feats[13], 0);
+
+        let extreme_la = LookaheadOutcome {
+            travel_ticks: i32::MAX,
+            projected_pos: (0, 0),
+            projected_elev_delta: i32::MIN,
+            has_clear_los: false,
+            target_is_wet_for_explosives: false,
+            expected_damage_dealt: i32::MAX,
+            expected_damage_taken: 0,
+            unreturned_poke_penalty: i32::MAX,
+            aoe_and_choke_penalty: i32::MAX,
+            wet_dud_penalty: 0,
+            ffa_crossfire_penalty: i32::MAX,
+            third_party_bonus: i32::MAX,
+            ffa_exposure_penalty: 0,
+            net_trade_score: i32::MIN,
+        };
+        let extreme_feats = extract_task_features_view(&TaskFeatureCtx {
+            squad: &squad,
+            task: &dry_perch,
+            lookahead: &extreme_la,
+            allocated_value: i32::MAX,
+            role_affinity: i32::MIN,
+            has_task_continuity: false,
+        });
+        for &v in &extreme_feats {
+            assert!((-256..=256).contains(&i32::from(v)));
+        }
+
+        let net = TacticalPolicyNet::TRAINED_V3;
+        let s_good_1 = net.score_task(&good_feats);
+        let s_good_2 = net.score_task(&good_feats);
+        let s_bad = net.score_task(&bad_feats);
+        assert_eq!(s_good_1, s_good_2);
+        assert!(
+            s_good_1 > s_bad + 80,
+            "expected domain-aligned task head to prefer dry clear perch ({s_good_1}) over wet blocked choke ({s_bad})"
+        );
+
+        let mut custom = net;
+        custom.task_w1[0][5] = 311;
+        custom.task_b1[0] = -12_345;
+        custom.task_w2[0] = 144;
+        let v4_toml = custom.to_toml_string();
+        assert!(v4_toml.starts_with("version = 4\n"));
+        assert!(v4_toml.contains("task_w1 = ["));
+        assert!(v4_toml.contains("task_b1 = ["));
+        assert!(v4_toml.contains("task_w2 = ["));
+        let roundtripped = TacticalPolicyNet::from_toml_str(&v4_toml).expect("parse v4 TOML");
+        assert_eq!(roundtripped, custom);
+
+        let rust_const = custom.to_rust_const("CUSTOM_NET");
+        assert!(rust_const.contains("task_w1: ["));
+        assert!(rust_const.contains("task_b1: ["));
+        assert!(rust_const.contains("task_w2: ["));
+
+        let mut legacy_v3_toml = String::from("version = 3\n");
+        write_i16_matrix_toml(&mut legacy_v3_toml, "w1", &net.w1);
+        write_i32_slice_toml(&mut legacy_v3_toml, "b1", &net.b1);
+        write_i16_matrix_toml(&mut legacy_v3_toml, "macro_w", &net.macro_w);
+        write_i32_slice_toml(&mut legacy_v3_toml, "macro_b", &net.macro_b);
+        write_i16_matrix_toml(&mut legacy_v3_toml, "form_w", &net.form_w);
+        write_i32_slice_toml(&mut legacy_v3_toml, "form_b", &net.form_b);
+        write_i16_slice_toml(&mut legacy_v3_toml, "target_w", &net.target_w);
+
+        let loaded_v3 =
+            TacticalPolicyNet::from_toml_str(&legacy_v3_toml).expect("legacy v3 TOML must load");
+        assert_eq!(loaded_v3.task_w1, DEFAULT_TASK_W1);
+        assert_eq!(loaded_v3.task_b1, DEFAULT_TASK_B1);
+        assert_eq!(loaded_v3.task_w2, DEFAULT_TASK_W2);
+        assert_eq!(loaded_v3, net);
+
+        let mut partial_toml = legacy_v3_toml;
+        write_i16_slice_toml(&mut partial_toml, "task_w2", &custom.task_w2);
+        assert!(
+            TacticalPolicyNet::from_toml_str(&partial_toml).is_err(),
+            "partial task_* weight tables must return an error"
+        );
     }
 }

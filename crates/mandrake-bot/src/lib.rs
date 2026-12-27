@@ -53,10 +53,12 @@ pub use plan::{
     detect_third_party_opportunity, select_doctrine, update_game_plan,
 };
 pub use policy::{
-    FormationChoice, MASKED_LOGIT, MacroAction, POLICY_FEATURES, POLICY_FORMATIONS, POLICY_HIDDEN,
-    POLICY_MACRO_ACTIONS, POLICY_Q8_ONE, POLICY_TARGET_FEATURES, PolicyEvaluation,
-    TacticalPolicyNet, extract_policy_features, extract_target_features, has_active_objective_flag,
-    is_lmoth_endgame_override, select_primary_objective_flag,
+    DEFAULT_TASK_B1, DEFAULT_TASK_W1, DEFAULT_TASK_W2, FormationChoice, MASKED_LOGIT, MacroAction,
+    POLICY_FEATURES, POLICY_FORMATIONS, POLICY_HIDDEN, POLICY_MACRO_ACTIONS, POLICY_Q8_ONE,
+    POLICY_TARGET_FEATURES, POLICY_TASK_FEATURES, POLICY_TASK_HIDDEN, PolicyEvaluation,
+    TacticalPolicyNet, TaskFeatureCtx, extract_policy_features, extract_target_features,
+    extract_task_features_view, has_active_objective_flag, is_lmoth_endgame_override,
+    select_primary_objective_flag,
 };
 pub use rng::BotRng;
 pub use roles::{
