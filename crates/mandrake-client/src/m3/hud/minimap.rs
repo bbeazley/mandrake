@@ -230,6 +230,18 @@ pub(super) fn minimap_unit_dot_color(team: i16, local_team: i16, controllable: b
     }
 }
 
+pub(super) fn minimap_unit_dot_color_for_state(
+    state: &M3HudState,
+    team: i16,
+    controllable: bool,
+) -> [u8; 3] {
+    if state.observer_minimap {
+        state.team_color(team)
+    } else {
+        minimap_unit_dot_color(team, state.local_team, controllable)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rasterize_minimap_flag_blip(
     rgba: &mut [u8],

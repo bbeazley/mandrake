@@ -186,11 +186,50 @@ fn modern_left_click_enemy_inspects_never_attacks() {
             cursor: (50, 50),
             ..Default::default()
         });
-        assert_eq!(
-            m.update(&up, &mut w, &mut sel),
-            Outcome::Released(State::BandArmed)
-        );
+        assert_eq!(m.update(&up, &mut w, &mut sel), Outcome::None);
         assert!(m.looking());
+    }
+}
+
+#[test]
+fn modern_left_click_look_unit_with_cursor_motion_preserves_look_selection() {
+    for rules in [SelectionRules::MYTH2, SelectionRules::TFL] {
+        let mut m = modern_machine(rules);
+        let mut b = ActionBuilder::default();
+        let mut sel = vec![10];
+        let mut w = World {
+            target: Some(PressTarget::Unit(MonsterPick::enemy(99))),
+            ..Default::default()
+        };
+
+        let down = b.poll(PollState {
+            cursor: (50, 50),
+            left: true,
+            ..Default::default()
+        });
+        assert_eq!(m.update(&down, &mut w, &mut sel), Outcome::None);
+        assert_eq!(m.state(), State::Consumed);
+        assert!(m.looking());
+        assert_eq!(sel, vec![99]);
+
+        let drag = b.poll(PollState {
+            cursor: (58, 56),
+            left: true,
+            ..Default::default()
+        });
+        assert_eq!(m.update(&drag, &mut w, &mut sel), Outcome::None);
+        assert_eq!(m.state(), State::Consumed);
+        assert!(m.looking());
+        assert_eq!(sel, vec![99]);
+
+        let up = b.poll(PollState {
+            cursor: (58, 56),
+            ..Default::default()
+        });
+        assert_eq!(m.update(&up, &mut w, &mut sel), Outcome::None);
+        assert_eq!(m.state(), State::Idle);
+        assert!(m.looking());
+        assert_eq!(sel, vec![99]);
     }
 }
 

@@ -151,10 +151,13 @@ impl SelectionMachine {
                     self.select_nothing(selection);
                     self.adjust(selection, p.id, Adjust::Toggle);
                     self.look = true;
-                } else if !shift && !alt {
-                    self.select_nothing(selection);
+                    self.state = State::Consumed;
+                } else {
+                    if !shift && !alt {
+                        self.select_nothing(selection);
+                    }
+                    self.state = State::BandArmed;
                 }
-                self.state = State::BandArmed;
                 Outcome::None
             }
             PressTarget::Ground { .. } | PressTarget::Model { .. } | PressTarget::Nothing => {

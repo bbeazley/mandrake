@@ -760,15 +760,18 @@ impl M3GpuScene {
             self.scratch_selection_units.clear();
             if any_unit_ring {
                 let local_team = hud_state.local_team;
+                let vis_team = if hud_state.observer_minimap {
+                    -1
+                } else {
+                    local_team
+                };
                 let is_mp = hud_state.is_multiplayer;
                 self.scratch_unit_selection_extras.clear();
                 if let Some(snap) = snapshot {
                     self.scratch_unit_selection_extras.extend(
                         snap.monsters
                             .iter()
-                            .filter(|m| {
-                                m.active && !monster_is_hidden_submerged_enemy(m, local_team)
-                            })
+                            .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m, vis_team))
                             .map(|m| UnitSelectionExtra {
                                 mana_fraction: m.mana_fraction,
                                 floats: m.floats,
@@ -781,7 +784,7 @@ impl M3GpuScene {
                 let extras_aligned =
                     self.scratch_unit_selection_extras.len() == hud_state.units.len();
                 for (idx, u) in hud_state.units.iter().enumerate() {
-                    if u.is_ambient || (local_team >= 0 && u.submerged && u.team != local_team) {
+                    if u.is_ambient || (vis_team >= 0 && u.submerged && u.team != vis_team) {
                         continue;
                     }
                     let extra = if extras_aligned {
@@ -796,8 +799,7 @@ impl M3GpuScene {
                         }
                     };
                     let show_status_bars = self.show_all_status_bars
-                        && local_team >= 0
-                        && u.team == local_team
+                        && (vis_team < 0 || u.team == local_team)
                         && extra.alive
                         && u.health_fraction > 0.0;
                     if !(u.selected || u.hovered || show_status_bars) {
@@ -1642,7 +1644,11 @@ impl M3GpuScene {
             shadow_frustum: &shadow_frustum,
             sim_tick,
             frame_id,
-            local_team: hud_state.local_team,
+            local_team: if hud_state.observer_minimap {
+                -1
+            } else {
+                hud_state.local_team
+            },
             rewound,
             static_cache_hit,
             ragdolls: ragdolls.as_deref_mut(),

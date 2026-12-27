@@ -211,6 +211,18 @@ impl TflHudSetup {
     }
 }
 
+pub(crate) fn local_team_eliminated(sim: &mandrake_tfl_sim::TflSim) -> bool {
+    sim.game_mode == 1
+        && (sim.local_player() < 0
+            || sim
+                .local_team()
+                .ok()
+                .flatten()
+                .and_then(|t| usize::try_from(t).ok())
+                .and_then(|ti| sim.statistics.team_data.get(ti))
+                .is_some_and(|d| d.flags & 1 != 0))
+}
+
 fn style_codes(text: &[u8]) -> Vec<u8> {
     let mut out = text.to_vec();
     for i in 0..out.len().saturating_sub(1) {
@@ -382,6 +394,7 @@ pub(crate) struct TflHud {
     paused: bool,
     translucent: bool,
     trading: Option<i32>,
+    local_team_eliminated: bool,
 }
 
 #[derive(Default)]
@@ -474,6 +487,7 @@ impl TflHud {
             paused: false,
             translucent: false,
             trading: None,
+            local_team_eliminated: false,
         }
     }
 
@@ -913,16 +927,28 @@ impl TflHud {
         self.set_selection(selection);
     }
 
+    pub(crate) fn set_local_team_eliminated(&mut self, eliminated: bool) {
+        self.local_team_eliminated = eliminated;
+    }
+
+    fn effective_rules(&self) -> Option<TflBlipRules> {
+        self.setup
+            .rules
+            .map(|r| r.with_local_team_eliminated(self.local_team_eliminated))
+    }
+
     pub(crate) fn update(&mut self, view: &WorldView) {
         self.advance_tick(view.tick);
-        if let (Some(m), Some(rules)) = (self.map.as_mut(), self.setup.rules) {
+        let rules = self.effective_rules();
+        if let (Some(m), Some(rules)) = (self.map.as_mut(), rules) {
             m.update(view, &rules);
         }
     }
 
     pub(crate) fn update_owned(&mut self, view: WorldView) {
         self.advance_tick(view.tick);
-        if let (Some(m), Some(rules)) = (self.map.as_mut(), self.setup.rules) {
+        let rules = self.effective_rules();
+        if let (Some(m), Some(rules)) = (self.map.as_mut(), rules) {
             m.update_owned(view, &rules);
         }
     }

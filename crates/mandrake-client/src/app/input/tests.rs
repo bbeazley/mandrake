@@ -523,6 +523,7 @@ fn minimap_test_app() -> (ClientApp, (i32, i32), (i32, i32)) {
                 game_options: 0,
                 local_team: 0,
                 local_player: 0,
+                local_team_eliminated: false,
                 team_mode: false,
                 solo_replay: false,
                 allied_selectable: false,

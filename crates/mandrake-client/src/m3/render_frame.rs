@@ -88,8 +88,9 @@ impl M3WindowApp {
             if mode == SELECTION_MODE_SPECIAL || mode == SELECTION_MODE_ATTACK_GROUND {
                 return M3CursorKind::Attack;
             }
-            let local_team = self.local_team_index();
+            let local_team = self.view_team_index();
             if local_team >= 0
+                && !self.selection_machine.looking()
                 && !self.selected_unit_ids.is_empty()
                 && let Some(hovered_id) = self.hovered_monster_id
                 && let Some(snap) = self.latest_snapshot.as_ref()

@@ -1579,7 +1579,7 @@ impl M3WindowApp {
     }
 
     pub(super) fn update_hover(&mut self, x: f32, y: f32) {
-        let local_team = self.local_team_index();
+        let local_team = self.view_team_index();
         let Some(snap) = self.latest_snapshot.as_ref() else {
             return;
         };
@@ -1667,7 +1667,7 @@ impl M3WindowApp {
             self.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL;
         let was_formation_mode =
             self.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION;
-        let local_team = self.local_team_index();
+        let local_team = self.view_team_index();
         let (outcome, picked_interactive) = {
             let mut world = M3SelectionWorld {
                 archive: &self.map.archive,

@@ -517,6 +517,10 @@ impl TflReplay {
 
     pub(crate) fn observer(&self) -> bool {
         self.observer
+            || self
+                .sim
+                .as_ref()
+                .is_some_and(crate::tfl_hud::local_team_eliminated)
     }
 
     pub(crate) fn sim(&self) -> Option<&TflSim> {

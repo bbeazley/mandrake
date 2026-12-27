@@ -17,8 +17,8 @@ use crate::ui_scale::{UiScale, UiScaleMode};
 use super::effects::{M3GroundMarkerKind, m3_marker_kind_for_slot};
 use super::game_scene::*;
 use super::hud_sync::{
-    END_CELEBRATION_TICKS, M3EndGame, M3EntryFade, compute_script_fade,
-    selected_summary_from_snapshot_with_players, sync_m3_hud_flags,
+    END_CELEBRATION_TICKS, M3EndGame, M3EntryFade, compute_script_fade, m3_local_team_eliminated,
+    selected_summary_from_snapshot_with_players, sync_m3_hud_flags, sync_m3_observer_minimap,
     team_vitality_pct_from_snapshot,
 };
 use super::input::{
@@ -30,6 +30,20 @@ use super::picking::{facing_angle_between, monster_is_hidden_submerged_enemy, wo
 impl M3WindowApp {
     pub(super) fn local_team_index(&self) -> i16 {
         self.sim.as_ref().map_or(0, M3Sim::local_player_team)
+    }
+
+    pub(super) fn view_team_index(&self) -> i16 {
+        let local_team = self.local_team_index();
+        let is_mp = self.sim.as_ref().is_some_and(M3Sim::is_network_game);
+        let eliminated = self
+            .sim
+            .as_ref()
+            .is_some_and(|s| m3_local_team_eliminated(s, local_team));
+        if local_team < 0 || (is_mp && (self.is_replay || eliminated)) {
+            -1
+        } else {
+            local_team
+        }
     }
 
     pub(super) fn is_network_game(&self) -> bool {
@@ -452,7 +466,7 @@ impl M3WindowApp {
         if self.selected_unit_ids.is_empty() {
             return;
         }
-        let local_team = self.local_team_index();
+        let view_team = self.view_team_index();
         let Some(snap) = self.latest_snapshot.as_ref() else {
             return;
         };
@@ -460,8 +474,8 @@ impl M3WindowApp {
         self.selectable_ids_scratch.clear();
         for m in &snap.monsters {
             if m.active
-                && !monster_is_hidden_submerged_enemy(m, local_team)
-                && (looking || (m.controllable && local_team >= 0 && m.team_index == local_team))
+                && !monster_is_hidden_submerged_enemy(m, view_team)
+                && (looking || (m.controllable && view_team >= 0 && m.team_index == view_team))
             {
                 self.selectable_ids_scratch.insert(m.monster_id);
             }
@@ -490,6 +504,11 @@ impl M3WindowApp {
         if let Some(snap) = self.latest_snapshot.as_ref() {
             let local_team = self.local_team_index();
             let is_mp = self.sim.as_ref().is_some_and(M3Sim::is_network_game);
+            let local_team_eliminated = self
+                .sim
+                .as_ref()
+                .is_some_and(|s| m3_local_team_eliminated(s, local_team));
+            let observer_or_eliminated = self.is_replay || local_team < 0 || local_team_eliminated;
             let alliances = self.sim.as_ref().map_or([0; 16], |s| s.data.alliances);
             self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
             self.hud_state.local_team = local_team;
@@ -498,12 +517,23 @@ impl M3WindowApp {
             if self.marker_tick == 0 {
                 self.hud_state.minimap_blink_tick = snap.tick;
             }
+            sync_m3_observer_minimap(
+                &mut self.hud_state,
+                self.sim.as_ref(),
+                self.net.as_ref().map(|n| n.play.header.players.as_slice()),
+                self.is_replay,
+            );
             sync_m3_hud_flags(&mut self.hud_state, self.sim.as_ref());
             self.hud_state.team_vitality_pct = team_vitality_pct_from_snapshot(snap, local_team);
             let owner_context = if let Some(net) = self.net.as_ref() {
                 let hdr = &net.play.header;
+                let viewer = if observer_or_eliminated {
+                    -1
+                } else {
+                    hdr.local_player
+                };
                 Some((
-                    hdr.local_player,
+                    viewer,
                     (hdr.game_options_flags & mandrake_common::game_options::COOPERATIVE) != 0,
                     hdr.players.as_slice(),
                 ))
@@ -511,7 +541,11 @@ impl M3WindowApp {
                 && sim.is_network_game()
             {
                 let hdr = &sim.data.film.header;
-                let viewer = if self.is_replay { -1 } else { hdr.local_player };
+                let viewer = if observer_or_eliminated {
+                    -1
+                } else {
+                    hdr.local_player
+                };
                 Some((
                     viewer,
                     (hdr.game_options_flags & mandrake_common::game_options::COOPERATIVE) != 0,

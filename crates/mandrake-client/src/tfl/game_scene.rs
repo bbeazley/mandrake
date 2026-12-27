@@ -151,6 +151,9 @@ pub(super) fn steps_on(replay: Option<&TflReplay>, film_end: Option<u32>) -> boo
 }
 
 pub(super) fn live_viewer(sim: &mandrake_tfl_sim::TflSim) -> crate::tfl_hud_selection::Viewer {
+    if crate::tfl_hud::local_team_eliminated(sim) {
+        return crate::tfl_hud_selection::Viewer::FILM;
+    }
     crate::tfl_hud_selection::Viewer {
         player: sim.local_player() as i8,
         team: sim.local_team().ok().flatten().unwrap_or(-1),
@@ -1049,6 +1052,9 @@ impl TflApp {
                     let view = sim.map_or_else(crate::world_view::WorldView::default, |(t, s)| {
                         crate::world_view::tfl::interface_view(s, t)
                     });
+                    if let Some((_, s)) = sim {
+                        hud.set_local_team_eliminated(crate::tfl_hud::local_team_eliminated(s));
+                    }
                     hud.update_owned(view);
                     if let Some((_, s)) = sim {
                         hud.update_scores(s);

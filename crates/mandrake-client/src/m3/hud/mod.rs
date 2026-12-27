@@ -335,6 +335,8 @@ pub struct M3HudState {
     pub bottom_bar_visible: bool,
     pub local_team: i16,
     pub is_multiplayer: bool,
+    pub observer_minimap: bool,
+    pub team_colors: [[u8; 3]; 16],
     pub alliances: [u16; 16],
     pub team_name: String,
     pub team_vitality_pct: u8,
@@ -378,6 +380,8 @@ impl Default for M3HudState {
             bottom_bar_visible: true,
             local_team: 0,
             is_multiplayer: false,
+            observer_minimap: false,
+            team_colors: std::array::from_fn(|i| crate::replay_hud::fallback_team_color(i as i16)),
             alliances: [0; 16],
             team_name: "Light".to_owned(),
             team_vitality_pct: 100,
@@ -399,6 +403,13 @@ impl Default for M3HudState {
 }
 
 impl M3HudState {
+    pub fn team_color(&self, team: i16) -> [u8; 3] {
+        usize::try_from(team)
+            .ok()
+            .and_then(|i| self.team_colors.get(i).copied())
+            .unwrap_or_else(|| crate::replay_hud::fallback_team_color(team))
+    }
+
     pub fn is_allied_with_local(&self, team: i16) -> bool {
         if self.local_team < 0 {
             return false;

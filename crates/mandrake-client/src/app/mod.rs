@@ -250,7 +250,7 @@ pub(crate) struct ClientApp {
     interface_colors: Option<InterfaceColorTable>,
     scenery_objects: scenery::SceneryObjects,
     hud: Option<hud::Hud>,
-    hud_selection: Option<Vec<u32>>,
+    hud_selection: Option<(Vec<u32>, bool)>,
     inventory_cache: render::SelectionInventoryCache,
     minimap: Option<minimap::Minimap>,
     pub(super) minimap_click_location: Option<(i32, i32)>,

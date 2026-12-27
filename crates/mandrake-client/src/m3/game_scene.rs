@@ -27,8 +27,9 @@ use crate::ui_scale::{UiFilter, UiScale, UiScaleMode};
 use super::effects::M3GroundMarkers;
 use super::hud_sync::{
     M3CasualtyTracker, M3EndGame, M3EntryFade, M3HudUnitsSyncCache, M3NotificationStrings,
-    M3UnitNameEntry, initial_m3_hud_state_for_team, load_m3_unit_names,
-    subtitle_tracker_from_snapshot, sync_m3_hud_flags,
+    M3UnitNameEntry, hud_units_from_snapshot_for_team, initial_m3_hud_state_for_team,
+    load_m3_unit_names, subtitle_tracker_from_snapshot, sync_m3_hud_flags,
+    sync_m3_observer_minimap,
 };
 use super::input::{M3RightOrbitDrag, M3SavedCameraPose, M3ScriptedCameraPan, M3SelectionPrompts};
 use super::map::{
@@ -302,6 +303,13 @@ impl M3WindowApp {
             is_mp,
             alliances,
         );
+        sync_m3_observer_minimap(&mut hud_state, sim.as_ref(), None, is_replay);
+        if hud_state.observer_minimap
+            && local_team >= 0
+            && let Some(snap) = latest_snapshot.as_ref()
+        {
+            hud_state.units = hud_units_from_snapshot_for_team(&map.mesh.mesh, snap, &[], None, -1);
+        }
         sync_m3_hud_flags(&mut hud_state, sim.as_ref());
         let iface = crate::interface_config::load(
             args.conf.as_deref(),
@@ -520,6 +528,18 @@ impl M3WindowApp {
             sim.is_network_game(),
             sim.data.alliances,
         );
+        sync_m3_observer_minimap(
+            &mut hud_state,
+            Some(&sim),
+            Some(net.play.header.players.as_slice()),
+            false,
+        );
+        if hud_state.observer_minimap
+            && local_team >= 0
+            && let Some(snap) = latest_snapshot.as_ref()
+        {
+            hud_state.units = hud_units_from_snapshot_for_team(&map.mesh.mesh, snap, &[], None, -1);
+        }
         sync_m3_hud_flags(&mut hud_state, Some(&sim));
         let iface = crate::interface_config::load(
             args.conf.as_deref(),

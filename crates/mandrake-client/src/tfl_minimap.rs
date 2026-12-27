@@ -43,6 +43,18 @@ impl TflBlipRules {
             ..self
         }
     }
+
+    pub(crate) fn with_local_team_eliminated(self, eliminated: bool) -> Self {
+        if !self.solo && eliminated {
+            Self {
+                observer: true,
+                fog: false,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
 }
 
 pub(crate) fn blip_color(m: &BlipMonster, rules: &TflBlipRules) -> Option<usize> {
@@ -147,9 +159,7 @@ pub(crate) fn blip_colors(
         let mut c: Vec<_> = (0..NET_BLIP_COLORS)
             .map(|k| interface(NET_BLIP_COLOR_BASE + k))
             .collect();
-        if rules.observer {
-            c.extend_from_slice(player_colors);
-        }
+        c.extend_from_slice(player_colors);
         c
     }
 }
@@ -250,6 +260,7 @@ pub(crate) struct TflOverheadMap {
     sight: ViewSight,
     tick: u32,
     drawn_at: Option<u32>,
+    was_observer: bool,
     revision: u64,
     state_revision: u64,
     held: bool,
@@ -361,6 +372,7 @@ impl TflOverheadMap {
             sight: ViewSight::all_seen(cells, &[]),
             tick: 0,
             drawn_at: None,
+            was_observer: false,
             revision: 0,
             state_revision: 0,
             held: false,
@@ -566,6 +578,11 @@ impl TflOverheadMap {
     ) -> bool {
         self.tick = tick;
         self.state_revision = self.state_revision.wrapping_add(1);
+        if rules.observer != self.was_observer {
+            self.was_observer = rules.observer;
+            self.drawn_at = None;
+            self.map.redraw();
+        }
         let blips_sight_owned = match sight {
             Some(s) if !rules.observer => {
                 self.sight = s;
@@ -1144,7 +1161,92 @@ mod tests {
         assert_eq!(colors.len(), 8);
         assert_eq!(colors[5], [11; 3]);
         assert_eq!(colors[6..], [[1, 2, 3], [4, 5, 6]]);
-        assert_eq!(blip_colors(&live, &[], &[[1, 2, 3]], &interface).len(), 6);
+        let live_colors = blip_colors(&live, &[], &[[1, 2, 3]], &interface);
+        assert_eq!(live_colors.len(), 7);
+        assert_eq!(live_colors[6..], [[1, 2, 3]]);
+    }
+
+    #[test]
+    fn eliminated_net_team_switches_tfl_minimap_to_player_colors_and_lifts_fog() {
+        let interface = |i: usize| [i as u8 * 10; 3];
+        let player_colors = [[0x11, 0x88, 0xff], [0xff, 0x33, 0x22], [0x22, 0xcc, 0x44]];
+        let initial_rules = TflBlipRules {
+            solo: false,
+            local_team: 0,
+            local_player: Some(0),
+            fog: true,
+            observer: false,
+        };
+        let blips_palette = blip_colors(&initial_rules, &[], &player_colors, &interface);
+        assert_eq!(blips_palette.len(), NET_BLIP_COLORS + player_colors.len());
+
+        let mut shading = vec![0x0010_2030; 256];
+        let mut slots = Vec::new();
+        for (k, c) in blips_palette.iter().enumerate() {
+            let slot = (250 - k) as u8;
+            slots.push(slot);
+            shading[slot as usize] = u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
+        }
+        let mut m = TflOverheadMap::from_pixels(
+            vec![7u8; 256 * 200],
+            (256, 200),
+            shading,
+            slots,
+            (64, 50),
+            MESH_FLAG_LARGE_MAP,
+        );
+        m.set_team_players(vec![Some(0), Some(1), Some(2)]);
+        m.set_shown(true);
+        for _ in 0..15 {
+            m.tick();
+        }
+
+        let mut sight = ViewSight::all_seen((64, 50), &[(8 << 10, 8 << 10)]);
+        sight.visible.fill(0);
+        sight.explored.fill(false);
+        let team1_unit = tfl_blip(10, (20 << 10, 20 << 10), 1, 1, 0, 0);
+        let team2_unit = tfl_blip(11, (40 << 10, 30 << 10), 2, 2, 0, 0);
+        let team2_flag = BlipFlag {
+            kind: 0,
+            hidden_on_overhead: false,
+            team: 2,
+            number: -1,
+            taken_mask: 0,
+            position: (32 << 10, 25 << 10),
+        };
+        let view = WorldView {
+            tick: 10,
+            blips: vec![team1_unit, team2_unit],
+            flag_blips: vec![team2_flag],
+            sight: Some(sight),
+            ..WorldView::default()
+        };
+
+        m.update(&view, &initial_rules);
+        m.frame((1024, 768), None);
+        assert!(m.map.blips.is_empty());
+        assert_eq!(m.map.flag_blips[0].1, 2);
+        assert!(m.map.overlay.iter().all(|&px| px == 0));
+
+        let eliminated_rules = initial_rules.with_local_team_eliminated(true);
+        assert!(eliminated_rules.observer);
+        assert!(!eliminated_rules.fog);
+        let view_after = WorldView { tick: 11, ..view };
+        m.update(&view_after, &eliminated_rules);
+        m.frame((1024, 768), None);
+
+        assert_eq!(
+            m.map.blips,
+            vec![
+                (10, (NET_BLIP_COLORS + 1) as i16, (20 << 9, 20 << 9)),
+                (11, (NET_BLIP_COLORS + 2) as i16, (40 << 9, 30 << 9)),
+            ]
+        );
+        assert_eq!(
+            m.map.flag_blips,
+            vec![(0, (NET_BLIP_COLORS + 2) as i16, (32 << 9, 25 << 9))]
+        );
+        assert!(m.map.overlay.contains(&7));
     }
 
     #[test]

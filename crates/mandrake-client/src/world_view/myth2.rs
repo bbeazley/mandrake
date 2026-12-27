@@ -38,6 +38,7 @@ struct DrawnWorldCacheKey {
     fade_records_len: usize,
     object_history_len: usize,
     local_player: i16,
+    local_team_eliminated: bool,
     mode: i16,
     game_type: i16,
     game_options: u32,
@@ -68,6 +69,7 @@ impl DrawnWorldCacheKey {
             fade_records_len: w.fade_records.len(),
             object_history_len: w.object_history.len(),
             local_player: w.local_player,
+            local_team_eliminated: local_team_eliminated(w),
             mode: w.mode,
             game_type: w.game_type,
             game_options: w.game_options,
@@ -714,10 +716,15 @@ pub(crate) fn header(sim: &Simulation) -> WorldView {
 }
 
 pub(crate) fn game(sim: &Simulation) -> ViewGame {
+    let local_team = if local_team_eliminated(&sim.engine) {
+        -1
+    } else {
+        sim.engine.local_team()
+    };
     let context = mandrake_view::selection::state::GameContext {
         game_mode: sim.engine.mode as u16,
         game_type: sim.engine.game_type as u16,
-        local_team: sim.engine.local_team(),
+        local_team,
         local_player: sim.engine.local_player as i8,
         controllable_flag: sim
             .engine
@@ -739,8 +746,13 @@ fn underwater_game(sim: &Simulation) -> media::UnderwaterGame {
         .map_or(mandrake_sim::players::COMMAND_LINE_GAME_OPTIONS, |s| {
             s.options
         });
+    let local_team = if local_team_eliminated(&sim.engine) {
+        -1
+    } else {
+        sim.engine.local_team()
+    };
     media::UnderwaterGame {
-        local_team: sim.engine.local_team(),
+        local_team,
         mode: sim.engine.mode,
         game_options_high: (options >> 16) as u16,
     }
@@ -923,10 +935,15 @@ impl UnitPose for UnitEntity {
 
 pub(crate) fn minimap_view(sim: &Simulation) -> Option<MinimapView> {
     let world = &sim.engine;
+    let vis_team = if local_team_eliminated(world) {
+        -1
+    } else {
+        local_team(world)
+    };
     Some(MinimapView {
         visibility: visibility_monsters(world),
         rules: game_blip_rules(world),
-        local_team: local_team(world),
+        local_team: vis_team,
         game_options: world.game_options,
     })
 }
@@ -1036,6 +1053,20 @@ pub fn visibility_monsters(
 
 pub fn local_team(world: &mandrake_sim::engine_rng::EngineWorld) -> i16 {
     world.local_team()
+}
+
+pub fn local_team_eliminated(world: &mandrake_sim::engine_rng::EngineWorld) -> bool {
+    if world.mode != 1 {
+        return false;
+    }
+    let Ok(ti) = usize::try_from(world.local_team()) else {
+        return false;
+    };
+    world
+        .players
+        .teams
+        .get(ti)
+        .is_some_and(|team| team.flags & 1 != 0)
 }
 
 pub fn solo_replay(world: &mandrake_sim::engine_rng::EngineWorld) -> bool {
@@ -1168,6 +1199,7 @@ pub fn game_blip_rules(world: &mandrake_sim::engine_rng::EngineWorld) -> minimap
         game_options: world.game_options,
         local_team: local_team(world),
         local_player: world.local_player,
+        local_team_eliminated: local_team_eliminated(world),
         team_mode: false,
         solo_replay: solo_replay(world),
         allied_selectable: false,

@@ -324,9 +324,14 @@ impl ClientApp {
 
         if let (Some(hud), world) = (self.hud.as_mut(), &self.sim.engine) {
             let ids = &self.selected_unit_ids;
-            if self.hud_selection.as_ref() != Some(ids) {
+            let eliminated = crate::world_view::myth2::local_team_eliminated(world);
+            let cached = self
+                .hud_selection
+                .as_ref()
+                .is_some_and(|(prev_ids, prev_elim)| prev_ids == ids && *prev_elim == eliminated);
+            if !cached {
                 hud.set_selection(world, ids);
-                self.hud_selection = Some(ids.clone());
+                self.hud_selection = Some((ids.clone(), eliminated));
             }
         }
         if let Some(hud) = self.hud.as_mut() {

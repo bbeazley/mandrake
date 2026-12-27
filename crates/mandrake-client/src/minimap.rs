@@ -485,6 +485,7 @@ pub struct BlipRules {
     pub game_options: u32,
     pub local_team: i16,
     pub local_player: i16,
+    pub local_team_eliminated: bool,
     pub team_mode: bool,
     pub solo_replay: bool,
     pub allied_selectable: bool,
@@ -519,6 +520,7 @@ pub fn blip_type(m: &BlipMonster, rules: &BlipRules, visible: &dyn Fn(i32, i32) 
     if !m.used || m.flag_7_40 {
         return -1;
     }
+    let observer_net = rules.mode == 1 && (rules.local_team == -1 || rules.local_team_eliminated);
     let mut t: i16 = -1;
     if m.class != 5 {
         let e = evaluate_for_selection(m, rules);
@@ -536,15 +538,22 @@ pub fn blip_type(m: &BlipMonster, rules: &BlipRules, visible: &dyn Fn(i32, i32) 
             t = if e & 4 != 0 && !m.flag_7_10 { 4 } else { 1 };
         } else {
             let red = rules.game_options & mandrake_common::game_options::SHOW_ENEMY != 0
-                || (rules.mode == 0 && !rules.solo_replay);
-            if red && m.object_flags & 0x800_0080 == 0 && m.object_33 != 6 {
+                || (rules.mode == 0 && !rules.solo_replay)
+                || observer_net;
+            let hidden_mask = if observer_net || rules.mode == 0 {
+                0x800_0000
+            } else {
+                0x800_0080
+            };
+            if red && m.object_flags & hidden_mask == 0 && m.object_33 != 6 {
                 t = 5;
             }
         }
         if t != -1 && rules.team_mode {
             t = m.team + 4;
         }
-        if rules.game_options & mandrake_common::game_options::LIMITED_VISIBILITY != 0
+        if !observer_net
+            && rules.game_options & mandrake_common::game_options::LIMITED_VISIBILITY != 0
             && !(rules.alliances.teams_are_allied(m.team, rules.local_team)
                 && m.team != rules.local_team)
         {
@@ -665,6 +674,7 @@ pub struct OverheadMap {
     pub explored_only: bool,
     pub tables: [BlipTable; 2],
     pub team_mode: bool,
+    auto_team_mode_switched: bool,
     pub overlay: Vec<u8>,
     pub overlay_w: i32,
     pub overlay_h: i32,
@@ -775,6 +785,7 @@ impl OverheadMap {
             explored_only,
             tables,
             team_mode,
+            auto_team_mode_switched: false,
             overlay: vec![0; (ow * oh) as usize],
             overlay_w: ow,
             overlay_h: oh,
@@ -1061,6 +1072,14 @@ impl OverheadMap {
         rules: &BlipRules,
         vis: &Visibility,
     ) {
+        let mut effective_rules = *rules;
+        if rules.mode == 1 && rules.local_team_eliminated && !self.auto_team_mode_switched {
+            self.team_mode = true;
+            self.auto_team_mode_switched = true;
+            self.blip_tick = -1;
+            self.redraw();
+            effective_rules.team_mode = true;
+        }
         let explored = |cell_x: i32, cell_y: i32| vis.is_explored(cell_x, cell_y);
         self.update_with(
             tick,
@@ -1070,7 +1089,7 @@ impl OverheadMap {
                 center: vis.center,
                 explored: &explored,
             },
-            |m| m.update_blips(monsters, flags, rules, vis),
+            |m| m.update_blips(monsters, flags, &effective_rules, vis),
         );
     }
 
@@ -1552,6 +1571,16 @@ impl Minimap {
         let Some(view) = world.minimap.as_ref() else {
             return;
         };
+        if !view.rules.local_team_eliminated {
+            self.map.auto_team_mode_switched = false;
+        } else if view.rules.mode == 1 && !self.map.auto_team_mode_switched {
+            self.map.team_mode = true;
+            self.map.auto_team_mode_switched = true;
+            self.vis.visible.fill(u32::MAX);
+            self.vis.explored.fill(u32::MAX);
+            self.map.blip_tick = -1;
+            self.map.redraw();
+        }
         let rules = BlipRules {
             team_mode: self.map.team_mode,
             ..view.rules
@@ -2107,6 +2136,7 @@ pub(crate) mod tests {
             game_options: 0x200c_40fc,
             local_team: 0,
             local_player: 0,
+            local_team_eliminated: false,
             team_mode: false,
             solo_replay: false,
             allied_selectable: false,
@@ -2159,6 +2189,7 @@ pub(crate) mod tests {
                 },
             ],
             team_mode: false,
+            auto_team_mode_switched: false,
             overlay: vec![1; 150 * 150],
             overlay_w: 150,
             overlay_h: 150,
@@ -2278,6 +2309,7 @@ pub(crate) mod tests {
             game_options: 0,
             local_team: 1,
             local_player: 1,
+            local_team_eliminated: false,
             team_mode: false,
             solo_replay: false,
             allied_selectable: false,
@@ -2531,5 +2563,124 @@ pub(crate) mod tests {
         mm.map.flag_blips[0].1 = 4;
         let k_flag_color = MinimapFrameKey::of(&mm, 32, 32, (640, 480), (0, 0), 0, &cam);
         assert_ne!(k0, k_flag_color);
+    }
+
+    #[test]
+    fn eliminated_local_team_auto_switches_minimap_to_team_colors_and_reveals_visibility() {
+        let base_rules = BlipRules {
+            mode: 1,
+            game_type: 0,
+            game_options: mandrake_common::game_options::LIMITED_VISIBILITY,
+            local_team: 0,
+            local_player: 0,
+            local_team_eliminated: false,
+            team_mode: false,
+            solo_replay: false,
+            allied_selectable: false,
+            alliances: Default::default(),
+        };
+        let start = MinimapStart {
+            mesh_cells: (32, 32),
+            team_colors: vec![
+                [0x1100, 0x8800, 0xff00],
+                [0xff00, 0x4400, 0x1100],
+                [0x2200, 0xff00, 0x5500],
+            ],
+            team_mode: false,
+            view: MinimapView {
+                visibility: Vec::new(),
+                rules: base_rules,
+                local_team: 0,
+                game_options: base_rules.game_options,
+            },
+        };
+        let rgba = vec![0x80u8; 32 * 32 * 4];
+        let mut mm = Minimap::from_rgba(&rgba, 32, 32, MESH_FLAG_EXPLORED_MAP, &start, (1024, 768))
+            .expect("minimap");
+        mm.map.state = MapState::Shown;
+        mm.map.transparency = (0x4000, 0);
+
+        let team1_submerged = BlipMonster {
+            used: true,
+            team: 1,
+            owner: 1,
+            object: 101,
+            object_flags: 0x80,
+            position: (8 << 9, 8 << 9),
+            ..Default::default()
+        };
+        let team2_enemy = BlipMonster {
+            used: true,
+            team: 2,
+            owner: 2,
+            object: 102,
+            position: (24 << 9, 24 << 9),
+            ..Default::default()
+        };
+        let hidden_ambient = BlipMonster {
+            used: true,
+            flag_9_10: true,
+            definition_flags: 0x1_0000,
+            team: 2,
+            owner: -1,
+            object: 103,
+            position: (12 << 9, 12 << 9),
+            ..Default::default()
+        };
+        let owned_flag = BlipFlag {
+            kind: 0,
+            hidden_on_overhead: false,
+            team: 2,
+            number: -1,
+            taken_mask: 0,
+            position: (16 << 9, 16 << 9),
+        };
+
+        let mut world = WorldView {
+            tick: 1,
+            blips: vec![team1_submerged, team2_enemy, hidden_ambient],
+            flag_blips: vec![owned_flag],
+            minimap: Some(MinimapView {
+                visibility: Vec::new(),
+                rules: base_rules,
+                local_team: 0,
+                game_options: base_rules.game_options,
+            }),
+            ..WorldView::default()
+        };
+        mm.update(&world, 1, (1024, 768));
+        assert!(!mm.map.team_mode);
+        assert!(!mm.vis.is_visible(24, 24));
+        assert!(mm.map.blips.is_empty());
+        assert_eq!(mm.map.flag_blips, vec![(0, 5, (16 << 9, 16 << 9))]);
+
+        world.tick = 2;
+        world.minimap.as_mut().unwrap().rules.local_team_eliminated = true;
+        world.minimap.as_mut().unwrap().local_team = -1;
+        mm.update(&world, 2, (1024, 768));
+
+        assert!(mm.map.team_mode);
+        assert!(mm.vis.is_visible(8, 8));
+        assert!(mm.vis.is_visible(24, 24));
+        assert!(mm.vis.is_explored(8, 8));
+        assert!(mm.vis.is_explored(24, 24));
+        assert_eq!(
+            mm.map.blips,
+            vec![(101, 5, (8 << 9, 8 << 9)), (102, 6, (24 << 9, 24 << 9))],
+            "surviving teams must get distinct team color indices without turning hidden ambient animals into blips"
+        );
+        assert_eq!(mm.map.flag_blips, vec![(0, 6, (16 << 9, 16 << 9))]);
+
+        mm.map.team_mode = false;
+        world.tick = 3;
+        mm.update(&world, 3, (1024, 768));
+        assert!(
+            !mm.map.team_mode,
+            "manual team_mode toggle after elimination must not be re-overridden"
+        );
+        assert_eq!(
+            mm.map.blips,
+            vec![(101, 5, (8 << 9, 8 << 9)), (102, 5, (24 << 9, 24 << 9))]
+        );
     }
 }

@@ -37,7 +37,7 @@ pub fn under_media(w: &EngineWorld, i: usize, margin: i32) -> bool {
     if m.object.flags & 0x80 == 0 || w.mode == 0 {
         return false;
     }
-    if w.mode == 1 && w.local_team() == -1 {
+    if w.mode == 1 && (w.local_team() == -1 || crate::world_view::myth2::local_team_eliminated(w)) {
         return false;
     }
     let mut e = evaluate_monster(w, i) & EVAL_ALLIED != 0;

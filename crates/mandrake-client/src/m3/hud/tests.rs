@@ -1667,3 +1667,219 @@ fn sync_m3_hud_flags_filters_hidden_and_tracks_rally_and_ball_records() {
     assert_eq!(state.flags_rev, 2);
     assert_eq!(state.flags[0].color, [0, 255, 0]);
 }
+
+#[test]
+fn observer_minimap_transitions_dots_and_flags_to_team_colors_and_lifts_fog() {
+    use crate::m3::hud_sync::{sync_m3_hud_flags, sync_m3_observer_minimap};
+    use mandrake_m3_sim::scoring::M3PlayerRuntime;
+    use mandrake_m3_sim::{M3Sim, M3TeamRuntime};
+    use mandrake_tag::tfl::GorTagHeader;
+
+    let mesh_id = FourCC(*b"01yu");
+    let cell_count = 32 * 32;
+    let cell_bytes = cell_count * 32;
+    let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + cell_bytes];
+    raw[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+    raw[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+    raw[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+    raw[0x1c..0x20].copy_from_slice(&(cell_bytes as u32).to_be_bytes());
+    let mesh = M3MeshTag::from_bytes(&raw).expect("synthetic M3 mesh");
+    let tag_header = GorTagHeader {
+        name: "test".to_owned(),
+        name_bytes: [0u8; 32],
+        group: FourCC(*b"mesh"),
+        id: mesh_id,
+        reserved: 0,
+        version: 1,
+        unknown_2c: 0,
+        flags: 0,
+        offset: 0,
+        size: raw.len() as u32,
+        user_data: 0,
+    };
+    let archive = TagArchive::from_tfl_tags("test", vec![(tag_header, raw)]);
+    let mut sim =
+        M3Sim::new_solo_with_veterans(&archive, mesh_id, 2, 1, &[]).expect("synthetic M3 sim");
+    sim.mp_state.enabled = true;
+    sim.mp_state.players = vec![
+        M3PlayerRuntime {
+            slot: 0,
+            net_id: 1,
+            captain: 0,
+            team: 0,
+            initial_team: 0,
+            flags: 0,
+            name: "Alice".to_owned(),
+            team_name: "Blue".to_owned(),
+            is_observer: false,
+            is_computer: false,
+            dropped: false,
+            primary_color: [0x2000, 0x8000, 0xf000],
+            secondary_color: [0; 3],
+        },
+        M3PlayerRuntime {
+            slot: 1,
+            net_id: 2,
+            captain: 1,
+            team: 1,
+            initial_team: 1,
+            flags: 0,
+            name: "Bram".to_owned(),
+            team_name: "Gold".to_owned(),
+            is_observer: false,
+            is_computer: false,
+            dropped: false,
+            primary_color: [0xe000, 0xb000, 0x3000],
+            secondary_color: [0; 3],
+        },
+        M3PlayerRuntime {
+            slot: 2,
+            net_id: 3,
+            captain: 2,
+            team: 2,
+            initial_team: 2,
+            flags: 0,
+            name: "Cora".to_owned(),
+            team_name: "Teal".to_owned(),
+            is_observer: false,
+            is_computer: false,
+            dropped: false,
+            primary_color: [0x3000, 0xd000, 0xb000],
+            secondary_color: [0; 3],
+        },
+    ];
+    sim.mp_state.teams = (0..3)
+        .map(|t| M3TeamRuntime {
+            team: t,
+            occupied: true,
+            eliminated: false,
+            unit_trading_applied: false,
+            captain_player: t,
+            initial_players: 1,
+            active_players: 1,
+            score: 0,
+            flags_held: 0,
+            flag_time: 0,
+            best_flags: 0,
+            best_score: 0,
+            best_tick: 0,
+            level_tick: 0,
+            score_tick: 0,
+            numbers_taken: 0,
+            taken_count: 0,
+            trade_budget: 0,
+            trade_rows: Vec::new(),
+        })
+        .collect();
+    sim.mp_state
+        .flags
+        .register_flag(999, None, 1, -1, 0, 0, 10 * 512, 10 * 512);
+    sim.mp_state
+        .flags
+        .register_flag(999, None, 2, -1, 1, 0, 20 * 512, 20 * 512);
+
+    let mut state = M3HudState {
+        overhead_map_visible: true,
+        local_team: 0,
+        is_multiplayer: true,
+        units: vec![
+            M3HudUnit {
+                world_pos: [0.0, 0.0, 0.0],
+                cell_pos: (28.0, 28.0),
+                mons_tag: FourCC(*b"warr"),
+                team: 1,
+                controllable: false,
+                is_ambient: false,
+                submerged: false,
+                selected: false,
+                hovered: false,
+                health_fraction: 1.0,
+                radius_cells: 0.5,
+            },
+            M3HudUnit {
+                world_pos: [0.0, 0.0, 0.0],
+                cell_pos: (6.0, 6.0),
+                mons_tag: FourCC(*b"ghol"),
+                team: 2,
+                controllable: false,
+                is_ambient: false,
+                submerged: true,
+                selected: false,
+                hovered: false,
+                health_fraction: 1.0,
+                radius_cells: 0.5,
+            },
+        ],
+        units_rev: 1,
+        ..M3HudState::default()
+    };
+
+    sync_m3_observer_minimap(&mut state, Some(&sim), None, false);
+    sync_m3_hud_flags(&mut state, Some(&sim));
+    assert!(!state.observer_minimap);
+    assert_eq!(state.team_color(0), [0x20, 0x80, 0xf0]);
+    assert_eq!(state.team_color(1), [0xe0, 0xb0, 0x30]);
+    assert_eq!(state.team_color(2), [0x30, 0xd0, 0xb0]);
+    assert_eq!(
+        minimap_unit_dot_color_for_state(&state, 1, false),
+        [255, 0, 0]
+    );
+    assert_eq!(state.flags[0].color, [255, 0, 0]);
+    assert_eq!(state.flags[1].color, [255, 0, 0]);
+
+    sim.mp_state.teams[0].eliminated = true;
+    sync_m3_observer_minimap(&mut state, Some(&sim), None, false);
+    sync_m3_hud_flags(&mut state, Some(&sim));
+    assert!(state.observer_minimap);
+    assert_eq!(
+        minimap_unit_dot_color_for_state(&state, 1, false),
+        [0xe0, 0xb0, 0x30]
+    );
+    assert_eq!(
+        minimap_unit_dot_color_for_state(&state, 2, false),
+        [0x30, 0xd0, 0xb0]
+    );
+    assert_eq!(state.flags[0].color, [0xe0, 0xb0, 0x30]);
+    assert_eq!(state.flags[1].color, [0x30, 0xd0, 0xb0]);
+
+    if let Ok((device, queue)) = pollster::block_on(crate::headless_render::headless_device(
+        "M3 Observer Minimap",
+    )) {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut hud = M3HudGpu::new(&device, &queue, &archive, &mesh, None, format);
+        let (w, h) = (800u32, 600u32);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("M3 Observer Minimap Target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = Camera::new([0.0, 0.0, 0.0], 20.0, 0.0, 0.5);
+        let ui = UiScale::new(crate::ui_scale::UiScaleMode::Native, w, h);
+
+        state.observer_minimap = false;
+        let mut enc1 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        hud.render(&device, &queue, &mut enc1, &view, ui, None, &camera, &state);
+        queue.submit(std::iter::once(enc1.finish()));
+        assert!(
+            hud.last_minimap_dots.is_empty(),
+            "unseen and submerged enemy units must stay hidden before elimination"
+        );
+
+        state.observer_minimap = true;
+        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        hud.render(&device, &queue, &mut enc2, &view, ui, None, &camera, &state);
+        queue.submit(std::iter::once(enc2.finish()));
+        let dot_colors: Vec<[u8; 3]> = hud.last_minimap_dots.iter().map(|d| d.3).collect();
+        assert_eq!(dot_colors, vec![[0xe0, 0xb0, 0x30], [0x30, 0xd0, 0xb0]]);
+    }
+}

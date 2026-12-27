@@ -160,6 +160,7 @@ impl Clone for EngineIdleModel {
 struct DrawVisibility {
     buffers: minimap::Visibility,
     before_tick: Vec<minimap::VisibilityMonster>,
+    eliminated_revealed: bool,
 }
 
 impl std::fmt::Debug for EngineIdleModel {
@@ -176,12 +177,14 @@ impl EngineIdleModel {
     pub fn new(sim: &Simulation) -> Option<Self> {
         let world = &sim.engine;
         let seers = crate::world_view::myth2::visibility_monsters(world);
+        let eliminated = crate::world_view::myth2::local_team_eliminated(world);
+        let vis_team = if eliminated {
+            -1
+        } else {
+            crate::world_view::myth2::local_team(world)
+        };
         let mut buffers = minimap::Visibility::new(world.mesh_cells.0, world.mesh_cells.1);
-        buffers.build_initial(
-            &seers,
-            crate::world_view::myth2::local_team(world),
-            world.game_options,
-        );
+        buffers.build_initial(&seers, vis_team, world.game_options);
         let visible = std::sync::Arc::new(buffers.visible.clone());
         let mut model = Self {
             collections: std::sync::Arc::new(world.collections.clone()),
@@ -193,6 +196,7 @@ impl EngineIdleModel {
             visibility: Some(Box::new(DrawVisibility {
                 buffers,
                 before_tick: seers,
+                eliminated_revealed: eliminated,
             })),
             visible,
             mesh_cells: world.mesh_cells,
@@ -228,13 +232,24 @@ impl EngineIdleModel {
             return;
         };
         let world = &sim.engine;
+        let eliminated = crate::world_view::myth2::local_team_eliminated(world);
+        if eliminated && !state.eliminated_revealed {
+            state.eliminated_revealed = true;
+            state.buffers.visible.fill(u32::MAX);
+            state.buffers.explored.fill(u32::MAX);
+            self.visible = std::sync::Arc::new(state.buffers.visible.clone());
+        } else if !eliminated {
+            state.eliminated_revealed = false;
+        }
+        let vis_team = if eliminated {
+            -1
+        } else {
+            crate::world_view::myth2::local_team(world)
+        };
         let time = sim.current_tick as i32 - 1;
-        state.buffers.update(
-            time,
-            &state.before_tick,
-            crate::world_view::myth2::local_team(world),
-            world.game_options,
-        );
+        state
+            .buffers
+            .update(time, &state.before_tick, vis_team, world.game_options);
         if time & 0x3f == 0 {
             self.visible = std::sync::Arc::new(state.buffers.visible.clone());
         }

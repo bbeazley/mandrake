@@ -356,14 +356,18 @@ impl M3HudUnitsSyncCache {
         hovered: Option<i16>,
         show_all_status_bars: bool,
     ) {
-        let local_team = hud_state.local_team;
+        let vis_team = if hud_state.observer_minimap {
+            -1
+        } else {
+            hud_state.local_team
+        };
         let snap_key = (
             snapshot_rev,
             snapshot.tick,
             snapshot.monsters.as_ptr() as usize,
             snapshot.monsters.len(),
             prev_snapshot.map(|ps| ps.tick),
-            local_team,
+            vis_team,
         );
         let status_bar_active_alive = show_all_status_bars.then(|| {
             snapshot
@@ -391,7 +395,7 @@ impl M3HudUnitsSyncCache {
                 selected,
                 selected_scratch,
                 hovered,
-                local_team,
+                vis_team,
             );
             if needs_ring_interp {
                 update_hud_unit_ring_positions(
@@ -401,7 +405,7 @@ impl M3HudUnitsSyncCache {
                     snapshot,
                     alpha,
                     show_all_status_bars,
-                    local_team,
+                    vis_team,
                 );
             }
             hud_state.units_rev = hud_state.units_rev.wrapping_add(1).max(1);
@@ -429,7 +433,7 @@ impl M3HudUnitsSyncCache {
                         snapshot,
                         1.0,
                         true,
-                        local_team,
+                        vis_team,
                     );
                 }
                 update_hud_unit_ring_positions(
@@ -439,7 +443,7 @@ impl M3HudUnitsSyncCache {
                     snapshot,
                     alpha,
                     show_all_status_bars,
-                    local_team,
+                    vis_team,
                 );
                 self.ring_alpha_bits = Some(alpha_bits);
                 self.show_all_status_bars = show_all_status_bars;
@@ -456,7 +460,7 @@ impl M3HudUnitsSyncCache {
                 snapshot,
                 1.0,
                 show_all_status_bars || self.show_all_status_bars,
-                local_team,
+                vis_team,
             );
             self.ring_alpha_bits = None;
             self.show_all_status_bars = show_all_status_bars;
@@ -887,7 +891,8 @@ pub(super) fn selected_summary_from_snapshot_with_players(
         .iter()
         .enumerate()
         .map(|(idx, m)| {
-            let is_local_team = local_team >= 0 && m.team_index == local_team;
+            let is_local_team = (local_team >= 0 && m.team_index == local_team)
+                || owner_context.is_some_and(|(viewer_player, _, _)| viewer_player < 0);
             let owner_name = owner_context.and_then(|(viewer_player, is_coop, players)| {
                 let other = m.owner_player >= 0 && m.owner_player != viewer_player;
                 let shared_ai = is_coop && m.team_index != 0;
@@ -1058,6 +1063,90 @@ pub(super) fn initial_m3_hud_state_for_team(
     }
 }
 
+pub(crate) fn m3_local_team_eliminated(sim: &M3Sim, local_team: i16) -> bool {
+    if !sim.is_network_game() || local_team < 0 {
+        return false;
+    }
+    usize::try_from(local_team)
+        .ok()
+        .and_then(|ti| sim.mp_state.teams.get(ti))
+        .filter(|t| t.team == local_team)
+        .or_else(|| sim.mp_state.teams.iter().find(|t| t.team == local_team))
+        .is_some_and(|t| t.eliminated)
+        || sim
+            .mp_state
+            .team_rankings
+            .iter()
+            .any(|tr| tr.team == local_team && tr.eliminated)
+}
+
+pub(crate) fn m3_team_colors(
+    sim: Option<&M3Sim>,
+    net_players: Option<&[mandrake_rec::m3::M3PlayerInfo]>,
+) -> [[u8; 3]; 16] {
+    std::array::from_fn(|ti| {
+        let team_idx = ti as i16;
+        let from_sim = sim.and_then(|s| {
+            let captain_slot = s
+                .mp_state
+                .teams
+                .get(ti)
+                .filter(|t| t.team == team_idx)
+                .or_else(|| s.mp_state.teams.iter().find(|t| t.team == team_idx))
+                .map(|t| t.captain_player)
+                .filter(|&c| c >= 0);
+            let from_captain = captain_slot.and_then(|slot| {
+                s.mp_state
+                    .players
+                    .get(slot as usize)
+                    .or_else(|| s.mp_state.players.iter().find(|p| p.slot as i16 == slot))
+                    .filter(|p| !p.is_observer)
+                    .and_then(|p| crate::replay_hud::rgb16_to_rgb8(&p.primary_color))
+            });
+            from_captain
+                .or_else(|| {
+                    s.mp_state
+                        .players
+                        .iter()
+                        .find(|p| !p.is_observer && p.team == team_idx)
+                        .and_then(|p| crate::replay_hud::rgb16_to_rgb8(&p.primary_color))
+                })
+                .or_else(|| {
+                    s.data
+                        .film
+                        .header
+                        .players
+                        .iter()
+                        .find(|p| !p.is_observer() && p.team == team_idx)
+                        .and_then(|p| crate::replay_hud::rgb16_to_rgb8(&p.primary_color))
+                })
+        });
+        from_sim
+            .or_else(|| {
+                net_players.and_then(|players| {
+                    players
+                        .iter()
+                        .find(|p| !p.is_observer() && p.team == team_idx)
+                        .and_then(|p| crate::replay_hud::rgb16_to_rgb8(&p.primary_color))
+                })
+            })
+            .unwrap_or_else(|| crate::replay_hud::fallback_team_color(team_idx))
+    })
+}
+
+pub(crate) fn sync_m3_observer_minimap(
+    hud_state: &mut M3HudState,
+    sim: Option<&M3Sim>,
+    net_players: Option<&[mandrake_rec::m3::M3PlayerInfo]>,
+    is_replay: bool,
+) {
+    let local_team = hud_state.local_team;
+    let is_mp = sim.is_some_and(M3Sim::is_network_game);
+    let eliminated = sim.is_some_and(|s| m3_local_team_eliminated(s, local_team));
+    hud_state.observer_minimap = local_team < 0 || (is_mp && (is_replay || eliminated));
+    hud_state.team_colors = m3_team_colors(sim, net_players);
+}
+
 pub(crate) fn m3_flag_blip_color(
     number: i16,
     team: i16,
@@ -1085,16 +1174,27 @@ pub(crate) fn m3_flag_blip_color(
     }
 }
 
-pub(super) fn m3_flag_blips_from_sim(sim: &M3Sim, local_team: i16) -> Vec<M3HudFlagBlip> {
+pub(super) fn m3_flag_blips_from_sim(
+    sim: &M3Sim,
+    local_team: i16,
+    observer_minimap: bool,
+    team_colors: &[[u8; 3]; 16],
+) -> Vec<M3HudFlagBlip> {
     if sim.mp_state.flags.records.is_empty() {
         return Vec::new();
     }
-    let local_numbers_taken = if local_team >= 0 {
-        usize::try_from(local_team)
+    let effective_local_team = if observer_minimap { -1 } else { local_team };
+    let local_numbers_taken = if effective_local_team >= 0 {
+        usize::try_from(effective_local_team)
             .ok()
             .and_then(|ti| sim.mp_state.teams.get(ti))
-            .filter(|t| t.team == local_team)
-            .or_else(|| sim.mp_state.teams.iter().find(|t| t.team == local_team))
+            .filter(|t| t.team == effective_local_team)
+            .or_else(|| {
+                sim.mp_state
+                    .teams
+                    .iter()
+                    .find(|t| t.team == effective_local_team)
+            })
             .map_or(0, |t| t.numbers_taken)
     } else {
         0
@@ -1120,7 +1220,7 @@ pub(super) fn m3_flag_blips_from_sim(sim: &M3Sim, local_team: i16) -> Vec<M3HudF
                     .filter(|o| (o.flags & mandrake_m3_sim::physics::OBJ_FLAG_INACTIVE) == 0)
             })
             .map_or((flag.x, flag.y), |o| (o.x, o.y));
-        let obs_color = (local_team < 0 && flag.number < 0 && flag.team >= 0)
+        let obs_color = (effective_local_team < 0 && flag.number < 0 && flag.team >= 0)
             .then(|| {
                 sim.mp_state
                     .players
@@ -1136,12 +1236,18 @@ pub(super) fn m3_flag_blips_from_sim(sim: &M3Sim, local_team: i16) -> Vec<M3HudF
                             .find(|p| !p.is_observer() && p.team == flag.team)
                             .and_then(|p| crate::replay_hud::rgb16_to_rgb8(&p.primary_color))
                     })
+                    .or_else(|| {
+                        usize::try_from(flag.team)
+                            .ok()
+                            .and_then(|ti| team_colors.get(ti).copied())
+                    })
+                    .or_else(|| Some(crate::replay_hud::fallback_team_color(flag.team)))
             })
             .flatten();
         let color = m3_flag_blip_color(
             flag.number,
             flag.team,
-            local_team,
+            effective_local_team,
             local_numbers_taken,
             obs_color,
         );
@@ -1162,7 +1268,12 @@ pub(crate) fn sync_m3_hud_flags(hud_state: &mut M3HudState, sim: Option<&M3Sim>)
         }
         return;
     };
-    let new_flags = m3_flag_blips_from_sim(sim, hud_state.local_team);
+    let new_flags = m3_flag_blips_from_sim(
+        sim,
+        hud_state.local_team,
+        hud_state.observer_minimap,
+        &hud_state.team_colors,
+    );
     if hud_state.flags != new_flags {
         hud_state.flags = new_flags;
         hud_state.flags_rev = hud_state.flags_rev.wrapping_add(1).max(1);
@@ -2011,5 +2122,54 @@ mod tests {
             coop_ai.heading, "Garrick (Warrior)",
             "co-op shared AI monsters on non-zero teams must not carry a human player owner tag"
         );
+
+        unit_names.insert(
+            mons,
+            M3UnitNameEntry {
+                singular: "Warrior".to_owned(),
+                plural: "Warriors".to_owned(),
+                individual_names: vec!["Garrick".to_owned()],
+                flavors: Vec::new(),
+                portrait_tag: None,
+                ammo_icon_tag: Some(FourCC(*b"CI06")),
+            },
+        );
+        let mut snap_with_ammo = snap;
+        snap_with_ammo.monsters[0].ammo_remaining = 3;
+        snap_with_ammo.monsters[1].team_index = 1;
+        snap_with_ammo.monsters[1].ammo_remaining = 5;
+
+        let before_elim_enemy = selected_summary_from_snapshot_with_players(
+            &snap_with_ammo,
+            &[2],
+            &unit_names,
+            0,
+            Some((0, false, &players)),
+        )
+        .unwrap();
+        assert_eq!(before_elim_enemy.heading, "Garrick (Warrior) Damas");
+        assert_eq!(before_elim_enemy.ammo_icon, None);
+
+        let after_elim_enemy = selected_summary_from_snapshot_with_players(
+            &snap_with_ammo,
+            &[2],
+            &unit_names,
+            0,
+            Some((-1, false, &players)),
+        )
+        .unwrap();
+        assert_eq!(after_elim_enemy.heading, "Garrick (Warrior) Damas");
+        assert_eq!(after_elim_enemy.ammo_icon, Some((FourCC(*b"CI06"), 5)));
+
+        let after_elim_former_own = selected_summary_from_snapshot_with_players(
+            &snap_with_ammo,
+            &[1],
+            &unit_names,
+            0,
+            Some((-1, false, &players)),
+        )
+        .unwrap();
+        assert_eq!(after_elim_former_own.heading, "Garrick (Warrior) Connacht");
+        assert_eq!(after_elim_former_own.ammo_icon, Some((FourCC(*b"CI06"), 3)));
     }
 }

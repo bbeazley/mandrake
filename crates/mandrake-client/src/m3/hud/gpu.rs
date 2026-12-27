@@ -196,6 +196,8 @@ pub(super) struct MinimapDotsKey {
     pub(super) units_rev: u64,
     pub(super) visibility_rev: u64,
     pub(super) local_team: i16,
+    pub(super) observer_minimap: bool,
+    pub(super) team_colors: [[u8; 3]; 16],
     pub(super) rect: Rect,
     pub(super) src: [i32; 4],
 }
@@ -303,6 +305,7 @@ pub struct M3HudGpu {
     pub(super) visibility_rev: u64,
     pub(super) last_vis_units_rev: Option<u64>,
     pub(super) last_vis_local_team: Option<i16>,
+    pub(super) last_vis_observer_minimap: Option<bool>,
     pub(super) last_vis_sig: Vec<(i32, i32, i16, bool)>,
     pub(super) vis_sig_scratch: Vec<(i32, i32, i16, bool)>,
     pub(super) white: OverlayImage,
@@ -493,6 +496,7 @@ impl M3HudGpu {
             visibility_rev: 0,
             last_vis_units_rev: None,
             last_vis_local_team: None,
+            last_vis_observer_minimap: None,
             last_vis_sig: Vec::new(),
             vis_sig_scratch: Vec::new(),
             white,
@@ -621,11 +625,19 @@ impl M3HudGpu {
         self.overhead_overlay_rgba.get(idx).copied().unwrap_or(0) > 0
     }
 
-    pub(super) fn sync_visibility(&mut self, units: &[M3HudUnit], units_rev: u64, local_team: i16) {
+    pub(super) fn sync_visibility(
+        &mut self,
+        units: &[M3HudUnit],
+        units_rev: u64,
+        local_team: i16,
+        observer_minimap: bool,
+    ) {
+        let vis_team = if observer_minimap { -1 } else { local_team };
         if units_rev != 0
             && self.visibility_initialized
             && self.last_vis_units_rev == Some(units_rev)
-            && self.last_vis_local_team == Some(local_team)
+            && self.last_vis_local_team == Some(vis_team)
+            && self.last_vis_observer_minimap == Some(observer_minimap)
         {
             return;
         }
@@ -635,7 +647,7 @@ impl M3HudGpu {
         }
         self.vis_sig_scratch.clear();
         for u in units {
-            if u.is_ambient || (local_team >= 0 && u.team != local_team) {
+            if u.is_ambient || (vis_team >= 0 && u.team != vis_team) {
                 continue;
             }
             let stencil = if u.submerged {
@@ -652,12 +664,14 @@ impl M3HudGpu {
         }
         self.last_vis_units_rev = (units_rev != 0).then_some(units_rev);
         if self.visibility_initialized
-            && self.last_vis_local_team == Some(local_team)
+            && self.last_vis_local_team == Some(vis_team)
+            && self.last_vis_observer_minimap == Some(observer_minimap)
             && self.vis_sig_scratch == self.last_vis_sig
         {
             return;
         }
-        self.last_vis_local_team = Some(local_team);
+        self.last_vis_local_team = Some(vis_team);
+        self.last_vis_observer_minimap = Some(observer_minimap);
         std::mem::swap(&mut self.last_vis_sig, &mut self.vis_sig_scratch);
         self.visibility.reset_accumulating();
         let mut sum_owned = (0i32, 0i32);
@@ -690,6 +704,10 @@ impl M3HudGpu {
             None
         };
         self.visibility.commit_frame(center_override);
+        if observer_minimap {
+            self.visibility.visible.fill(u32::MAX);
+            self.visibility.explored.fill(u32::MAX);
+        }
         self.visibility_initialized = true;
         self.visibility_rev = self.visibility_rev.wrapping_add(1);
         if self.overhead_explored_only {
@@ -1572,7 +1590,12 @@ impl M3HudGpu {
             self.console_prompt_key = None;
         }
 
-        self.sync_visibility(&state.units, state.units_rev, state.local_team);
+        self.sync_visibility(
+            &state.units,
+            state.units_rev,
+            state.local_team,
+            state.observer_minimap,
+        );
         if state.overhead_map_visible && self.overhead_explored_only && self.overhead_overlay_dirty
         {
             self.rebuild_explored_overlay(device, queue);
@@ -1721,6 +1744,8 @@ impl M3HudGpu {
                 units_rev: state.units_rev,
                 visibility_rev: self.visibility_rev,
                 local_team,
+                observer_minimap: state.observer_minimap,
+                team_colors: state.team_colors,
                 rect: mm,
                 src: mm_view.src,
             };
@@ -1734,10 +1759,15 @@ impl M3HudGpu {
                 }
                 self.minimap_dots_scratch.clear();
                 for u in &state.units {
-                    if u.is_ambient || (local_team >= 0 && u.submerged && u.team != local_team) {
+                    if u.is_ambient
+                        || (!state.observer_minimap
+                            && local_team >= 0
+                            && u.submerged
+                            && u.team != local_team)
+                    {
                         continue;
                     }
-                    if local_team >= 0 && u.team != local_team {
+                    if !state.observer_minimap && local_team >= 0 && u.team != local_team {
                         let cx = u.cell_pos.0.floor() as i32;
                         let cy = u.cell_pos.1.floor() as i32;
                         if !self.visibility.is_visible(cx, cy) {
@@ -1753,7 +1783,7 @@ impl M3HudGpu {
                         px,
                         py,
                         dot_sz,
-                        minimap_unit_dot_color(u.team, local_team, u.controllable),
+                        minimap_unit_dot_color_for_state(state, u.team, u.controllable),
                     ));
                 }
                 self.minimap_dots_scratch == self.last_minimap_dots

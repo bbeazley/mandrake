@@ -111,7 +111,7 @@ impl ClientApp {
             return;
         }
         crate::unit_anim::follow_renamed(&mut self.selected_unit_ids, &renamed);
-        if let Some(ids) = self.hud_selection.as_mut() {
+        if let Some((ids, _)) = self.hud_selection.as_mut() {
             crate::unit_anim::follow_renamed(ids, &renamed);
         }
         crate::unit_anim::follow_renamed(&mut self.interface.order_hide.units, &renamed);

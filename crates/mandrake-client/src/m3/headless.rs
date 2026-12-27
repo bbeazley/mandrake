@@ -12,7 +12,8 @@ use crate::ui_scale::UiScale;
 use crate::video_capture::{AUDIO_SAMPLES_PER_TICK, CAPTURE_AUDIO_RATE, WavWriter};
 
 use super::hud_sync::{
-    M3CasualtyTracker, compute_script_fade, initial_m3_hud_state_for_team, sync_m3_hud_flags,
+    M3CasualtyTracker, compute_script_fade, hud_units_from_snapshot_for_team,
+    initial_m3_hud_state_for_team, sync_m3_hud_flags, sync_m3_observer_minimap,
 };
 use super::map::{M3Map, init_m3_sim, start_camera};
 use super::ragdoll::M3RagdollManager;
@@ -209,6 +210,13 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
     let alliances = sim_opt.as_ref().map_or([0; 16], |s| s.data.alliances);
     let mut hud_state =
         initial_m3_hud_state_for_team(map, snapshot.as_ref(), local_team, is_mp, alliances);
+    sync_m3_observer_minimap(&mut hud_state, sim_opt.as_ref(), None, is_replay);
+    if hud_state.observer_minimap
+        && local_team >= 0
+        && let Some(snap) = snapshot.as_ref()
+    {
+        hud_state.units = hud_units_from_snapshot_for_team(&map.mesh.mesh, snap, &[], None, -1);
+    }
     sync_m3_hud_flags(&mut hud_state, sim_opt.as_ref());
     hud_state.event_banner = casualty_tracker.current(sim_tick);
     if let Some(snap) = snapshot.as_ref() {
@@ -293,7 +301,7 @@ fn run_m3_video_capture(
     map: &M3Map,
     spec: &crate::video_capture::CaptureSpec,
 ) -> anyhow::Result<()> {
-    let (mut sim_opt, _is_replay) = init_m3_sim(map, args, true);
+    let (mut sim_opt, is_replay) = init_m3_sim(map, args, true);
     let mut ragdolls = args.m3_ragdolls_enabled().then(M3RagdollManager::new);
     let mut casualty_tracker = M3CasualtyTracker::default();
     let observe_units = |sim: &M3Sim, tracker: &mut M3CasualtyTracker| {
@@ -479,6 +487,13 @@ fn run_m3_video_capture(
             is_mp,
             alliances,
         );
+        sync_m3_observer_minimap(&mut hud_state, sim_opt.as_ref(), None, is_replay);
+        if hud_state.observer_minimap
+            && local_team >= 0
+            && let Some(snap) = latest_snapshot.as_ref()
+        {
+            hud_state.units = hud_units_from_snapshot_for_team(&map.mesh.mesh, snap, &[], None, -1);
+        }
         sync_m3_hud_flags(&mut hud_state, sim_opt.as_ref());
         hud_state.event_banner = casualty_tracker.current(current_tick);
         if let Some(snap) = latest_snapshot.as_ref() {

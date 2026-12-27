@@ -325,7 +325,11 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   `Menu::refresh_plugins` to hot-mount and resume the blocked join or replay immediately. Host-side
   peer sharing is strictly opt-in via `--allow-peer-plugin-uploads`, `[plugins] allow_peer_uploads`,
   the launcher Plugins tab toggle, or `plugins.peer_uploads on`.
-- **During play.** A network game pauses only by a stamped command. A dialog doesn't pause it.
+- **During play.** A network game pauses only by a stamped command. A dialog doesn't pause it. When
+  the local team is eliminated in a live multiplayer match across Myth II, The Fallen Lords, and
+  Myth III, the client transitions automatically to observer/film view: the overhead minimap reveals
+  visibility and switches unit and flag blips to distinct team/player colors, and clicking any
+  surviving unit inspects it in the status bar with its owner's name, ammunition, and carried items.
 
 The wire protocol is in [networking.md](networking.md).
 

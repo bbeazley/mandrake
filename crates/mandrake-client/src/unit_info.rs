@@ -130,16 +130,25 @@ pub struct SelectionContext {
     pub mode: i16,
     pub game_options: u32,
     pub replay_type: i32,
+    pub observer_view: bool,
 }
 
 impl SelectionContext {
     pub fn of(world: &EngineWorld, game_options: u32) -> Self {
+        let local_team = world.local_team();
+        let replay_type = world.replay.map_or(0, |r| i32::from(r.mode));
+        let net_observer =
+            world.local_player < 0 || (!world.players.players.is_empty() && local_team == -1);
+        let observer_view = (world.mode == 0 && replay_type != 2)
+            || (world.mode == 1
+                && (net_observer || crate::world_view::myth2::local_team_eliminated(world)));
         Self {
             local_player: world.local_player,
-            local_team: world.local_team(),
+            local_team,
             mode: world.mode,
             game_options,
-            replay_type: world.replay.map_or(0, |r| i32::from(r.mode)),
+            replay_type,
+            observer_view,
         }
     }
 }
@@ -427,7 +436,7 @@ impl UnitInfo {
             };
             let suffix = if m.flags & 0x1000_0000 != 0 {
                 false
-            } else if ctx.mode == 0 && ctx.replay_type != 2 {
+            } else if ctx.observer_view || (ctx.mode == 0 && ctx.replay_type != 2) {
                 owner_suffix()
             } else if m.owner == ctx.local_player
                 || texts[0].as_ref().is_some_and(|t| t.flags_224 & 1 != 0)
@@ -483,7 +492,7 @@ impl UnitInfo {
     ) -> StatusIcon {
         let m = &world.monsters[i];
         let count = world.combat(i).ammunition as i8;
-        if count <= 0 || (m.team != ctx.local_team && ctx.mode != 0) {
+        if count <= 0 || !(m.team == ctx.local_team || ctx.mode == 0 || ctx.observer_view) {
             return StatusIcon::NONE;
         }
         StatusIcon {
@@ -505,7 +514,7 @@ impl UnitInfo {
 
         let m = &world.monsters[i];
         let c = world.combat(i);
-        if c.carried == -1 || (m.team != ctx.local_team && ctx.mode != 0) {
+        if c.carried == -1 || !(m.team == ctx.local_team || ctx.mode == 0 || ctx.observer_view) {
             return StatusIcon::NONE;
         }
         if c.special == -1 {
@@ -1328,5 +1337,83 @@ mod tests {
         assert_eq!(result.len(), 0xff);
         assert!(result.starts_with(b"(AAA"));
         assert!(result.ends_with(b") Br"));
+    }
+
+    #[test]
+    fn eliminated_local_team_shows_owner_name_and_enemy_ammo_and_items() {
+        use mandrake_sim::players::{Player, Team, player_name};
+
+        let coll = FourCC::new(*b"MMZe");
+        let arti = make_artifact_tag(0x1, 3, 0, Some(coll), 17);
+        let mut world = world_with_carried_artifact(arti, 3, 0, 1, 1);
+        world.local_player = 0;
+        world.players.names = vec![player_name(b"Alice"), player_name(b"Bram")];
+        world.players.players = vec![
+            Player {
+                flags: 0,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 1,
+            },
+            Player {
+                flags: 0,
+                field_09: 0,
+                team: 1,
+                field_0b: 0,
+                id: 2,
+            },
+        ];
+        world.players.teams = vec![
+            Team {
+                player: 0,
+                players: 1,
+                flags: 0,
+            },
+            Team {
+                player: 1,
+                players: 1,
+                flags: 0,
+            },
+        ];
+        world.monsters[0].owner = 1;
+        world.monsters[0].team = 1;
+        world.combat_mut(0).ammunition = 5;
+        world.monsters.push(monster_with_owner(0, 0, 0));
+
+        let suppressed_texts = [warrior_texts(b"Dwarf", 1)];
+        let tags = mandrake_tag::TagLookup::empty();
+        let mut cache = UnitTags::default();
+
+        let before_ctx = SelectionContext::of(&world, 0);
+        assert!(!before_ctx.observer_view);
+        assert_eq!(
+            UnitInfo::type_string(&world, &[0], &suppressed_texts, before_ctx),
+            b"(Dwarf)"
+        );
+        assert_eq!(
+            UnitInfo::type_string(&world, &[1], &suppressed_texts, before_ctx),
+            b"(Dwarf)"
+        );
+        let before_info =
+            UnitInfo::from_selection(&world, &[0], &[0], before_ctx, &tags, &mut cache);
+        assert_eq!(before_info.record.ammunition, StatusIcon::NONE);
+        assert_eq!(before_info.record.item, StatusIcon::NONE);
+
+        world.players.teams[0].flags |= 1;
+        let after_ctx = SelectionContext::of(&world, 0);
+        assert!(after_ctx.observer_view);
+        assert_eq!(
+            UnitInfo::type_string(&world, &[0], &suppressed_texts, after_ctx),
+            b"(Dwarf) Bram"
+        );
+        assert_eq!(
+            UnitInfo::type_string(&world, &[1], &suppressed_texts, after_ctx),
+            b"(Dwarf) Alice"
+        );
+        let after_info = UnitInfo::from_selection(&world, &[0], &[0], after_ctx, &tags, &mut cache);
+        assert_eq!(after_info.record.ammunition.count, 5);
+        assert_eq!(after_info.record.item.count, 3);
+        assert_eq!(after_info.record.item.collection, Some(coll));
     }
 }
