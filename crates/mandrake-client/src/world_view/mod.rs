@@ -7,7 +7,7 @@ use mandrake_tag::MonsterSequenceSlot;
 use mandrake_view::selection;
 
 use crate::media;
-use crate::minimap::{BlipMonster, BlipRules, VisibilityMonster};
+use crate::minimap::{BlipFlag, BlipMonster, BlipRules, VisibilityMonster};
 use crate::object_sprites::DrawnObject;
 use crate::render_passes::PassRule;
 use crate::scenery::SceneryObject;
@@ -85,6 +85,7 @@ pub struct WorldView {
     pub origin: [f32; 2],
     pub minimap: Option<MinimapView>,
     pub blips: Vec<BlipMonster>,
+    pub flag_blips: Vec<BlipFlag>,
     pub sight: Option<ViewSight>,
 }
 

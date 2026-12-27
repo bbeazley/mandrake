@@ -1414,4 +1414,256 @@ fn scaled_hud_layer_cache_reuses_unchanged_layer_and_isolates_cursor_and_units_r
     assert_eq!(hud.minimap_dot_scans, 2);
     assert_eq!(hud.minimap_overlay_uploads, 3);
     assert_eq!(hud.scaled_layer_encodes, 4);
+
+    state.flags = vec![M3HudFlagBlip {
+        cell_pos: (16.0, 16.0),
+        is_ball: false,
+        color: [255, 255, 0],
+    }];
+    state.flags_rev = 1;
+    state.minimap_blink_tick = 0;
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.minimap_overlay_uploads, 4);
+    assert_eq!(hud.scaled_layer_encodes, 5);
+
+    state.minimap_blink_tick = 15;
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.minimap_overlay_uploads, 4);
+    assert_eq!(hud.scaled_layer_encodes, 5);
+
+    state.minimap_blink_tick = 16;
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.minimap_overlay_uploads, 5);
+    assert_eq!(hud.scaled_layer_encodes, 6);
+
+    state.flags[0].color = [0, 255, 0];
+    state.flags_rev = 2;
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.minimap_overlay_uploads, 6);
+    assert_eq!(hud.scaled_layer_encodes, 7);
+}
+
+#[test]
+fn m3_flag_blip_colors_and_6x6_masks_clip_and_pulse() {
+    use crate::m3::hud_sync::m3_flag_blip_color;
+
+    assert_eq!(m3_flag_blip_color(2, 0, 1, 0, None), [255, 255, 0]);
+    assert_eq!(m3_flag_blip_color(2, 0, 1, 1 << 0, None), [255, 255, 0]);
+    assert_eq!(m3_flag_blip_color(2, 0, 1, 1 << 2, None), [0, 255, 0]);
+    assert_eq!(m3_flag_blip_color(2, 0, -1, 1 << 2, None), [255, 255, 0]);
+
+    assert_eq!(m3_flag_blip_color(-1, -1, 1, 0, None), [255, 255, 0]);
+    assert_eq!(m3_flag_blip_color(-1, 1, 1, 0, None), [0, 255, 0]);
+    assert_eq!(m3_flag_blip_color(-1, 0, 1, 0, None), [255, 0, 0]);
+    assert_eq!(
+        m3_flag_blip_color(-1, 0, -1, 0, Some([64, 128, 255])),
+        [64, 128, 255]
+    );
+    assert_eq!(m3_flag_blip_color(-1, 0, -1, 0, None), [255, 0, 0]);
+
+    let w = 16i32;
+    let h = 16i32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    assert!(rasterize_minimap_flag_blip(
+        &mut rgba,
+        w,
+        h,
+        8,
+        8,
+        false,
+        false,
+        [255, 255, 0],
+        245,
+    ));
+    let lit_flag_even = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+    assert_eq!(lit_flag_even, 32);
+    assert_eq!(rgba[((8 * w + 8) as usize) * 4 + 3], 0);
+    assert_eq!(rgba[((7 * w + 7) as usize) * 4 + 3], 0);
+    assert_eq!(rgba[((5 * w + 5) as usize) * 4 + 3], 245);
+
+    rgba.fill(0);
+    assert!(rasterize_minimap_flag_blip(
+        &mut rgba,
+        w,
+        h,
+        8,
+        8,
+        false,
+        true,
+        [255, 255, 0],
+        245,
+    ));
+    let lit_flag_odd = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+    assert_eq!(lit_flag_odd, 4);
+    assert_eq!(rgba[((8 * w + 8) as usize) * 4 + 3], 245);
+    assert_eq!(rgba[((7 * w + 7) as usize) * 4 + 3], 245);
+    assert_eq!(rgba[((5 * w + 5) as usize) * 4 + 3], 0);
+
+    rgba.fill(0);
+    assert!(rasterize_minimap_flag_blip(
+        &mut rgba,
+        w,
+        h,
+        8,
+        8,
+        true,
+        false,
+        [0, 255, 0],
+        245,
+    ));
+    let lit_ball_even = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+    assert_eq!(lit_ball_even, 20);
+
+    rgba.fill(0);
+    assert!(rasterize_minimap_flag_blip(
+        &mut rgba,
+        w,
+        h,
+        8,
+        8,
+        true,
+        true,
+        [0, 255, 0],
+        245,
+    ));
+    let lit_ball_odd = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+    assert_eq!(lit_ball_odd, 16);
+
+    rgba.fill(0);
+    assert!(rasterize_minimap_flag_blip(
+        &mut rgba,
+        w,
+        h,
+        1,
+        1,
+        false,
+        false,
+        [255, 0, 0],
+        245,
+    ));
+    let lit_clipped = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+    assert_eq!(lit_clipped, 12);
+}
+
+#[test]
+fn sync_m3_hud_flags_filters_hidden_and_tracks_rally_and_ball_records() {
+    use crate::m3::hud_sync::sync_m3_hud_flags;
+    use mandrake_m3_sim::{M3Sim, M3TeamRuntime};
+    use mandrake_tag::tfl::GorTagHeader;
+
+    let mesh_id = FourCC(*b"01yu");
+    let cell_bytes = 1024 * 32;
+    let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + cell_bytes];
+    raw[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+    raw[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+    raw[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+    raw[0x1c..0x20].copy_from_slice(&(cell_bytes as u32).to_be_bytes());
+    let tag_header = GorTagHeader {
+        name: "test".to_owned(),
+        name_bytes: [0u8; 32],
+        group: FourCC(*b"mesh"),
+        id: mesh_id,
+        reserved: 0,
+        version: 1,
+        unknown_2c: 0,
+        flags: 0,
+        offset: 0,
+        size: raw.len() as u32,
+        user_data: 0,
+    };
+    let archive = TagArchive::from_tfl_tags("test", vec![(tag_header, raw)]);
+    let mut sim =
+        M3Sim::new_solo_with_veterans(&archive, mesh_id, 2, 1, &[]).expect("synthetic M3 sim");
+    sim.mp_state.enabled = true;
+    sim.mp_state.teams = vec![
+        M3TeamRuntime {
+            team: 0,
+            occupied: true,
+            eliminated: false,
+            unit_trading_applied: false,
+            captain_player: 0,
+            initial_players: 1,
+            active_players: 1,
+            score: 0,
+            flags_held: 0,
+            flag_time: 0,
+            best_flags: 0,
+            best_score: 0,
+            best_tick: 0,
+            level_tick: 0,
+            score_tick: 0,
+            numbers_taken: 1 << 1,
+            taken_count: 1,
+            trade_budget: 0,
+            trade_rows: Vec::new(),
+        },
+        M3TeamRuntime {
+            team: 1,
+            occupied: true,
+            eliminated: false,
+            unit_trading_applied: false,
+            captain_player: 1,
+            initial_players: 1,
+            active_players: 1,
+            score: 0,
+            flags_held: 0,
+            flag_time: 0,
+            best_flags: 0,
+            best_score: 0,
+            best_tick: 0,
+            level_tick: 0,
+            score_tick: 0,
+            numbers_taken: 1 << 0,
+            taken_count: 1,
+            trade_budget: 0,
+            trade_rows: Vec::new(),
+        },
+    ];
+    sim.mp_state
+        .flags
+        .register_flag(999, None, -1, 0, 0, 0, 10 * 512, 20 * 512);
+    sim.mp_state
+        .flags
+        .register_flag(999, None, -1, 1, 1, 0, 12 * 512, 24 * 512);
+    sim.mp_state
+        .flags
+        .register_flag(999, Some(FourCC(*b"ball")), 1, -1, 2, 0, 16 * 512, 16 * 512);
+    sim.mp_state
+        .flags
+        .register_flag(999, None, 0, -1, 3, 1, 8 * 512, 8 * 512);
+
+    let mut state = M3HudState {
+        local_team: 0,
+        ..M3HudState::default()
+    };
+    sync_m3_hud_flags(&mut state, Some(&sim));
+    assert_eq!(state.flags_rev, 1);
+    assert_eq!(
+        state.flags,
+        vec![
+            M3HudFlagBlip {
+                cell_pos: (10.0, 20.0),
+                is_ball: false,
+                color: [255, 255, 0],
+            },
+            M3HudFlagBlip {
+                cell_pos: (12.0, 24.0),
+                is_ball: false,
+                color: [0, 255, 0],
+            },
+            M3HudFlagBlip {
+                cell_pos: (16.0, 16.0),
+                is_ball: true,
+                color: [255, 0, 0],
+            },
+        ]
+    );
+
+    sync_m3_hud_flags(&mut state, Some(&sim));
+    assert_eq!(state.flags_rev, 1);
+
+    sim.mp_state.teams[0].numbers_taken |= 1 << 0;
+    sync_m3_hud_flags(&mut state, Some(&sim));
+    assert_eq!(state.flags_rev, 2);
+    assert_eq!(state.flags[0].color, [0, 255, 0]);
 }

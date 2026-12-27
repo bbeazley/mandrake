@@ -182,7 +182,10 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
   `picking.rs` and `mandrake_view::mesh_pick::pick_ground` find the unit or ground under the cursor.
   `attack_click.rs`, `move_marker.rs` and `selection_rules.rs` handle attack clicks, the move
   markers and who may be selected. On the **overhead minimap** (`minimap.rs`, `tfl_minimap.rs`, and
-  `m3/hud/minimap.rs`), players can issue ground move and attack orders directly across Myth II,
+  `m3/hud/minimap.rs`), objective flags and projectile balls render as pulsing 6x6 blips
+  (alternating mask polarity every 16 ticks, colored by ownership or local Flag Rally tag state)
+  between monster blips and the camera frustum outline across Myth II, TFL, and Myth III; players
+  can issue ground move and attack orders directly across Myth II,
   TFL, and Myth III (right-click / drag with `modern_mouse_controls = true`, or `Option +
   Left-Click` in classic mouse controls, plus `Shift` to queue waypoints), and **Shift+drag** on
   the overhead minimap dynamically resizes it (`minimap.rs`: `begin_resize`, `resize_drag`),

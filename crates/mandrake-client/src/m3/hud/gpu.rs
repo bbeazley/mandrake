@@ -177,6 +177,7 @@ pub(super) struct MinimapOverlayKey {
     pub(super) rect: Rect,
     pub(super) src: [i32; 4],
     pub(super) frustum_px: Option<[(i32, i32); 4]>,
+    pub(super) blink_odd: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -195,6 +196,13 @@ pub(super) struct MinimapDotsKey {
     pub(super) units_rev: u64,
     pub(super) visibility_rev: u64,
     pub(super) local_team: i16,
+    pub(super) rect: Rect,
+    pub(super) src: [i32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct MinimapFlagsKey {
+    pub(super) flags_rev: u64,
     pub(super) rect: Rect,
     pub(super) src: [i32; 4],
 }
@@ -306,6 +314,9 @@ pub struct M3HudGpu {
     pub(super) last_minimap_dots: Vec<(i32, i32, i32, [u8; 3])>,
     pub(super) minimap_dots_scratch: Vec<(i32, i32, i32, [u8; 3])>,
     pub(super) last_minimap_dots_key: Option<MinimapDotsKey>,
+    pub(super) last_minimap_flags: Vec<(i32, i32, bool, [u8; 3])>,
+    pub(super) minimap_flags_scratch: Vec<(i32, i32, bool, [u8; 3])>,
+    pub(super) last_minimap_flags_key: Option<MinimapFlagsKey>,
     pub(super) last_minimap_strokes: Vec<MinimapStrokeDraw>,
     pub(super) minimap_strokes_scratch: Vec<MinimapStrokeDraw>,
     pub(super) last_minimap_strokes_key: Option<MinimapStrokesKey>,
@@ -493,6 +504,9 @@ impl M3HudGpu {
             last_minimap_dots: Vec::new(),
             minimap_dots_scratch: Vec::new(),
             last_minimap_dots_key: None,
+            last_minimap_flags: Vec::new(),
+            minimap_flags_scratch: Vec::new(),
+            last_minimap_flags_key: None,
             last_minimap_strokes: Vec::new(),
             minimap_strokes_scratch: Vec::new(),
             last_minimap_strokes_key: None,
@@ -1745,6 +1759,34 @@ impl M3HudGpu {
                 self.minimap_dots_scratch == self.last_minimap_dots
             };
 
+            let flags_key = MinimapFlagsKey {
+                flags_rev: state.flags_rev,
+                rect: mm,
+                src: mm_view.src,
+            };
+            let flags_skipped = (state.flags.is_empty() && self.last_minimap_flags.is_empty())
+                || (state.flags_rev != 0 && self.last_minimap_flags_key == Some(flags_key));
+            let flags_unchanged = if flags_skipped {
+                true
+            } else {
+                self.minimap_flags_scratch.clear();
+                for f in &state.flags {
+                    let (px, py) = map_cell_to_px(f.cell_pos.0, f.cell_pos.1);
+                    if !mm.contains(px, py) {
+                        continue;
+                    }
+                    self.minimap_flags_scratch
+                        .push((px, py, f.is_ball, f.color));
+                }
+                self.minimap_flags_scratch == self.last_minimap_flags
+            };
+            let has_flag_blips = if flags_skipped {
+                !self.last_minimap_flags.is_empty()
+            } else {
+                !self.minimap_flags_scratch.is_empty()
+            };
+            let blink_odd = has_flag_blips && ((state.minimap_blink_tick >> 4) & 1 != 0);
+
             let strokes_key = MinimapStrokesKey {
                 strokes_rev: state.minimap_strokes_rev,
                 rect: mm,
@@ -1806,9 +1848,11 @@ impl M3HudGpu {
                 rect: mm,
                 src: mm_view.src,
                 frustum_px,
+                blink_odd,
             };
             let cache_hit = self.minimap_overlay_key == Some(overlay_key)
                 && dots_unchanged
+                && flags_unchanged
                 && strokes_unchanged
                 && (!self.minimap_overlay_has_content
                     || self
@@ -1819,6 +1863,12 @@ impl M3HudGpu {
             if !cache_hit {
                 if !dots_skipped {
                     std::mem::swap(&mut self.last_minimap_dots, &mut self.minimap_dots_scratch);
+                }
+                if !flags_skipped {
+                    std::mem::swap(
+                        &mut self.last_minimap_flags,
+                        &mut self.minimap_flags_scratch,
+                    );
                 }
                 if !strokes_skipped {
                     std::mem::swap(
@@ -1845,6 +1895,21 @@ impl M3HudGpu {
                         245,
                     );
                     has_minimap_overlay = true;
+                }
+                for &(px, py, is_ball, color) in &self.last_minimap_flags {
+                    if rasterize_minimap_flag_blip(
+                        &mut self.minimap_overlay_rgba,
+                        mm_w,
+                        mm_h,
+                        px - origin.0,
+                        py - origin.1,
+                        is_ball,
+                        blink_odd,
+                        color,
+                        245,
+                    ) {
+                        has_minimap_overlay = true;
+                    }
                 }
                 for &stroke_draw in &self.last_minimap_strokes {
                     match stroke_draw {
@@ -1923,6 +1988,7 @@ impl M3HudGpu {
                 }
             }
             self.last_minimap_dots_key = (state.units_rev != 0).then_some(dots_key);
+            self.last_minimap_flags_key = (state.flags_rev != 0).then_some(flags_key);
             self.last_minimap_strokes_key = (state.minimap_strokes_rev != 0).then_some(strokes_key);
             if self.minimap_overlay_has_content
                 && let Some(img) = self.minimap_overlay_img.as_ref()

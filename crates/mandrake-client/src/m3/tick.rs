@@ -18,7 +18,8 @@ use super::effects::{M3GroundMarkerKind, m3_marker_kind_for_slot};
 use super::game_scene::*;
 use super::hud_sync::{
     END_CELEBRATION_TICKS, M3EndGame, M3EntryFade, compute_script_fade,
-    selected_summary_from_snapshot_with_players, team_vitality_pct_from_snapshot,
+    selected_summary_from_snapshot_with_players, sync_m3_hud_flags,
+    team_vitality_pct_from_snapshot,
 };
 use super::input::{
     M3RightOrbitDrag, M3SavedCameraPose, M3ScriptedCameraPan, axes_nonzero, input_action_from_axes,
@@ -494,6 +495,10 @@ impl M3WindowApp {
             self.hud_state.local_team = local_team;
             self.hud_state.is_multiplayer = is_mp;
             self.hud_state.alliances = alliances;
+            if self.marker_tick == 0 {
+                self.hud_state.minimap_blink_tick = snap.tick;
+            }
+            sync_m3_hud_flags(&mut self.hud_state, self.sim.as_ref());
             self.hud_state.team_vitality_pct = team_vitality_pct_from_snapshot(snap, local_team);
             let owner_context = if let Some(net) = self.net.as_ref() {
                 let hdr = &net.play.header;
@@ -778,6 +783,7 @@ impl M3WindowApp {
 
     pub(super) fn step_observer(&mut self) {
         self.marker_tick = self.marker_tick.wrapping_add(1);
+        self.hud_state.minimap_blink_tick = self.marker_tick;
         self.ground_markers.prune_expired(self.marker_tick);
         self.tick_target_object_highlight();
         self.hud_state.popup = self.popup_tracker.current(self.marker_tick);

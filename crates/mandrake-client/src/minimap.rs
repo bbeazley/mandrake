@@ -377,6 +377,10 @@ pub const BLIP_COLORS: [[u8; 3]; 6] = [
 
 pub const OUTLINE_COLOR: [u8; 3] = BLIP_COLORS[0];
 
+pub const FLAG_BLIP_MASK: [u8; 6] = [0x3f, 0x3f, 0x33, 0x33, 0x3f, 0x3f];
+
+pub const BALL_BLIP_MASK: [u8; 6] = [0x33, 0x33, 0x0c, 0x0c, 0x33, 0x33];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlipTable {
     pub shading: Vec<u32>,
@@ -559,6 +563,43 @@ pub fn blip_type(m: &BlipMonster, rules: &BlipRules, visible: &dyn Fn(i32, i32) 
     t
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlipFlag {
+    pub kind: i16,
+    pub hidden_on_overhead: bool,
+    pub team: i16,
+    pub number: i16,
+    pub taken_mask: u32,
+    pub position: (i32, i32),
+}
+
+pub fn flag_blip_type(f: &BlipFlag, rules: &BlipRules) -> i16 {
+    if f.hidden_on_overhead {
+        return -1;
+    }
+    let effective_team = if f.number != -1 {
+        if rules.local_team >= 0
+            && rules.local_team < 32
+            && (f.taken_mask & (1u32 << (rules.local_team as u32))) != 0
+        {
+            rules.local_team
+        } else {
+            -1
+        }
+    } else {
+        f.team
+    };
+    if effective_team < 0 {
+        2
+    } else if rules.team_mode || (rules.mode == 1 && rules.local_team == -1) {
+        effective_team + 4
+    } else if effective_team == rules.local_team {
+        4
+    } else {
+        5
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapState {
     Hidden,
@@ -642,6 +683,8 @@ pub struct OverheadMap {
     pub view_drop: i32,
     scaled: (i32, i32),
     pub blips: Vec<(i32, i16, (i32, i32))>,
+    pub flag_blips: Vec<(i16, i16, (i32, i32))>,
+    pub blink: u32,
     blip_tick: i32,
     pub true_color_map: Option<Vec<u8>>,
     press: u8,
@@ -750,6 +793,8 @@ impl OverheadMap {
             view_drop: 0,
             scaled: (0, 0),
             blips: Vec::new(),
+            flag_blips: Vec::new(),
+            blink: 0,
             blip_tick: -1,
             true_color_map: None,
             press: 0,
@@ -1012,6 +1057,7 @@ impl OverheadMap {
         frame_w: i32,
         frame_h: i32,
         monsters: &[BlipMonster],
+        flags: &[BlipFlag],
         rules: &BlipRules,
         vis: &Visibility,
     ) {
@@ -1024,7 +1070,7 @@ impl OverheadMap {
                 center: vis.center,
                 explored: &explored,
             },
-            |m| m.update_blips(monsters, rules, vis),
+            |m| m.update_blips(monsters, flags, rules, vis),
         );
     }
 
@@ -1055,6 +1101,7 @@ impl OverheadMap {
         if rebuilt {
             if local - self.stamp_local > 15 {
                 self.stamp_local = local;
+                self.blink = self.blink.wrapping_add(1);
             }
             self.stamp_tick = tick;
             self.rebuild_with(sight.center, sight.explored);
@@ -1075,6 +1122,7 @@ impl OverheadMap {
 
     pub fn redraw(&mut self) {
         self.stamp_local = 0;
+        self.blip_tick = -1;
     }
 
     pub fn draws(&self, view: &OutlineView, frame_origin: (i32, i32)) -> Option<MinimapFrame> {
@@ -1111,6 +1159,25 @@ impl OverheadMap {
                 color,
             });
         }
+        let blink_odd = (self.blink & 1) != 0;
+        for &(kind, t, p) in &self.flag_blips {
+            let Some((x, y)) = self.blip_point(p) else {
+                continue;
+            };
+            let Some(color) = self.table().color(t as usize) else {
+                continue;
+            };
+            push_flag_blip_fills(
+                &mut fills,
+                frame_origin,
+                (left, top),
+                (dw, dh),
+                (x, y),
+                kind,
+                blink_odd,
+                color,
+            );
+        }
         for (a, b) in view.map_or_else(Vec::new, |v| self.outline_segments(v)) {
             for r in gl_line(a, b) {
                 fills.push(Fill {
@@ -1127,13 +1194,26 @@ impl OverheadMap {
         })
     }
 
-    fn update_blips(&mut self, monsters: &[BlipMonster], rules: &BlipRules, vis: &Visibility) {
+    fn update_blips(
+        &mut self,
+        monsters: &[BlipMonster],
+        flags: &[BlipFlag],
+        rules: &BlipRules,
+        vis: &Visibility,
+    ) {
         let visible = |x, y| vis.is_visible(x, y);
         self.blips = monsters
             .iter()
             .filter_map(|m| {
                 let t = blip_type(m, rules, &visible);
                 (t != -1).then_some((m.object, t, m.position))
+            })
+            .collect();
+        self.flag_blips = flags
+            .iter()
+            .filter_map(|f| {
+                let t = flag_blip_type(f, rules);
+                (t != -1).then_some((f.kind, t, f.position))
             })
             .collect();
     }
@@ -1482,6 +1562,7 @@ impl Minimap {
             frame.0,
             frame.1,
             &world.blips,
+            &world.flag_blips,
             &rules,
             &self.vis,
         );
@@ -1571,6 +1652,76 @@ impl OverheadMap {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_flag_blip_fills(
+    fills: &mut Vec<Fill>,
+    frame_origin: (i32, i32),
+    (left, top): (i32, i32),
+    (dw, dh): (i32, i32),
+    (x, y): (i32, i32),
+    kind: i16,
+    blink_odd: bool,
+    color: [u8; 3],
+) {
+    let mask = if kind == 0 {
+        &FLAG_BLIP_MASK
+    } else {
+        &BALL_BLIP_MASK
+    };
+    for (dy, &row_bits) in mask.iter().enumerate() {
+        let py = y - 3 + dy as i32;
+        if py < 0 || py >= dh {
+            continue;
+        }
+        let mut run_start: Option<(i32, i32)> = None;
+        for dx in 0..6i32 {
+            let px = x - 3 + dx;
+            let bit_set = ((row_bits >> dx) & 1) != 0;
+            let active = if blink_odd { !bit_set } else { bit_set };
+            if active && px >= 0 && px < dw {
+                match &mut run_start {
+                    Some((_, len)) => *len += 1,
+                    None => run_start = Some((px, 1)),
+                }
+            } else if let Some((rx, rlen)) = run_start.take() {
+                fills.push(Fill {
+                    rect: [
+                        frame_origin.0 + left + rx,
+                        frame_origin.1 + top + py,
+                        rlen,
+                        1,
+                    ],
+                    color,
+                });
+            }
+        }
+        if let Some((rx, rlen)) = run_start {
+            fills.push(Fill {
+                rect: [
+                    frame_origin.0 + left + rx,
+                    frame_origin.1 + top + py,
+                    rlen,
+                    1,
+                ],
+                color,
+            });
+        }
+    }
+}
+
+fn hash_flag_blips(flags: &[(i16, i16, (i32, i32))]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::fast_hash::FxHasher::default();
+    h.write_usize(flags.len());
+    for &(kind, t, (x, y)) in flags {
+        h.write_i16(kind);
+        h.write_i16(t);
+        h.write_i32(x);
+        h.write_i32(y);
+    }
+    h.finish()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinimapFrameKey {
     tick: u32,
@@ -1592,6 +1743,8 @@ pub struct MinimapFrameKey {
     stamp_local: i32,
     stamp_tick: i32,
     blip_tick: i32,
+    blink_odd: bool,
+    flag_blips_hash: u64,
     last_local: i32,
 }
 
@@ -1636,6 +1789,8 @@ impl MinimapFrameKey {
             stamp_local: m.stamp_local,
             stamp_tick: m.stamp_tick,
             blip_tick: m.blip_tick,
+            blink_odd: (m.blink & 1) != 0,
+            flag_blips_hash: hash_flag_blips(&m.flag_blips),
             last_local: mm.last_local,
         }
     }
@@ -2022,6 +2177,8 @@ pub(crate) mod tests {
             view_drop: 0,
             scaled: (0, 0),
             blips: Vec::new(),
+            flag_blips: Vec::new(),
+            blink: 0,
             blip_tick: -1,
             true_color_map: None,
             press: 0,
@@ -2111,5 +2268,268 @@ pub(crate) mod tests {
         m.explored_only = false;
         m.state = MapState::Shown;
         assert_eq!(m.order_point(820, 30), Some(m.world_point(820, 30)));
+    }
+
+    #[test]
+    fn flag_blip_type_matches_rally_ownership_team_mode_and_hidden_rules() {
+        let base = BlipRules {
+            mode: 1,
+            game_type: 5,
+            game_options: 0,
+            local_team: 1,
+            local_player: 1,
+            team_mode: false,
+            solo_replay: false,
+            allied_selectable: false,
+            alliances: Default::default(),
+        };
+
+        let hidden = BlipFlag {
+            hidden_on_overhead: true,
+            team: 1,
+            number: -1,
+            ..Default::default()
+        };
+        assert_eq!(flag_blip_type(&hidden, &base), -1);
+
+        let rally_untagged = BlipFlag {
+            number: 3,
+            team: 0,
+            taken_mask: 0,
+            ..Default::default()
+        };
+        assert_eq!(flag_blip_type(&rally_untagged, &base), 2);
+
+        let rally_rival_tagged = BlipFlag {
+            taken_mask: 1 << 0,
+            ..rally_untagged
+        };
+        assert_eq!(
+            flag_blip_type(&rally_rival_tagged, &base),
+            2,
+            "rival team tagging a Flag Rally flag must leave it yellow for local_team"
+        );
+
+        let rally_local_tagged = BlipFlag {
+            taken_mask: (1 << 0) | (1 << 1),
+            ..rally_untagged
+        };
+        assert_eq!(flag_blip_type(&rally_local_tagged, &base), 4);
+        assert_eq!(
+            flag_blip_type(
+                &rally_local_tagged,
+                &BlipRules {
+                    team_mode: true,
+                    ..base
+                }
+            ),
+            5
+        );
+
+        let observer = BlipRules {
+            local_team: -1,
+            ..base
+        };
+        assert_eq!(flag_blip_type(&rally_local_tagged, &observer), 2);
+
+        let neutral = BlipFlag {
+            number: -1,
+            team: -1,
+            ..Default::default()
+        };
+        assert_eq!(flag_blip_type(&neutral, &base), 2);
+        assert_eq!(flag_blip_type(&neutral, &observer), 2);
+
+        let own = BlipFlag { team: 1, ..neutral };
+        let enemy = BlipFlag { team: 2, ..neutral };
+        assert_eq!(flag_blip_type(&own, &base), 4);
+        assert_eq!(flag_blip_type(&enemy, &base), 5);
+        assert_eq!(flag_blip_type(&own, &observer), 5);
+        assert_eq!(flag_blip_type(&enemy, &observer), 6);
+
+        let team_mode_rules = BlipRules {
+            team_mode: true,
+            ..base
+        };
+        assert_eq!(flag_blip_type(&own, &team_mode_rules), 5);
+        assert_eq!(flag_blip_type(&enemy, &team_mode_rules), 6);
+    }
+
+    #[test]
+    fn flag_and_ball_masks_clip_pulse_every_16_ticks_and_invalidate_frame_key() {
+        let mut shading = vec![0u32; 256];
+        shading[10] = 0x00ff_ff00;
+        shading[11] = 0x0000_ff00;
+        shading[12] = 0x00ff_0000;
+        let mut index = [0xffu8; 20];
+        index[2] = 10;
+        index[4] = 11;
+        index[5] = 12;
+        let table = BlipTable { shading, index };
+        let mut m = OverheadMap::from_map(
+            vec![1u8; 64 * 64],
+            64,
+            64,
+            [table.clone(), table],
+            (64, 64),
+            0,
+            (640, 480),
+            false,
+        );
+        m.state = MapState::Shown;
+        m.transparency = (0x4000, 0);
+        m.set_zoom(1.0);
+        m.rect = [10, 100, 74, 164];
+
+        let expand_pixels = |fills: &[Fill]| -> Vec<(i32, i32, [u8; 3])> {
+            let mut out = Vec::new();
+            for f in fills {
+                for py in f.rect[1]..f.rect[1] + f.rect[3] {
+                    for px in f.rect[0]..f.rect[0] + f.rect[2] {
+                        out.push((px, py, f.color));
+                    }
+                }
+            }
+            out
+        };
+
+        let mut flag_even = Vec::new();
+        push_flag_blip_fills(
+            &mut flag_even,
+            (0, 0),
+            (100, 10),
+            (64, 64),
+            (20, 20),
+            0,
+            false,
+            [0, 255, 0],
+        );
+        let px_flag_even = expand_pixels(&flag_even);
+        assert_eq!(px_flag_even.len(), 32);
+        assert!(!px_flag_even.contains(&(119, 29, [0, 255, 0])));
+        assert!(!px_flag_even.contains(&(120, 30, [0, 255, 0])));
+        assert!(px_flag_even.contains(&(117, 27, [0, 255, 0])));
+        assert!(px_flag_even.contains(&(122, 32, [0, 255, 0])));
+
+        let mut flag_odd = Vec::new();
+        push_flag_blip_fills(
+            &mut flag_odd,
+            (0, 0),
+            (100, 10),
+            (64, 64),
+            (20, 20),
+            0,
+            true,
+            [0, 255, 0],
+        );
+        let px_flag_odd = expand_pixels(&flag_odd);
+        assert_eq!(
+            px_flag_odd,
+            vec![
+                (119, 29, [0, 255, 0]),
+                (120, 29, [0, 255, 0]),
+                (119, 30, [0, 255, 0]),
+                (120, 30, [0, 255, 0]),
+            ]
+        );
+
+        let mut ball_even = Vec::new();
+        push_flag_blip_fills(
+            &mut ball_even,
+            (0, 0),
+            (100, 10),
+            (64, 64),
+            (20, 20),
+            1,
+            false,
+            [255, 255, 0],
+        );
+        let px_ball_even = expand_pixels(&ball_even);
+        assert_eq!(px_ball_even.len(), 20);
+        assert!(px_ball_even.contains(&(117, 27, [255, 255, 0])));
+        assert!(px_ball_even.contains(&(119, 29, [255, 255, 0])));
+        assert!(!px_ball_even.contains(&(119, 27, [255, 255, 0])));
+
+        let mut ball_odd = Vec::new();
+        push_flag_blip_fills(
+            &mut ball_odd,
+            (0, 0),
+            (100, 10),
+            (64, 64),
+            (20, 20),
+            1,
+            true,
+            [255, 255, 0],
+        );
+        let px_ball_odd = expand_pixels(&ball_odd);
+        assert_eq!(px_ball_odd.len(), 16);
+        assert!(px_ball_odd.contains(&(119, 27, [255, 255, 0])));
+        assert!(!px_ball_odd.contains(&(119, 29, [255, 255, 0])));
+
+        let mut clipped = Vec::new();
+        push_flag_blip_fills(
+            &mut clipped,
+            (0, 0),
+            (100, 10),
+            (10, 10),
+            (1, 1),
+            0,
+            false,
+            [255, 0, 0],
+        );
+        let px_clipped = expand_pixels(&clipped);
+        assert!(!px_clipped.is_empty());
+        for &(px, py, _) in &px_clipped {
+            assert!((100..110).contains(&px), "px={px} out of minimap bounds");
+            assert!((10..20).contains(&py), "py={py} out of minimap bounds");
+        }
+
+        m.blips = vec![(1, 4, (32 << 9, 32 << 9))];
+        m.flag_blips = vec![(0, 2, (32 << 9, 32 << 9))];
+        let outline = OutlineView {
+            from: (20 << 9, 20 << 9),
+            to: (20 << 9, 10 << 9),
+            polygon: vec![[16 << 9, 8 << 9], [24 << 9, 8 << 9], [20 << 9, 16 << 9]],
+        };
+        let frame = m.draws_with(Some(&outline), (0, 0), [1, 2, 3]).unwrap();
+        assert_eq!(frame.fills[0].color, [0, 255, 0]);
+        assert!(frame.fills[1..9].iter().all(|f| f.color == [255, 255, 0]));
+        assert_eq!(frame.fills.last().unwrap().color, [1, 2, 3]);
+
+        let sight = MapSight {
+            center: (32, 32),
+            explored: &|_, _| true,
+        };
+        assert_eq!(m.blink, 0);
+        m.update_with(1, 1, (640, 480), sight, |_| {});
+        assert_eq!(m.blink, 0);
+        m.update_with(15, 15, (640, 480), sight, |_| {});
+        assert_eq!(m.blink, 0);
+        m.update_with(16, 16, (640, 480), sight, |_| {});
+        assert_eq!(m.blink, 1);
+        m.update_with(31, 31, (640, 480), sight, |_| {});
+        assert_eq!(m.blink, 1);
+        m.update_with(32, 32, (640, 480), sight, |_| {});
+        assert_eq!(m.blink, 2);
+
+        let mut mm = Minimap {
+            map: m,
+            vis: Visibility::new(64, 64),
+            last_local: 32,
+            dragging: false,
+        };
+        let cam = mandrake_view::camera::Camera::default();
+        let k0 = MinimapFrameKey::of(&mm, 32, 32, (640, 480), (0, 0), 0, &cam);
+        mm.map.blink = 3;
+        let k_blink = MinimapFrameKey::of(&mm, 32, 32, (640, 480), (0, 0), 0, &cam);
+        assert_ne!(k0, k_blink);
+        mm.map.blink = 2;
+        assert_eq!(
+            k0,
+            MinimapFrameKey::of(&mm, 32, 32, (640, 480), (0, 0), 0, &cam)
+        );
+        mm.map.flag_blips[0].1 = 4;
+        let k_flag_color = MinimapFrameKey::of(&mm, 32, 32, (640, 480), (0, 0), 0, &cam);
+        assert_ne!(k0, k_flag_color);
     }
 }

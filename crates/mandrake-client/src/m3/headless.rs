@@ -11,7 +11,9 @@ use crate::m3_hud::M3ScreenFade;
 use crate::ui_scale::UiScale;
 use crate::video_capture::{AUDIO_SAMPLES_PER_TICK, CAPTURE_AUDIO_RATE, WavWriter};
 
-use super::hud_sync::{M3CasualtyTracker, compute_script_fade, initial_m3_hud_state_for_team};
+use super::hud_sync::{
+    M3CasualtyTracker, compute_script_fade, initial_m3_hud_state_for_team, sync_m3_hud_flags,
+};
 use super::map::{M3Map, init_m3_sim, start_camera};
 use super::ragdoll::M3RagdollManager;
 use super::scene::M3GpuScene;
@@ -207,6 +209,7 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
     let alliances = sim_opt.as_ref().map_or([0; 16], |s| s.data.alliances);
     let mut hud_state =
         initial_m3_hud_state_for_team(map, snapshot.as_ref(), local_team, is_mp, alliances);
+    sync_m3_hud_flags(&mut hud_state, sim_opt.as_ref());
     hud_state.event_banner = casualty_tracker.current(sim_tick);
     if let Some(snap) = snapshot.as_ref() {
         if let Some(outcome) = snap.game_over {
@@ -476,6 +479,7 @@ fn run_m3_video_capture(
             is_mp,
             alliances,
         );
+        sync_m3_hud_flags(&mut hud_state, sim_opt.as_ref());
         hud_state.event_banner = casualty_tracker.current(current_tick);
         if let Some(snap) = latest_snapshot.as_ref() {
             if let Some(outcome) = snap.game_over {

@@ -229,3 +229,45 @@ pub(super) fn minimap_unit_dot_color(team: i16, local_team: i16, controllable: b
         [255, 0, 0]
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rasterize_minimap_flag_blip(
+    rgba: &mut [u8],
+    width: i32,
+    height: i32,
+    lx: i32,
+    ly: i32,
+    is_ball: bool,
+    blink_odd: bool,
+    color: [u8; 3],
+    alpha: u8,
+) -> bool {
+    if alpha == 0 || width <= 0 || height <= 0 {
+        return false;
+    }
+    let mask = if is_ball {
+        &crate::minimap::BALL_BLIP_MASK
+    } else {
+        &crate::minimap::FLAG_BLIP_MASK
+    };
+    let mut drew = false;
+    for (dy, &row_bits) in mask.iter().enumerate() {
+        let ry = ly - 3 + dy as i32;
+        if ry < 0 || ry >= height {
+            continue;
+        }
+        for dx in 0..6i32 {
+            let rx = lx - 3 + dx;
+            if rx < 0 || rx >= width {
+                continue;
+            }
+            let bit_set = ((row_bits >> dx) & 1) != 0;
+            let active = if blink_odd { !bit_set } else { bit_set };
+            if active {
+                rasterize_minimap_rect(rgba, width, height, rx, ry, 1, color, alpha);
+                drew = true;
+            }
+        }
+    }
+    drew
+}

@@ -108,6 +108,13 @@ pub struct M3HudUnit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct M3HudFlagBlip {
+    pub cell_pos: (f32, f32),
+    pub is_ball: bool,
+    pub color: [u8; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct M3ScreenFade {
     pub color: [f32; 3],
     pub alpha: f32,
@@ -336,6 +343,9 @@ pub struct M3HudState {
     pub active_bottom_button: Option<usize>,
     pub units: Vec<M3HudUnit>,
     pub units_rev: u64,
+    pub flags: Vec<M3HudFlagBlip>,
+    pub flags_rev: u64,
+    pub minimap_blink_tick: u32,
     pub selection_box: Option<[f32; 4]>,
     pub formation_line: Option<([f32; 2], [f32; 2])>,
     pub fade: Option<M3ScreenFade>,
@@ -376,6 +386,9 @@ impl Default for M3HudState {
             active_bottom_button: None,
             units: Vec::new(),
             units_rev: 0,
+            flags: Vec::new(),
+            flags_rev: 0,
+            minimap_blink_tick: 0,
             selection_box: None,
             formation_line: None,
             fade: None,

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use mandrake_common::FourCC;
 use mandrake_m3_sim::{
-    M3FadeState, M3GameOutcome, M3GameOutcomeKind, M3MonsterSnapshot, M3SimSnapshot,
+    M3FadeState, M3GameOutcome, M3GameOutcomeKind, M3MonsterSnapshot, M3Sim, M3SimSnapshot,
 };
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::M3UnitTag;
@@ -11,7 +11,7 @@ use mandrake_tag::m3::M3UnitTag;
 use crate::clock::Instant;
 use crate::m3_audio::{M3_GAME_SOUND_CASUALTIES, M3_GAME_SOUND_CASUALTY};
 use crate::m3_hud::{
-    M3HudState, M3HudUnit, M3ScreenFade, M3SelectedUnitInfo, M3SelectedUnitSummary,
+    M3HudFlagBlip, M3HudState, M3HudUnit, M3ScreenFade, M3SelectedUnitInfo, M3SelectedUnitSummary,
     M3SubtitleTracker, compute_team_vitality_pct, format_selected_unit_summary,
     load_m3_mission_title_lines,
 };
@@ -1053,7 +1053,119 @@ pub(super) fn initial_m3_hud_state_for_team(
         alliances,
         team_vitality_pct: snapshot.map_or(100, |s| team_vitality_pct_from_snapshot(s, local_team)),
         units,
+        minimap_blink_tick: snapshot.map_or(0, |s| s.tick),
         ..M3HudState::default()
+    }
+}
+
+pub(crate) fn m3_flag_blip_color(
+    number: i16,
+    team: i16,
+    local_team: i16,
+    local_numbers_taken: u32,
+    observer_team_color: Option<[u8; 3]>,
+) -> [u8; 3] {
+    if number >= 0 {
+        if local_team >= 0 && number < 32 && (local_numbers_taken & (1u32 << (number as u32))) != 0
+        {
+            [0, 255, 0]
+        } else {
+            [255, 255, 0]
+        }
+    } else if team < 0 {
+        [255, 255, 0]
+    } else if local_team >= 0 {
+        if team == local_team {
+            [0, 255, 0]
+        } else {
+            [255, 0, 0]
+        }
+    } else {
+        observer_team_color.unwrap_or([255, 0, 0])
+    }
+}
+
+pub(super) fn m3_flag_blips_from_sim(sim: &M3Sim, local_team: i16) -> Vec<M3HudFlagBlip> {
+    if sim.mp_state.flags.records.is_empty() {
+        return Vec::new();
+    }
+    let local_numbers_taken = if local_team >= 0 {
+        usize::try_from(local_team)
+            .ok()
+            .and_then(|ti| sim.mp_state.teams.get(ti))
+            .filter(|t| t.team == local_team)
+            .or_else(|| sim.mp_state.teams.iter().find(|t| t.team == local_team))
+            .map_or(0, |t| t.numbers_taken)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(sim.mp_state.flags.records.len());
+    for flag in &sim.mp_state.flags.records {
+        if (flag.flags & 2) != 0 {
+            continue;
+        }
+        let (fx, fy) = sim
+            .monsters
+            .iter()
+            .find(|m| {
+                m.alive
+                    && m.identifier != 0
+                    && (m.flags & mandrake_m3_sim::monsters::MONS_FLAG_INACTIVE) == 0
+                    && m.carried_object == Some(flag.object_index)
+            })
+            .and_then(|m| sim.objects.get(m.object_index))
+            .or_else(|| {
+                sim.objects
+                    .get(flag.object_index)
+                    .filter(|o| (o.flags & mandrake_m3_sim::physics::OBJ_FLAG_INACTIVE) == 0)
+            })
+            .map_or((flag.x, flag.y), |o| (o.x, o.y));
+        let obs_color = (local_team < 0 && flag.number < 0 && flag.team >= 0)
+            .then(|| {
+                sim.mp_state
+                    .players
+                    .iter()
+                    .find(|p| !p.is_observer && p.team == flag.team)
+                    .and_then(|p| crate::replay_hud::rgb16_to_rgb8(&p.primary_color))
+                    .or_else(|| {
+                        sim.data
+                            .film
+                            .header
+                            .players
+                            .iter()
+                            .find(|p| !p.is_observer() && p.team == flag.team)
+                            .and_then(|p| crate::replay_hud::rgb16_to_rgb8(&p.primary_color))
+                    })
+            })
+            .flatten();
+        let color = m3_flag_blip_color(
+            flag.number,
+            flag.team,
+            local_team,
+            local_numbers_taken,
+            obs_color,
+        );
+        out.push(M3HudFlagBlip {
+            cell_pos: (fx as f32 / 512.0, fy as f32 / 512.0),
+            is_ball: flag.kind != 0,
+            color,
+        });
+    }
+    out
+}
+
+pub(crate) fn sync_m3_hud_flags(hud_state: &mut M3HudState, sim: Option<&M3Sim>) {
+    let Some(sim) = sim.filter(|s| !s.mp_state.flags.records.is_empty()) else {
+        if !hud_state.flags.is_empty() {
+            hud_state.flags.clear();
+            hud_state.flags_rev = hud_state.flags_rev.wrapping_add(1).max(1);
+        }
+        return;
+    };
+    let new_flags = m3_flag_blips_from_sim(sim, hud_state.local_team);
+    if hud_state.flags != new_flags {
+        hud_state.flags = new_flags;
+        hud_state.flags_rev = hud_state.flags_rev.wrapping_add(1).max(1);
     }
 }
 

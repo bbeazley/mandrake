@@ -31,6 +31,7 @@ struct DrawnWorldCacheKey {
     trace_present: bool,
     units_len: usize,
     monsters_len: usize,
+    flags_len: usize,
     dormant_len: usize,
     flights_len: usize,
     projectiles_len: usize,
@@ -60,6 +61,7 @@ impl DrawnWorldCacheKey {
             trace_present: sprite_mgr.projfx_log.is_some(),
             units_len: sim.units.len(),
             monsters_len: w.monsters.len(),
+            flags_len: w.flag_data.records.len(),
             dormant_len: sim.combat.flight.dormant.len(),
             flights_len: sim.combat.flight.flights.len(),
             projectiles_len: w.projectiles.len(),
@@ -517,6 +519,7 @@ impl DrawnWorldCache {
             origin: hdr.origin,
             minimap,
             blips,
+            flag_blips: hdr.flag_blips,
             sight: None,
         });
         Self {
@@ -705,6 +708,7 @@ pub(crate) fn header(sim: &Simulation) -> WorldView {
         engine_stopped: sim.engine_stop.is_some(),
         game: game(sim),
         origin: [zero.x.to_f32(), zero.z.to_f32()],
+        flag_blips: blip_flags(sim),
         ..WorldView::default()
     }
 }
@@ -1065,6 +1069,96 @@ pub fn blip_monsters(world: &mandrake_sim::engine_rng::EngineWorld) -> Vec<minim
             }
         })
         .collect()
+}
+
+pub fn blip_flags(sim: &Simulation) -> Vec<minimap::BlipFlag> {
+    let world = &sim.engine;
+    if world.flag_data.records.is_empty() {
+        return Vec::new();
+    }
+    world
+        .flag_data
+        .records
+        .iter()
+        .flatten()
+        .map(|flag| {
+            let taken_mask = if flag.number >= 0 && flag.number < 32 {
+                let num_bit = 1u32 << (flag.number as u32);
+                let mut mask = 0u32;
+                for (team_idx, score) in world.statistics.team_scores.iter().enumerate().take(32) {
+                    if (score.numbers_taken & num_bit) != 0 {
+                        mask |= 1u32 << (team_idx as u32);
+                    }
+                }
+                mask
+            } else {
+                0
+            };
+            let position = resolve_myth2_flag_position(sim, flag);
+            minimap::BlipFlag {
+                kind: flag.kind,
+                hidden_on_overhead: flag.flags & 2 != 0,
+                team: flag.team,
+                number: flag.number,
+                taken_mask,
+                position,
+            }
+        })
+        .collect()
+}
+
+fn resolve_myth2_flag_position(sim: &Simulation, flag: &mandrake_sim::flags::Flag) -> (i32, i32) {
+    if flag.object < 0 {
+        return flag.position;
+    }
+    let world = &sim.engine;
+    for (i, m) in world.monsters.iter().enumerate() {
+        if m.identifier == 0 || (m.flags & 0x4000_0000) != 0 {
+            continue;
+        }
+        let c = world.combat(i);
+        if i32::from(c.carried) == flag.object
+            || c.inventory
+                .objects()
+                .iter()
+                .any(|&o| i32::from(o) == flag.object)
+        {
+            return m.position;
+        }
+    }
+    if let Some(p) = sim
+        .combat
+        .flight
+        .flights
+        .iter()
+        .find(|p| p.shape.as_ref().is_some_and(|o| o.index == flag.object))
+    {
+        return (p.object.x, p.object.y);
+    }
+    if let Some(p) = world
+        .projectile_records
+        .iter()
+        .find(|p| p.shape.as_ref().is_some_and(|o| o.index == flag.object))
+    {
+        return (p.object.x, p.object.y);
+    }
+    if let Some(d) = sim
+        .combat
+        .flight
+        .dormant
+        .iter()
+        .find(|d| d.object.index == flag.object)
+    {
+        return (d.position[0], d.position[1]);
+    }
+    if let Some(d) = world
+        .dormant_objects
+        .iter()
+        .find(|d| d.object.index == flag.object)
+    {
+        return (d.position[0], d.position[1]);
+    }
+    flag.position
 }
 
 pub fn game_blip_rules(world: &mandrake_sim::engine_rng::EngineWorld) -> minimap::BlipRules {
@@ -1525,5 +1619,82 @@ mod tests {
             assert_eq!(obj.transfer, live.transfer);
             assert_eq!(obj.colour_row, live.colour_row);
         }
+    }
+
+    #[test]
+    fn blip_flags_extracts_rally_taken_mask_hidden_bit_and_live_ball_positions() {
+        let mut sim = Simulation::command_line_game(1);
+        sim.engine.statistics.team_scores = vec![Default::default(); 3];
+        sim.engine.statistics.team_scores[0].numbers_taken = 1 << 2;
+        sim.engine.statistics.team_scores[2].numbers_taken = (1 << 2) | (1 << 5);
+
+        sim.engine
+            .flag_data
+            .new_flag(100, None, -1, 2, 0, 0, (4096, 8192));
+        sim.engine
+            .flag_data
+            .new_flag(101, None, 1, -1, 1, 1, (2048, 2048));
+        sim.engine
+            .flag_data
+            .new_flag(102, Some(FourCC(*b"ball")), 0, -1, 2, 0, (1000, 1000));
+
+        let mut dormant_obj = mandrake_sim::engine_rng::EngineObject::new(102, FourCC(*b"ball"));
+        dormant_obj.kind = mandrake_sim::flags::OBJECT_KIND_FLAG;
+        sim.combat
+            .flight
+            .dormant
+            .push(mandrake_sim::flight::DormantObject {
+                definition: FourCC(*b"ball"),
+                object: dormant_obj,
+                position: [5555, 6666, 0],
+                facing: 0,
+                record_36: -1,
+                flags_3d: 0,
+                elevation: 0,
+                cell_link: 0,
+            });
+
+        let flags = blip_flags(&sim);
+        assert_eq!(flags.len(), 3);
+        assert_eq!(flags[0].kind, 0);
+        assert!(!flags[0].hidden_on_overhead);
+        assert_eq!(flags[0].number, 2);
+        assert_eq!(flags[0].taken_mask, (1 << 0) | (1 << 2));
+        assert_eq!(flags[0].position, (4096, 8192));
+
+        assert!(flags[1].hidden_on_overhead);
+        assert_eq!(flags[1].team, 1);
+
+        assert_eq!(flags[2].kind, 1);
+        assert_eq!(flags[2].position, (5555, 6666));
+
+        let mut carrier = mandrake_sim::engine_rng::EngineMonster {
+            index: 0,
+            identifier: 10001,
+            first_draw: 0,
+            definition: 0,
+            object: mandrake_sim::engine_rng::EngineObject::new(10, FourCC(*b"warr")),
+            mode: 1,
+            anim_state: 0,
+            speed: 0,
+            position: (9000, 9500),
+            flags: 0,
+            flags_8: 0,
+            neighbours: 0,
+            impassable: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 0,
+            owner: 0,
+            facing: 0,
+            formation: Default::default(),
+            cell_link: 0,
+            flying_height: 0,
+        };
+        carrier.object.kind = 2;
+        sim.engine.monsters.push(carrier);
+        sim.engine.combat_mut(0).carried = 102;
+        assert_eq!(blip_flags(&sim)[2].position, (9000, 9500));
     }
 }

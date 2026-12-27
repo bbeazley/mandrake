@@ -3,7 +3,9 @@ use mandrake_tag::font::Bitmap32;
 use mandrake_view::interface_bitmap::InterfaceArt;
 
 use crate::minimap::OverheadMap;
-use crate::minimap::{BlipMonster, BlipTable, MapSight, MapState, MinimapFrame, OutlineView};
+use crate::minimap::{
+    BlipFlag, BlipMonster, BlipTable, MapSight, MapState, MinimapFrame, OutlineView,
+};
 use crate::world_view::{ViewSight, WorldView};
 
 const MAX_MAP_SIZE: i32 = 0x180;
@@ -58,6 +60,57 @@ pub(crate) fn blip_color(m: &BlipMonster, rules: &TflBlipRules) -> Option<usize>
     }
     let own = Some(m.owner as i8) == rules.local_player;
     Some(if !own || m.flag_7_10 { 3 } else { 1 })
+}
+
+pub(crate) fn tfl_flag_blip_color(
+    f: &BlipFlag,
+    rules: &TflBlipRules,
+    slots_len: usize,
+    team_players: &[Option<usize>],
+) -> Option<usize> {
+    if f.hidden_on_overhead || slots_len == 0 {
+        return None;
+    }
+    let effective_team = if f.number != -1 {
+        if !rules.observer
+            && rules.local_team >= 0
+            && rules.local_team < 32
+            && (f.taken_mask & (1u32 << (rules.local_team as u32))) != 0
+        {
+            rules.local_team
+        } else {
+            -1
+        }
+    } else {
+        f.team
+    };
+    let slot = if rules.solo {
+        if effective_team < 0 {
+            slots_len.checked_sub(1)?
+        } else {
+            let t = usize::try_from(effective_team).ok()?;
+            if t + 1 >= slots_len {
+                return None;
+            }
+            t
+        }
+    } else if rules.observer {
+        if effective_team < 0 {
+            0
+        } else {
+            let t = usize::try_from(effective_team).ok()?;
+            let player_idx = team_players.get(t).copied().flatten().unwrap_or(t);
+            let candidate = NET_BLIP_COLORS + player_idx;
+            if candidate < slots_len { candidate } else { 2 }
+        }
+    } else if effective_team < 0 {
+        0
+    } else if effective_team as i8 == rules.local_team as i8 {
+        1
+    } else {
+        2
+    };
+    (slot < slots_len).then_some(slot)
 }
 
 pub(crate) fn tfl_blip(
@@ -192,6 +245,7 @@ impl TflMinimapFrameKey {
 pub(crate) struct TflOverheadMap {
     map: OverheadMap,
     slots: Vec<u8>,
+    team_players: Vec<Option<usize>>,
     cells: (i32, i32),
     sight: ViewSight,
     tick: u32,
@@ -302,6 +356,7 @@ impl TflOverheadMap {
         Self {
             map,
             slots,
+            team_players: Vec::new(),
             cells,
             sight: ViewSight::all_seen(cells, &[]),
             tick: 0,
@@ -312,6 +367,10 @@ impl TflOverheadMap {
             sketch: Vec::new(),
             local: LocalSketch::default(),
         }
+    }
+
+    pub(crate) fn set_team_players(&mut self, team_players: Vec<Option<usize>>) {
+        self.team_players = team_players;
     }
 
     pub(crate) fn state(&self) -> u8 {
@@ -484,17 +543,24 @@ impl TflOverheadMap {
     }
 
     pub(crate) fn update(&mut self, view: &WorldView, rules: &TflBlipRules) -> bool {
-        self.update_with(view.tick, &view.blips, view.sight.clone(), rules)
+        self.update_with(
+            view.tick,
+            &view.blips,
+            &view.flag_blips,
+            view.sight.clone(),
+            rules,
+        )
     }
 
     pub(crate) fn update_owned(&mut self, view: WorldView, rules: &TflBlipRules) -> bool {
-        self.update_with(view.tick, &view.blips, view.sight, rules)
+        self.update_with(view.tick, &view.blips, &view.flag_blips, view.sight, rules)
     }
 
     fn update_with(
         &mut self,
         tick: u32,
         monsters: &[crate::minimap::BlipMonster],
+        flags: &[BlipFlag],
         sight: Option<ViewSight>,
         rules: &TflBlipRules,
     ) -> bool {
@@ -521,6 +587,7 @@ impl TflOverheadMap {
             }
         };
         let sight = blips_sight_owned.then_some(&self.sight);
+        let slots_len = self.slots.len();
         self.map.blips = monsters
             .iter()
             .filter(|m| {
@@ -531,8 +598,15 @@ impl TflOverheadMap {
                 !rules.fog || rules.observer || seen
             })
             .filter_map(|m| {
-                let k = blip_color(m, rules).filter(|&k| k < self.slots.len())?;
+                let k = blip_color(m, rules).filter(|&k| k < slots_len)?;
                 Some((m.object, k as i16, to_map(m.position)))
+            })
+            .collect();
+        self.map.flag_blips = flags
+            .iter()
+            .filter_map(|f| {
+                let k = tfl_flag_blip_color(f, rules, slots_len, &self.team_players)?;
+                Some((f.kind, k as i16, to_map(f.position)))
             })
             .collect();
         if self
@@ -588,7 +662,7 @@ impl TflOverheadMap {
     }
 
     pub(crate) fn frame(&mut self, screen: (i32, i32), bar: Option<Rect>) {
-        let before = (self.map.screen, self.map.rect);
+        let before = (self.map.screen, self.map.rect, self.map.blink & 1);
         if self.map.screen != screen {
             self.map.rezoom(screen);
         }
@@ -615,7 +689,7 @@ impl TflOverheadMap {
             self.map.rect[0] += b.height();
             self.map.rect[2] += b.height();
         }
-        if rebuilt || (self.map.screen, self.map.rect) != before {
+        if rebuilt || (self.map.screen, self.map.rect, self.map.blink & 1) != before {
             self.state_revision = self.state_revision.wrapping_add(1);
         }
     }
@@ -1290,5 +1364,129 @@ mod tests {
         m.map.overlay.fill(0);
         assert_eq!(m.minimap_order_point(center), None);
         assert!(m.minimap_drag_point(center).is_some());
+    }
+
+    #[test]
+    fn tfl_flag_blips_resolve_colors_and_pulse_every_16_ticks() {
+        let net_rules = TflBlipRules {
+            solo: false,
+            local_team: 1,
+            local_player: Some(1),
+            fog: true,
+            observer: false,
+        };
+        let hidden = BlipFlag {
+            hidden_on_overhead: true,
+            team: 1,
+            number: -1,
+            ..Default::default()
+        };
+        assert_eq!(tfl_flag_blip_color(&hidden, &net_rules, 6, &[]), None);
+
+        let rally = BlipFlag {
+            number: 2,
+            team: 0,
+            taken_mask: 1 << 0,
+            ..Default::default()
+        };
+        assert_eq!(tfl_flag_blip_color(&rally, &net_rules, 6, &[]), Some(0));
+        let rally_tagged = BlipFlag {
+            taken_mask: (1 << 0) | (1 << 1),
+            ..rally
+        };
+        assert_eq!(
+            tfl_flag_blip_color(&rally_tagged, &net_rules, 6, &[]),
+            Some(1)
+        );
+
+        let neutral = BlipFlag {
+            number: -1,
+            team: -1,
+            ..Default::default()
+        };
+        let own = BlipFlag { team: 1, ..neutral };
+        let enemy = BlipFlag { team: 0, ..neutral };
+        assert_eq!(tfl_flag_blip_color(&neutral, &net_rules, 6, &[]), Some(0));
+        assert_eq!(tfl_flag_blip_color(&own, &net_rules, 6, &[]), Some(1));
+        assert_eq!(tfl_flag_blip_color(&enemy, &net_rules, 6, &[]), Some(2));
+
+        let solo_rules = TflBlipRules {
+            solo: true,
+            ..net_rules
+        };
+        assert_eq!(tfl_flag_blip_color(&neutral, &solo_rules, 4, &[]), Some(3));
+        assert_eq!(tfl_flag_blip_color(&own, &solo_rules, 4, &[]), Some(1));
+        assert_eq!(tfl_flag_blip_color(&enemy, &solo_rules, 4, &[]), Some(0));
+        assert_eq!(
+            tfl_flag_blip_color(&BlipFlag { team: 3, ..neutral }, &solo_rules, 4, &[]),
+            None
+        );
+
+        let obs_rules = TflBlipRules {
+            observer: true,
+            ..net_rules
+        };
+        let team_players = [Some(0), Some(2)];
+        assert_eq!(
+            tfl_flag_blip_color(&neutral, &obs_rules, 9, &team_players),
+            Some(0)
+        );
+        assert_eq!(
+            tfl_flag_blip_color(&rally_tagged, &obs_rules, 9, &team_players),
+            Some(0)
+        );
+        assert_eq!(
+            tfl_flag_blip_color(&enemy, &obs_rules, 9, &team_players),
+            Some(6)
+        );
+        assert_eq!(
+            tfl_flag_blip_color(&own, &obs_rules, 9, &team_players),
+            Some(8)
+        );
+
+        let mut shading = vec![0x0010_2030; 256];
+        shading[250] = 0x00ff_ff00;
+        shading[249] = 0x0000_ff00;
+        shading[248] = 0x00ff_0000;
+        let mut m = TflOverheadMap::from_pixels(
+            vec![7u8; 128 * 128],
+            (128, 128),
+            shading,
+            vec![250, 249, 248],
+            (64, 64),
+            0,
+        );
+        m.set_shown(true);
+        for _ in 0..15 {
+            m.tick();
+        }
+        let flag_pos = (32 << 10, 32 << 10);
+        let view_t1 = WorldView {
+            tick: 1,
+            flag_blips: vec![BlipFlag {
+                kind: 0,
+                hidden_on_overhead: false,
+                team: 1,
+                number: -1,
+                taken_mask: 0,
+                position: flag_pos,
+            }],
+            ..WorldView::default()
+        };
+        m.update(&view_t1, &net_rules);
+        m.frame((640, 480), None);
+        assert_eq!(m.map.flag_blips, vec![(0, 1, (32 << 9, 32 << 9))]);
+        let even_frame = m.draws(None, [0; 3]).unwrap();
+        let even_pixels: i32 = even_frame.fills.iter().map(|f| f.rect[2] * f.rect[3]).sum();
+        assert_eq!(even_pixels, 32);
+        assert!(even_frame.fills.iter().all(|f| f.color == [0, 255, 0]));
+
+        let rev_before = m.state_revision();
+        m.tick = 17;
+        m.frame((640, 480), None);
+        assert_ne!(m.state_revision(), rev_before);
+        let odd_frame = m.draws(None, [0; 3]).unwrap();
+        let odd_pixels: i32 = odd_frame.fills.iter().map(|f| f.rect[2] * f.rect[3]).sum();
+        assert_eq!(odd_pixels, 4);
     }
 }

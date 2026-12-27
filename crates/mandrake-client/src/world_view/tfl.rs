@@ -4,7 +4,7 @@ use mandrake_tag::MonsterSequenceSlot;
 use mandrake_tfl_sim::TflSim;
 
 use super::{UnitObject, UnitPick, ViewMonster, ViewSight, ViewUnit, WorldView};
-use crate::minimap::BlipMonster;
+use crate::minimap::{BlipFlag, BlipMonster};
 use crate::object_history::{self, FRACTION_ONE};
 use crate::object_sprites::DrawnObject;
 use crate::tfl_game::TflReplay;
@@ -414,9 +414,49 @@ pub(crate) fn interface_view(sim: &TflSim, tick: u32) -> WorldView {
     WorldView {
         tick,
         blips: blips(sim),
+        flag_blips: flag_blips(sim),
         sight: sight(sim),
         ..WorldView::default()
     }
+}
+
+pub(crate) fn flag_blips(sim: &TflSim) -> Vec<BlipFlag> {
+    sim.flags
+        .iter()
+        .map(|(_, flag)| {
+            let taken_mask = if flag.number >= 0 && flag.number < 32 {
+                let num_bit = 1u32 << (flag.number as u32);
+                let mut mask = 0u32;
+                for (team_idx, td) in sim.statistics.team_data.iter().enumerate().take(32) {
+                    if (td.numbers_taken & num_bit) != 0 {
+                        mask |= 1u32 << (team_idx as u32);
+                    }
+                }
+                mask
+            } else {
+                0
+            };
+            let position = sim
+                .monsters
+                .iter()
+                .find(|m| {
+                    m.identifier != 0
+                        && m.flags & MONSTER_NO_BLIP == 0
+                        && usize::try_from(m.carried).ok() == Some(flag.object)
+                })
+                .and_then(|m| sim.objects.get(m.object))
+                .or_else(|| sim.objects.get(flag.object))
+                .map_or((0, 0), |o| (o.x, o.y));
+            BlipFlag {
+                kind: flag.kind,
+                hidden_on_overhead: flag.flags & 2 != 0,
+                team: flag.team,
+                number: flag.number,
+                taken_mask,
+                position,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn blips(sim: &TflSim) -> Vec<BlipMonster> {

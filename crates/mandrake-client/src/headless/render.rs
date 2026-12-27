@@ -437,6 +437,8 @@ pub(crate) fn render_headless_frame(
 
         let ingame_fade = sim.engine.ingame_fade.overlay();
         let open_console = dev_console.filter(|c| c.is_open());
+        let mut _hud_gpu_keepalive = None;
+        let mut _fade_keepalive = None;
         if hud.is_some() || open_console.is_some() {
             let mut overlay =
                 OverlayRenderer::new(&rig.device, rig.billboard_renderer.interface_format);
@@ -523,15 +525,25 @@ pub(crate) fn render_headless_frame(
                 &draws,
                 ingame_fade,
             );
+            _hud_gpu_keepalive = Some((
+                overlay,
+                scaler,
+                map_images,
+                images,
+                dev_console_renderer,
+                fade,
+            ));
         } else if let Some((color, alpha)) = ingame_fade {
             let fade = mandrake_render::ScreenFade::new(
                 &rig.device,
                 rig.billboard_renderer.interface_format,
             );
             fade.encode_color(&rig.queue, &mut encoder, interface_view, color, alpha);
+            _fade_keepalive = Some(fade);
         }
 
         let unpadded = target.read(&rig.device, &rig.queue, encoder)?;
+        drop((_hud_gpu_keepalive, _fade_keepalive));
 
         if ten_bit {
             let rgba = crate::screenshot::canvas_to_ten_bit_rgba16(&unpadded);

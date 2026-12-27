@@ -89,6 +89,23 @@ pub(crate) struct TflHudSetup {
     pub(crate) scores: Option<TflScoreSetup>,
     pub(crate) team_colors: Vec<[u8; 3]>,
     pub(crate) player_colors: Vec<[u8; 3]>,
+    pub(crate) team_players: Vec<Option<usize>>,
+}
+
+fn film_team_players(players: &[mandrake_rec::tfl::TflFilmPlayer]) -> Vec<Option<usize>> {
+    let mut out = Vec::new();
+    for p in players {
+        let Ok(t) = usize::try_from(p.team) else {
+            continue;
+        };
+        if out.len() <= t {
+            out.resize(t + 1, None);
+        }
+        if out[t].is_none() {
+            out[t] = Some(p.slot);
+        }
+    }
+    out
 }
 
 fn film_player_colors(players: &[mandrake_rec::tfl::TflFilmPlayer]) -> Vec<[u8; 3]> {
@@ -169,6 +186,11 @@ impl TflHudSetup {
                 .film
                 .as_ref()
                 .map(|f| film_player_colors(&f.players))
+                .unwrap_or_default(),
+            team_players: map
+                .film
+                .as_ref()
+                .map(|f| film_team_players(&f.players))
                 .unwrap_or_default(),
         }
     }
@@ -407,7 +429,9 @@ impl TflHud {
             let art = InterfaceArt::from_bytes(raw)?;
             let rules = setup.rules?;
             let blips = blip_colors(&rules, &setup.team_colors, &setup.player_colors, &interface);
-            TflOverheadMap::new(&art, setup.cells, setup.mesh_flags, &blips)
+            let mut m = TflOverheadMap::new(&art, setup.cells, setup.mesh_flags, &blips)?;
+            m.set_team_players(setup.team_players.clone());
+            Some(m)
         });
         Self {
             res,

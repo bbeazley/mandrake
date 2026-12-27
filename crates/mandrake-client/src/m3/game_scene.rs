@@ -28,7 +28,7 @@ use super::effects::M3GroundMarkers;
 use super::hud_sync::{
     M3CasualtyTracker, M3EndGame, M3EntryFade, M3HudUnitsSyncCache, M3NotificationStrings,
     M3UnitNameEntry, initial_m3_hud_state_for_team, load_m3_unit_names,
-    subtitle_tracker_from_snapshot,
+    subtitle_tracker_from_snapshot, sync_m3_hud_flags,
 };
 use super::input::{M3RightOrbitDrag, M3SavedCameraPose, M3ScriptedCameraPan, M3SelectionPrompts};
 use super::map::{
@@ -302,6 +302,7 @@ impl M3WindowApp {
             is_mp,
             alliances,
         );
+        sync_m3_hud_flags(&mut hud_state, sim.as_ref());
         let iface = crate::interface_config::load(
             args.conf.as_deref(),
             args.is_headless() || (cfg!(test) && args.conf.is_none()),
@@ -519,6 +520,7 @@ impl M3WindowApp {
             sim.is_network_game(),
             sim.data.alliances,
         );
+        sync_m3_hud_flags(&mut hud_state, Some(&sim));
         let iface = crate::interface_config::load(
             args.conf.as_deref(),
             args.is_headless() || (cfg!(test) && args.conf.is_none()),

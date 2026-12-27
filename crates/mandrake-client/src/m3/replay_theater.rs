@@ -485,6 +485,7 @@ impl M3WindowApp {
             }
         });
         self.reseed_m3_alive_monsters();
+        self.sync_hud_from_snapshot();
     }
 }
 
