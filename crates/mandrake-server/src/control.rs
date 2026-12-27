@@ -165,6 +165,8 @@ pub struct GameChange {
     pub deathmatch: Option<bool>,
     pub tfl: Option<bool>,
     pub anti_clump: Option<bool>,
+    /// A co-op game shows its prologue and epilogue.
+    pub narration: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -175,7 +177,7 @@ pub struct PluginChoice {
     pub checksum: Option<u32>,
 }
 
-const OPTION_BITS: [(&str, u32); 9] = [
+const OPTION_BITS: [(&str, u32); 10] = [
     ("teams", game_options::TEAMS),
     ("alliances", game_options::ALLIANCES),
     ("unit_trading", game_options::UNIT_TRADING),
@@ -185,6 +187,7 @@ const OPTION_BITS: [(&str, u32); 9] = [
     ("deathmatch", game_options::DEATHMATCH),
     ("tfl", game_options::TFL),
     ("anti_clump", game_options::ANTI_CLUMP),
+    ("narration", game_options::NARRATION),
 ];
 
 impl GameChange {
@@ -236,6 +239,10 @@ impl GameChange {
             p.time_limit = if s == 0 { NO_TIME_LIMIT } else { ticks(s)? };
         }
         if let Some(s) = self.planning_time {
+            // Myth's host dialog offers up to ten minutes.
+            if !(0..=600).contains(&s) {
+                return Err(format!("planning_time {s}: 0 to 600 seconds"));
+            }
             p.planning_time = ticks(s)?;
         }
         if let Some(v) = self.difficulty {
@@ -260,6 +267,7 @@ impl GameChange {
             self.deathmatch,
             self.tfl,
             self.anti_clump,
+            self.narration,
         ];
         for ((_, bit), on) in OPTION_BITS.iter().zip(wanted) {
             match on {
@@ -748,10 +756,12 @@ mod tests {
         assert_eq!(d.parameters.difficulty, before.parameters.difficulty);
         assert_eq!(d.game_name, before.game_name);
         assert_eq!(d.plugins, before.plugins, "only the gameplay version");
-        let d = change(r#"{"time_limit":0}"#)
+        let d = change(r#"{"time_limit":0,"planning_time":45,"narration":true}"#)
             .apply(&d, Path::new("."))
             .unwrap();
         assert_eq!(d.parameters.time_limit, NO_TIME_LIMIT);
+        assert_eq!(d.parameters.planning_time, 45 * 30);
+        assert_ne!(d.parameters.options & game_options::NARRATION, 0);
         assert_eq!(&d.parameters.mesh, b"52ro");
     }
 
@@ -764,6 +774,7 @@ mod tests {
             r#"{"game_type":16}"#,
             r#"{"time_limit":-5}"#,
             r#"{"time_limit":2000000000}"#,
+            r#"{"planning_time":601}"#,
             r#"{"max_players":17}"#,
             r#"{"difficulty":5}"#,
             r#"{"plugins":[{"name":"not here"}]}"#,
