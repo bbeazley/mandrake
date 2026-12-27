@@ -71,8 +71,11 @@ pub use strategy::{
     GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL,
     GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STAMPEDE, GAME_TYPE_STEAL_THE_BACON, GAME_TYPE_TERRITORIES,
     GameModeKind, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
-    MOVE_HYSTERESIS_WU, STAMPEDE_CAPTURE_RADIUS, StrategicPlan, StrategicPosture,
-    estimate_engagement_trade,
+    LOOKAHEAD_HORIZON_TICKS, LookaheadCtx, LookaheadOutcome, MOVE_HYSTERESIS_WU,
+    STAMPEDE_CAPTURE_RADIUS, SquadGroup, SquadGroupBuildCtx, SquadSlot, SquadTask, SquadTaskKind,
+    StrategicPlan, StrategicPosture, TaskEmitCtx, TaskKey, build_squad_group_from_units_view,
+    build_squad_groups_view, compute_clock_urgency_pct, emit_candidate_tasks_view,
+    estimate_engagement_trade, evaluate_squad_task_lookahead_view,
 };
 pub use terrain::{
     CoarseTile, InfluenceGrid, MediaDepth, PathOptions, TILE_CELLS, TILE_WORLD_UNITS, TerrainGrid,

@@ -28,17 +28,27 @@ mod body_count;
 mod flag_ball_modes;
 mod formation_spacing;
 mod hill_modes;
+pub mod lookahead;
 mod snapshot;
 mod squad_orders;
+pub mod tasks;
 #[cfg(test)]
 mod tests;
 
+pub use lookahead::{
+    LOOKAHEAD_HORIZON_TICKS, LookaheadCtx, LookaheadOutcome, evaluate_squad_task_lookahead_view,
+};
 pub use snapshot::{
     WorldSnapshot, build_world_snapshot, build_world_snapshot_view, estimate_engagement_trade,
 };
 pub use squad_orders::{
     Myth2SquadOrderCtx, SquadOrderCtx, issue_squad_tactical_orders,
     issue_squad_tactical_orders_view,
+};
+pub use tasks::{
+    SquadGroup, SquadGroupBuildCtx, SquadSlot, SquadTask, SquadTaskKind, TaskEmitCtx, TaskKey,
+    build_squad_group_from_units_view, build_squad_groups_view, compute_clock_urgency_pct,
+    emit_candidate_tasks_view,
 };
 
 pub const KOTH_CAPTURE_RADIUS: i32 = 0x0800;

@@ -2,6 +2,7 @@ use super::*;
 use crate::micro::MicroMemoryState;
 use crate::plan::{BODY_COUNT_POSTURE_HOLD_TICKS, LMOTH_STAGE_POKE_HOLD_TICKS};
 use crate::roles::{UnitProfile, default_melee_profile};
+use crate::terrain::MediaDepth;
 use crate::world::{
     BotCommandEncoder, BotPlayerInfo, CellTerrainSample, ObjectiveFlagView, ProjectileFlightView,
     UnitView,
@@ -1397,5 +1398,1179 @@ fn body_count_multi_ffa_patient_hold_does_not_freeze_when_healthy_unengaged_huma
     assert!(
         matches!(all_bot_posture, StrategicPosture::HoldHighGround { .. }),
         "all-bot brawl must still trigger patient HoldHighGround, got {all_bot_posture:?}"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct TerrainBox {
+    min_cell: (i32, i32),
+    max_cell: (i32, i32),
+    ground_z: i32,
+    walkable_halves: u8,
+    media: MediaDepth,
+}
+
+struct V4TestWorld {
+    tick: u32,
+    game_type: i16,
+    game_state: i16,
+    game_timer: i32,
+    game_time: i32,
+    map_cells: (i32, i32),
+    has_cells: bool,
+    has_heights: bool,
+    units: Vec<UnitView>,
+    flags: Vec<ObjectiveFlagView>,
+    goal_zones: Vec<(i16, [i32; 4])>,
+    profiles: Vec<UnitProfile>,
+    terrain_boxes: Vec<TerrainBox>,
+    human_teams: Vec<i16>,
+}
+
+impl V4TestWorld {
+    fn new(game_type: i16) -> Self {
+        Self {
+            tick: 300,
+            game_type,
+            game_state: 2,
+            game_timer: 12_000,
+            game_time: 18_000,
+            map_cells: (48, 48),
+            has_cells: false,
+            has_heights: false,
+            units: Vec::new(),
+            flags: Vec::new(),
+            goal_zones: Vec::new(),
+            profiles: vec![default_melee_profile()],
+            terrain_boxes: Vec::new(),
+            human_teams: Vec::new(),
+        }
+    }
+
+    fn cell_center(cx: i32, cy: i32) -> (i32, i32) {
+        (
+            cx * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+            cy * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+        )
+    }
+
+    fn add_profile(&mut self, profile: UnitProfile) -> usize {
+        let idx = self.profiles.len();
+        self.profiles.push(profile);
+        idx
+    }
+
+    fn add_unit_ext(
+        &mut self,
+        team: i16,
+        cell_pos: (i32, i32),
+        def: usize,
+        health: i32,
+        is_vip: bool,
+        is_prey: bool,
+    ) -> usize {
+        let slot = self.units.len();
+        let pos = Self::cell_center(cell_pos.0, cell_pos.1);
+        let z = self.sample_ground_z(pos);
+        self.units.push(UnitView {
+            slot,
+            id: (slot + 1) as u16,
+            definition: def,
+            player_index: team.max(0),
+            team,
+            position: pos,
+            z,
+            velocity: (0, 0),
+            facing: 0,
+            health,
+            max_health: 400,
+            alive: true,
+            controllable: team == 0,
+            invisible: false,
+            perceivable_by_enemy: true,
+            submerged: false,
+            in_melee_swing: false,
+            has_target_order: false,
+            target_slot: None,
+            has_attack_location_order: false,
+            attack_location: (0, 0),
+            skip_ranged_squad_move: false,
+            auto_engage_range: 2 * WORLD_UNITS_PER_CELL,
+            is_vip,
+            is_prey,
+        });
+        slot
+    }
+
+    fn add_unit(&mut self, team: i16, cell_pos: (i32, i32), def: usize) -> usize {
+        self.add_unit_ext(team, cell_pos, def, 400, false, false)
+    }
+
+    fn add_flag(&mut self, cell_pos: (i32, i32), holder_team: i16, original_team: i16) {
+        self.flags.push(ObjectiveFlagView {
+            position: Self::cell_center(cell_pos.0, cell_pos.1),
+            holder_team,
+            original_team,
+            is_movable_ball: false,
+            object_index: -1,
+            object_identifier: 0,
+            touched_mask: 0,
+        });
+    }
+
+    fn add_ball(
+        &mut self,
+        cell_pos: (i32, i32),
+        holder_team: i16,
+        original_team: i16,
+        obj_id: i16,
+    ) {
+        self.flags.push(ObjectiveFlagView {
+            position: Self::cell_center(cell_pos.0, cell_pos.1),
+            holder_team,
+            original_team,
+            is_movable_ball: true,
+            object_index: obj_id,
+            object_identifier: obj_id,
+            touched_mask: 0,
+        });
+    }
+
+    fn cell_box_at(&self, cx: i32, cy: i32) -> Option<TerrainBox> {
+        self.terrain_boxes.iter().rev().copied().find(|b| {
+            cx >= b.min_cell.0 && cx <= b.max_cell.0 && cy >= b.min_cell.1 && cy <= b.max_cell.1
+        })
+    }
+}
+
+impl BotWorldView for V4TestWorld {
+    fn current_tick(&self) -> u32 {
+        self.tick
+    }
+
+    fn is_game_over(&self) -> bool {
+        false
+    }
+
+    fn is_pre_game(&self) -> bool {
+        false
+    }
+
+    fn game_type(&self) -> i16 {
+        self.game_type
+    }
+
+    fn game_state(&self) -> i16 {
+        self.game_state
+    }
+
+    fn game_timer(&self) -> i32 {
+        self.game_timer
+    }
+
+    fn game_time(&self) -> i32 {
+        self.game_time
+    }
+
+    fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo> {
+        let team = i16::from(net_id.checked_sub(1)?);
+        Some(BotPlayerInfo {
+            player_index: team,
+            team,
+        })
+    }
+
+    fn team_has_human_player(&self, team: i16, bot_net_ids: &[u8]) -> bool {
+        !bot_net_ids.is_empty() && self.human_teams.contains(&team)
+    }
+
+    fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
+        team_a >= 0 && team_a == team_b
+    }
+
+    fn map_cells(&self) -> (i32, i32) {
+        self.map_cells
+    }
+
+    fn has_terrain_cells(&self) -> bool {
+        self.has_cells
+    }
+
+    fn has_terrain_heights(&self) -> bool {
+        self.has_heights
+    }
+
+    fn sample_cell_terrain(&self, cx: i32, cy: i32) -> CellTerrainSample {
+        if let Some(b) = self.cell_box_at(cx, cy) {
+            CellTerrainSample {
+                ground_z: b.ground_z,
+                walkable_halves: b.walkable_halves,
+                media: b.media,
+                killed: false,
+            }
+        } else {
+            CellTerrainSample::default()
+        }
+    }
+
+    fn sample_ground_z(&self, pos: (i32, i32)) -> i32 {
+        let cx = pos.0.div_euclid(WORLD_UNITS_PER_CELL);
+        let cy = pos.1.div_euclid(WORLD_UNITS_PER_CELL);
+        self.cell_box_at(cx, cy).map_or(0, |b| b.ground_z)
+    }
+
+    fn is_point_wet_for_explosives(&self, pos: (i32, i32)) -> bool {
+        let cx = pos.0.div_euclid(WORLD_UNITS_PER_CELL);
+        let cy = pos.1.div_euclid(WORLD_UNITS_PER_CELL);
+        self.cell_box_at(cx, cy)
+            .is_some_and(|b| b.media != MediaDepth::Dry)
+    }
+
+    fn definition_count(&self) -> usize {
+        self.profiles.len()
+    }
+
+    fn classify_definition(&self, def_idx: usize) -> UnitProfile {
+        self.profiles
+            .get(def_idx)
+            .copied()
+            .unwrap_or_else(default_melee_profile)
+    }
+
+    fn unit_count(&self) -> usize {
+        self.units.len()
+    }
+
+    fn unit(&self, slot: usize) -> Option<UnitView> {
+        self.units.get(slot).copied()
+    }
+
+    fn flight_count(&self) -> usize {
+        0
+    }
+
+    fn flight(&self, _index: usize) -> Option<ProjectileFlightView> {
+        None
+    }
+
+    fn objective_flag_count(&self) -> usize {
+        self.flags.len()
+    }
+
+    fn objective_flag(&self, index: usize) -> Option<ObjectiveFlagView> {
+        self.flags.get(index).copied()
+    }
+
+    fn goal_zone_for_team(&self, team: i16) -> Option<[i32; 4]> {
+        self.goal_zones
+            .iter()
+            .find_map(|&(t, z)| (t == team).then_some(z))
+    }
+}
+
+fn dwarf_artillery_profile(range_cells: i32, duds_in_water: bool) -> UnitProfile {
+    UnitProfile {
+        role: UnitRole::ExplosiveArtillery,
+        min_range: 2 * WORLD_UNITS_PER_CELL,
+        max_range: range_cells * WORLD_UNITS_PER_CELL,
+        blast_radius: 2 * WORLD_UNITS_PER_CELL + 256,
+        unit_weight: 300,
+        base_speed: 14,
+        attack_recovery_ticks: 45,
+        duds_in_water,
+        flat_trajectory_explosive: false,
+        ..default_melee_profile()
+    }
+}
+
+fn emit_for_world(
+    world: &V4TestWorld,
+    params: &BotParams,
+    game_plan: Option<&GamePlan>,
+) -> Vec<SquadTask> {
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(world);
+    let mut snapshot = build_world_snapshot_view(world, &mut roles, 0, 0);
+    snapshot.populate_human_enemy_teams(world, &[1]);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    emit_candidate_tasks_view(&TaskEmitCtx {
+        world,
+        tick: world.tick,
+        bot_team: 0,
+        params,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        game_plan,
+    })
+}
+
+#[test]
+fn candidate_task_emission_covers_all_thirteen_modes_with_unique_valid_keys() {
+    let all_modes = [
+        GAME_TYPE_BODY_COUNT,
+        GAME_TYPE_STEAL_THE_BACON,
+        GAME_TYPE_LAST_MAN_ON_THE_HILL,
+        GAME_TYPE_SCAVENGER_HUNT,
+        GAME_TYPE_FLAG_RALLY,
+        GAME_TYPE_CAPTURE_THE_FLAG,
+        GAME_TYPE_BALLS_ON_PARADE,
+        GAME_TYPE_TERRITORIES,
+        GAME_TYPE_CAPTURES,
+        GAME_TYPE_KING_OF_THE_HILL,
+        GAME_TYPE_STAMPEDE,
+        GAME_TYPE_ASSASSIN,
+        GAME_TYPE_HUNTING,
+    ];
+
+    for game_type in all_modes {
+        let mut world = V4TestWorld::new(game_type);
+        let archer = world.add_profile(ranged_profile(14));
+        for i in 0..4 {
+            world.add_unit(0, (10 + i, 24), 0);
+        }
+        world.add_unit(0, (9, 23), archer);
+        world.add_unit(0, (9, 25), archer);
+        world.add_unit(1, (34, 24), 0);
+        world.add_unit(1, (35, 24), archer);
+
+        match game_type {
+            GAME_TYPE_BODY_COUNT => {}
+            GAME_TYPE_STEAL_THE_BACON => {
+                world.add_ball((24, 24), -1, -1, 41);
+            }
+            GAME_TYPE_LAST_MAN_ON_THE_HILL | GAME_TYPE_KING_OF_THE_HILL => {
+                world.add_flag((24, 24), -1, -1);
+            }
+            GAME_TYPE_SCAVENGER_HUNT | GAME_TYPE_FLAG_RALLY => {
+                world.add_flag((20, 24), -1, -1);
+                world.flags[0].touched_mask = 1;
+                world.add_flag((28, 24), -1, -1);
+            }
+            GAME_TYPE_CAPTURE_THE_FLAG => {
+                world.add_flag((8, 24), 0, 0);
+                world.add_flag((40, 24), 1, 1);
+            }
+            GAME_TYPE_BALLS_ON_PARADE => {
+                world.goal_zones.push((
+                    0,
+                    [
+                        6 * WORLD_UNITS_PER_CELL,
+                        22 * WORLD_UNITS_PER_CELL,
+                        10 * WORLD_UNITS_PER_CELL,
+                        26 * WORLD_UNITS_PER_CELL,
+                    ],
+                ));
+                world.add_ball((18, 24), -1, 0, 51);
+                world.add_ball((38, 24), -1, 1, 52);
+            }
+            GAME_TYPE_TERRITORIES => {
+                world.add_flag((16, 24), 0, -1);
+                world.add_flag((24, 24), -1, -1);
+                world.add_flag((32, 24), 1, -1);
+            }
+            GAME_TYPE_CAPTURES => {
+                world.goal_zones.push((
+                    0,
+                    [
+                        6 * WORLD_UNITS_PER_CELL,
+                        22 * WORLD_UNITS_PER_CELL,
+                        10 * WORLD_UNITS_PER_CELL,
+                        26 * WORLD_UNITS_PER_CELL,
+                    ],
+                ));
+                world.add_ball((24, 20), -1, -1, 61);
+                world.add_ball((10, 24), 0, -1, 62);
+                world.units[0].position = world.flags[1].position;
+            }
+            GAME_TYPE_STAMPEDE => {
+                world.units[0].is_vip = true;
+                world.add_flag((30, 24), -1, -1);
+            }
+            GAME_TYPE_ASSASSIN => {
+                world.add_unit_ext(0, (8, 24), 0, 400, true, false);
+                world.add_unit_ext(1, (36, 24), 0, 400, true, false);
+            }
+            GAME_TYPE_HUNTING => {
+                world.add_unit_ext(-1, (22, 18), 0, 250, false, true);
+                world.add_unit_ext(-1, (23, 18), 0, 250, false, true);
+            }
+            _ => unreachable!(),
+        }
+
+        let tasks = emit_for_world(&world, &BotParams::HARD, None);
+        assert!(
+            !tasks.is_empty(),
+            "mode {game_type} must emit non-empty candidate tasks"
+        );
+        let mut seen_keys = std::collections::BTreeSet::new();
+        for task in &tasks {
+            assert!(
+                (0..=1_000).contains(&task.base_urgency),
+                "mode {game_type} urgency out of bounds: {task:?}"
+            );
+            assert!(
+                task.saturation_value > 0,
+                "mode {game_type} saturation_value must be positive: {task:?}"
+            );
+            assert!(
+                seen_keys.insert(task.key),
+                "mode {game_type} emitted duplicate TaskKey {:?}",
+                task.key
+            );
+        }
+
+        match game_type {
+            GAME_TYPE_BODY_COUNT => {
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::AttackCluster));
+                assert!(
+                    tasks
+                        .iter()
+                        .any(|t| t.kind == SquadTaskKind::PerchOverwatch)
+                );
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::ScreenBetween));
+            }
+            GAME_TYPE_STEAL_THE_BACON => {
+                assert!(tasks.iter().any(|t| {
+                    t.kind == SquadTaskKind::FetchObject && t.pickup_object == Some((41, 41))
+                }));
+            }
+            GAME_TYPE_LAST_MAN_ON_THE_HILL => {
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::HoldZone));
+                assert!(
+                    tasks
+                        .iter()
+                        .any(|t| t.kind == SquadTaskKind::StageHighGround)
+                );
+            }
+            GAME_TYPE_SCAVENGER_HUNT | GAME_TYPE_FLAG_RALLY => {
+                let untouched_pos = world.flags[1].position;
+                assert!(tasks.iter().any(|t| {
+                    t.kind == SquadTaskKind::FetchObject && t.goal_pos == untouched_pos
+                }));
+                assert!(!tasks.iter().any(|t| {
+                    t.kind == SquadTaskKind::FetchObject && t.goal_pos == world.flags[0].position
+                }));
+            }
+            GAME_TYPE_CAPTURE_THE_FLAG => {
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::HoldZone));
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::FetchObject));
+            }
+            GAME_TYPE_BALLS_ON_PARADE => {
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::HoldZone));
+                assert!(
+                    tasks
+                        .iter()
+                        .filter(|t| t.kind == SquadTaskKind::FetchObject)
+                        .count()
+                        >= 2
+                );
+            }
+            GAME_TYPE_TERRITORIES => {
+                assert_eq!(
+                    tasks
+                        .iter()
+                        .filter(|t| t.kind == SquadTaskKind::HoldZone)
+                        .count(),
+                    3
+                );
+            }
+            GAME_TYPE_CAPTURES => {
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::HoldZone));
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::FetchObject));
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::EscortTarget));
+            }
+            GAME_TYPE_KING_OF_THE_HILL => {
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::HoldZone));
+            }
+            GAME_TYPE_STAMPEDE => {
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::EscortTarget));
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::ScreenBetween));
+            }
+            GAME_TYPE_ASSASSIN => {
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::RetreatSafe));
+                assert!(tasks.iter().any(|t| t.kind == SquadTaskKind::ScreenBetween));
+                assert!(tasks.iter().any(|t| {
+                    t.kind == SquadTaskKind::AttackCluster
+                        && t.goal_pos == V4TestWorld::cell_center(36, 24)
+                }));
+            }
+            GAME_TYPE_HUNTING => {
+                assert!(tasks.iter().any(|t| {
+                    t.kind == SquadTaskKind::AttackCluster && t.target_team.is_none()
+                }));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let mut dark_world = V4TestWorld::new(GAME_TYPE_BODY_COUNT);
+    dark_world.add_unit(0, (24, 24), 0);
+    let roam_tasks = emit_for_world(&dark_world, &BotParams::NORMAL, None);
+    assert!(
+        roam_tasks
+            .iter()
+            .all(|t| t.kind == SquadTaskKind::RoamExplore),
+        "empty-enemy Body Count must emit deterministic RoamExplore fallback, got {roam_tasks:?}"
+    );
+}
+
+#[test]
+fn clock_urgency_ramps_monotonically_and_task_keys_stay_stable_under_motion() {
+    let mut lmoth = V4TestWorld::new(GAME_TYPE_LAST_MAN_ON_THE_HILL);
+    lmoth.game_time = 18_000;
+    lmoth.add_flag((24, 24), -1, -1);
+    lmoth.add_unit(0, (10, 24), 0);
+    lmoth.add_unit(1, (24, 24), 0);
+    lmoth.add_unit(2, (25, 24), 0);
+
+    let timers = [18_000, 12_000, 6_750, 4_500, 2_250, 500, 0];
+    let mut prev_clock = -1;
+    let mut prev_hold_urgency = -1;
+    for timer in timers {
+        lmoth.game_timer = timer;
+        let pct = compute_clock_urgency_pct(&lmoth);
+        assert!(
+            pct >= prev_clock && (0..=100).contains(&pct),
+            "clock urgency must be non-decreasing across countdown: prev={prev_clock}, cur={pct} at timer={timer}"
+        );
+        prev_clock = pct;
+
+        let tasks = emit_for_world(&lmoth, &BotParams::NORMAL, None);
+        let hold = tasks
+            .iter()
+            .find(|t| t.kind == SquadTaskKind::HoldZone)
+            .expect("LMOTH HoldZone task");
+        assert!(
+            hold.base_urgency >= prev_hold_urgency,
+            "LMOTH HoldZone urgency must ramp monotonically: prev={prev_hold_urgency}, cur={} at timer={timer}",
+            hold.base_urgency
+        );
+        prev_hold_urgency = hold.base_urgency;
+    }
+    assert_eq!(prev_clock, 100);
+    assert_eq!(prev_hold_urgency, 1_000);
+
+    let mut stb = V4TestWorld::new(GAME_TYPE_STEAL_THE_BACON);
+    stb.add_unit(0, (8, 24), 0);
+    let enemy_slot = stb.add_unit(1, (20, 20), 0);
+    stb.add_ball((26, 22), -1, -1, 99);
+
+    let tasks_t0 = emit_for_world(&stb, &BotParams::HARD, None);
+    let fetch_t0 = tasks_t0
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::FetchObject)
+        .expect("bacon FetchObject")
+        .key;
+    let atk_t0 = tasks_t0
+        .iter()
+        .find(|t| {
+            t.kind == SquadTaskKind::AttackCluster && t.goal_pos == stb.units[enemy_slot].position
+        })
+        .expect("direct AttackCluster")
+        .key;
+
+    stb.tick = 320;
+    stb.flags[0].position = V4TestWorld::cell_center(31, 27);
+    stb.units[enemy_slot].position = V4TestWorld::cell_center(25, 23);
+    let tasks_t1 = emit_for_world(&stb, &BotParams::HARD, None);
+    let fetch_t1 = tasks_t1
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::FetchObject)
+        .expect("moved bacon FetchObject")
+        .key;
+    let atk_t1 = tasks_t1
+        .iter()
+        .find(|t| {
+            t.kind == SquadTaskKind::AttackCluster && t.goal_pos == stb.units[enemy_slot].position
+        })
+        .expect("moved direct AttackCluster")
+        .key;
+
+    assert_eq!(
+        fetch_t0, fetch_t1,
+        "movable ball TaskKey must remain stable as ball moves"
+    );
+    assert_eq!(
+        atk_t0, atk_t1,
+        "enemy cluster TaskKey must remain stable across tile boundaries"
+    );
+}
+
+#[test]
+fn build_squad_groups_partitions_vanguard_wings_support_splits_and_special_roles() {
+    let mut world = V4TestWorld::new(GAME_TYPE_CAPTURE_THE_FLAG);
+    let archer = world.add_profile(ranged_profile(15));
+    let dwarf = world.add_profile(dwarf_artillery_profile(10, true));
+    let healer = world.add_profile(UnitProfile {
+        role: UnitRole::HealerSupport,
+        unit_weight: 350,
+        ..default_melee_profile()
+    });
+    let det = world.add_profile(UnitProfile {
+        role: UnitRole::Detonator,
+        blast_radius: 3 * WORLD_UNITS_PER_CELL,
+        ..default_melee_profile()
+    });
+
+    for i in 0..5 {
+        world.add_unit(0, (10 + i, 20), 0);
+    }
+    for i in 0..3 {
+        world.add_unit(0, (8 + i, 22), archer);
+    }
+    world.add_unit(0, (7, 23), dwarf);
+    world.add_unit(0, (8, 23), dwarf);
+    world.add_unit(0, (7, 24), healer);
+    world.add_unit(0, (12, 18), det);
+    world.add_unit(1, (32, 20), dwarf);
+
+    let mut roles = RoleCache::default();
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let groups = build_squad_groups_view(&mut SquadGroupBuildCtx {
+        world: &world,
+        roles: &mut roles,
+        snapshot: &snapshot,
+        params: &BotParams::HARD,
+        split_support_groups: true,
+        exclude_active_melee_swings: true,
+    });
+
+    let has_slot = |slot: SquadSlot| groups.iter().any(|g| g.slot == slot);
+    assert!(has_slot(SquadSlot::VanguardCenter));
+    assert!(has_slot(SquadSlot::VanguardFlank));
+    assert!(has_slot(SquadSlot::VanguardScout));
+    assert!(has_slot(SquadSlot::RangedMain));
+    assert!(has_slot(SquadSlot::RangedSecondary));
+    assert!(has_slot(SquadSlot::ArtilleryMain));
+    assert!(has_slot(SquadSlot::ArtillerySecondary));
+    assert!(has_slot(SquadSlot::HealerSupport));
+    assert!(has_slot(SquadSlot::DetonatorStrike));
+
+    let art = groups
+        .iter()
+        .find(|g| g.slot == SquadSlot::ArtilleryMain)
+        .unwrap();
+    assert!(art.duds_in_water);
+    assert_eq!(art.duds_in_water_pct, 100);
+    assert!(art.high_arc);
+}
+
+#[test]
+fn lookahead_prefers_elevated_clear_ballistic_los_over_ridge_blocked_perch() {
+    let mut world = V4TestWorld::new(GAME_TYPE_BODY_COUNT);
+    world.has_cells = true;
+    world.has_heights = true;
+    world.terrain_boxes.push(TerrainBox {
+        min_cell: (17, 20),
+        max_cell: (19, 28),
+        ground_z: 700,
+        walkable_halves: 2,
+        media: MediaDepth::Dry,
+    });
+    world.terrain_boxes.push(TerrainBox {
+        min_cell: (22, 11),
+        max_cell: (26, 15),
+        ground_z: 600,
+        walkable_halves: 2,
+        media: MediaDepth::Dry,
+    });
+
+    let mut fast_archer = ranged_profile(14);
+    fast_archer.base_speed = 32;
+    let archer = world.add_profile(fast_archer);
+    let a0 = world.add_unit(0, (14, 14), archer);
+    let a1 = world.add_unit(0, (15, 14), archer);
+    world.add_unit(1, (24, 24), 0);
+    world.add_unit(1, (25, 24), 0);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let squad =
+        build_squad_group_from_units_view(&world, &mut roles, SquadSlot::RangedMain, &[a0, a1])
+            .expect("archer squad");
+
+    let enemy_pos = V4TestWorld::cell_center(24, 24);
+    let blocked_low_task = SquadTask {
+        key: TaskKey::new(SquadTaskKind::PerchOverwatch, 1),
+        kind: SquadTaskKind::PerchOverwatch,
+        goal_pos: V4TestWorld::cell_center(13, 24),
+        facing_pos: enemy_pos,
+        zone_radius_wu: 3 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 650,
+        saturation_value: 600,
+        min_assignees: 0,
+        max_assignees: 2,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: Some(1),
+    };
+    let elevated_clear_task = SquadTask {
+        key: TaskKey::new(SquadTaskKind::PerchOverwatch, 2),
+        kind: SquadTaskKind::PerchOverwatch,
+        goal_pos: V4TestWorld::cell_center(24, 13),
+        facing_pos: enemy_pos,
+        zone_radius_wu: 3 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 650,
+        saturation_value: 600,
+        min_assignees: 0,
+        max_assignees: 2,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: Some(1),
+    };
+
+    let mut ctx = LookaheadCtx {
+        world: &world,
+        tick: world.tick,
+        bot_team: 0,
+        params: &BotParams::HARD,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        roles: &mut roles,
+        game_plan: None,
+    };
+    let blocked_out = evaluate_squad_task_lookahead_view(&mut ctx, &squad, &blocked_low_task);
+    let clear_out = evaluate_squad_task_lookahead_view(&mut ctx, &squad, &elevated_clear_task);
+
+    assert!(!blocked_out.has_clear_los);
+    assert_eq!(blocked_out.expected_damage_dealt, 0);
+    assert!(clear_out.has_clear_los);
+    assert!(clear_out.projected_elev_delta >= 500);
+    assert!(clear_out.expected_damage_dealt > 0);
+    assert!(clear_out.net_trade_score > blocked_out.net_trade_score + 150);
+}
+
+#[test]
+fn lookahead_zeros_explosive_damage_and_penalizes_wet_duds_while_allowing_bows() {
+    let mut world = V4TestWorld::new(GAME_TYPE_BODY_COUNT);
+    world.has_cells = true;
+    world.terrain_boxes.push(TerrainBox {
+        min_cell: (20, 22),
+        max_cell: (24, 26),
+        ground_z: -20,
+        walkable_halves: 2,
+        media: MediaDepth::Shallow,
+    });
+
+    let dwarf_def = world.add_profile(dwarf_artillery_profile(11, true));
+    let bow_def = world.add_profile(ranged_profile(12));
+    let d0 = world.add_unit(0, (14, 24), dwarf_def);
+    let b0 = world.add_unit(0, (14, 25), bow_def);
+    world.add_unit(1, (22, 24), 0);
+    world.add_unit(2, (14, 16), 0);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+
+    let dwarf_squad =
+        build_squad_group_from_units_view(&world, &mut roles, SquadSlot::ArtilleryMain, &[d0])
+            .unwrap();
+    let bow_squad =
+        build_squad_group_from_units_view(&world, &mut roles, SquadSlot::RangedMain, &[b0])
+            .unwrap();
+
+    let wet_target_pos = V4TestWorld::cell_center(22, 24);
+    let dry_target_pos = V4TestWorld::cell_center(14, 16);
+    let attack_wet = SquadTask {
+        key: TaskKey::for_cluster(SquadTaskKind::PerchOverwatch, 1, 0, 0),
+        kind: SquadTaskKind::PerchOverwatch,
+        goal_pos: dwarf_squad.center,
+        facing_pos: wet_target_pos,
+        zone_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 700,
+        saturation_value: 400,
+        min_assignees: 0,
+        max_assignees: 2,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: Some(1),
+    };
+
+    let mut wet_only_world = V4TestWorld::new(GAME_TYPE_BODY_COUNT);
+    wet_only_world.has_cells = true;
+    wet_only_world.terrain_boxes = world.terrain_boxes.clone();
+    let wd = wet_only_world.add_profile(dwarf_artillery_profile(11, true));
+    let wb = wet_only_world.add_profile(ranged_profile(12));
+    let wd_slot = wet_only_world.add_unit(0, (14, 24), wd);
+    let wb_slot = wet_only_world.add_unit(0, (14, 25), wb);
+    wet_only_world.add_unit(1, (22, 24), 0);
+
+    let mut wet_roles = RoleCache::default();
+    let wet_terrain = TerrainGrid::from_world_view(&wet_only_world);
+    let wet_snap = build_world_snapshot_view(&wet_only_world, &mut wet_roles, 0, 0);
+    let wet_inf = wet_terrain.build_influence(&wet_snap.friendly_points, &wet_snap.enemy_points);
+    let wet_dwarf = build_squad_group_from_units_view(
+        &wet_only_world,
+        &mut wet_roles,
+        SquadSlot::ArtilleryMain,
+        &[wd_slot],
+    )
+    .unwrap();
+    let wet_bow = build_squad_group_from_units_view(
+        &wet_only_world,
+        &mut wet_roles,
+        SquadSlot::RangedMain,
+        &[wb_slot],
+    )
+    .unwrap();
+
+    let mut wet_ctx = LookaheadCtx {
+        world: &wet_only_world,
+        tick: 300,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &wet_snap,
+        terrain: &wet_terrain,
+        influence: &wet_inf,
+        roles: &mut wet_roles,
+        game_plan: None,
+    };
+    let dwarf_wet_out = evaluate_squad_task_lookahead_view(&mut wet_ctx, &wet_dwarf, &attack_wet);
+    let bow_wet_out = evaluate_squad_task_lookahead_view(&mut wet_ctx, &wet_bow, &attack_wet);
+
+    assert!(dwarf_wet_out.target_is_wet_for_explosives);
+    assert_eq!(dwarf_wet_out.expected_damage_dealt, 0);
+    assert!(dwarf_wet_out.wet_dud_penalty > 0);
+    assert!(dwarf_wet_out.net_trade_score < 0);
+    assert!(
+        bow_wet_out.expected_damage_dealt > 0,
+        "non-dud bow squad must still deal positive damage to targets in shallow water"
+    );
+
+    let attack_dry = SquadTask {
+        facing_pos: dry_target_pos,
+        target_team: Some(2),
+        ..attack_wet
+    };
+    let mut mixed_ctx = LookaheadCtx {
+        world: &world,
+        tick: 300,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        roles: &mut roles,
+        game_plan: None,
+    };
+    let dwarf_dry_out =
+        evaluate_squad_task_lookahead_view(&mut mixed_ctx, &dwarf_squad, &attack_dry);
+    let _ = bow_squad;
+    assert!(dwarf_dry_out.expected_damage_dealt > 0);
+    assert!(dwarf_dry_out.net_trade_score > dwarf_wet_out.net_trade_score + 200);
+}
+
+#[test]
+fn lookahead_penalizes_unreturned_bow_poke_on_held_hill_and_prefers_counter_or_retreat() {
+    let mut world = V4TestWorld::new(GAME_TYPE_KING_OF_THE_HILL);
+    let hill_pos = V4TestWorld::cell_center(24, 24);
+    world.add_flag((24, 24), 0, -1);
+    let bow = world.add_profile(ranged_profile(16));
+    let w0 = world.add_unit(0, (24, 24), 0);
+    let w1 = world.add_unit(0, (24, 25), 0);
+    world.add_unit(1, (36, 24), bow);
+    world.add_unit(1, (36, 25), bow);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let vanguard =
+        build_squad_group_from_units_view(&world, &mut roles, SquadSlot::VanguardCenter, &[w0, w1])
+            .unwrap();
+
+    let archer_pos = V4TestWorld::cell_center(36, 24);
+    let hold_hill = SquadTask {
+        key: TaskKey::for_flag(SquadTaskKind::HoldZone, 0),
+        kind: SquadTaskKind::HoldZone,
+        goal_pos: hill_pos,
+        facing_pos: archer_pos,
+        zone_radius_wu: KOTH_CAPTURE_RADIUS,
+        pickup_object: None,
+        base_urgency: 780,
+        saturation_value: 400,
+        min_assignees: 1,
+        max_assignees: 4,
+        tight_ring: true,
+        forbid_kiting_exit: false,
+        target_team: None,
+    };
+    let counter_attack = SquadTask {
+        key: TaskKey::for_cluster(SquadTaskKind::AttackCluster, 1, 0, 0),
+        kind: SquadTaskKind::AttackCluster,
+        goal_pos: archer_pos,
+        facing_pos: archer_pos,
+        zone_radius_wu: 3 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 680,
+        saturation_value: 400,
+        min_assignees: 0,
+        max_assignees: 4,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: Some(1),
+    };
+    let retreat_safe = SquadTask {
+        key: TaskKey::new(SquadTaskKind::RetreatSafe, 0),
+        kind: SquadTaskKind::RetreatSafe,
+        goal_pos: V4TestWorld::cell_center(17, 24),
+        facing_pos: archer_pos,
+        zone_radius_wu: 4 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 700,
+        saturation_value: 400,
+        min_assignees: 0,
+        max_assignees: 4,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: None,
+    };
+
+    let mut base_ctx = LookaheadCtx {
+        world: &world,
+        tick: 300,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        roles: &mut roles,
+        game_plan: None,
+    };
+    let hold_base = evaluate_squad_task_lookahead_view(&mut base_ctx, &vanguard, &hold_hill);
+    let counter_out = evaluate_squad_task_lookahead_view(&mut base_ctx, &vanguard, &counter_attack);
+    let retreat_out = evaluate_squad_task_lookahead_view(&mut base_ctx, &vanguard, &retreat_safe);
+
+    assert_eq!(hold_base.expected_damage_dealt, 0);
+    assert!(hold_base.expected_damage_taken > 0);
+    assert!(hold_base.unreturned_poke_penalty > 200);
+    assert_eq!(counter_out.unreturned_poke_penalty, 0);
+    assert!(counter_out.net_trade_score > hold_base.net_trade_score);
+    assert!(retreat_out.net_trade_score > hold_base.net_trade_score);
+
+    let mut gp = GamePlan::new(GameDoctrine::HighGroundAnchor, 0, 480);
+    gp.last_unreturned_loss_tick = Some(260);
+    let mut bled_ctx = LookaheadCtx {
+        world: &world,
+        tick: 300,
+        bot_team: 0,
+        params: &BotParams::NORMAL,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        roles: &mut roles,
+        game_plan: Some(&gp),
+    };
+    let hold_bled = evaluate_squad_task_lookahead_view(&mut bled_ctx, &vanguard, &hold_hill);
+    assert!(
+        hold_bled.unreturned_poke_penalty > hold_base.unreturned_poke_penalty + 200,
+        "recent unreturned loss must reinforce unreturned_poke_penalty"
+    );
+}
+
+#[test]
+fn lookahead_penalizes_narrow_choke_near_aoe_and_scores_ffa_sandwich_vs_healthy_human() {
+    let mut choke_world = V4TestWorld::new(GAME_TYPE_BODY_COUNT);
+    choke_world.has_cells = true;
+    choke_world.terrain_boxes.push(TerrainBox {
+        min_cell: (16, 20),
+        max_cell: (23, 27),
+        ground_z: 0,
+        walkable_halves: 1,
+        media: MediaDepth::Dry,
+    });
+    let dwarf = choke_world.add_profile(dwarf_artillery_profile(12, true));
+    let mut f_slots = Vec::new();
+    for i in 0..4 {
+        f_slots.push(choke_world.add_unit(0, (12, 23 + i), 0));
+    }
+    choke_world.add_unit(1, (26, 24), dwarf);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&choke_world);
+    let snapshot = build_world_snapshot_view(&choke_world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let squad = build_squad_group_from_units_view(
+        &choke_world,
+        &mut roles,
+        SquadSlot::VanguardCenter,
+        &f_slots,
+    )
+    .unwrap();
+
+    let dwarf_pos = V4TestWorld::cell_center(26, 24);
+    let narrow_tight_task = SquadTask {
+        key: TaskKey::new(SquadTaskKind::HoldZone, 1),
+        kind: SquadTaskKind::HoldZone,
+        goal_pos: V4TestWorld::cell_center(22, 24),
+        facing_pos: dwarf_pos,
+        zone_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 700,
+        saturation_value: 800,
+        min_assignees: 1,
+        max_assignees: 4,
+        tight_ring: true,
+        forbid_kiting_exit: false,
+        target_team: Some(1),
+    };
+    let open_flank_task = SquadTask {
+        key: TaskKey::new(SquadTaskKind::AttackCluster, 2),
+        kind: SquadTaskKind::AttackCluster,
+        goal_pos: V4TestWorld::cell_center(20, 14),
+        facing_pos: dwarf_pos,
+        zone_radius_wu: 3 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 700,
+        saturation_value: 800,
+        min_assignees: 0,
+        max_assignees: 4,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: Some(1),
+    };
+
+    let mut choke_ctx = LookaheadCtx {
+        world: &choke_world,
+        tick: 300,
+        bot_team: 0,
+        params: &BotParams::HARD,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        roles: &mut roles,
+        game_plan: None,
+    };
+    let narrow_out = evaluate_squad_task_lookahead_view(&mut choke_ctx, &squad, &narrow_tight_task);
+    let open_out = evaluate_squad_task_lookahead_view(&mut choke_ctx, &squad, &open_flank_task);
+    assert!(narrow_out.aoe_and_choke_penalty > 400);
+    assert_eq!(open_out.aoe_and_choke_penalty, 0);
+    assert!(open_out.net_trade_score > narrow_out.net_trade_score);
+
+    let mut ffa_world = V4TestWorld::new(GAME_TYPE_BODY_COUNT);
+    ffa_world.human_teams = vec![2];
+    let mut fast_melee = default_melee_profile();
+    fast_melee.base_speed = 40;
+    let fast_def = ffa_world.add_profile(fast_melee);
+    let m0 = ffa_world.add_unit(0, (24, 16), fast_def);
+    let m1 = ffa_world.add_unit(0, (25, 16), fast_def);
+    ffa_world.add_unit(1, (18, 24), 0);
+    ffa_world.add_unit(1, (18, 25), 0);
+    ffa_world.add_unit(2, (30, 24), 0);
+    ffa_world.add_unit(2, (30, 25), 0);
+
+    let mut ffa_roles = RoleCache::default();
+    let ffa_terrain = TerrainGrid::from_world_view(&ffa_world);
+    let mut ffa_snap = build_world_snapshot_view(&ffa_world, &mut ffa_roles, 0, 0);
+    ffa_snap.populate_human_enemy_teams(&ffa_world, &[1]);
+    let ffa_inf = ffa_terrain.build_influence(&ffa_snap.friendly_points, &ffa_snap.enemy_points);
+    let ffa_squad = build_squad_group_from_units_view(
+        &ffa_world,
+        &mut ffa_roles,
+        SquadSlot::VanguardCenter,
+        &[m0, m1],
+    )
+    .unwrap();
+
+    let sandwich_task = SquadTask {
+        key: TaskKey::new(SquadTaskKind::HoldZone, 10),
+        kind: SquadTaskKind::HoldZone,
+        goal_pos: V4TestWorld::cell_center(24, 24),
+        facing_pos: V4TestWorld::cell_center(30, 24),
+        zone_radius_wu: 3 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 600,
+        saturation_value: 400,
+        min_assignees: 0,
+        max_assignees: 4,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: None,
+    };
+    let attack_bot_outside = SquadTask {
+        key: TaskKey::for_cluster(SquadTaskKind::AttackCluster, 1, 0, 0),
+        kind: SquadTaskKind::AttackCluster,
+        goal_pos: V4TestWorld::cell_center(17, 16),
+        facing_pos: V4TestWorld::cell_center(18, 24),
+        zone_radius_wu: 3 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 700,
+        saturation_value: 400,
+        min_assignees: 0,
+        max_assignees: 4,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: Some(1),
+    };
+    let attack_human_outside = SquadTask {
+        key: TaskKey::for_cluster(SquadTaskKind::AttackCluster, 2, 0, 0),
+        kind: SquadTaskKind::AttackCluster,
+        goal_pos: V4TestWorld::cell_center(31, 16),
+        facing_pos: V4TestWorld::cell_center(30, 24),
+        zone_radius_wu: 3 * WORLD_UNITS_PER_CELL,
+        pickup_object: None,
+        base_urgency: 700,
+        saturation_value: 400,
+        min_assignees: 0,
+        max_assignees: 4,
+        tight_ring: false,
+        forbid_kiting_exit: false,
+        target_team: Some(2),
+    };
+
+    let mut hard_ffa_ctx = LookaheadCtx {
+        world: &ffa_world,
+        tick: 300,
+        bot_team: 0,
+        params: &BotParams::HARD,
+        snapshot: &ffa_snap,
+        terrain: &ffa_terrain,
+        influence: &ffa_inf,
+        roles: &mut ffa_roles,
+        game_plan: None,
+    };
+    let sandwich_out =
+        evaluate_squad_task_lookahead_view(&mut hard_ffa_ctx, &ffa_squad, &sandwich_task);
+    let bot_out =
+        evaluate_squad_task_lookahead_view(&mut hard_ffa_ctx, &ffa_squad, &attack_bot_outside);
+    let human_out =
+        evaluate_squad_task_lookahead_view(&mut hard_ffa_ctx, &ffa_squad, &attack_human_outside);
+
+    assert!(
+        sandwich_out.ffa_crossfire_penalty > 150,
+        "walking directly between opposing FFA teams must incur crossfire penalty, got {sandwich_out:?}"
+    );
+    assert_eq!(bot_out.third_party_bonus, 0);
+    assert!(
+        human_out.third_party_bonus > 0,
+        "healthy unengaged human FFA leader must grant third_party_bonus on Hard"
+    );
+    assert!(human_out.net_trade_score > bot_out.net_trade_score);
+
+    let mut easy_ffa_ctx = LookaheadCtx {
+        world: &ffa_world,
+        tick: 300,
+        bot_team: 0,
+        params: &BotParams::EASY,
+        snapshot: &ffa_snap,
+        terrain: &ffa_terrain,
+        influence: &ffa_inf,
+        roles: &mut ffa_roles,
+        game_plan: None,
+    };
+    let easy_human_out =
+        evaluate_squad_task_lookahead_view(&mut easy_ffa_ctx, &ffa_squad, &attack_human_outside);
+    assert_eq!(
+        easy_human_out.third_party_bonus, 0,
+        "Easy difficulty (human_target_bias_pct=0) must remain neutral toward humans"
     );
 }
