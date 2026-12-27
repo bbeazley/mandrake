@@ -541,7 +541,7 @@ pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
         let hold_urgency = if we_hold && is_endgame {
             1_000
         } else if uncontested_stale {
-            320
+            220
         } else if prefer_stage {
             490
         } else {

@@ -64,10 +64,10 @@ parameter trainer, and film diagnostic tracer).
 |-|-|
 | `world`, `commands`, `myth2`, `tfl`, `m3` | read-only world-view and command-encoder traits (`BotWorldView`, `BotCommandEncoder`) and per-game adapters (`Myth2WorldView`, `TflWorldView`, `M3WorldView`) |
 | `roles`, `params`, `rng`, `data_dir` | tag-driven unit classification, `BotDifficulty` / `BotParams` + `.bot.toml` sidecar resolution (`resolve_bot_overrides`), private `BotRng`, and game-folder discovery |
-| `terrain`, `trading`, `plan` | 1-cell heightfield ballistic LOS (`has_clear_ballistic_los`), `4x4`-cell terrain/media influence grids, pre-game unit trading (`trading`), and squad objective planning |
+| `terrain`, `trading`, `plan` | 1-cell heightfield ballistic LOS (`has_clear_ballistic_los`), `4x4`-cell terrain/media influence grids, pre-game unit trading (`trading`), and match-level doctrine/phase planning (`GamePlan`) |
 | `micro` (`micro/{mod,ballistics,evasion,artillery,kiting,focus_fire,specials,scavenge,detonators}.rs`) | per-unit combat micro (`MicroTickCtx`): wet-dud and friendly-fire splash gating, projectile/satchel evasion & juking, shoot-step ranged kiting, focus fire, special abilities, `PickUp` scavenging, and detonator micro |
-| `strategy` (`strategy/{mod,snapshot,body_count,hill_modes,flag_ball_modes,squad_orders,formation_spacing}.rs`) | macro tactical evaluation (`StrategyEvalCtx`, `SquadOrderCtx`) across all 13 non-co-op multiplayer modes, learned 4-class and anti-AoE formations, and squad spacing |
-| `policy`, `imitation`, `trace` | quantized `Q8` integer `TacticalPolicyNet`, pure-Rust `.m2rec` behavioral cloning (`imitation`), and match/film decision tracing (`trace`) |
+| `strategy` (`strategy/{mod,snapshot,tasks/{mod,mode_emitters,combat_emitters},lookahead,allocator,posture_bridge,squad_orders,formation_spacing}.rs`) | declarative 13-mode `SquadTask` candidate generation, 4-second (`120`-tick) analytical combat-trade & ballistic LOS micro-lookahead, marginal multi-squad candidate-task utility allocation with universal per-squad task continuity inertia (`StrategyEvalCtx`, `AllocationCtx`, `SquadOrderCtx`), learned 4-class and anti-AoE formations, and squad spacing |
+| `policy`, `imitation`, `trace` | quantized `Q8` integer `TacticalPolicyNet` (`20 -> 24` macro/formation trunk, `14 -> 12 -> 1` pairwise `(squad, task)` utility head with backward-compatible `.policy.toml` loading, and `8`-feature focus-fire target ranking), pure-Rust `.m2rec` behavioral cloning (`imitation`), and match/film decision tracing (`trace`) |
 | `arena` (`arena/{mod,env,runner,bench,train}.rs`) | socket-free multi-threaded lockstep self-play runner, mirrored Elo benchmark, L2-anchored policy refinement, and diagonal NES parameter trainer (`mandrake-bot-arena`) |
 | `bot_client` | standalone headless network/metaserver bot client (`BotClientConfig`, `BotExitCode`, `BotOutcome`, `MetaserverLookup`, `run`) driving 1–15 seats (`mandrake-bot`) |
 
@@ -359,18 +359,26 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
   heightfield ballistic LOS (`has_clear_ballistic_los`) and `4x4`-cell terrain/media (including
   shallow-water) influence grids, humanized reaction latency (`reaction_delay_ticks`), a single
   virtual-camera attention window (`attention_radius_wu`), bounded perpendicular trajectory juking
-  (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`, active
-  on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH endgame hill override),
-  mode, outnumbered-FFA, and trade postures (`FlankAttack`, `PokeAndScreen`, `HoldHighGround`,
-  KOTH/LMOTH hill control, Territories, Flag Rally/Scavenger Hunt, Stampede escort, Hunting prey,
-  Steal the Bacon, Captures, Assassin VIP protection/hunt, Capture the Flag defense/attack split,
-  and Balls on Parade home-ball defense/recovery & enemy-ball raiding), learned 4-class and
+  (`juke_chance_pct`), quantized `Q8` integer tactical policy priors (`TacticalPolicyNet`: `20 -> 24`
+  macro/formation trunk, `14 -> 12 -> 1` pairwise `(squad, task)` utility head, and `8`-feature
+  target ranking, active on `Normal` and `Hard` with Body Count objective masking and a hard LMOTH
+  endgame hill override), declarative 13-mode `SquadTask` candidate generation (`HoldZone`,
+  `StageHighGround`, `AttackCluster`, `PerchOverwatch`, `ScreenBetween`, `EscortTarget`,
+  `FetchObject`, `RetreatSafe`, `RoamExplore`), 4-second (`120`-tick) analytical combat-trade and
+  ballistic LOS micro-lookahead (travel ETA, outgoing/incoming damage with wet-dud discounting,
+  unreturned ranged poke exposure, AoE/choke hazard, and FFA crossfire vs. third-party/human-leader
+  opportunity), marginal multi-squad utility allocation with universal per-squad task continuity
+  inertia (yielding multi-axis flanks, `PokeAndScreen` perches, KOTH/LMOTH hill staging & commits,
+  Territories/Flag Rally/Scavenger Hunt multi-flag splits, Stampede escort, Hunting prey pursuit,
+  Steal the Bacon/Captures ball control, Assassin VIP guard/hunt splits, Capture the Flag
+  defense/attack splits, and Balls on Parade defense/recovery & raiding), learned 4-class and
   anti-AoE loose formations, squad spacing, wet-dud and friendly-fire splash gating, shoot-step
   ranged kiting (`Hard`), `PickUp` scavenging (pus packets, explosives, and artifacts),
   undead-safe non-duplicate healing, satchel/bottle avoidance, and detonator flanking/specials.
 - **Runtime bot overrides and sidecar discovery (`resolve_bot_overrides`)**: mapmakers and server
   operators can supply custom trained `BotParams` (`.bot.toml`) and `TacticalPolicyNet`
-  (`.policy.toml`) files for any Myth II, TFL, or Myth III match. Params and policy are resolved
+  (`.policy.toml`, backward-compatible with legacy version 3 files omitting `task_*` tables) files
+  for any Myth II, TFL, or Myth III match. Params and policy are resolved
   independently at match start in priority order:
   1. explicit `--bot-params` / `--bot-policy` CLI flag or `bot_params` / `bot_policy` key in
      `server.toml`,
@@ -392,9 +400,10 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
   `mandrake-bot-arena bench` computes mirrored-seed W/L/D, Elo + 95% CI, damage trade,
   friendly-fire, wet-dud, and projectile dodge rates (with optional `--films-dir` to write
   `.m2rec`/`.tflrec`/`.m3rec` films); `mandrake-bot-arena imitate` performs pure-Rust `.m2rec`
-  behavioral cloning of macro postures, formations, and pairwise focus-fire target priority into a
-  quantized `Q8` `TacticalPolicyNet`; `mandrake-bot-arena refine-policy` runs L2-anchored mirrored
-  self-play output-head refinement (defaulting `--init baked` to `TacticalPolicyNet::default_for`);
+  behavioral cloning of macro postures, formations, pairwise `(squad, task)` utility ranking, and
+  pairwise focus-fire target priority into a quantized `Q8` `TacticalPolicyNet`;
+  `mandrake-bot-arena refine-policy` runs L2-anchored mirrored self-play output- and task-head
+  refinement (defaulting `--init baked` to `TacticalPolicyNet::default_for`);
   `mandrake-bot-arena train` runs antithetic rank-weighted diagonal NES `BotParams` tuning within
   humanization clamps using per-game presets (`BotDifficulty::params_for`); and
   `mandrake-bot-arena trace-film <FILM.m2rec>` (`--data-dir`, `--extra-plugins-dir`, `--difficulty`,

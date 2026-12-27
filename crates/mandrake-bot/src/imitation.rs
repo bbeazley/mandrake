@@ -46,13 +46,38 @@ use crate::world::BotWorldView;
 
 const MAX_REPLAY_TICKS: u32 = 60_000;
 const SNAPSHOT_EVERY: u32 = 512;
-const MOVE_DEDUP_TICKS: u32 = 15;
-const TARGET_DEDUP_TICKS: u32 = 10;
+const MOVE_DEDUP_TICKS: u32 = 30;
+const TASK_DEDUP_TICKS: u32 = 60;
+const TARGET_DEDUP_TICKS: u32 = 30;
+const MAX_CACHED_EXTRA_ARCHIVES: usize = 8;
 const MOVEMENT_FLAG_FORMATION: u16 = 0x0008;
 const MAX_RIVAL_TARGETS: usize = 4;
 const MAX_RIVAL_TASKS: usize = 4;
 const MAX_TASK_MATCH_DIST_WU: i32 = 10 * WORLD_UNITS_PER_CELL;
+const TASK_LOGIT_SCALE: f32 = 4.0;
 pub const MAX_DIR_WALK_DEPTH: usize = 16;
+
+const PRIOR_TASK_W1: [[i16; POLICY_TASK_FEATURES]; POLICY_TASK_HIDDEN] = [
+    [96, 160, 128, 0, -16, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [112, 0, -192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 176, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0],
+    [0, 0, 0, -192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 192, 0, 64, 48, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 32, -192, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, -48, 208, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 48, 0, 0, 0, 160, 96, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, -112, -208, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 48, 0, 0, 64, 192, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 176, 192, -48, 0],
+    [0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, -80, 192, 48],
+];
+
+const PRIOR_TASK_B1: [i32; POLICY_TASK_HIDDEN] = [
+    -65_536, 4_096, -8_192, -8_192, 0, -8_192, 0, -20_480, -20_480, -16_384, 0, 0,
+];
+
+const PRIOR_TASK_W2: [i16; POLICY_TASK_HIDDEN] =
+    [40, -44, 36, -48, 52, -52, -64, 40, -76, 36, -64, 48];
 
 const IGNORED_PLUGIN_EXTENSIONS: &[&str] = &[
     "txt", "rtf", "pdf", "doc", "docx", "html", "htm", "jpg", "jpeg", "png", "gif", "bmp", "url",
@@ -227,9 +252,9 @@ struct FilmCommandExtractor {
     pending_moves: Vec<PendingMove>,
     pending_targets: Vec<PendingTargetPair>,
     pending_tasks: Vec<PendingTaskPair>,
-    last_move_tick: BTreeMap<(u8, i16), u32>,
-    last_target_tick: BTreeMap<(u8, i16), u32>,
-    last_task_tick: BTreeMap<(u8, i16), u32>,
+    last_move_tick: BTreeMap<i16, u32>,
+    last_target_tick: BTreeMap<i16, u32>,
+    last_task_tick: BTreeMap<i16, u32>,
     last_matched_task: BTreeMap<(u8, i16, SquadSlot), TaskKey>,
 }
 
@@ -274,13 +299,19 @@ pub fn extract_imitation_dataset(
                         thread_base.insert(path.clone(), arch);
                     }
                 }
+                let mut thread_extra: BTreeMap<PathBuf, TagArchive> = BTreeMap::new();
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
                     if i >= total_films_found {
                         break;
                     }
-                    let res =
-                        replay_and_extract_film(films_dir, &film_paths[i], &corpus, &thread_base);
+                    let res = replay_and_extract_film(
+                        films_dir,
+                        &film_paths[i],
+                        &corpus,
+                        &thread_base,
+                        &mut thread_extra,
+                    );
                     let finished = done_count.fetch_add(1, Ordering::Relaxed) + 1;
                     if finished.is_multiple_of(10) || finished == total_films_found {
                         eprintln!("  replayed {finished}/{total_films_found} films...");
@@ -618,6 +649,7 @@ fn replay_and_extract_film(
     path: &Path,
     corpus: &TagCorpus,
     thread_base: &BTreeMap<PathBuf, TagArchive>,
+    extra_archives: &mut BTreeMap<PathBuf, TagArchive>,
 ) -> FilmOutcome {
     let film_key = path
         .strip_prefix(base_dir)
@@ -641,8 +673,14 @@ fn replay_and_extract_film(
         return FilmOutcome::SkippedMissingPlugin;
     };
 
+    if tag_paths
+        .iter()
+        .any(|p| !thread_base.contains_key(p) && !extra_archives.contains_key(p))
+        && extra_archives.len() >= MAX_CACHED_EXTRA_ARCHIVES
+    {
+        extra_archives.clear();
+    }
     let vfs = NativeVfs::new(".");
-    let mut extra_archives: BTreeMap<PathBuf, TagArchive> = BTreeMap::new();
     for p in &tag_paths {
         if !thread_base.contains_key(p) && !extra_archives.contains_key(p) {
             let Ok(arch) = TagArchive::open(&vfs, &p.to_string_lossy()) else {
@@ -923,7 +961,7 @@ impl FilmCommandExtractor {
         &mut self,
         sim: &Simulation,
         tick: u32,
-        player_key: u8,
+        _player_key: u8,
         mov: &MovementCommand,
     ) {
         if mov.waypoints.is_empty() || mov.unit_ids.is_empty() {
@@ -938,12 +976,12 @@ impl FilmCommandExtractor {
         let first = &world.monsters[unit_indices[0]];
         let owner = first.owner;
         let team = first.team;
-        if let Some(&prev) = self.last_move_tick.get(&(player_key, team))
+        if let Some(&prev) = self.last_move_tick.get(&team)
             && tick.saturating_sub(prev) < MOVE_DEDUP_TICKS
         {
             return;
         }
-        self.last_move_tick.insert((player_key, team), tick);
+        self.last_move_tick.insert(team, tick);
 
         let snapshot = build_world_snapshot(sim, &mut self.roles, owner, team);
         if snapshot.our_value <= 0 {
@@ -1025,8 +1063,8 @@ impl FilmCommandExtractor {
         let first = &sim.engine.monsters[unit_indices[0]];
         let owner = first.owner;
         let team = first.team;
-        if let Some(&prev) = self.last_task_tick.get(&(player_key, team))
-            && tick.saturating_sub(prev) < MOVE_DEDUP_TICKS
+        if let Some(&prev) = self.last_task_tick.get(&team)
+            && tick.saturating_sub(prev) < TASK_DEDUP_TICKS
         {
             return;
         }
@@ -1067,12 +1105,53 @@ impl FilmCommandExtractor {
             return;
         };
 
-        let mut all_feats = Vec::with_capacity(candidates.len());
-        let mut prior_scores = Vec::with_capacity(candidates.len());
         let prev_key = self
             .last_matched_task
             .get(&(player_key, team, squad.slot))
             .copied();
+
+        let mut other_friendlies: Vec<((i32, i32), i32)> = Vec::new();
+        for idx in 0..sim.engine.monsters.len() {
+            if unit_indices.contains(&idx) {
+                continue;
+            }
+            let m = &sim.engine.monsters[idx];
+            if m.team != team {
+                continue;
+            }
+            let Some(def) = sim.engine.monster_definitions.get(m.definition) else {
+                continue;
+            };
+            if !is_monster_alive_and_present(m, def) {
+                continue;
+            }
+            let profile = self.roles.monster_profile(&sim.engine, idx);
+            other_friendlies.push((m.position, monster_combat_value(m, &profile)));
+        }
+
+        let estimated_allocated_value = |task: &SquadTask| -> i32 {
+            let rad = task.zone_radius_wu.max(4 * WORLD_UNITS_PER_CELL);
+            other_friendlies
+                .iter()
+                .filter(|&&(pos, _)| {
+                    distance2d(pos.0 - task.goal_pos.0, pos.1 - task.goal_pos.1) <= rad
+                })
+                .map(|&(_, val)| val)
+                .fold(0i32, i32::saturating_add)
+        };
+
+        let mut pre_rivals: Vec<(i32, usize)> = (0..candidates.len())
+            .filter(|&ti| ti != chosen_idx)
+            .map(|ti| {
+                let t = &candidates[ti];
+                let aff = role_task_affinity(squad.role, squad.slot, t);
+                let dist = distance2d(t.goal_pos.0 - squad.center.0, t.goal_pos.1 - squad.center.1);
+                let est_prior = t.base_urgency.saturating_add(aff).saturating_sub(dist / 32);
+                (est_prior, ti)
+            })
+            .collect();
+        pre_rivals.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        pre_rivals.truncate(MAX_RIVAL_TASKS + 2);
 
         let mut la_ctx = LookaheadCtx {
             world: &view,
@@ -1085,15 +1164,18 @@ impl FilmCommandExtractor {
             roles: &mut self.roles,
             game_plan: None,
         };
-        for task in &candidates {
-            let lookahead = evaluate_squad_task_lookahead_view(&mut la_ctx, &squad, task);
+
+        let eval_candidate = |la_ctx: &mut LookaheadCtx<'_, Myth2WorldView<'_>>, ti: usize| {
+            let task = &candidates[ti];
+            let lookahead = evaluate_squad_task_lookahead_view(la_ctx, &squad, task);
             let affinity = role_task_affinity(squad.role, squad.slot, task);
             let has_task_continuity = prev_key == Some(task.key);
+            let alloc_val = estimated_allocated_value(task);
             let feats = extract_task_features_view(&TaskFeatureCtx {
                 squad: &squad,
                 task,
                 lookahead: &lookahead,
-                allocated_value: 0,
+                allocated_value: alloc_val,
                 role_affinity: affinity,
                 has_task_continuity,
             });
@@ -1102,32 +1184,35 @@ impl FilmCommandExtractor {
                 .saturating_add(affinity)
                 .saturating_add(lookahead.net_trade_score)
                 .saturating_sub((lookahead.travel_ticks * 2) / 9);
-            all_feats.push(feats);
-            prior_scores.push(prior);
-        }
+            (feats, prior)
+        };
 
-        let chosen_feats = all_feats[chosen_idx];
-        let mut rivals: Vec<(i32, usize)> = (0..candidates.len())
-            .filter(|&ti| ti != chosen_idx && all_feats[ti] != chosen_feats)
-            .map(|ti| (prior_scores[ti], ti))
-            .collect();
+        let (chosen_feats, _) = eval_candidate(&mut la_ctx, chosen_idx);
+        let mut rivals: Vec<(i32, usize, [i16; POLICY_TASK_FEATURES])> =
+            Vec::with_capacity(pre_rivals.len());
+        for &(_, ti) in &pre_rivals {
+            let (feats, prior) = eval_candidate(&mut la_ctx, ti);
+            if feats != chosen_feats {
+                rivals.push((prior, ti, feats));
+            }
+        }
         rivals.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut added = 0usize;
-        for (_, rival_idx) in rivals {
+        for (_, _, rival_feats) in rivals {
             if added >= MAX_RIVAL_TASKS {
                 break;
             }
             self.pending_tasks.push(PendingTaskPair {
                 chosen: chosen_feats,
-                rival: all_feats[rival_idx],
+                rival: rival_feats,
                 team,
             });
             added += 1;
         }
 
         if added > 0 {
-            self.last_task_tick.insert((player_key, team), tick);
+            self.last_task_tick.insert(team, tick);
             self.last_matched_task
                 .insert((player_key, team, squad.slot), candidates[chosen_idx].key);
         }
@@ -1137,7 +1222,7 @@ impl FilmCommandExtractor {
         &mut self,
         sim: &Simulation,
         tick: u32,
-        player_key: u8,
+        _player_key: u8,
         tgt: &TargetCommand,
     ) {
         if tgt.flags & TARGET_FLAG_SPECIAL != 0
@@ -1153,7 +1238,7 @@ impl FilmCommandExtractor {
         }
 
         let team = world.monsters[attackers[0]].team;
-        if let Some(&prev) = self.last_target_tick.get(&(player_key, team))
+        if let Some(&prev) = self.last_target_tick.get(&team)
             && tick.saturating_sub(prev) < TARGET_DEDUP_TICKS
         {
             return;
@@ -1165,7 +1250,7 @@ impl FilmCommandExtractor {
         else {
             return;
         };
-        self.last_target_tick.insert((player_key, team), tick);
+        self.last_target_tick.insert(team, tick);
 
         let shooter_center = world.centerpoint(&attackers);
         let shooter_z = sample_ground_z(world, shooter_center);
@@ -1568,18 +1653,18 @@ impl FloatPolicyNet {
         }
 
         let mut task_w1 = [[0.0f32; POLICY_TASK_FEATURES]; POLICY_TASK_HIDDEN];
-        let mut task_b1 = [0.05f32; POLICY_TASK_HIDDEN];
+        let mut task_b1 = [0.0f32; POLICY_TASK_HIDDEN];
         let mut task_w2 = [0.0f32; POLICY_TASK_HIDDEN];
         if has_task_samples {
-            let st1 = (2.0f32 / (POLICY_TASK_FEATURES as f32)).sqrt();
-            let st2 = (1.0f32 / (POLICY_TASK_HIDDEN as f32)).sqrt();
-            for row in &mut task_w1 {
-                for w in row.iter_mut() {
-                    *w = rng.next_normal() * st1;
+            let st1 = 0.04f32 * (2.0f32 / (POLICY_TASK_FEATURES as f32)).sqrt();
+            let st2 = 0.04f32 * (1.0f32 / (POLICY_TASK_HIDDEN as f32)).sqrt();
+            for h in 0..POLICY_TASK_HIDDEN {
+                task_b1[h] = (PRIOR_TASK_B1[h] as f32) / 65_536.0;
+                task_w2[h] = f32::from(PRIOR_TASK_W2[h]) / 256.0 + rng.next_normal() * st2;
+                for j in 0..POLICY_TASK_FEATURES {
+                    task_w1[h][j] =
+                        f32::from(PRIOR_TASK_W1[h][j]) / 256.0 + rng.next_normal() * st1;
                 }
-            }
-            for w in &mut task_w2 {
-                *w = rng.next_normal() * st2;
             }
         } else {
             for h in 0..POLICY_TASK_HIDDEN {
@@ -1658,7 +1743,14 @@ impl AdamState {
         }
     }
 
-    fn update(&mut self, params: &mut [f32], grads: &[f32], decay_mask: &[bool], lr: f32, wd: f32) {
+    fn update(
+        &mut self,
+        params: &mut [f32],
+        grads: &[f32],
+        priors: &[f32],
+        decay_rates: &[f32],
+        lr: f32,
+    ) {
         self.step = self.step.saturating_add(1);
         let beta1 = 0.9f32;
         let beta2 = 0.999f32;
@@ -1672,8 +1764,9 @@ impl AdamState {
             self.v[i] = beta2 * self.v[i] + (1.0 - beta2) * g * g;
             let m_hat = self.m[i] / bc1;
             let v_hat = self.v[i] / bc2;
-            if decay_mask[i] {
-                params[i] *= 1.0 - lr * wd;
+            let wd = decay_rates[i];
+            if wd > 0.0 {
+                params[i] -= lr * wd * (params[i] - priors[i]);
             }
             params[i] -= lr * m_hat / (v_hat.sqrt() + eps);
             params[i] = params[i].clamp(-16.0, 16.0);
@@ -1696,46 +1789,85 @@ const TOTAL_FLOAT_PARAMS: usize = BASE_FLOAT_PARAMS + TASK_FLOAT_PARAMS;
 
 fn flatten_net(
     net: &FloatPolicyNet,
+    base_wd: f32,
     has_move_samples: bool,
     has_target_samples: bool,
     has_task_samples: bool,
-) -> (Vec<f32>, Vec<bool>) {
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let mut p = Vec::with_capacity(TOTAL_FLOAT_PARAMS);
-    let mut mask = Vec::with_capacity(TOTAL_FLOAT_PARAMS);
+    let mut priors = Vec::with_capacity(TOTAL_FLOAT_PARAMS);
+    let mut rates = Vec::with_capacity(TOTAL_FLOAT_PARAMS);
+    let move_wd = if has_move_samples {
+        base_wd.max(0.0)
+    } else {
+        0.0
+    };
+    let target_wd = if has_target_samples {
+        base_wd.max(0.0)
+    } else {
+        0.0
+    };
+    let task_w1_wd = if has_task_samples {
+        (base_wd.max(0.0) * 1_600.0).clamp(0.80, 2.00)
+    } else {
+        0.0
+    };
+    let task_wd = if has_task_samples {
+        (base_wd.max(0.0) * 900.0).clamp(0.45, 1.20)
+    } else {
+        0.0
+    };
+    let task_b_wd = task_w1_wd;
+
     for row in &net.w1 {
         p.extend_from_slice(row);
-        mask.extend(std::iter::repeat_n(has_move_samples, POLICY_FEATURES));
+        priors.extend(std::iter::repeat_n(0.0, POLICY_FEATURES));
+        rates.extend(std::iter::repeat_n(move_wd, POLICY_FEATURES));
     }
     p.extend_from_slice(&net.b1);
-    mask.extend(std::iter::repeat_n(false, POLICY_HIDDEN));
+    priors.extend(std::iter::repeat_n(0.0, POLICY_HIDDEN));
+    rates.extend(std::iter::repeat_n(0.0, POLICY_HIDDEN));
     for row in &net.macro_w {
         p.extend_from_slice(row);
-        mask.extend(std::iter::repeat_n(has_move_samples, POLICY_HIDDEN));
+        priors.extend(std::iter::repeat_n(0.0, POLICY_HIDDEN));
+        rates.extend(std::iter::repeat_n(move_wd, POLICY_HIDDEN));
     }
     p.extend_from_slice(&net.macro_b);
-    mask.extend(std::iter::repeat_n(false, POLICY_MACRO_ACTIONS));
+    priors.extend(std::iter::repeat_n(0.0, POLICY_MACRO_ACTIONS));
+    rates.extend(std::iter::repeat_n(0.0, POLICY_MACRO_ACTIONS));
     for row in &net.form_w {
         p.extend_from_slice(row);
-        mask.extend(std::iter::repeat_n(has_move_samples, POLICY_HIDDEN));
+        priors.extend(std::iter::repeat_n(0.0, POLICY_HIDDEN));
+        rates.extend(std::iter::repeat_n(move_wd, POLICY_HIDDEN));
     }
     p.extend_from_slice(&net.form_b);
-    mask.extend(std::iter::repeat_n(false, POLICY_FORMATIONS));
+    priors.extend(std::iter::repeat_n(0.0, POLICY_FORMATIONS));
+    rates.extend(std::iter::repeat_n(0.0, POLICY_FORMATIONS));
     p.extend_from_slice(&net.target_w);
-    mask.extend(std::iter::repeat_n(
-        has_target_samples,
-        POLICY_TARGET_FEATURES,
-    ));
-    for row in &net.task_w1 {
+    priors.extend(std::iter::repeat_n(0.0, POLICY_TARGET_FEATURES));
+    rates.extend(std::iter::repeat_n(target_wd, POLICY_TARGET_FEATURES));
+    for (h, row) in net.task_w1.iter().enumerate() {
         p.extend_from_slice(row);
-        mask.extend(std::iter::repeat_n(has_task_samples, POLICY_TASK_FEATURES));
+        for (j, &w0) in PRIOR_TASK_W1[h].iter().enumerate() {
+            priors.push(f32::from(w0) / 256.0);
+            let col_wd = if j == 4 { task_w1_wd * 8.0 } else { task_w1_wd };
+            rates.push(col_wd);
+        }
     }
     p.extend_from_slice(&net.task_b1);
-    mask.extend(std::iter::repeat_n(false, POLICY_TASK_HIDDEN));
+    for &b0 in &PRIOR_TASK_B1 {
+        priors.push((b0 as f32) / 65_536.0);
+    }
+    rates.extend(std::iter::repeat_n(task_b_wd, POLICY_TASK_HIDDEN));
     p.extend_from_slice(&net.task_w2);
-    mask.extend(std::iter::repeat_n(has_task_samples, POLICY_TASK_HIDDEN));
+    for &w0 in &PRIOR_TASK_W2 {
+        priors.push(f32::from(w0) / 256.0);
+    }
+    rates.extend(std::iter::repeat_n(task_wd, POLICY_TASK_HIDDEN));
     debug_assert_eq!(p.len(), TOTAL_FLOAT_PARAMS);
-    debug_assert_eq!(mask.len(), TOTAL_FLOAT_PARAMS);
-    (p, mask)
+    debug_assert_eq!(priors.len(), TOTAL_FLOAT_PARAMS);
+    debug_assert_eq!(rates.len(), TOTAL_FLOAT_PARAMS);
+    (p, priors, rates)
 }
 
 fn unflatten_net(p: &[f32], net: &mut FloatPolicyNet) {
@@ -1816,8 +1948,9 @@ pub fn train_imitation_policy(
 
     let mut rng = OfflineRng::new(cfg.seed);
     let mut net = FloatPolicyNet::new_he(&mut rng, !train_tasks.is_empty());
-    let (mut flat_params, decay_mask) = flatten_net(
+    let (mut flat_params, prior_params, decay_rates) = flatten_net(
         &net,
+        cfg.weight_decay,
         !train_moves.is_empty(),
         !train_targets.is_empty(),
         !train_tasks.is_empty(),
@@ -1875,7 +2008,18 @@ pub fn train_imitation_policy(
                 accumulate_task_batch_grads(&net, &train_tasks, slice, &mut grads);
             }
 
-            adam.update(&mut flat_params, &grads, &decay_mask, lr, cfg.weight_decay);
+            adam.update(&mut flat_params, &grads, &prior_params, &decay_rates, lr);
+            if !train_tasks.is_empty() {
+                let w2_off = TOTAL_FLOAT_PARAMS - POLICY_TASK_HIDDEN;
+                for h in 0..POLICY_TASK_HIDDEN {
+                    let v = &mut flat_params[w2_off + h];
+                    *v = if PRIOR_TASK_W2[h] >= 0 {
+                        v.clamp(0.08, 0.36)
+                    } else {
+                        v.clamp(-0.36, -0.08)
+                    };
+                }
+            }
         }
 
         unflatten_net(&flat_params, &mut net);
@@ -2090,9 +2234,9 @@ fn accumulate_task_batch_grads(
             s_r += net.task_w2[hi] * h_r[hi];
         }
 
-        let score_diff = s_c - s_r;
+        let score_diff = (s_c - s_r) * TASK_LOGIT_SCALE;
         let prob_wrong = 1.0 / (1.0 + score_diff.clamp(-20.0, 20.0).exp());
-        let g_out = p.weight * inv_n * prob_wrong;
+        let g_out = p.weight * inv_n * prob_wrong * TASK_LOGIT_SCALE;
 
         for hi in 0..POLICY_TASK_HIDDEN {
             grads[off_tw2 + hi] += g_out * (h_r[hi] - h_c[hi]);
@@ -2208,7 +2352,7 @@ pub fn evaluate_quantized_policy(
             let w = f64::from(kp.weight);
             let cs = policy.score_task(&kp.chosen);
             let rs = policy.score_task(&kp.rival);
-            let diff = f64::from(cs - rs) / 256.0;
+            let diff = (f64::from(cs - rs) * f64::from(TASK_LOGIT_SCALE)) / 256.0;
             let loss = if diff >= 0.0 {
                 (-diff).exp().ln_1p()
             } else {

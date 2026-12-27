@@ -219,10 +219,14 @@ the shared SSRF/private-IP guard, and `lan` the LAN list. See [networking.md](ne
 client, and headless self-play/imitation arena across all 13 non-co-op multiplayer modes for Myth II,
 The Fallen Lords, and Myth III (`BotWorldView` / `BotCommandEncoder`: `Myth2WorldView`,
 `TflWorldView`, `M3WorldView`). Modules cover tag-driven unit classification and micro (`micro`,
-`roles`), macro posture and objective planning (`strategy`, `plan`, `trading`), heightfield ballistic
-LOS and influence grids (`terrain`), quantized `Q8` tactical policy priors (`policy`), `.m2rec`
-behavioral cloning (`imitation`), match/film diagnostic tracing (`trace`), and multi-threaded
-self-play evaluation (`arena`). Ships two binaries:
+`roles`), declarative 13-mode `SquadTask` candidate generation, 4-second (`120`-tick) analytical
+combat-trade & ballistic LOS micro-lookahead, marginal multi-squad candidate-task utility allocation
+with universal per-squad task continuity inertia, and pre-game unit trading (`strategy`, `plan`,
+`trading`), heightfield ballistic LOS and influence grids (`terrain`), quantized `Q8`
+`TacticalPolicyNet` priors (`20 -> 24` macro/formation trunk, `14 -> 12 -> 1` pairwise
+`(squad, task)` utility head with backward-compatible `.policy.toml` loading, and `8`-feature
+focus-fire target ranking in `policy`), `.m2rec` behavioral cloning (`imitation`), match/film
+diagnostic tracing (`trace`), and multi-threaded self-play evaluation (`arena`). Ships two binaries:
 - `mandrake-bot` (`bot_client`): standalone headless network/metaserver bot client joining stock or
   Mandrake Myth II, TFL, and Myth III hosts with 1–15 seats (preserving veterans across rematches
   and promoting secondary seats cleanly).

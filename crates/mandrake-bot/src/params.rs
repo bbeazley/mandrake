@@ -485,27 +485,27 @@ impl BotParams {
         enable_scout_decoy: false,
         enable_poke_and_screen: false,
         use_learned_policy: true,
-        policy_weight_pct: 65,
+        policy_weight_pct: 45,
         human_target_bias_pct: 20,
         ffa_hold_value_ratio_pct: 85,
-        trade_ranged_advantage_weight: 130,
-        trade_uphill_penalty_per_100z: 150,
-        trade_wet_crossing_penalty: 400,
-        trade_choke_aoe_penalty: 450,
+        trade_ranged_advantage_weight: 105,
+        trade_uphill_penalty_per_100z: 125,
+        trade_wet_crossing_penalty: 300,
+        trade_choke_aoe_penalty: 350,
         poke_standoff_margin_wu: 4 * WORLD_UNITS_PER_CELL,
         support_standoff_wu: 5 * WORLD_UNITS_PER_CELL,
         perch_elevation_weight: 4,
         lmoth_early_push_ratio_pct: 70,
         cluster_distance_weight: 2,
-        flank_min_vanguard: 4,
-        flank_wing_pct: 40,
+        flank_min_vanguard: 5,
+        flank_wing_pct: 38,
         flank_lateral_offset_wu: 5 * WORLD_UNITS_PER_CELL,
         scout_lead_offset_wu: 5 * WORLD_UNITS_PER_CELL,
         aoe_loose_formation_radius_wu: 14 * WORLD_UNITS_PER_CELL,
         move_hysteresis_wu: 2 * WORLD_UNITS_PER_CELL,
-        ff_ally_weight_pct: 200,
+        ff_ally_weight_pct: 185,
         ff_margin_wu: 768,
-        wet_dud_penalty: 3000,
+        wet_dud_penalty: 2200,
         kite_trigger_wu: 4 * WORLD_UNITS_PER_CELL,
         kite_step_wu: 3 * WORLD_UNITS_PER_CELL + 256,
         kite_cooldown_ticks: 40,
@@ -519,7 +519,7 @@ impl BotParams {
     pub const HARD: Self = Self {
         max_commands_per_second: 3,
         reaction_delay_ticks: 9,
-        attention_radius_wu: 16 * WORLD_UNITS_PER_CELL,
+        attention_radius_wu: 9728,
         juke_chance_pct: 85,
         enable_focus_fire: true,
         enable_melee_pounce: true,
@@ -540,25 +540,25 @@ impl BotParams {
         poke_standoff_margin_wu: 1516,
         support_standoff_wu: 1784,
         perch_elevation_weight: 8,
-        lmoth_early_push_ratio_pct: 74,
+        lmoth_early_push_ratio_pct: 76,
         cluster_distance_weight: 3,
         flank_min_vanguard: 4,
         flank_wing_pct: 42,
         flank_lateral_offset_wu: 2378,
         scout_lead_offset_wu: 2513,
-        aoe_loose_formation_radius_wu: 6234,
-        move_hysteresis_wu: 1167,
+        aoe_loose_formation_radius_wu: 6235,
+        move_hysteresis_wu: 1123,
         ff_ally_weight_pct: 192,
         ff_margin_wu: 892,
-        wet_dud_penalty: 2872,
-        kite_trigger_wu: 1601,
-        kite_step_wu: 1520,
-        kite_cooldown_ticks: 25,
-        juke_step_wu: 1860,
-        heal_hp_threshold_pct: 55,
-        detonator_worth_ratio_pct: 162,
-        task_inertia_bonus: 180,
-        lookahead_trade_weight_pct: 100,
+        wet_dud_penalty: 3138,
+        kite_trigger_wu: 1536,
+        kite_step_wu: 1420,
+        kite_cooldown_ticks: 30,
+        juke_step_wu: 1848,
+        heal_hp_threshold_pct: 58,
+        detonator_worth_ratio_pct: 175,
+        task_inertia_bonus: 160,
+        lookahead_trade_weight_pct: 92,
     };
 
     pub const TFL_EASY: Self = Self::EASY;
@@ -604,8 +604,8 @@ impl BotParams {
         juke_step_wu: 1331,
         heal_hp_threshold_pct: 59,
         detonator_worth_ratio_pct: 179,
-        task_inertia_bonus: 180,
-        lookahead_trade_weight_pct: 100,
+        task_inertia_bonus: 160,
+        lookahead_trade_weight_pct: 92,
     };
 
     pub const M3_EASY: Self = Self::EASY;
@@ -651,8 +651,8 @@ impl BotParams {
         juke_step_wu: 1951,
         heal_hp_threshold_pct: 46,
         detonator_worth_ratio_pct: 197,
-        task_inertia_bonus: 180,
-        lookahead_trade_weight_pct: 100,
+        task_inertia_bonus: 160,
+        lookahead_trade_weight_pct: 92,
     };
 
     pub const fn for_game(game: GameKind, difficulty: BotDifficulty) -> Self {
@@ -1024,14 +1024,11 @@ mod tests {
     fn task_inertia_and_lookahead_trade_weight_presets_clamps_and_legacy_toml_compat() {
         assert_eq!(BotParams::EASY.task_inertia_bonus, 220);
         assert_eq!(BotParams::EASY.lookahead_trade_weight_pct, 70);
-        for p in [
-            BotParams::NORMAL,
-            BotParams::HARD,
-            BotParams::TFL_HARD,
-            BotParams::M3_HARD,
-        ] {
-            assert_eq!(p.task_inertia_bonus, 180);
-            assert_eq!(p.lookahead_trade_weight_pct, 100);
+        assert_eq!(BotParams::NORMAL.task_inertia_bonus, 180);
+        assert_eq!(BotParams::NORMAL.lookahead_trade_weight_pct, 100);
+        for p in [BotParams::HARD, BotParams::TFL_HARD, BotParams::M3_HARD] {
+            assert_eq!(p.task_inertia_bonus, 160);
+            assert_eq!(p.lookahead_trade_weight_pct, 92);
         }
 
         let legacy_toml = "\

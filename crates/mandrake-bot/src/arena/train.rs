@@ -363,6 +363,9 @@ pub fn run_policy_refinement(
     let mut incumbent = anchor;
     let mut mu = theta_0.clone();
     let mut sigma = vec![0.06f64; POLICY_HEAD_DIM];
+    for s in &mut sigma[POLICY_HEAD_DIM - 2 * POLICY_TASK_HIDDEN..] {
+        *s = 0.02;
+    }
     let mut rng = TrainerRng::new(cfg.seed);
 
     let half_pop = (cfg.population.max(4) / 2).max(2);
@@ -392,10 +395,10 @@ pub fn run_policy_refinement(
                 .map(|_| rng.next_standard_normal())
                 .collect();
             let pos_vec: Vec<f64> = (0..POLICY_HEAD_DIM)
-                .map(|d| (mu[d] + sigma[d] * eps[d]).clamp(-8.0, 8.0))
+                .map(|d| clamp_policy_head_coord(d, mu[d] + sigma[d] * eps[d], theta_0[d]))
                 .collect();
             let neg_vec: Vec<f64> = (0..POLICY_HEAD_DIM)
-                .map(|d| (mu[d] - sigma[d] * eps[d]).clamp(-8.0, 8.0))
+                .map(|d| clamp_policy_head_coord(d, mu[d] - sigma[d] * eps[d], theta_0[d]))
                 .collect();
             let neg_eps: Vec<f64> = eps.iter().map(|e| -*e).collect();
 
@@ -506,8 +509,17 @@ pub fn run_policy_refinement(
                 grad_sigma += w * (e * e - 1.0);
             }
             let anchor_pull = anchor_l2 * (mu[d] - theta_0[d]);
-            next_mu[d] = (mu[d] + eta_mu * (sigma[d] * grad_mu - anchor_pull)).clamp(-8.0, 8.0);
-            sigma[d] = (sigma[d] * (0.5 * eta_sigma * grad_sigma).exp()).clamp(0.025, 0.14);
+            next_mu[d] = clamp_policy_head_coord(
+                d,
+                mu[d] + eta_mu * (sigma[d] * grad_mu - anchor_pull),
+                theta_0[d],
+            );
+            let (s_min, s_max) = if d >= POLICY_HEAD_DIM - 2 * POLICY_TASK_HIDDEN {
+                (0.01, 0.04)
+            } else {
+                (0.025, 0.14)
+            };
+            sigma[d] = (sigma[d] * (0.5 * eta_sigma * grad_sigma).exp()).clamp(s_min, s_max);
         }
 
         let challenger = candidates[best_idx];
@@ -689,6 +701,22 @@ fn apply_policy_head_vector(base: TacticalPolicyNet, vec: &[f64]) -> TacticalPol
     }
     debug_assert_eq!(off, POLICY_HEAD_DIM);
     out
+}
+
+fn clamp_policy_head_coord(d: usize, val: f64, anchor_val: f64) -> f64 {
+    let task_b1_start = POLICY_HEAD_DIM - 2 * POLICY_TASK_HIDDEN;
+    let task_w2_start = POLICY_HEAD_DIM - POLICY_TASK_HIDDEN;
+    if d < task_b1_start {
+        val.clamp(-8.0, 8.0)
+    } else if d < task_w2_start {
+        val.clamp(anchor_val - 0.06, anchor_val + 0.06)
+    } else if anchor_val > 0.0 {
+        val.clamp(0.08, 0.36)
+    } else if anchor_val < 0.0 {
+        val.clamp(-0.36, -0.08)
+    } else {
+        val.clamp(-0.36, 0.36)
+    }
 }
 
 fn head_mean_sq_diff(a: &[f64], b: &[f64]) -> f64 {
