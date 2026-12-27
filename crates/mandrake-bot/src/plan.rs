@@ -6,7 +6,8 @@ use mandrake_sim::engine_move::distance2d;
 use crate::policy::{is_lmoth_endgame_override_view, select_primary_objective_flag_view};
 use crate::rng::BotRng;
 use crate::strategy::{
-    GAME_TYPE_ASSASSIN, GAME_TYPE_BODY_COUNT, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL,
+    GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE, GAME_TYPE_BODY_COUNT,
+    GAME_TYPE_CAPTURE_THE_FLAG, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL,
     GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_TERRITORIES, KOTH_CAPTURE_RADIUS, WorldSnapshot,
 };
 use crate::terrain::{InfluenceGrid, TerrainGrid};
@@ -370,6 +371,50 @@ pub(crate) fn healthy_enemy_team_count(snapshot: &WorldSnapshot) -> usize {
         .count()
 }
 
+pub(crate) fn we_hold_any_objective_flag<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+) -> bool {
+    let ignore_home_only = matches!(
+        world.game_type(),
+        GAME_TYPE_CAPTURE_THE_FLAG | GAME_TYPE_BALLS_ON_PARADE
+    );
+    (0..world.objective_flag_count()).any(|idx| {
+        world.objective_flag(idx).is_some_and(|flag| {
+            let held_ours = flag.holder_team == bot_team
+                || (flag.holder_team >= 0 && world.teams_are_allied(bot_team, flag.holder_team));
+            if !held_ours {
+                return false;
+            }
+            if ignore_home_only {
+                let is_home = flag.original_team == bot_team
+                    || (flag.original_team >= 0
+                        && world.teams_are_allied(bot_team, flag.original_team));
+                !is_home
+            } else {
+                true
+            }
+        })
+    })
+}
+
+pub fn is_1v1_underdog_all_in(snapshot: &WorldSnapshot, we_hold_objective: bool) -> bool {
+    if snapshot.enemy_by_team.len() != 1 || we_hold_objective {
+        return false;
+    }
+    let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
+    if strongest_enemy <= 0 {
+        return false;
+    }
+    let non_det_combat_units = snapshot.friendly_vanguard.len()
+        + snapshot.friendly_ranged.len()
+        + snapshot.friendly_artillery.len()
+        + snapshot.friendly_healers.len();
+    i64::from(snapshot.our_value) * 100 <= i64::from(strongest_enemy) * 48
+        || (non_det_combat_units <= 4
+            && i64::from(snapshot.our_value) * 100 <= i64::from(strongest_enemy) * 70)
+}
+
 fn should_play_defensive_hold(
     doctrine: GameDoctrine,
     snapshot: &WorldSnapshot,
@@ -516,6 +561,16 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
 
     if lmoth_endgame {
         plan.transition(GamePhase::DecisiveCommit { target_team: None }, tick);
+        return third_party;
+    }
+
+    if is_1v1_underdog_all_in(snapshot, we_hold_any_objective_flag(world, bot_team)) {
+        plan.transition(
+            GamePhase::DecisiveCommit {
+                target_team: nearest_enemy_team,
+            },
+            tick,
+        );
         return third_party;
     }
 

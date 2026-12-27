@@ -1,6 +1,6 @@
 use mandrake_rec::{CommandPacket, MAX_WAYPOINTS, WORLD_UNITS_PER_CELL};
 use mandrake_sim::Simulation;
-use mandrake_sim::engine_move::arctangent;
+use mandrake_sim::engine_move::{arctangent, distance2d};
 use mandrake_sim::formations::FormationDefinition;
 
 use super::allocator::AssignedSquadTask;
@@ -332,6 +332,7 @@ fn handle_vanguard_cohesion_and_regroup<W: BotWorldView + ?Sized, E: BotCommandE
             if let Some(u) = ctx.world.unit(idx)
                 && u.alive
                 && u.id != 0
+                && !u.skip_ranged_squad_move
                 && !ctx.micro_memory.is_unit_micro_moving(u.id, ctx.tick)
                 && !ctx.micro_memory.is_unit_melee_focusing(u.id, ctx.tick)
                 && !ctx.micro_memory.is_unit_held_for_wight_pop(u.id)
@@ -528,7 +529,8 @@ fn filter_executable_units<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                 UnitRole::MeleeVanguard => {
                     !held_wight
                         && (urgent_ring_commit
-                            || !ctx.micro_memory.is_unit_melee_focusing(u.id, ctx.tick))
+                            || (!ctx.micro_memory.is_unit_melee_focusing(u.id, ctx.tick)
+                                && !u.skip_ranged_squad_move))
                         && !is_melee_locked_in_close_combat(
                             ctx.world,
                             ctx.roles,
@@ -539,7 +541,9 @@ fn filter_executable_units<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
                         )
                 }
                 UnitRole::RangedDirect => urgent_ring_commit || !u.skip_ranged_squad_move,
-                UnitRole::ExplosiveArtillery => true,
+                UnitRole::ExplosiveArtillery => {
+                    is_artillery_executable_for_squad_move(ctx, idx, &u, urgent_ring_commit)
+                }
                 UnitRole::HealerSupport => {
                     (urgent_ring_commit || (!u.skip_ranged_squad_move && !u.has_target_order))
                         && !held_wight
@@ -548,6 +552,58 @@ fn filter_executable_units<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
             }
         })
         .collect()
+}
+
+fn is_artillery_executable_for_squad_move<
+    W: BotWorldView + ?Sized,
+    E: BotCommandEncoder + ?Sized,
+>(
+    ctx: &mut SquadOrderCtx<'_, W, E>,
+    idx: usize,
+    u: &crate::world::UnitView,
+    urgent_ring_commit: bool,
+) -> bool {
+    if urgent_ring_commit {
+        return true;
+    }
+    let tile_media = ctx.terrain.tile_at_world(u.position.0, u.position.1).media;
+    if tile_media == MediaDepth::Deep {
+        return true;
+    }
+    if ctx.snapshot.enemy_points.iter().any(|&(ep, _)| {
+        distance2d(ep.0 - u.position.0, ep.1 - u.position.1) <= 6 * WORLD_UNITS_PER_CELL
+    }) {
+        return true;
+    }
+    if u.skip_ranged_squad_move || ctx.micro_memory.is_unit_artillery_firing(u.id, ctx.tick) {
+        return false;
+    }
+    if tile_media == MediaDepth::Dry {
+        let prof = ctx.roles.unit_profile(ctx.world, idx);
+        if u.has_attack_location_order {
+            let d = distance2d(
+                u.position.0 - u.attack_location.0,
+                u.position.1 - u.attack_location.1,
+            );
+            if (prof.min_range..=prof.max_range + WORLD_UNITS_PER_CELL).contains(&d) {
+                return false;
+            }
+        }
+        if u.has_target_order
+            && let Some(tslot) = u.target_slot
+            && let Some(target) = ctx.world.unit(tslot)
+            && target.alive
+        {
+            let d = distance2d(
+                u.position.0 - target.position.0,
+                u.position.1 - target.position.1,
+            );
+            if (prof.min_range..=prof.max_range + 2 * WORLD_UNITS_PER_CELL).contains(&d) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 struct AnchorLayout<'a> {

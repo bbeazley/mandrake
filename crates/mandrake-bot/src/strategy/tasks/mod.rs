@@ -706,7 +706,9 @@ pub fn emit_candidate_tasks_view<W: BotWorldView + ?Sized>(
         || (ctx.snapshot.enemy_clusters.is_empty()
             && ctx.snapshot.prey_clusters.is_empty()
             && ctx.snapshot.enemy_vips.is_empty()
-            && !tasks.iter().any(|t| t.kind.is_objective()))
+            && !tasks
+                .iter()
+                .any(|t| t.kind.is_objective() && t.base_urgency >= 500))
     {
         combat_emitters::emit_roam_explore_tasks(ctx, &mut tasks);
     }

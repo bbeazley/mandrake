@@ -3,9 +3,13 @@ use mandrake_sim::engine_move::distance2d;
 
 use super::snapshot::{WorldSnapshot, is_healthy_unengaged_human_cluster};
 use super::tasks::{SquadGroup, SquadTask, SquadTaskKind};
-use super::{EnemyCluster, GAME_TYPE_HUNTING};
+use super::{
+    EnemyCluster, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL,
+};
 use crate::params::BotParams;
-use crate::plan::{FFA_CLASH_PAIR_DIST_WU, FFA_CLASH_VALUE_LOSS_MIN, GamePlan};
+use crate::plan::{
+    FFA_CLASH_PAIR_DIST_WU, FFA_CLASH_VALUE_LOSS_MIN, GamePlan, we_hold_any_objective_flag,
+};
 use crate::roles::{MELEE_RANGE_THRESHOLD_WU, NORMAL_DAMAGE_MODIFIER, RoleCache, UnitRole};
 use crate::terrain::{InfluenceGrid, MediaDepth, TILE_WORLD_UNITS, TerrainGrid};
 use crate::world::BotWorldView;
@@ -635,6 +639,26 @@ fn compute_unreturned_poke_penalty<W: BotWorldView + ?Sized>(
         );
     if !stationary_or_holding {
         return 0;
+    }
+
+    if task.kind == SquadTaskKind::HoldZone
+        && ctx.snapshot.enemy_by_team.len() <= 1
+        && matches!(
+            ctx.world.game_type(),
+            GAME_TYPE_LAST_MAN_ON_THE_HILL | GAME_TYPE_KING_OF_THE_HILL
+        )
+        && we_hold_any_objective_flag(ctx.world, ctx.bot_team)
+    {
+        let strongest_enemy = ctx
+            .snapshot
+            .enemy_by_team
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        if ctx.snapshot.our_value < strongest_enemy {
+            return 0;
+        }
     }
 
     let bleed_pct = ((ranged_damage_taken * 100) / squad.combat_value.max(1)).clamp(0, 125);

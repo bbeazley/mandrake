@@ -1,7 +1,6 @@
 use mandrake_rec::WORLD_UNITS_PER_CELL;
 use mandrake_sim::engine_move::distance2d;
 
-use super::SquadMemoryState;
 use super::formation_spacing::{enemy_strength_near, is_vanguard_flank_worthwhile};
 use super::lookahead::{LookaheadCtx, LookaheadOutcome, evaluate_squad_task_lookahead_view};
 pub use super::posture_bridge::derive_posture_from_allocation;
@@ -10,8 +9,9 @@ use super::tasks::{
     CLUSTER_AXIS_FLANK, CLUSTER_AXIS_SCOUT, SquadGroup, SquadSlot, SquadTask, SquadTaskKind,
     TaskKey, build_squad_group_from_units_view,
 };
+use super::{GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL, SquadMemoryState};
 use crate::params::BotParams;
-use crate::plan::GamePlan;
+use crate::plan::{GamePlan, we_hold_any_objective_flag};
 use crate::policy::{
     PolicyEvaluation, TacticalPolicyNet, TaskFeatureCtx, extract_task_features_view,
     is_lmoth_endgame_override_view,
@@ -898,6 +898,17 @@ fn score_squad_task_pair<W: BotWorldView + ?Sized>(
         && squad.slot != SquadSlot::VipSelf
     {
         affinity -= 600;
+    }
+    if task.kind == SquadTaskKind::StageHighGround
+        && squad.slot != SquadSlot::VipSelf
+        && ctx.snapshot.enemy_by_team.len() <= 1
+        && matches!(
+            ctx.world.game_type(),
+            GAME_TYPE_LAST_MAN_ON_THE_HILL | GAME_TYPE_KING_OF_THE_HILL
+        )
+        && we_hold_any_objective_flag(ctx.world, ctx.bot_team)
+    {
+        affinity -= 900;
     }
     if squad.role == UnitRole::ExplosiveArtillery
         && squad.duds_in_water

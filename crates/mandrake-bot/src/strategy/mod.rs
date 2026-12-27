@@ -46,6 +46,8 @@ pub use lookahead::{
 };
 pub use posture_bridge::derive_posture_from_allocation;
 pub use snapshot::{
+    ENEMY_MEMORY_AOE_CAUTION_TICKS, ENEMY_MEMORY_EXPIRE_TICKS, ENEMY_MEMORY_MAX_ENTRIES,
+    ENEMY_MEMORY_PRIOR_CLEAR_WU, ENEMY_MEMORY_SCOUT_CLEAR_WU, EnemyMemory, RememberedEnemy,
     WorldSnapshot, build_world_snapshot, build_world_snapshot_view, estimate_engagement_trade,
 };
 pub use squad_orders::{

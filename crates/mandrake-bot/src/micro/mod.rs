@@ -83,6 +83,7 @@ pub(super) const HEAL_TARGET_RESERVATION_TICKS: u32 = 135;
 pub(super) const FF_STOP_COOLDOWN_TICKS: u32 = 15;
 pub(super) const CORRIDOR_LEAD_TICKS: i32 = 15;
 pub(super) const ARTILLERY_ATKLOC_COOLDOWN_TICKS: u32 = 25;
+pub(super) const ARTILLERY_FIRE_PROTECT_TICKS: u32 = 36;
 pub(super) const FOCUS_HYSTERESIS_TICKS: u32 = 20;
 pub(super) const MELEE_POUNCE_GLOBAL_COOLDOWN_TICKS: u32 = 45;
 pub(super) const MELEE_POUNCE_SAME_TARGET_COOLDOWN_TICKS: u32 = 90;
@@ -178,6 +179,7 @@ pub struct MicroMemoryState {
     pub(super) healed_target_until: BTreeMap<u16, u32>,
     pub(super) ff_stop_until: BTreeMap<u16, u32>,
     pub(super) artillery_atkloc_until: BTreeMap<u16, u32>,
+    pub(super) artillery_fire_until: BTreeMap<u16, u32>,
     pub(super) pickup_until: BTreeMap<(i16, i16), u32>,
     pub(super) pickup_move_until: BTreeMap<u16, PickupReservation>,
     pub(super) pickup_attempts: BTreeMap<(i16, i16), u8>,
@@ -191,6 +193,7 @@ pub struct MicroMemoryState {
     pub(super) flight_juke_rolls: BTreeMap<(u16, i32), bool>,
     pub(super) focus_pos: Option<(i32, i32)>,
     pub(super) focus_updated_tick: u32,
+    pub(super) last_pre_game_tick: Option<u32>,
     pub(super) wight_pop: WightPopState,
 }
 
@@ -233,8 +236,26 @@ impl MicroMemoryState {
         self.focus_pos
     }
 
+    pub fn note_pre_game_tick(&mut self, tick: u32) {
+        self.last_pre_game_tick = Some(self.last_pre_game_tick.map_or(tick, |prev| prev.max(tick)));
+    }
+
+    pub(super) fn opening_origin_tick(&self, world_planning_time: u32) -> u32 {
+        self.last_pre_game_tick.map_or(world_planning_time, |t| {
+            t.saturating_add(1).max(world_planning_time)
+        })
+    }
+
     pub fn wight_pop_opening_enabled(&self) -> Option<bool> {
         self.wight_pop.rolled
+    }
+
+    pub fn is_unit_artillery_firing(&self, unit_id: u16, tick: u32) -> bool {
+        tick < self
+            .artillery_fire_until
+            .get(&unit_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn is_unit_held_for_wight_pop(&self, unit_id: u16) -> bool {

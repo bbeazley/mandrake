@@ -82,9 +82,11 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
             continue;
         }
         let my_profile = roles.unit_profile(world, f_idx);
-        let unit_trigger = if my_profile.role == UnitRole::ExplosiveArtillery {
-            trigger_wu.min(
-                (my_profile.min_range + WORLD_UNITS_PER_CELL).max(2 * WORLD_UNITS_PER_CELL + 256),
+        let is_artillery = my_profile.role == UnitRole::ExplosiveArtillery;
+        let unit_trigger = if is_artillery {
+            trigger_wu.max(
+                (my_profile.min_range + 3 * WORLD_UNITS_PER_CELL)
+                    .clamp(6 * WORLD_UNITS_PER_CELL, 6 * WORLD_UNITS_PER_CELL + 256),
             )
         } else {
             trigger_wu
@@ -97,7 +99,7 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
             };
             if !enemy.is_enemy_perceivable(world, bot_team) {
                 continue;
-            }
+            };
             if world.game_type() == GAME_TYPE_HUNTING && enemy.is_prey {
                 continue;
             }
@@ -113,7 +115,14 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
             let screened_by_vanguard = snapshot.friendly_vanguard.iter().any(|&v_idx| {
                 world.unit(v_idx).is_some_and(|vu| {
                     let dv = distance2d(vu.position.0 - epos.0, vu.position.1 - epos.1);
-                    dv <= 3 * WORLD_UNITS_PER_CELL / 2 && dv < d
+                    if dv <= 3 * WORLD_UNITS_PER_CELL / 2 && dv < d {
+                        return true;
+                    }
+                    is_artillery
+                        && d > 3 * WORLD_UNITS_PER_CELL + 256
+                        && dv + WORLD_UNITS_PER_CELL < d
+                        && point_to_segment_distance(vu.position, u.position, epos)
+                            <= 2 * WORLD_UNITS_PER_CELL
                 })
             });
             if screened_by_vanguard {
@@ -139,15 +148,35 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
 
     let restricted_zone = threatened.iter().find_map(|t| t.locked_zone);
     let unit_indices: Vec<usize> = threatened.iter().map(|t| t.unit_idx).collect();
+    let any_duds_in_water = unit_indices
+        .iter()
+        .any(|&idx| roles.unit_profile(world, idx).duds_in_water);
     let group_center = unit_centerpoint(world, &unit_indices);
     let threat_pos = threatened[0].threat_pos;
     let mut retreat_dx = group_center.0 - threat_pos.0;
     let mut retreat_dy = group_center.1 - threat_pos.1;
+    let vanguard_screen = (!snapshot.friendly_vanguard.is_empty())
+        .then(|| unit_centerpoint(world, &snapshot.friendly_vanguard));
 
-    if !snapshot.friendly_vanguard.is_empty() {
-        let screen_center = unit_centerpoint(world, &snapshot.friendly_vanguard);
-        retreat_dx = retreat_dx.saturating_add((screen_center.0 - threat_pos.0) / 2);
-        retreat_dy = retreat_dy.saturating_add((screen_center.1 - threat_pos.1) / 2);
+    if let Some(screen_center) = vanguard_screen {
+        if any_duds_in_water {
+            let sdx = screen_center.0 - threat_pos.0;
+            let sdy = screen_center.1 - threat_pos.1;
+            let slen = distance2d(sdx, sdy).max(1);
+            let behind_screen = (
+                screen_center.0
+                    + ((i64::from(sdx) * i64::from(2 * WORLD_UNITS_PER_CELL)) / i64::from(slen))
+                        as i32,
+                screen_center.1
+                    + ((i64::from(sdy) * i64::from(2 * WORLD_UNITS_PER_CELL)) / i64::from(slen))
+                        as i32,
+            );
+            retreat_dx = retreat_dx.saturating_add(behind_screen.0 - group_center.0);
+            retreat_dy = retreat_dy.saturating_add(behind_screen.1 - group_center.1);
+        } else {
+            retreat_dx = retreat_dx.saturating_add((screen_center.0 - threat_pos.0) / 2);
+            retreat_dy = retreat_dy.saturating_add((screen_center.1 - threat_pos.1) / 2);
+        }
     }
 
     let rlen = distance2d(retreat_dx, retreat_dy).max(1);
@@ -164,18 +193,29 @@ pub(super) fn handle_ranged_kiting<W: BotWorldView + ?Sized, E: BotCommandEncode
     };
     let dest = match restricted_zone {
         Some((zone_center, zone_radius)) => {
-            match choose_best_kite_destination_in_zone(
+            match choose_kite_destination(
                 terrain,
                 group_center,
                 raw_dest,
                 threat_pos,
                 Some((zone_center, zone_radius)),
+                any_duds_in_water,
+                vanguard_screen,
             ) {
                 Some(in_zone) => in_zone,
                 None => return Vec::new(),
             }
         }
-        None => choose_best_kite_destination(terrain, group_center, raw_dest, threat_pos),
+        None => choose_kite_destination(
+            terrain,
+            group_center,
+            raw_dest,
+            threat_pos,
+            None,
+            any_duds_in_water,
+            vanguard_screen,
+        )
+        .unwrap_or(raw_dest),
     };
     if distance2d(dest.0 - group_center.0, dest.1 - group_center.1) < WORLD_UNITS_PER_CELL {
         return Vec::new();
@@ -317,17 +357,27 @@ pub(super) fn choose_best_kite_destination(
     desired: (i32, i32),
     threat_pos: (i32, i32),
 ) -> (i32, i32) {
-    choose_best_kite_destination_in_zone(terrain, origin, desired, threat_pos, None)
+    choose_kite_destination(terrain, origin, desired, threat_pos, None, false, None)
         .unwrap_or(desired)
 }
 
-fn choose_best_kite_destination_in_zone(
+fn choose_kite_destination(
     terrain: &TerrainGrid,
     origin: (i32, i32),
     desired: (i32, i32),
     threat_pos: (i32, i32),
     zone_limit: Option<((i32, i32), i32)>,
+    prefer_dry: bool,
+    vanguard_screen: Option<(i32, i32)>,
 ) -> Option<(i32, i32)> {
+    let max_desired_dist = if prefer_dry {
+        6 * WORLD_UNITS_PER_CELL
+    } else {
+        4 * WORLD_UNITS_PER_CELL
+    };
+    let d_origin_threat = distance2d(origin.0 - threat_pos.0, origin.1 - threat_pos.1);
+    let screen_threat_dist =
+        vanguard_screen.map(|sc| distance2d(sc.0 - threat_pos.0, sc.1 - threat_pos.1));
     let mut best: Option<(i64, (i32, i32))> = None;
     for tile in terrain.tiles() {
         if !tile.is_walkable() || tile.media == MediaDepth::Deep {
@@ -340,21 +390,32 @@ fn choose_best_kite_destination_in_zone(
             continue;
         }
         let d_desired = distance2d(tile.center.0 - desired.0, tile.center.1 - desired.1);
-        if d_desired > 4 * WORLD_UNITS_PER_CELL {
+        if d_desired > max_desired_dist {
             continue;
         }
         let d_threat = distance2d(tile.center.0 - threat_pos.0, tile.center.1 - threat_pos.1);
-        let d_origin_threat = distance2d(origin.0 - threat_pos.0, origin.1 - threat_pos.1);
         if d_threat <= d_origin_threat {
             continue;
         }
-        let dry_bonus = if tile.media == MediaDepth::Dry {
-            800i64
-        } else {
-            -200
+        let dry_bonus = match (prefer_dry, tile.media) {
+            (true, MediaDepth::Dry) => 3_600i64,
+            (true, _) => -2_800,
+            (false, MediaDepth::Dry) => 800,
+            (false, _) => -200,
         };
-        let score =
-            dry_bonus + i64::from(tile.mean_z) * 4 + i64::from(d_threat) / 2 - i64::from(d_desired);
+        let screen_bonus = if prefer_dry && let Some(sc) = vanguard_screen {
+            let d_screen = distance2d(tile.center.0 - sc.0, tile.center.1 - sc.1);
+            let behind_bonus = if screen_threat_dist.is_some_and(|sd| sd < d_threat) {
+                900i64
+            } else {
+                0
+            };
+            behind_bonus - i64::from(d_screen) / 2
+        } else {
+            0
+        };
+        let score = dry_bonus + screen_bonus + i64::from(tile.mean_z) * 4 + i64::from(d_threat) / 2
+            - i64::from(d_desired);
         if best.is_none_or(|(b, _)| score > b) {
             best = Some((score, tile.center));
         }
@@ -365,7 +426,6 @@ fn choose_best_kite_destination_in_zone(
     if let Some((zone_center, zone_radius)) = zone_limit {
         let d_zone = distance2d(desired.0 - zone_center.0, desired.1 - zone_center.1);
         let d_threat = distance2d(desired.0 - threat_pos.0, desired.1 - threat_pos.1);
-        let d_origin_threat = distance2d(origin.0 - threat_pos.0, origin.1 - threat_pos.1);
         if d_zone <= zone_radius && d_threat > d_origin_threat {
             return Some(desired);
         }

@@ -70,7 +70,8 @@ pub(super) fn handle_wight_pop_opening<W: BotWorldView + ?Sized, E: BotCommandEn
     }
 
     let tps = world.ticks_per_second().max(1);
-    let opening_elapsed = tick.saturating_sub(world.planning_time());
+    let opening_origin = memory.opening_origin_tick(world.planning_time());
+    let opening_elapsed = tick.saturating_sub(opening_origin);
     if opening_elapsed > WIGHT_POP_OPENING_SECS * tps {
         memory.wight_pop.active = None;
         memory.wight_pop.completed = true;

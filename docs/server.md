@@ -355,7 +355,9 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
   tag-driven unit classification (`MeleeVanguard`, `RangedDirect`, `ExplosiveArtillery`,
   `Detonator`, `HealerSupport`, including `duds_in_water` for media-extinguished explosives and
   Myth III `M3SpecialAbilityKind::Instant` vs `Targeted` special handling), fair perception
-  (ignoring invisible/submerged enemies and staying idle during `planning_time`), 1-cell
+  (ignoring invisible/submerged enemies, staying idle during `planning_time` while preserving
+  post-planning opening windows, and maintaining strictly fair last-seen fog-of-war `EnemyMemory`
+  with reflected-spawn and high-ground quadrant scouting on `Normal` and `Hard`), 1-cell
   heightfield ballistic LOS (`has_clear_ballistic_los`) and `4x4`-cell terrain/media (including
   shallow-water) influence grids, humanized reaction latency (`reaction_delay_ticks`), a single
   virtual-camera attention window (`attention_radius_wu`), bounded perpendicular trajectory juking
@@ -368,15 +370,18 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
   ballistic LOS micro-lookahead (travel ETA, outgoing/incoming damage with wet-dud discounting,
   unreturned ranged poke exposure, AoE/choke hazard, and FFA crossfire vs. third-party/human-leader
   opportunity), marginal multi-squad utility allocation with universal per-squad task continuity
-  inertia, vanguard-screened ranged/artillery tethering, minor-decoy objective discipline, and live
-  `team_damage_score` 1v1 Body Count lead/deficit awareness (yielding multi-axis flanks,
+  inertia, vanguard-screened ranged/artillery tethering, minor-decoy objective discipline, 1v1
+  owned-hill retention, anti-rush frontline bracing, underdog last-stand `DecisiveCommit` charges,
+  and live `team_damage_score` 1v1 Body Count lead/deficit awareness (yielding multi-axis flanks,
   `PokeAndScreen` perches, KOTH/LMOTH hill staging & commits,
   Territories/Flag Rally/Scavenger Hunt multi-flag splits, Stampede escort, Hunting prey pursuit,
   Steal the Bacon/Captures ball control, Assassin VIP guard/hunt splits, Capture the Flag
   defense/attack splits, and Balls on Parade defense/recovery & raiding), learned 4-class and
   anti-AoE loose formations with close-clash line snapping, anti-ball vanguard cohesion and
-  front-rank melee gang-focus, squad spacing, wet-dud and friendly-fire splash gating, shoot-step
-  ranged kiting (`Hard`), `PickUp` scavenging (pus packets, explosives, and artifacts),
+  front-rank melee gang-focus, squad spacing, wet-dud and friendly-fire splash gating, artillery
+  throw-windup lock protection, dry-ground shoot-step ranged and unscreened artillery kiting
+  (`Hard`), `Hard` pre-game slow-fodder upgrades and opening Wight-pop roster synergy, `PickUp`
+  scavenging (pus packets, explosives, and artifacts),
   undead-safe non-duplicate healing, satchel/bottle avoidance, and distance-weighted detonator
   flank-strikes, last-stand specials, and 1v1 lone-Wight concede etiquette.
 - **Runtime bot overrides and sidecar discovery (`resolve_bot_overrides`)**: mapmakers and server

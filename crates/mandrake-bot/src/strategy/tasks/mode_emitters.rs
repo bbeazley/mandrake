@@ -8,7 +8,7 @@ use super::{
 };
 use crate::plan::{
     GameDoctrine, GamePhase, KOTH_APPROACH_RADIUS_WU, KOTH_STALEMATE_TICKS,
-    healthy_enemy_team_count,
+    healthy_enemy_team_count, is_1v1_underdog_all_in,
 };
 use crate::policy::is_lmoth_endgame_override_view;
 use crate::strategy::formation_spacing::{
@@ -50,8 +50,11 @@ fn choose_hill_staging_pos<W: BotWorldView + ?Sized>(
         .min(map_reach)
         .max(min_standoff + 2 * WORLD_UNITS_PER_CELL);
 
-    if let Some((ranged_pos, ranged_dist, ranged_range)) =
-        melee_under_ranged_threat(ctx.snapshot, ctx.snapshot.army_center)
+    let underdog_all_in = is_1v1_underdog_all_in(ctx.snapshot, false);
+
+    if !underdog_all_in
+        && let Some((ranged_pos, ranged_dist, ranged_range)) =
+            melee_under_ranged_threat(ctx.snapshot, ctx.snapshot.army_center)
     {
         let (local_enemy_val, _) =
             enemy_strength_near(ctx.snapshot, ranged_pos, 10 * WORLD_UNITS_PER_CELL);
@@ -74,7 +77,9 @@ fn choose_hill_staging_pos<W: BotWorldView + ?Sized>(
         }
     }
 
-    if let Some(nearest_enemy) = nearest_enemy_position(ctx.snapshot, ctx.snapshot.army_center) {
+    if !underdog_all_in
+        && let Some(nearest_enemy) = nearest_enemy_position(ctx.snapshot, ctx.snapshot.army_center)
+    {
         let d_enemy = distance2d(
             nearest_enemy.0 - ctx.snapshot.army_center.0,
             nearest_enemy.1 - ctx.snapshot.army_center.1,
@@ -335,9 +340,36 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
         let (near_rivals, _) = count_rival_teams_near(ctx.snapshot, hill_pos, exit_rad);
 
         let vulnerable_melee_under_fire = !endgame
+            && active_enemy_teams >= 2
             && we_hold
             && melee_under_ranged_threat(ctx.snapshot, ctx.snapshot.army_center).is_some()
             && (ctx.snapshot.our_value < strongest_enemy || friendly_unit_count(ctx.snapshot) <= 6);
+        let underdog_all_in = is_1v1_underdog_all_in(ctx.snapshot, we_hold);
+        let d_hill_army = distance2d(
+            hill_pos.0 - ctx.snapshot.army_center.0,
+            hill_pos.1 - ctx.snapshot.army_center.1,
+        );
+        let close_1v1_rush = !we_hold
+            && !endgame
+            && clock_pct < 90
+            && active_enemy_teams == 1
+            && ctx.snapshot.enemy_clusters.iter().any(|c| {
+                let team_total = ctx
+                    .snapshot
+                    .enemy_by_team
+                    .get(&c.team)
+                    .copied()
+                    .unwrap_or(c.combat_value);
+                let primary = c.combat_value >= 900
+                    || i64::from(c.combat_value) * 100 >= i64::from(team_total.max(1)) * 50;
+                let d_enemy = distance2d(
+                    c.center.0 - ctx.snapshot.army_center.0,
+                    c.center.1 - ctx.snapshot.army_center.1,
+                );
+                primary
+                    && d_enemy <= 13 * WORLD_UNITS_PER_CELL
+                    && d_enemy <= d_hill_army + 4 * WORLD_UNITS_PER_CELL
+            });
 
         let weak_holder = contested_rivals == 1
             && i64::from(enemy_val_on_hill) * 100
@@ -386,11 +418,16 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
             let base_hold = if close_hill_contest { 940 } else { 820 };
             (base_hold + (clock_pct * 60) / 100, 260)
         } else if active_enemy_teams <= 1 {
-            let u = if contested_rivals == 0 || weak_holder {
+            let mut u = if underdog_all_in {
+                860 + (clock_pct * 120) / 100
+            } else if contested_rivals == 0 || weak_holder {
                 810 + (clock_pct * 150) / 100
             } else {
                 680 + (clock_pct * 240) / 100
             };
+            if close_1v1_rush {
+                u = (u - 220).max(580);
+            }
             (u, 180)
         } else if contested_rivals >= 2 {
             let hu = 340 + (clock_pct * 560) / 100 - ((100 - clock_pct) * 180) / 100;
@@ -419,7 +456,9 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
         } else {
             (500 + (clock_pct * 380) / 100, 800 - (clock_pct * 120) / 100)
         };
-        let final_stage_urgency = if intruder_pressure > 0 {
+        let final_stage_urgency = if underdog_all_in {
+            stage_urgency.min(180)
+        } else if intruder_pressure > 0 {
             (stage_urgency - intruder_pressure).max(240)
         } else {
             stage_urgency
@@ -538,12 +577,43 @@ pub(super) fn emit_koth_tasks<W: BotWorldView + ?Sized>(
             && contested_rivals >= 2
             && (crowded_ffa_patient || patient_skirmish);
 
+        let underdog_koth = is_1v1_underdog_all_in(ctx.snapshot, we_hold);
+        let d_hill_army = distance2d(
+            hill_pos.0 - ctx.snapshot.army_center.0,
+            hill_pos.1 - ctx.snapshot.army_center.1,
+        );
+        let close_1v1_rush = !we_hold
+            && !is_endgame
+            && clock_pct < 90
+            && active_enemy_teams == 1
+            && ctx.snapshot.enemy_clusters.iter().any(|c| {
+                let team_total = ctx
+                    .snapshot
+                    .enemy_by_team
+                    .get(&c.team)
+                    .copied()
+                    .unwrap_or(c.combat_value);
+                let primary = c.combat_value >= 900
+                    || i64::from(c.combat_value) * 100 >= i64::from(team_total.max(1)) * 50;
+                let d_enemy = distance2d(
+                    c.center.0 - ctx.snapshot.army_center.0,
+                    c.center.1 - ctx.snapshot.army_center.1,
+                );
+                primary
+                    && d_enemy <= 13 * WORLD_UNITS_PER_CELL
+                    && d_enemy <= d_hill_army + 4 * WORLD_UNITS_PER_CELL
+            });
+
         let hold_urgency = if we_hold && is_endgame {
             1_000
         } else if uncontested_stale {
             220
         } else if prefer_stage {
             490
+        } else if close_1v1_rush {
+            (750 + hold_deficit_bonus + (clock_pct * 180) / 100 - 220).max(580)
+        } else if underdog_koth {
+            (850 + hold_deficit_bonus + (clock_pct * 130) / 100).min(980)
         } else {
             750 + hold_deficit_bonus + (clock_pct * 180) / 100
         };

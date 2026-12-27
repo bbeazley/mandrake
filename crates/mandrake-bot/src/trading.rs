@@ -90,10 +90,12 @@ fn is_super_unit(profile: &UnitProfile, cost: i64, max_count: i16) -> bool {
 struct EvaluatedRow {
     role_idx: usize,
     cost: i64,
+    base_speed: i32,
     min_count: i16,
     max_count: i16,
     tradable: bool,
     is_utility_skirmisher: bool,
+    is_undead_detonator: bool,
     is_true_long_range: bool,
     is_heavy_artillery: bool,
     is_super_unit: bool,
@@ -333,10 +335,12 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         evaluated.push(EvaluatedRow {
             role_idx: r_idx,
             cost,
+            base_speed: profile.base_speed,
             min_count: row.min_count,
             max_count: row.max_count,
             tradable: can_trade,
             is_utility_skirmisher: profile.can_throw_carried,
+            is_undead_detonator: profile.role == UnitRole::Detonator && profile.is_undead,
             is_true_long_range: is_true_long_range(profile),
             is_heavy_artillery: is_heavy_artillery(profile),
             is_super_unit: super_unit,
@@ -352,6 +356,7 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
     let mut role_spend = [0i64; ROLE_COUNT];
     let mut role_count = [0i32; ROLE_COUNT];
     let mut utility_skirmisher_count = 0i32;
+    let mut undead_detonator_count = 0i32;
     let mut heavy_artillery_count = 0i32;
     let mut healer_scaling_super_unit_count = 0i32;
 
@@ -375,6 +380,9 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         role_count[eval.role_idx] = role_count[eval.role_idx].saturating_add(start_i32);
         if eval.is_utility_skirmisher {
             utility_skirmisher_count = utility_skirmisher_count.saturating_add(start_i32);
+        }
+        if eval.is_undead_detonator {
+            undead_detonator_count = undead_detonator_count.saturating_add(start_i32);
         }
         if eval.is_heavy_artillery {
             heavy_artillery_count = heavy_artillery_count.saturating_add(start_i32);
@@ -526,12 +534,43 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         if eval.is_utility_skirmisher {
             utility_skirmisher_count = utility_skirmisher_count.saturating_add(1);
         }
+        if eval.is_undead_detonator {
+            undead_detonator_count = undead_detonator_count.saturating_add(1);
+        }
         if eval.is_heavy_artillery {
             heavy_artillery_count = heavy_artillery_count.saturating_add(1);
         }
         if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
             healer_scaling_super_unit_count = healer_scaling_super_unit_count.saturating_add(1);
         }
+    }
+
+    if difficulty == BotDifficulty::Hard {
+        let mut state = HardPostTradeState {
+            counts: &mut counts,
+            remaining: &mut remaining,
+            role_spend: &mut role_spend,
+            role_count: &mut role_count,
+            utility_skirmisher_count: &mut utility_skirmisher_count,
+            undead_detonator_count: &mut undead_detonator_count,
+            healer_scaling_super_unit_count: &mut healer_scaling_super_unit_count,
+        };
+        upgrade_slow_fodder_on_hard(
+            &evaluated,
+            &target_spend,
+            total_budget,
+            has_true_long_range,
+            max_iterations,
+            &mut state,
+        );
+        ensure_wight_pop_trio_on_hard(
+            view,
+            &evaluated,
+            &target_spend,
+            has_true_long_range,
+            has_non_utility_combat,
+            &mut state,
+        );
     }
 
     if !verify_trade_invariants(view, &counts, total_budget) {
@@ -542,6 +581,339 @@ pub fn plan_unit_trade_with_doctrine<W: BotWorldView + ?Sized>(
         .zip(&view.rows)
         .any(|(&c, r)| c != r.initial_count);
     changed.then_some(counts)
+}
+
+struct HardPostTradeState<'a> {
+    counts: &'a mut [i16],
+    remaining: &'a mut i64,
+    role_spend: &'a mut [i64; ROLE_COUNT],
+    role_count: &'a mut [i32; ROLE_COUNT],
+    utility_skirmisher_count: &'a mut i32,
+    undead_detonator_count: &'a mut i32,
+    healer_scaling_super_unit_count: &'a mut i32,
+}
+
+impl HardPostTradeState<'_> {
+    fn sell_one(&mut self, idx: usize, eval: &EvaluatedRow) {
+        self.counts[idx] = self.counts[idx].saturating_sub(1);
+        *self.remaining = self.remaining.saturating_add(eval.cost);
+        self.role_spend[eval.role_idx] = self.role_spend[eval.role_idx].saturating_sub(eval.cost);
+        self.role_count[eval.role_idx] = self.role_count[eval.role_idx].saturating_sub(1);
+        if eval.is_utility_skirmisher {
+            *self.utility_skirmisher_count = self.utility_skirmisher_count.saturating_sub(1);
+        }
+        if eval.is_undead_detonator {
+            *self.undead_detonator_count = self.undead_detonator_count.saturating_sub(1);
+        }
+        if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
+            *self.healer_scaling_super_unit_count =
+                self.healer_scaling_super_unit_count.saturating_sub(1);
+        }
+    }
+
+    fn buy_one(&mut self, idx: usize, eval: &EvaluatedRow) {
+        self.counts[idx] = self.counts[idx].saturating_add(1);
+        *self.remaining = self.remaining.saturating_sub(eval.cost);
+        self.role_spend[eval.role_idx] = self.role_spend[eval.role_idx].saturating_add(eval.cost);
+        self.role_count[eval.role_idx] = self.role_count[eval.role_idx].saturating_add(1);
+        if eval.is_utility_skirmisher {
+            *self.utility_skirmisher_count = self.utility_skirmisher_count.saturating_add(1);
+        }
+        if eval.is_undead_detonator {
+            *self.undead_detonator_count = self.undead_detonator_count.saturating_add(1);
+        }
+        if eval.is_super_unit && eval.cost >= HEALER_SCALING_SUPER_UNIT_MIN_COST {
+            *self.healer_scaling_super_unit_count =
+                self.healer_scaling_super_unit_count.saturating_add(1);
+        }
+    }
+}
+
+fn is_slow_melee_fodder(eval: &EvaluatedRow) -> bool {
+    eval.tradable
+        && eval.cost == 1
+        && eval.base_speed > 0
+        && eval.base_speed <= 6
+        && eval.role_idx == ROLE_MELEE
+        && !eval.is_super_unit
+        && !eval.is_utility_skirmisher
+}
+
+fn upgrade_slow_fodder_on_hard(
+    evaluated: &[EvaluatedRow],
+    target_spend: &[i64; ROLE_COUNT],
+    total_budget: i64,
+    has_true_long_range: bool,
+    max_iterations: usize,
+    state: &mut HardPostTradeState<'_>,
+) {
+    let min_melee_floor = target_spend[ROLE_MELEE].min(total_budget / 3);
+    for _ in 0..max_iterations {
+        let avail_fodder: i64 = evaluated
+            .iter()
+            .enumerate()
+            .filter(|&(_, e)| is_slow_melee_fodder(e))
+            .map(|(i, e)| i64::from((state.counts[i] - e.min_count).max(0)))
+            .sum();
+        if avail_fodder <= 0 {
+            break;
+        }
+
+        let mut best_target: Option<(usize, i64, u32)> = None;
+        for (j, eval) in evaluated.iter().enumerate() {
+            if !eval.tradable
+                || state.counts[j] >= eval.max_count
+                || eval.cost <= 0
+                || eval.is_utility_skirmisher
+                || eval.base_speed < 9
+                || !matches!(eval.role_idx, ROLE_MELEE | ROLE_RANGED)
+            {
+                continue;
+            }
+            if eval.role_idx == ROLE_RANGED && has_true_long_range && !eval.is_true_long_range {
+                continue;
+            }
+            let needed = (eval.cost - *state.remaining).max(0);
+            if needed > avail_fodder {
+                continue;
+            }
+            if eval.role_idx == ROLE_RANGED
+                && (state.role_spend[ROLE_MELEE] - needed < min_melee_floor
+                    || state.role_count[ROLE_MELEE] - (needed as i32) < 2)
+            {
+                continue;
+            }
+
+            let cur_r = state.role_spend[eval.role_idx];
+            let tgt_r = target_spend[eval.role_idx];
+            let mult = if cur_r < tgt_r {
+                let deficit_pct = ((tgt_r - cur_r) * 100) / tgt_r.max(1);
+                100 + (deficit_pct * 80) / 100
+            } else {
+                let excess_pct = ((cur_r - tgt_r) * 100) / tgt_r.max(1);
+                (100 - (excess_pct * 45) / 100).max(35)
+            };
+            let role_bonus = if eval.role_idx == ROLE_MELEE { 10 } else { 0 };
+            let score = (eval.efficiency * (mult + role_bonus)) / 100;
+            let better = match best_target {
+                None => true,
+                Some((_, bs, bt)) => score > bs || (score == bs && eval.tie_break > bt),
+            };
+            if better {
+                best_target = Some((j, score, eval.tie_break));
+            }
+        }
+
+        let Some((buy_idx, _, _)) = best_target else {
+            break;
+        };
+        let buy_eval = evaluated[buy_idx];
+        let needed = (buy_eval.cost - *state.remaining).max(0);
+        for _ in 0..needed {
+            let Some((donor_idx, _)) = evaluated
+                .iter()
+                .enumerate()
+                .filter(|&(i, e)| is_slow_melee_fodder(e) && state.counts[i] > e.min_count)
+                .min_by_key(|&(_, e)| (e.efficiency, e.tie_break))
+            else {
+                break;
+            };
+            state.sell_one(donor_idx, &evaluated[donor_idx]);
+        }
+        if *state.remaining < buy_eval.cost {
+            break;
+        }
+        state.buy_one(buy_idx, &buy_eval);
+    }
+}
+
+fn ensure_wight_pop_trio_on_hard(
+    view: &UnitTradingView,
+    evaluated: &[EvaluatedRow],
+    target_spend: &[i64; ROLE_COUNT],
+    has_true_long_range: bool,
+    has_non_utility_combat: bool,
+    state: &mut HardPostTradeState<'_>,
+) {
+    let has_healer_row = view.rows.iter().zip(evaluated).any(|(r, e)| {
+        e.role_idx == ROLE_HEALER && e.max_count >= 1 && (e.tradable || r.initial_count > 0)
+    });
+    let has_undead_det_row = view.rows.iter().zip(evaluated).any(|(r, e)| {
+        e.is_undead_detonator && e.max_count >= 1 && (e.tradable || r.initial_count > 0)
+    });
+    let has_carrier_row = view.rows.iter().zip(evaluated).any(|(r, e)| {
+        e.is_utility_skirmisher && e.max_count >= 2 && (e.tradable || r.initial_count > 0)
+    });
+    if !(has_healer_row && has_undead_det_row && has_carrier_row) {
+        return;
+    }
+
+    if state.role_count[ROLE_HEALER] == 0 {
+        try_wight_pop_swap(
+            evaluated,
+            has_true_long_range,
+            2,
+            |e| e.role_idx == ROLE_HEALER,
+            state,
+        );
+    }
+    if state.role_count[ROLE_HEALER] >= 1 && *state.undead_detonator_count == 0 {
+        try_wight_pop_swap(
+            evaluated,
+            has_true_long_range,
+            2,
+            |e| e.is_undead_detonator,
+            state,
+        );
+    }
+    if state.role_count[ROLE_HEALER] >= 1
+        && *state.undead_detonator_count >= 1
+        && *state.utility_skirmisher_count == 0
+    {
+        try_wight_pop_swap(
+            evaluated,
+            has_true_long_range,
+            2,
+            |e| e.is_utility_skirmisher,
+            state,
+        );
+    }
+    if state.role_count[ROLE_HEALER] >= 1
+        && *state.undead_detonator_count >= 1
+        && *state.utility_skirmisher_count == 1
+        && (!has_non_utility_combat
+            || *state.utility_skirmisher_count < MAX_UTILITY_SKIRMISHER_COUNT)
+    {
+        try_wight_pop_swap(
+            evaluated,
+            has_true_long_range,
+            3,
+            |e| e.is_utility_skirmisher,
+            state,
+        );
+    }
+
+    while *state.remaining > 0 {
+        let mut best_fill: Option<(usize, i64, u32)> = None;
+        for (i, eval) in evaluated.iter().enumerate() {
+            if !eval.tradable
+                || state.counts[i] >= eval.max_count
+                || eval.cost <= 0
+                || eval.cost > *state.remaining
+                || eval.is_utility_skirmisher
+                || eval.base_speed < 9
+                || !matches!(eval.role_idx, ROLE_MELEE | ROLE_RANGED)
+            {
+                continue;
+            }
+            if eval.role_idx == ROLE_RANGED && has_true_long_range && !eval.is_true_long_range {
+                continue;
+            }
+            let cur_r = state.role_spend[eval.role_idx];
+            let tgt_r = target_spend[eval.role_idx];
+            let score = if cur_r < tgt_r {
+                eval.efficiency * 2
+            } else {
+                eval.efficiency
+            };
+            let better = match best_fill {
+                None => true,
+                Some((_, bs, bt)) => score > bs || (score == bs && eval.tie_break > bt),
+            };
+            if better {
+                best_fill = Some((i, score, eval.tie_break));
+            }
+        }
+        let Some((fill_idx, _, _)) = best_fill else {
+            break;
+        };
+        state.buy_one(fill_idx, &evaluated[fill_idx]);
+    }
+}
+
+fn try_wight_pop_swap(
+    evaluated: &[EvaluatedRow],
+    has_true_long_range: bool,
+    min_donor_floor: i16,
+    want: impl Fn(&EvaluatedRow) -> bool,
+    state: &mut HardPostTradeState<'_>,
+) -> bool {
+    let Some((target_idx, target_eval)) = evaluated
+        .iter()
+        .enumerate()
+        .filter(|&(i, e)| e.tradable && state.counts[i] < e.max_count && want(e))
+        .max_by_key(|&(_, e)| (e.efficiency, e.tie_break))
+    else {
+        return false;
+    };
+    let target_cost = target_eval.cost;
+    if *state.remaining >= target_cost {
+        state.buy_one(target_idx, target_eval);
+        return true;
+    }
+
+    let mut trial_counts = state.counts.to_vec();
+    let mut trial_rem = *state.remaining;
+    let mut trial_undead = *state.undead_detonator_count;
+    let mut trial_carriers =
+        *state.utility_skirmisher_count + i32::from(target_eval.is_utility_skirmisher);
+    let mut trial_long_range: i32 = evaluated
+        .iter()
+        .enumerate()
+        .filter(|&(_, e)| e.is_true_long_range)
+        .map(|(i, _)| i32::from(trial_counts[i].max(0)))
+        .sum();
+    let mut donors = Vec::new();
+
+    while trial_rem < target_cost {
+        let best_donor = evaluated
+            .iter()
+            .enumerate()
+            .filter(|&(i, e)| {
+                i != target_idx
+                    && e.tradable
+                    && !e.is_super_unit
+                    && e.cost > 0
+                    && e.role_idx != ROLE_HEALER
+                    && !(e.is_undead_detonator && trial_undead <= 1)
+                    && !(e.is_utility_skirmisher && trial_carriers <= 2)
+                    && !(has_true_long_range
+                        && e.is_true_long_range
+                        && trial_long_range <= trial_carriers + 2)
+                    && trial_counts[i] > e.min_count
+                    && trial_counts[i] > min_donor_floor
+            })
+            .min_by_key(|&(i, e)| {
+                (
+                    !is_slow_melee_fodder(e),
+                    e.efficiency,
+                    -i32::from(trial_counts[i]),
+                    e.tie_break,
+                )
+            });
+
+        let Some((d_idx, d_eval)) = best_donor else {
+            return false;
+        };
+        trial_counts[d_idx] -= 1;
+        trial_rem += d_eval.cost;
+        if d_eval.is_undead_detonator {
+            trial_undead -= 1;
+        }
+        if d_eval.is_utility_skirmisher {
+            trial_carriers -= 1;
+        }
+        if d_eval.is_true_long_range {
+            trial_long_range -= 1;
+        }
+        donors.push(d_idx);
+    }
+
+    for d_idx in donors {
+        state.sell_one(d_idx, &evaluated[d_idx]);
+    }
+    state.buy_one(target_idx, target_eval);
+    true
 }
 
 pub fn verify_trade_invariants(view: &UnitTradingView, counts: &[i16], total_budget: i64) -> bool {

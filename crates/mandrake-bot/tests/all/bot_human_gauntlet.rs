@@ -2,13 +2,18 @@ use std::collections::BTreeSet;
 
 use mandrake_bot::{
     BODY_COUNT_STALEMATE_TICKS, BODY_COUNT_TRAILING_STALEMATE_TICKS, BotBrain, BotCommandEncoder,
-    BotDifficulty, BotWorldView, FORMATION_LONG_LINE, FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE,
-    GAME_TYPE_BODY_COUNT, GAME_TYPE_LAST_MAN_ON_THE_HILL, GENERAL_SPECIAL, GameDoctrine, GamePhase,
-    GamePlan, Myth2WorldView, RATE_WINDOW_TICKS, SquadSlot, SquadTaskKind, TerrainGrid, UnitRole,
-    encode_general, encode_target, is_valid_dedicated_myth2_command, update_game_plan,
+    BotDifficulty, BotPlayerInfo, BotRng, BotWorldView, CellTerrainSample, FORMATION_LONG_LINE,
+    FORMATION_LOOSE_LINE, FORMATION_SHORT_LINE, GAME_TYPE_BODY_COUNT,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, GENERAL_SPECIAL, GameDoctrine, GamePhase, GamePlan,
+    HealerAction, MONSTER_FLAG_INVISIBLE, MediaDepth, Myth2WorldView, ObjectiveFlagView,
+    PROJECTILE_FLAG_MEDIA_EXTINGUISHED, ProjectileFlightView, RATE_WINDOW_TICKS, RoleCache,
+    SquadSlot, SquadTaskKind, TARGET_FLAG_SPECIAL, TerrainGrid, UnitProfile, UnitRole,
+    UnitTradeRowView, UnitTradingView, UnitView, encode_general, encode_target,
+    is_1v1_underdog_all_in, is_valid_dedicated_myth2_command, plan_unit_trade_with_doctrine,
+    update_game_plan, verify_trade_invariants,
 };
 use mandrake_common::FourCC;
-use mandrake_rec::{CommandPacket, CommandPayload, WORLD_UNITS_PER_CELL};
+use mandrake_rec::{CommandPacket, CommandPayload, CommandType, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::{EngineMover, MoveMode, MovementDefinition, distance2d};
 use mandrake_sim::engine_rng::{
     EngineMonster, EngineObject, EngineWorld, MonsterDefinition, MonsterFormation,
@@ -1515,5 +1520,1119 @@ fn lone_remaining_wight_in_1v1_pops_immediately_for_etiquette_but_not_with_allie
     assert!(
         !has_wight_pop(&pkts_c, wight_c),
         "lone Wight in multi-enemy FFA must not concede-pop while 2 enemy teams remain, got {pkts_c:?}"
+    );
+}
+
+struct PregameWightPopWorld {
+    tick: u32,
+    pre_game: bool,
+    planning_time: u32,
+    profiles: Vec<UnitProfile>,
+    units: Vec<UnitView>,
+}
+
+impl PregameWightPopWorld {
+    fn new() -> Self {
+        let base = mandrake_bot::roles::default_melee_profile();
+        let profiles = vec![
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 200,
+                ..base
+            },
+            UnitProfile {
+                role: UnitRole::HealerSupport,
+                unit_weight: 350,
+                ..base
+            },
+            UnitProfile {
+                role: UnitRole::Detonator,
+                blast_radius: 3 * WORLD_UNITS_PER_CELL,
+                unit_weight: 200,
+                is_undead: true,
+                ..base
+            },
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 200,
+                can_throw_carried: true,
+                ..base
+            },
+        ];
+        let mk =
+            |slot: usize, id: u16, def: usize, p_idx: i16, team: i16, cell: (i32, i32)| UnitView {
+                slot,
+                id,
+                definition: def,
+                player_index: p_idx,
+                team,
+                position: cell_pos(cell.0, cell.1),
+                z: 0,
+                velocity: (0, 0),
+                facing: 0,
+                health: 200,
+                max_health: 200,
+                alive: true,
+                controllable: true,
+                invisible: false,
+                perceivable_by_enemy: true,
+                submerged: false,
+                in_melee_swing: false,
+                has_target_order: false,
+                target_slot: None,
+                has_attack_location_order: false,
+                attack_location: (0, 0),
+                skip_ranged_squad_move: false,
+                auto_engage_range: 2 * WORLD_UNITS_PER_CELL,
+                is_vip: false,
+                is_prey: false,
+            };
+        Self {
+            tick: 15,
+            pre_game: true,
+            planning_time: 900,
+            profiles,
+            units: vec![
+                mk(0, 10, 1, 0, 0, (6, 16)),
+                mk(1, 11, 2, 0, 0, (8, 16)),
+                mk(2, 12, 3, 0, 0, (7, 17)),
+                mk(3, 20, 0, 1, 1, (30, 16)),
+            ],
+        }
+    }
+}
+
+impl BotWorldView for PregameWightPopWorld {
+    fn current_tick(&self) -> u32 {
+        self.tick
+    }
+    fn planning_time(&self) -> u32 {
+        self.planning_time
+    }
+    fn is_game_over(&self) -> bool {
+        false
+    }
+    fn is_pre_game(&self) -> bool {
+        self.pre_game
+    }
+    fn game_type(&self) -> i16 {
+        GAME_TYPE_BODY_COUNT
+    }
+    fn game_state(&self) -> i16 {
+        if self.pre_game { 0 } else { 2 }
+    }
+    fn game_timer(&self) -> i32 {
+        if self.pre_game {
+            self.planning_time as i32
+        } else {
+            9_000
+        }
+    }
+    fn game_time(&self) -> i32 {
+        9_000
+    }
+    fn resolve_player(&self, net_id: u8) -> Option<BotPlayerInfo> {
+        match net_id {
+            1 => Some(BotPlayerInfo {
+                player_index: 0,
+                team: 0,
+            }),
+            2 => Some(BotPlayerInfo {
+                player_index: 1,
+                team: 1,
+            }),
+            _ => None,
+        }
+    }
+    fn teams_are_allied(&self, a: i16, b: i16) -> bool {
+        a == b
+    }
+    fn map_cells(&self) -> (i32, i32) {
+        (36, 36)
+    }
+    fn has_terrain_cells(&self) -> bool {
+        false
+    }
+    fn has_terrain_heights(&self) -> bool {
+        false
+    }
+    fn sample_cell_terrain(&self, _cx: i32, _cy: i32) -> CellTerrainSample {
+        CellTerrainSample::default()
+    }
+    fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
+        0
+    }
+    fn is_point_wet_for_explosives(&self, _pos: (i32, i32)) -> bool {
+        false
+    }
+    fn definition_count(&self) -> usize {
+        self.profiles.len()
+    }
+    fn classify_definition(&self, def_idx: usize) -> UnitProfile {
+        self.profiles[def_idx]
+    }
+    fn unit_count(&self) -> usize {
+        self.units.len()
+    }
+    fn unit(&self, slot: usize) -> Option<UnitView> {
+        self.units.get(slot).copied()
+    }
+    fn healer_action(&self, unit_slot: usize) -> Option<HealerAction> {
+        (unit_slot == 0).then_some(HealerAction::Ready { untargeted: false })
+    }
+    fn flight_count(&self) -> usize {
+        0
+    }
+    fn flight(&self, _index: usize) -> Option<ProjectileFlightView> {
+        None
+    }
+    fn objective_flag_count(&self) -> usize {
+        0
+    }
+    fn objective_flag(&self, _index: usize) -> Option<ObjectiveFlagView> {
+        None
+    }
+}
+
+struct GauntletMockEncoder;
+
+impl BotCommandEncoder for GauntletMockEncoder {
+    fn encode_movement(
+        &self,
+        bot_net_id: u8,
+        unit_ids: &[u16],
+        waypoints: &[(i32, i32)],
+        formation: Option<i16>,
+        facing: Option<u16>,
+    ) -> Option<CommandPacket> {
+        if unit_ids.is_empty() || waypoints.is_empty() {
+            return None;
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&formation.unwrap_or(0).to_be_bytes());
+        raw.extend_from_slice(&facing.unwrap_or(0).to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&(unit_ids.len() as u16).to_be_bytes());
+        for &id in unit_ids {
+            raw.extend_from_slice(&id.to_be_bytes());
+        }
+        raw.extend_from_slice(&(waypoints.len() as u16).to_be_bytes());
+        for &(x, y) in waypoints {
+            raw.extend_from_slice(&x.to_be_bytes());
+            raw.extend_from_slice(&y.to_be_bytes());
+        }
+        Some(CommandPacket::parse(
+            0,
+            bot_net_id,
+            CommandType::Movement.to_u8(),
+            &raw,
+        ))
+    }
+
+    fn encode_target(
+        &self,
+        bot_net_id: u8,
+        flags: u16,
+        attacker_ids: &[u16],
+        target_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        if attacker_ids.is_empty() || target_ids.is_empty() {
+            return None;
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&flags.to_be_bytes());
+        raw.extend_from_slice(&(attacker_ids.len() as u16).to_be_bytes());
+        for &id in attacker_ids {
+            raw.extend_from_slice(&id.to_be_bytes());
+        }
+        raw.extend_from_slice(&(target_ids.len() as u16).to_be_bytes());
+        for &id in target_ids {
+            raw.extend_from_slice(&id.to_be_bytes());
+        }
+        Some(CommandPacket::parse(
+            0,
+            bot_net_id,
+            CommandType::Target.to_u8(),
+            &raw,
+        ))
+    }
+
+    fn encode_attack_location(
+        &self,
+        bot_net_id: u8,
+        point: (i32, i32),
+        special: bool,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        if unit_ids.is_empty() {
+            return None;
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&u16::from(special).to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&point.0.to_be_bytes());
+        raw.extend_from_slice(&point.1.to_be_bytes());
+        raw.extend_from_slice(&0i32.to_be_bytes());
+        raw.extend_from_slice(&(unit_ids.len() as u16).to_be_bytes());
+        for &id in unit_ids {
+            raw.extend_from_slice(&id.to_be_bytes());
+        }
+        Some(CommandPacket::parse(
+            0,
+            bot_net_id,
+            CommandType::AttackLocation.to_u8(),
+            &raw,
+        ))
+    }
+
+    fn encode_general(
+        &self,
+        bot_net_id: u8,
+        action: u16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        encode_general(bot_net_id, action, unit_ids)
+    }
+
+    fn encode_inventory(
+        &self,
+        bot_net_id: u8,
+        projectile_definition: i16,
+        slot: i16,
+        unit_ids: &[u16],
+    ) -> Option<CommandPacket> {
+        mandrake_bot::encode_inventory(bot_net_id, projectile_definition, slot, unit_ids)
+    }
+}
+
+#[test]
+fn wight_pop_opening_succeeds_after_thirty_second_pregame_planning_phase() {
+    let mut enabled_seeds = Vec::new();
+    for seed in 1u32..=100 {
+        let mut world = PregameWightPopWorld::new();
+        let mut brain = BotBrain::with_difficulty(seed, 1, 0, BotDifficulty::Hard);
+        let pre_pkts = brain.tick_view_at(&world, &GauntletMockEncoder, 15);
+        assert!(
+            pre_pkts.is_empty(),
+            "bot must not issue combat commands during pre-game planning: {pre_pkts:?}"
+        );
+
+        world.tick = 910;
+        world.pre_game = false;
+        world.planning_time = 0;
+        let pkts = brain.tick_view_at(&world, &GauntletMockEncoder, 910);
+        let rolled = brain.micro_memory().wight_pop_opening_enabled();
+        assert!(
+            rolled.is_some(),
+            "seed {seed}: wight-pop must roll after 900-tick planning phase instead of aborting on 910 > 900"
+        );
+        if rolled == Some(true) {
+            enabled_seeds.push(seed);
+            let healed_wight = pkts.iter().any(|p| {
+                matches!(
+                    &p.payload,
+                    CommandPayload::Target(t)
+                        if t.flags == TARGET_FLAG_SPECIAL
+                            && t.unit_ids == vec![10]
+                            && t.target_ids == vec![11]
+                )
+            });
+            assert!(
+                healed_wight,
+                "seed {seed}: healer must target Wight with special heal on post-planning tick 910: {pkts:?}"
+            );
+            assert!(brain.micro_memory().is_unit_held_for_wight_pop(11));
+        }
+    }
+    assert!(
+        (35..=65).contains(&enabled_seeds.len()),
+        "expected ~50% wight-pop roll rate after 30s planning phase, got {}",
+        enabled_seeds.len()
+    );
+}
+
+#[test]
+fn dwarf_artillery_windup_is_not_clobbered_by_squad_move_and_kites_early_onto_dry_ground() {
+    use mandrake_sim::passability::CELL_MEDIA;
+
+    let (mut sim, defs) = build_gauntlet_sim(64, 64, GAME_TYPE_BODY_COUNT);
+    let dry_bomb = FourCC::new(*b"gbtl");
+    register_combat_proj(
+        &mut sim.engine,
+        dry_bomb,
+        PROJECTILE_FLAG_MEDIA_EXTINGUISHED,
+        4,
+        DAMAGE_FLAG_AREA,
+        180,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        260,
+    );
+    let dwarf_def = add_combat_monster_def(
+        &mut sim.engine,
+        FourCC::new(*b"gdwf"),
+        0,
+        4,
+        12,
+        240,
+        0,
+        dry_bomb,
+        3 * WORLD_UNITS_PER_CELL as i16,
+        10 * WORLD_UNITS_PER_CELL as i16,
+        260,
+        40,
+    );
+
+    let mut melee_ids = Vec::new();
+    for i in 0..4 {
+        let (_, uid) =
+            spawn_combat_unit(&mut sim, defs.warrior, 1, 0, cell_pos(16, 31 + i), 400, 400);
+        melee_ids.push(uid);
+    }
+    let (dwarf_slot, dwarf_id) =
+        spawn_combat_unit(&mut sim, dwarf_def, 1, 0, cell_pos(12, 28), 240, 240);
+    let (enemy_slot, enemy_id) =
+        spawn_combat_unit(&mut sim, defs.warrior, 2, 1, cell_pos(20, 28), 400, 400);
+    sim.engine.monsters[enemy_slot].object.velocity[0] = 45;
+
+    let mut brain = BotBrain::with_difficulty(314, 1, 0, BotDifficulty::Hard);
+    let pkts_t20 = brain.tick_at(&sim, 20);
+    let dwarf_fired = pkts_t20.iter().any(|p| match &p.payload {
+        CommandPayload::AttackLocation(al) => al.unit_ids.contains(&dwarf_id),
+        CommandPayload::Target(t) => {
+            t.unit_ids.contains(&dwarf_id) && t.target_ids.contains(&enemy_id)
+        }
+        _ => false,
+    });
+    assert!(
+        dwarf_fired,
+        "Dwarf at 8 cells on dry ground must emit AttackLocation or Target at tick 20: {pkts_t20:?}"
+    );
+    assert!(
+        brain.micro_memory().is_unit_artillery_firing(dwarf_id, 20),
+        "Dwarf throw windup lock must be recorded in MicroMemoryState"
+    );
+    let dwarf_squad_moved = pkts_t20.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::Movement(m) if m.unit_ids.contains(&dwarf_id)
+        )
+    });
+    assert!(
+        !dwarf_squad_moved,
+        "Dwarf throw windup must not be clobbered by a same-tick squad Movement order: {pkts_t20:?}"
+    );
+    sim.engine.monsters[dwarf_slot].flags |= 0x0018;
+    sim.engine.combat_mut(dwarf_slot).target = enemy_slot as i16;
+    sim.engine.combat_mut(dwarf_slot).location = cell_pos(20, 28);
+    sim.engine.monsters[enemy_slot].object.velocity[0] = 0;
+    let pkts_t60 = brain.tick_at(&sim, 60);
+    assert!(
+        !brain.micro_memory().is_unit_artillery_firing(dwarf_id, 60),
+        "36-tick artillery_fire_until lock should have expired by tick 60"
+    );
+    let clobbered_in_band_order = pkts_t60.iter().any(|p| {
+        matches!(
+            &p.payload,
+            CommandPayload::Movement(m) if m.unit_ids.contains(&dwarf_id)
+        )
+    });
+    assert!(
+        !clobbered_in_band_order,
+        "dry-ground Dwarf with active in-band AttackLocation must remain protected from squad Movement clobbering at tick 60: {pkts_t60:?}"
+    );
+
+    let (mut kite_sim, k_defs) = build_gauntlet_sim(64, 64, GAME_TYPE_BODY_COUNT);
+    register_combat_proj(
+        &mut kite_sim.engine,
+        dry_bomb,
+        PROJECTILE_FLAG_MEDIA_EXTINGUISHED,
+        4,
+        DAMAGE_FLAG_AREA,
+        180,
+        2 * WORLD_UNITS_PER_CELL as i16,
+        260,
+    );
+    let k_dwarf_def = add_combat_monster_def(
+        &mut kite_sim.engine,
+        FourCC::new(*b"gdwf"),
+        0,
+        4,
+        12,
+        240,
+        0,
+        dry_bomb,
+        3 * WORLD_UNITS_PER_CELL as i16,
+        9 * WORLD_UNITS_PER_CELL as i16,
+        260,
+        40,
+    );
+    let cw = kite_sim.engine.mesh_cells.0;
+    let mut cells_mut = (*kite_sim.engine.cells).clone();
+    cells_mut.flags.fill(0x0026);
+    let mut heights_mut = (*kite_sim.engine.heights).clone();
+    for cy in 28..35 {
+        for cx in 10..17 {
+            let idx = (cy * cw + cx) as usize;
+            cells_mut.flags[idx] = CELL_MEDIA | 0x0026;
+            heights_mut[idx] = (-24, 16);
+        }
+    }
+    kite_sim.engine.cells = cells_mut.clone().into();
+    kite_sim.engine.heights = heights_mut.into();
+    kite_sim.engine_terrain = Some(cells_mut);
+
+    spawn_combat_unit(
+        &mut kite_sim,
+        k_defs.warrior,
+        1,
+        0,
+        cell_pos(16, 38),
+        400,
+        400,
+    );
+    spawn_combat_unit(
+        &mut kite_sim,
+        k_defs.warrior,
+        1,
+        0,
+        cell_pos(17, 38),
+        400,
+        400,
+    );
+    let (_, k_dwarf_id) =
+        spawn_combat_unit(&mut kite_sim, k_dwarf_def, 1, 0, cell_pos(18, 32), 240, 240);
+    let threat_pos = (
+        23 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL,
+        32 * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2,
+    );
+    spawn_combat_unit(&mut kite_sim, k_defs.warrior, 2, 1, threat_pos, 400, 400);
+    let _ = dwarf_slot;
+
+    let kite_terrain = TerrainGrid::from_world_view(&Myth2WorldView::new(&kite_sim));
+    let mut kite_brain = BotBrain::with_difficulty(515, 1, 0, BotDifficulty::Hard);
+    let kite_pkts = kite_brain.tick_with_terrain(&kite_sim, 0, &kite_terrain);
+    let dwarf_kite_wp = kite_pkts.iter().find_map(|p| match &p.payload {
+        CommandPayload::Movement(m) if m.unit_ids == vec![k_dwarf_id] => {
+            m.waypoints.last().copied()
+        }
+        _ => None,
+    });
+    let wp = dwarf_kite_wp.unwrap_or_else(|| {
+        panic!(
+            "unscreened Dwarf threatened at 5.5 cells must kite early instead of waiting until 2.5 cells: {kite_pkts:?}"
+        )
+    });
+    let dest_tile = kite_terrain.tile_at_world(wp.x, wp.y);
+    assert_eq!(
+        dest_tile.media,
+        MediaDepth::Dry,
+        "retreating Dwarf with duds_in_water must choose dry ground rather than shallow riverbed, got {dest_tile:?}"
+    );
+    assert!(
+        wp.y > cell_pos(18, 32).1,
+        "retreating Dwarf must pull toward dry friendly melee screen (y > {}), got ({}, {})",
+        cell_pos(18, 32).1,
+        wp.x,
+        wp.y
+    );
+}
+
+#[test]
+fn one_v_one_lmoth_holds_owned_hill_under_ranged_poke_and_braces_against_close_rush() {
+    let (mut hold_sim, h_defs) = build_gauntlet_sim(64, 64, GAME_TYPE_LAST_MAN_ON_THE_HILL);
+    set_elevated_rect(&mut hold_sim, 14, 24, 26, 38, 380);
+    let hill_pos = cell_pos(32, 32);
+    hold_sim
+        .engine
+        .flag_data
+        .new_flag(9400, None, 0, -1, 0, 0, hill_pos);
+    hold_sim.engine.game.state = 2;
+    hold_sim.engine.game.timer = 7_200;
+    hold_sim.engine.game.game_time = 9_000;
+
+    for i in 0..4 {
+        spawn_combat_unit(
+            &mut hold_sim,
+            h_defs.warrior,
+            1,
+            0,
+            cell_pos(31 + (i % 2), 31 + (i / 2)),
+            400,
+            400,
+        );
+    }
+    for i in 0..4 {
+        spawn_combat_unit(
+            &mut hold_sim,
+            h_defs.archer,
+            2,
+            1,
+            cell_pos(43, 30 + i),
+            260,
+            260,
+        );
+    }
+    for i in 0..4 {
+        spawn_combat_unit(
+            &mut hold_sim,
+            h_defs.warrior,
+            2,
+            1,
+            cell_pos(45, 30 + i),
+            400,
+            400,
+        );
+    }
+
+    let mut hold_brain = BotBrain::with_difficulty(611, 1, 0, BotDifficulty::Hard);
+    let _ = hold_brain.tick_at(&hold_sim, 300);
+    let hold_alloc = hold_brain
+        .strategic_plan()
+        .and_then(|p| p.allocation.as_ref())
+        .expect("owned-hill LMOTH allocation");
+    let hold_cand = hold_alloc
+        .candidates
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::HoldZone)
+        .expect("HoldZone candidate");
+    let stage_cand = hold_alloc
+        .candidates
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::StageHighGround)
+        .expect("StageHighGround candidate");
+    assert!(
+        hold_cand.base_urgency >= 820 && hold_cand.base_urgency > stage_cand.base_urgency,
+        "1v1 LMOTH bot owning the hill under ranged poke must keep HoldZone ({}) above StageHighGround ({})",
+        hold_cand.base_urgency,
+        stage_cand.base_urgency
+    );
+    assert!(
+        hold_alloc
+            .candidates
+            .iter()
+            .all(|t| t.kind != SquadTaskKind::RetreatSafe),
+        "1v1 LMOTH bot owning the hill must not emit RetreatSafe off the flag: {:?}",
+        hold_alloc.candidates
+    );
+    let hold_van = hold_alloc
+        .assignments
+        .iter()
+        .find(|a| a.slot == SquadSlot::VanguardCenter)
+        .expect("VanguardCenter assigned");
+    assert_eq!(
+        hold_van.task.kind,
+        SquadTaskKind::HoldZone,
+        "1v1 LMOTH bot owning the hill must keep VanguardCenter on HoldZone, got {:?}",
+        hold_van.task
+    );
+
+    let (mut rush_sim, r_defs) = build_gauntlet_sim(64, 64, GAME_TYPE_LAST_MAN_ON_THE_HILL);
+    let unheld_hill = cell_pos(38, 32);
+    rush_sim
+        .engine
+        .flag_data
+        .new_flag(9401, None, -1, -1, 0, 0, unheld_hill);
+    rush_sim.engine.game.state = 2;
+    rush_sim.engine.game.timer = 7_500;
+    rush_sim.engine.game.game_time = 9_000;
+
+    for i in 0..8 {
+        spawn_combat_unit(
+            &mut rush_sim,
+            r_defs.warrior,
+            1,
+            0,
+            cell_pos(18 + (i % 2), 30 + (i / 2)),
+            400,
+            400,
+        );
+    }
+    for i in 0..4 {
+        spawn_combat_unit(
+            &mut rush_sim,
+            r_defs.archer,
+            1,
+            0,
+            cell_pos(14, 30 + i),
+            260,
+            260,
+        );
+    }
+    for i in 0..10 {
+        spawn_combat_unit(
+            &mut rush_sim,
+            r_defs.warrior,
+            2,
+            1,
+            cell_pos(27 + (i % 2), 29 + (i / 2)),
+            400,
+            400,
+        );
+    }
+
+    let mut rush_brain = BotBrain::with_difficulty(612, 1, 0, BotDifficulty::Hard);
+    let _ = rush_brain.tick_at(&rush_sim, 240);
+    let rush_plan = rush_brain.strategic_plan().expect("rush strategic plan");
+    let rush_alloc = rush_plan.allocation.as_ref().expect("rush allocation");
+    let atk_cand = rush_alloc
+        .candidates
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::AttackCluster)
+        .expect("AttackCluster candidate");
+    assert!(
+        (890..=965).contains(&atk_cand.base_urgency),
+        "close 1v1 rush AttackCluster urgency must be elevated into 890..=965 (< 990), got {}",
+        atk_cand.base_urgency
+    );
+    assert_eq!(
+        atk_cand.saturation_value, rush_plan.our_value,
+        "close 1v1 rush AttackCluster saturation_value must match our_value"
+    );
+    let rush_van = rush_alloc
+        .assignments
+        .iter()
+        .find(|a| a.slot == SquadSlot::VanguardCenter)
+        .expect("VanguardCenter assigned against close rush");
+    assert_eq!(
+        rush_van.task.kind,
+        SquadTaskKind::AttackCluster,
+        "VanguardCenter facing a 10-cell incoming 1v1 rush must brace on AttackCluster instead of walking past to HoldZone, got {:?}",
+        rush_van.task
+    );
+}
+
+#[test]
+fn one_v_one_underdog_commits_all_in_instead_of_safe_staging_retreat() {
+    let (mut sim, defs) = build_gauntlet_sim(64, 64, GAME_TYPE_LAST_MAN_ON_THE_HILL);
+    set_elevated_rect(&mut sim, 6, 14, 24, 40, 450);
+    let hill_pos = cell_pos(36, 32);
+    sim.engine
+        .flag_data
+        .new_flag(9500, None, 1, -1, 0, 0, hill_pos);
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = 6_000;
+    sim.engine.game.game_time = 9_000;
+
+    for i in 0..3 {
+        spawn_combat_unit(&mut sim, defs.warrior, 1, 0, cell_pos(22, 31 + i), 400, 400);
+    }
+    for i in 0..8 {
+        spawn_combat_unit(
+            &mut sim,
+            defs.warrior,
+            2,
+            1,
+            cell_pos(34 + (i % 2), 30 + (i / 2)),
+            400,
+            400,
+        );
+    }
+    for i in 0..4 {
+        spawn_combat_unit(&mut sim, defs.archer, 2, 1, cell_pos(33, 30 + i), 260, 260);
+    }
+
+    let view = Myth2WorldView::new(&sim);
+    let mut roles = RoleCache::default();
+    let snapshot = mandrake_bot::strategy::build_world_snapshot_view(&view, &mut roles, 1, 0);
+    assert!(
+        i64::from(snapshot.our_value) * 100
+            <= i64::from(*snapshot.enemy_by_team.get(&1).unwrap()) * 45,
+        "fixture must place bot at <= 45% of enemy value (our={}, enemy={:?})",
+        snapshot.our_value,
+        snapshot.enemy_by_team
+    );
+    assert!(is_1v1_underdog_all_in(&snapshot, false));
+
+    let mut brain = BotBrain::with_difficulty(713, 1, 0, BotDifficulty::Hard);
+    let _ = brain.tick_at(&sim, 300);
+    let gp = brain.game_plan().expect("underdog game plan");
+    assert!(
+        matches!(gp.phase, GamePhase::DecisiveCommit { .. }),
+        "1v1 underdog at <= 45% value must transition immediately to DecisiveCommit, got {:?}",
+        gp.phase
+    );
+    let alloc = brain
+        .strategic_plan()
+        .and_then(|p| p.allocation.as_ref())
+        .expect("underdog allocation");
+    assert!(
+        alloc
+            .candidates
+            .iter()
+            .all(|t| t.kind != SquadTaskKind::RetreatSafe),
+        "1v1 underdog must emit zero RetreatSafe tasks: {:?}",
+        alloc.candidates
+    );
+    for stage in alloc
+        .candidates
+        .iter()
+        .filter(|t| t.kind == SquadTaskKind::StageHighGround)
+    {
+        assert!(
+            stage.base_urgency <= 220,
+            "1v1 underdog StageHighGround urgency must stay suppressed (<= 220), got {}",
+            stage.base_urgency
+        );
+    }
+    let van = alloc
+        .assignments
+        .iter()
+        .find(|a| a.slot == SquadSlot::VanguardCenter)
+        .expect("underdog VanguardCenter assignment");
+    assert!(
+        matches!(
+            van.task.kind,
+            SquadTaskKind::HoldZone | SquadTaskKind::AttackCluster
+        ),
+        "1v1 underdog VanguardCenter must commit forward instead of retreating downhill, got {:?}",
+        van.task
+    );
+}
+
+#[test]
+fn hard_unit_trading_upgrades_slow_fodder_into_fast_combat_units() {
+    struct SyntheticTradeWorld {
+        profiles: Vec<UnitProfile>,
+    }
+    impl BotWorldView for SyntheticTradeWorld {
+        fn current_tick(&self) -> u32 {
+            0
+        }
+        fn is_game_over(&self) -> bool {
+            false
+        }
+        fn is_pre_game(&self) -> bool {
+            true
+        }
+        fn game_type(&self) -> i16 {
+            GAME_TYPE_BODY_COUNT
+        }
+        fn game_state(&self) -> i16 {
+            0
+        }
+        fn game_timer(&self) -> i32 {
+            900
+        }
+        fn game_time(&self) -> i32 {
+            9_000
+        }
+        fn resolve_player(&self, _net_id: u8) -> Option<BotPlayerInfo> {
+            None
+        }
+        fn teams_are_allied(&self, a: i16, b: i16) -> bool {
+            a == b
+        }
+        fn map_cells(&self) -> (i32, i32) {
+            (32, 32)
+        }
+        fn has_terrain_cells(&self) -> bool {
+            false
+        }
+        fn has_terrain_heights(&self) -> bool {
+            false
+        }
+        fn sample_cell_terrain(&self, _cx: i32, _cy: i32) -> CellTerrainSample {
+            CellTerrainSample::default()
+        }
+        fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
+            0
+        }
+        fn is_point_wet_for_explosives(&self, _pos: (i32, i32)) -> bool {
+            false
+        }
+        fn definition_count(&self) -> usize {
+            self.profiles.len()
+        }
+        fn classify_definition(&self, def_idx: usize) -> UnitProfile {
+            self.profiles[def_idx]
+        }
+        fn unit_count(&self) -> usize {
+            0
+        }
+        fn unit(&self, _slot: usize) -> Option<UnitView> {
+            None
+        }
+        fn flight_count(&self) -> usize {
+            0
+        }
+        fn flight(&self, _index: usize) -> Option<ProjectileFlightView> {
+            None
+        }
+        fn objective_flag_count(&self) -> usize {
+            0
+        }
+        fn objective_flag(&self, _index: usize) -> Option<ObjectiveFlagView> {
+            None
+        }
+    }
+
+    let base = mandrake_bot::roles::default_melee_profile();
+    let world = SyntheticTradeWorld {
+        profiles: vec![
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 260,
+                base_speed: 5,
+                attack_recovery_ticks: 35,
+                is_undead: true,
+                ..base
+            },
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 240,
+                base_speed: 11,
+                attack_recovery_ticks: 22,
+                ..base
+            },
+            UnitProfile {
+                role: UnitRole::RangedDirect,
+                max_range: 14 * WORLD_UNITS_PER_CELL,
+                unit_weight: 220,
+                base_speed: 11,
+                attack_recovery_ticks: 28,
+                ..base
+            },
+            UnitProfile {
+                role: UnitRole::HealerSupport,
+                unit_weight: 380,
+                base_speed: 11,
+                ..base
+            },
+            UnitProfile {
+                role: UnitRole::Detonator,
+                blast_radius: 3 * WORLD_UNITS_PER_CELL,
+                unit_weight: 180,
+                base_speed: 10,
+                is_undead: true,
+                ..base
+            },
+            UnitProfile {
+                role: UnitRole::MeleeVanguard,
+                unit_weight: 170,
+                base_speed: 16,
+                attack_recovery_ticks: 20,
+                can_throw_carried: true,
+                ..base
+            },
+        ],
+    };
+
+    let view = UnitTradingView {
+        available_points: 0,
+        already_applied: false,
+        rows: vec![
+            UnitTradeRowView {
+                monster_def_index: 0,
+                cost: 1,
+                initial_count: 14,
+                min_count: 2,
+                max_count: 18,
+                tradable: true,
+            },
+            UnitTradeRowView {
+                monster_def_index: 1,
+                cost: 2,
+                initial_count: 3,
+                min_count: 0,
+                max_count: 12,
+                tradable: true,
+            },
+            UnitTradeRowView {
+                monster_def_index: 2,
+                cost: 2,
+                initial_count: 3,
+                min_count: 0,
+                max_count: 10,
+                tradable: true,
+            },
+            UnitTradeRowView {
+                monster_def_index: 3,
+                cost: 4,
+                initial_count: 1,
+                min_count: 0,
+                max_count: 2,
+                tradable: true,
+            },
+            UnitTradeRowView {
+                monster_def_index: 4,
+                cost: 2,
+                initial_count: 0,
+                min_count: 0,
+                max_count: 3,
+                tradable: true,
+            },
+            UnitTradeRowView {
+                monster_def_index: 5,
+                cost: 2,
+                initial_count: 0,
+                min_count: 0,
+                max_count: 4,
+                tradable: true,
+            },
+        ],
+    };
+    let total_budget = 14 + 3 * 2 + 3 * 2 + 4;
+
+    for seed in 1u32..=20 {
+        let mut roles = RoleCache::default();
+        let mut rng = BotRng::new(seed, 1);
+        let counts = plan_unit_trade_with_doctrine(
+            &world,
+            &mut roles,
+            &view,
+            BotDifficulty::Hard,
+            Some(GameDoctrine::TempoPush),
+            &mut rng,
+        )
+        .expect("Hard bot should upgrade slow fodder and form wight-pop trio");
+        assert!(
+            verify_trade_invariants(&view, &counts, total_budget),
+            "seed {seed}: trade invariants violated: {counts:?}"
+        );
+        assert!(
+            counts[0] <= 3,
+            "seed {seed}: cost=1 base_speed=5 slow fodder above min_count=2 must be upgraded into fast units, got {counts:?}"
+        );
+        assert!(
+            counts[1] + counts[2] >= 9,
+            "seed {seed}: fast base_speed=11 melee/ranged counts must grow from upgraded fodder, got {counts:?}"
+        );
+        assert!(
+            counts[3] >= 1 && counts[4] >= 1 && counts[5] >= 1,
+            "seed {seed}: Hard trading must preserve >=1 Healer, >=1 undead Wight, and >=1..2 Ghol carriers, got {counts:?}"
+        );
+    }
+}
+
+#[test]
+fn fog_of_war_enemy_memory_preserves_recent_aoe_caution_and_hunts_hidden_camper_fairly() {
+    let (mut sim, defs) = build_gauntlet_sim(64, 64, GAME_TYPE_BODY_COUNT);
+    set_elevated_rect(&mut sim, 8, 16, 48, 56, 360);
+    set_elevated_rect(&mut sim, 48, 56, 8, 16, 360);
+    sim.engine.game.state = 2;
+    sim.engine.game.timer = 9_000;
+    sim.engine.game.game_time = 9_000;
+
+    let mut friendly_slots = Vec::new();
+    let mut friendly_ids = Vec::new();
+    for i in 0..5 {
+        let (slot, uid) =
+            spawn_combat_unit(&mut sim, defs.warrior, 1, 0, cell_pos(10, 10 + i), 400, 400);
+        friendly_slots.push(slot);
+        friendly_ids.push(uid);
+    }
+    let hidden_pos = cell_pos(14, 46);
+    let (dwarf_slot, dwarf_id) =
+        spawn_combat_unit(&mut sim, defs.bomber, 2, 1, hidden_pos, 240, 240);
+    sim.engine.monsters[dwarf_slot].flags |= MONSTER_FLAG_INVISIBLE;
+
+    let mut brain = BotBrain::with_difficulty(818, 1, 0, BotDifficulty::Hard);
+    let _ = brain.tick_at(&sim, 0);
+    assert!(
+        brain.enemy_memory().remembered.is_empty(),
+        "BotBrain must never record unperceived fog-of-war enemies before first LOS"
+    );
+    let prior = brain
+        .enemy_memory()
+        .reflected_prior
+        .expect("reflected spawn prior initialized");
+    let init_alloc = brain
+        .strategic_plan()
+        .and_then(|p| p.allocation.as_ref())
+        .expect("initial roam allocation");
+    let init_roam = init_alloc
+        .candidates
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::RoamExplore)
+        .expect("initial RoamExplore task");
+    assert_eq!(
+        init_roam.base_urgency, 640,
+        "Body Count fog-of-war search must raise RoamExplore urgency to 640"
+    );
+    assert!(
+        distance2d(
+            init_roam.facing_pos.0 - hidden_pos.0,
+            init_roam.facing_pos.1 - hidden_pos.1
+        ) > 20 * WORLD_UNITS_PER_CELL
+            && distance2d(prior.0 - cell_pos(53, 51).0, prior.1 - cell_pos(53, 51).1)
+                <= 8 * WORLD_UNITS_PER_CELL,
+        "before first LOS, bot must hunt reflected spawn prior {:?} rather than hidden camper at {:?}",
+        prior,
+        hidden_pos
+    );
+
+    let ridge_pos = cell_pos(18, 22);
+    sim.engine.monsters[dwarf_slot].position = ridge_pos;
+    sim.engine.monsters[dwarf_slot].flags &= !MONSTER_FLAG_INVISIBLE;
+    let _ = brain.tick_at(&sim, 60);
+    assert_eq!(
+        brain
+            .enemy_memory()
+            .remembered
+            .get(&dwarf_id)
+            .map(|r| r.pos),
+        Some(ridge_pos),
+        "perceived enemy Dwarf must be recorded in EnemyMemory"
+    );
+
+    sim.engine.monsters[dwarf_slot].flags |= MONSTER_FLAG_INVISIBLE;
+    sim.engine.monsters[dwarf_slot].position = cell_pos(50, 12);
+    let pkts_hidden = brain.tick_at(&sim, 120);
+    assert_eq!(
+        brain
+            .enemy_memory()
+            .remembered
+            .get(&dwarf_id)
+            .map(|r| r.pos),
+        Some(ridge_pos),
+        "after Dwarf ducks out of LOS and relocates unseen, EnemyMemory must keep only its last-seen ridge position"
+    );
+    let hunt_alloc = brain
+        .strategic_plan()
+        .and_then(|p| p.allocation.as_ref())
+        .expect("post-LOS hunt allocation");
+    let hunt_roam = hunt_alloc
+        .candidates
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::RoamExplore)
+        .expect("post-LOS RoamExplore candidate");
+    assert_eq!(
+        hunt_roam.base_urgency, 740,
+        "remembered enemy value >= 200 out of LOS must boost RoamExplore urgency to 740"
+    );
+    assert!(
+        distance2d(
+            hunt_roam.goal_pos.0 - ridge_pos.0,
+            hunt_roam.goal_pos.1 - ridge_pos.1
+        ) <= 6 * WORLD_UNITS_PER_CELL,
+        "RoamExplore goal {:?} must chase last-seen ridge {:?}",
+        hunt_roam.goal_pos,
+        ridge_pos
+    );
+
+    let mut view_check_roles = RoleCache::default();
+    let view = Myth2WorldView::new(&sim);
+    let terrain = TerrainGrid::from_world_view(&view);
+    let mut snap =
+        mandrake_bot::strategy::build_world_snapshot_view(&view, &mut view_check_roles, 1, 0);
+    assert!(
+        snap.enemy_aoe_positions.is_empty(),
+        "raw snapshot has no visible AoE while Dwarf is out of LOS"
+    );
+    let mut mem_clone = brain.enemy_memory().clone();
+    mem_clone.update_and_enrich_snapshot(&view, &mut view_check_roles, &terrain, 0, &mut snap, 120);
+    assert!(
+        snap.enemy_aoe_positions.contains(&ridge_pos),
+        "recent out-of-LOS Dwarf must remain in snapshot.enemy_aoe_positions for anti-AoE formation caution"
+    );
+    let _ = pkts_hidden;
+    let _ = friendly_ids;
+
+    sim.engine.monsters[friendly_slots[0]].position = cell_pos(15, 20);
+    let _ = brain.tick_at(&sim, 180);
+    assert!(
+        !brain.enemy_memory().remembered.contains_key(&dwarf_id),
+        "friendly unit scouting within 6.5 cells of last-seen ridge without sighting the Dwarf must clear the ghost"
     );
 }

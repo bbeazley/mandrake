@@ -10,9 +10,298 @@ use super::{
 use crate::myth2::Myth2WorldView;
 use crate::params::BotParams;
 use crate::plan::FFA_CLASH_PAIR_DIST_WU;
+use crate::policy::select_primary_objective_flag_view;
 use crate::roles::{RoleCache, UnitRole};
-use crate::terrain::TerrainGrid;
+use crate::terrain::{MediaDepth, TerrainGrid};
 use crate::world::BotWorldView;
+
+pub const ENEMY_MEMORY_MAX_ENTRIES: usize = 64;
+pub const ENEMY_MEMORY_EXPIRE_TICKS: u32 = 450;
+pub const ENEMY_MEMORY_AOE_CAUTION_TICKS: u32 = 300;
+pub const ENEMY_MEMORY_AOE_RADIUS_WU: i32 = 24 * WORLD_UNITS_PER_CELL;
+pub const ENEMY_MEMORY_SCOUT_CLEAR_WU: i32 = 6 * WORLD_UNITS_PER_CELL + 256;
+pub const ENEMY_MEMORY_PRIOR_CLEAR_WU: i32 = 8 * WORLD_UNITS_PER_CELL;
+pub const ENEMY_MEMORY_QUADRANT_VISIT_WU: i32 = 7 * WORLD_UNITS_PER_CELL;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RememberedEnemy {
+    pub pos: (i32, i32),
+    pub combat_val: i32,
+    pub is_aoe: bool,
+    pub last_seen_tick: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnemyMemory {
+    pub remembered: BTreeMap<u16, RememberedEnemy>,
+    pub initial_spawn: Option<(i32, i32)>,
+    pub reflected_prior: Option<(i32, i32)>,
+    pub prior_cleared: bool,
+    pub quadrant_anchors: [(i32, i32); 4],
+    pub quadrant_visited_tick: [u32; 4],
+    quadrants_initialized_dims: Option<(usize, usize)>,
+}
+
+impl EnemyMemory {
+    pub fn update_and_enrich_snapshot<W: BotWorldView + ?Sized>(
+        &mut self,
+        world: &W,
+        roles: &mut RoleCache,
+        terrain: &TerrainGrid,
+        bot_team: i16,
+        snapshot: &mut WorldSnapshot,
+        tick: u32,
+    ) {
+        self.ensure_quadrants(world, terrain);
+
+        if self.initial_spawn.is_none() && !snapshot.friendly_points.is_empty() {
+            let spawn = snapshot.army_center;
+            self.initial_spawn = Some(spawn);
+            let pivot = select_primary_objective_flag_view(world, bot_team, spawn)
+                .map(|(pos, _)| pos)
+                .unwrap_or_else(|| world.map_center());
+            let (cw, ch) = world.map_cells();
+            let margin = 2 * WORLD_UNITS_PER_CELL;
+            let max_x = ((cw.max(8) - 2) * WORLD_UNITS_PER_CELL).max(margin);
+            let max_y = ((ch.max(8) - 2) * WORLD_UNITS_PER_CELL).max(margin);
+            let raw_ref = (
+                (2 * pivot.0 - spawn.0).clamp(margin, max_x),
+                (2 * pivot.1 - spawn.1).clamp(margin, max_y),
+            );
+            let snapped = snap_to_walkable_non_deep_tile(terrain, raw_ref);
+            if distance2d(snapped.0 - spawn.0, snapped.1 - spawn.1) <= ENEMY_MEMORY_PRIOR_CLEAR_WU {
+                self.prior_cleared = true;
+            } else {
+                self.reflected_prior = Some(snapped);
+            }
+        }
+
+        if !self.prior_cleared
+            && let Some(prior) = self.reflected_prior
+            && snapshot.friendly_points.iter().any(|&(fp, _)| {
+                distance2d(fp.0 - prior.0, fp.1 - prior.1) <= ENEMY_MEMORY_PRIOR_CLEAR_WU
+            })
+        {
+            self.prior_cleared = true;
+        }
+
+        for q in 0..4 {
+            let anchor = self.quadrant_anchors[q];
+            if snapshot.friendly_points.iter().any(|&(fp, _)| {
+                distance2d(fp.0 - anchor.0, fp.1 - anchor.1) <= ENEMY_MEMORY_QUADRANT_VISIT_WU
+            }) {
+                self.quadrant_visited_tick[q] = tick.max(1);
+            }
+        }
+
+        for idx in 0..world.unit_count() {
+            let Some(u) = world.unit(idx) else {
+                continue;
+            };
+            if u.id == 0 {
+                continue;
+            }
+            if !u.alive {
+                if (!u.invisible || u.is_enemy_perceivable(world, bot_team))
+                    && self.remembered.contains_key(&u.id)
+                {
+                    self.remembered.remove(&u.id);
+                }
+                continue;
+            }
+            if !u.is_enemy_perceivable(world, bot_team) {
+                continue;
+            }
+            let profile = roles.unit_profile(world, idx);
+            let combat_val = u.combat_value(&profile);
+            let is_aoe = matches!(
+                profile.role,
+                UnitRole::ExplosiveArtillery | UnitRole::Detonator
+            );
+            self.remembered.insert(
+                u.id,
+                RememberedEnemy {
+                    pos: u.position,
+                    combat_val,
+                    is_aoe,
+                    last_seen_tick: tick,
+                },
+            );
+        }
+
+        self.remembered.retain(|_, rem| {
+            if tick.saturating_sub(rem.last_seen_tick) > ENEMY_MEMORY_EXPIRE_TICKS {
+                return false;
+            }
+            if rem.last_seen_tick < tick
+                && snapshot.friendly_points.iter().any(|&(fp, _)| {
+                    distance2d(fp.0 - rem.pos.0, fp.1 - rem.pos.1) <= ENEMY_MEMORY_SCOUT_CLEAR_WU
+                })
+            {
+                return false;
+            }
+            true
+        });
+
+        while self.remembered.len() > ENEMY_MEMORY_MAX_ENTRIES {
+            let Some(evict_id) = self
+                .remembered
+                .iter()
+                .min_by_key(|&(&uid, rem)| (rem.last_seen_tick, rem.combat_val, uid))
+                .map(|(&uid, _)| uid)
+            else {
+                break;
+            };
+            self.remembered.remove(&evict_id);
+        }
+
+        let mut out_of_los_val = 0i32;
+        let mut weighted_x = 0i64;
+        let mut weighted_y = 0i64;
+        let mut weight_sum = 0i64;
+
+        for rem in self.remembered.values() {
+            if rem.last_seen_tick >= tick {
+                continue;
+            }
+            let w = i64::from(rem.combat_val.max(1));
+            out_of_los_val = out_of_los_val.saturating_add(rem.combat_val);
+            weighted_x += i64::from(rem.pos.0) * w;
+            weighted_y += i64::from(rem.pos.1) * w;
+            weight_sum += w;
+
+            if rem.is_aoe
+                && tick.saturating_sub(rem.last_seen_tick) <= ENEMY_MEMORY_AOE_CAUTION_TICKS
+                && distance2d(
+                    rem.pos.0 - snapshot.army_center.0,
+                    rem.pos.1 - snapshot.army_center.1,
+                ) <= ENEMY_MEMORY_AOE_RADIUS_WU
+                && !snapshot.enemy_aoe_positions.contains(&rem.pos)
+            {
+                snapshot.enemy_aoe_positions.push(rem.pos);
+            }
+        }
+
+        snapshot.remembered_enemy_value = out_of_los_val;
+        snapshot.remembered_hunt_goal = if out_of_los_val >= 200 && weight_sum > 0 {
+            let centroid = (
+                (weighted_x / weight_sum) as i32,
+                (weighted_y / weight_sum) as i32,
+            );
+            let tile = terrain.tile_at_world(centroid.0, centroid.1);
+            if tile.is_walkable() && tile.media != MediaDepth::Deep {
+                Some(centroid)
+            } else {
+                Some(snap_to_walkable_non_deep_tile(terrain, centroid))
+            }
+        } else if snapshot.enemy_points.is_empty() {
+            if !self.prior_cleared
+                && let Some(prior) = self.reflected_prior
+            {
+                Some(prior)
+            } else {
+                self.least_recently_visited_quadrant(snapshot.army_center)
+            }
+        } else {
+            None
+        };
+    }
+
+    fn ensure_quadrants<W: BotWorldView + ?Sized>(&mut self, world: &W, terrain: &TerrainGrid) {
+        let dims = terrain.grid_dimensions();
+        if self.quadrants_initialized_dims == Some(dims) {
+            return;
+        }
+        let (cw, ch) = world.map_cells();
+        let w_wu = cw.max(16) * WORLD_UNITS_PER_CELL;
+        let h_wu = ch.max(16) * WORLD_UNITS_PER_CELL;
+        let center = world.map_center();
+        let ideals = [
+            (w_wu / 4, h_wu / 4),
+            ((w_wu * 3) / 4, h_wu / 4),
+            ((w_wu * 3) / 4, (h_wu * 3) / 4),
+            (w_wu / 4, (h_wu * 3) / 4),
+        ];
+        let border = 3 * WORLD_UNITS_PER_CELL;
+        let mut anchors = [(0, 0); 4];
+
+        for q in 0..4 {
+            let ideal = ideals[q];
+            let mut best: Option<(i64, (i32, i32))> = None;
+            for tile in terrain.tiles() {
+                if !tile.is_walkable() || tile.media == MediaDepth::Deep {
+                    continue;
+                }
+                let in_q = match q {
+                    0 => tile.center.0 < center.0 && tile.center.1 < center.1,
+                    1 => tile.center.0 >= center.0 && tile.center.1 < center.1,
+                    2 => tile.center.0 >= center.0 && tile.center.1 >= center.1,
+                    _ => tile.center.0 < center.0 && tile.center.1 >= center.1,
+                };
+                if !in_q {
+                    continue;
+                }
+                let near_edge = tile.center.0 < border
+                    || tile.center.1 < border
+                    || tile.center.0 > w_wu - border
+                    || tile.center.1 > h_wu - border;
+                let edge_pen = if near_edge { 1_200i64 } else { 0 };
+                let dry_bonus = if tile.media == MediaDepth::Dry {
+                    2_000i64
+                } else {
+                    -400
+                };
+                let d_ideal = distance2d(tile.center.0 - ideal.0, tile.center.1 - ideal.1);
+                let score =
+                    dry_bonus + i64::from(tile.mean_z) * 4 - i64::from(d_ideal) / 4 - edge_pen;
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, tile.center));
+                }
+            }
+            anchors[q] = best
+                .map(|(_, pos)| pos)
+                .unwrap_or_else(|| snap_to_walkable_non_deep_tile(terrain, ideal));
+        }
+
+        self.quadrant_anchors = anchors;
+        self.quadrant_visited_tick = [0; 4];
+        self.quadrants_initialized_dims = Some(dims);
+    }
+
+    fn least_recently_visited_quadrant(&self, army_center: (i32, i32)) -> Option<(i32, i32)> {
+        (0..4)
+            .min_by_key(|&q| {
+                let anchor = self.quadrant_anchors[q];
+                let dist = distance2d(anchor.0 - army_center.0, anchor.1 - army_center.1);
+                (self.quadrant_visited_tick[q], dist, q)
+            })
+            .map(|q| self.quadrant_anchors[q])
+    }
+}
+
+fn snap_to_walkable_non_deep_tile(terrain: &TerrainGrid, pos: (i32, i32)) -> (i32, i32) {
+    let direct = terrain.tile_at_world(pos.0, pos.1);
+    if direct.is_walkable() && direct.media == MediaDepth::Dry {
+        return pos;
+    }
+    let mut best: Option<(i64, (i32, i32))> = None;
+    for tile in terrain.tiles() {
+        if !tile.is_walkable() || tile.media == MediaDepth::Deep {
+            continue;
+        }
+        let d = distance2d(tile.center.0 - pos.0, tile.center.1 - pos.1);
+        let dry_bonus = if tile.media == MediaDepth::Dry {
+            1_024i64
+        } else {
+            0
+        };
+        let score = dry_bonus - i64::from(d);
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, tile.center));
+        }
+    }
+    best.map_or(pos, |(_, p)| p)
+}
 
 pub struct WorldSnapshot {
     pub army_center: (i32, i32),
@@ -37,6 +326,8 @@ pub struct WorldSnapshot {
     pub human_enemy_teams: BTreeSet<i16>,
     pub enemy_clusters: Vec<EnemyCluster>,
     pub prey_clusters: Vec<EnemyCluster>,
+    pub remembered_hunt_goal: Option<(i32, i32)>,
+    pub remembered_enemy_value: i32,
 }
 
 impl WorldSnapshot {
@@ -211,6 +502,8 @@ pub fn build_world_snapshot_view<W: BotWorldView + ?Sized>(
         human_enemy_teams: BTreeSet::new(),
         enemy_clusters,
         prey_clusters,
+        remembered_hunt_goal: None,
+        remembered_enemy_value: 0,
     }
 }
 

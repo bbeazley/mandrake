@@ -8,7 +8,8 @@ use super::ballistics::{friendly_fire_score_projected_view, projected_impact_poi
 use super::evasion::point_to_segment_distance;
 use super::focus_fire::{enemy_ball_carrier_bonus, enemy_vip_bonus};
 use super::{
-    ARTILLERY_ATKLOC_COOLDOWN_TICKS, CORRIDOR_LEAD_TICKS, FF_STOP_COOLDOWN_TICKS, MicroTickCtx,
+    ARTILLERY_ATKLOC_COOLDOWN_TICKS, ARTILLERY_FIRE_PROTECT_TICKS, CORRIDOR_LEAD_TICKS,
+    FF_STOP_COOLDOWN_TICKS, MicroTickCtx,
 };
 use crate::commands::GENERAL_STOP;
 use crate::myth2::Myth2EngineWorldView;
@@ -50,6 +51,7 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
     memory
         .artillery_atkloc_until
         .retain(|_, until| tick < *until);
+    memory.artillery_fire_until.retain(|_, until| tick < *until);
     let mut out = Vec::new();
     let mut stop_units: Vec<u16> = Vec::new();
     let mut atkloc_cmds: Vec<(u16, (i32, i32))> = Vec::new();
@@ -176,6 +178,9 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
         && out.len() < budget_left
         && let Some(pkt) = encoder.encode_general(bot_net_id, GENERAL_STOP, &stop_units)
     {
+        for &uid in &stop_units {
+            memory.artillery_fire_until.remove(&uid);
+        }
         out.push(pkt);
     }
 
@@ -187,6 +192,9 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
             memory
                 .artillery_atkloc_until
                 .insert(art_id, tick + ARTILLERY_ATKLOC_COOLDOWN_TICKS);
+            memory
+                .artillery_fire_until
+                .insert(art_id, tick + ARTILLERY_FIRE_PROTECT_TICKS);
             out.push(pkt);
         }
     }
@@ -196,6 +204,11 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
             break;
         }
         if let Some(pkt) = encoder.encode_target(bot_net_id, 0, &attackers, &[target_id]) {
+            for &uid in &attackers {
+                memory
+                    .artillery_fire_until
+                    .insert(uid, tick + ARTILLERY_FIRE_PROTECT_TICKS);
+            }
             out.push(pkt);
         }
     }

@@ -51,7 +51,7 @@ pub use plan::{
     DEFAULT_MIN_COMMIT_TICKS, EMERGENCY_CONTACT_DIST_WU, FFA_CLASH_PAIR_DIST_WU,
     FFA_CLASH_VALUE_LOSS_MIN, GameDoctrine, GamePhase, GamePlan, OPENING_FORM_UP_TICKS,
     OPENING_SKIP_ENEMY_DIST_WU, ThirdPartyOpportunity, detect_third_party_opportunity,
-    select_doctrine, update_game_plan,
+    is_1v1_underdog_all_in, select_doctrine, update_game_plan,
 };
 pub use policy::{
     DEFAULT_TASK_B1, DEFAULT_TASK_W1, DEFAULT_TASK_W2, FormationChoice, MASKED_LOGIT, MacroAction,
@@ -69,13 +69,15 @@ pub use roles::{
     is_high_damage_linear_projectile, is_projectile_extinguished_by_media, monster_combat_value,
 };
 pub use strategy::{
-    AllocationCtx, AssignedSquadTask, DEFAULT_TASK_INERTIA_BONUS, EnemyCluster, EngagementTrade,
-    GAME_TYPE_ASSASSIN, GAME_TYPE_BALLS_ON_PARADE, GAME_TYPE_BODY_COUNT,
-    GAME_TYPE_CAPTURE_THE_FLAG, GAME_TYPE_CAPTURES, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING,
-    GAME_TYPE_KING_OF_THE_HILL, GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_SCAVENGER_HUNT,
-    GAME_TYPE_STAMPEDE, GAME_TYPE_STEAL_THE_BACON, GAME_TYPE_TERRITORIES, GameModeKind,
-    KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS, LOOKAHEAD_HORIZON_TICKS,
-    LookaheadCtx, LookaheadOutcome, MOVE_HYSTERESIS_WU, STAMPEDE_CAPTURE_RADIUS, SquadGroup,
+    AllocationCtx, AssignedSquadTask, DEFAULT_TASK_INERTIA_BONUS, ENEMY_MEMORY_AOE_CAUTION_TICKS,
+    ENEMY_MEMORY_EXPIRE_TICKS, ENEMY_MEMORY_MAX_ENTRIES, ENEMY_MEMORY_PRIOR_CLEAR_WU,
+    ENEMY_MEMORY_SCOUT_CLEAR_WU, EnemyCluster, EnemyMemory, EngagementTrade, GAME_TYPE_ASSASSIN,
+    GAME_TYPE_BALLS_ON_PARADE, GAME_TYPE_BODY_COUNT, GAME_TYPE_CAPTURE_THE_FLAG,
+    GAME_TYPE_CAPTURES, GAME_TYPE_FLAG_RALLY, GAME_TYPE_HUNTING, GAME_TYPE_KING_OF_THE_HILL,
+    GAME_TYPE_LAST_MAN_ON_THE_HILL, GAME_TYPE_SCAVENGER_HUNT, GAME_TYPE_STAMPEDE,
+    GAME_TYPE_STEAL_THE_BACON, GAME_TYPE_TERRITORIES, GameModeKind, KOTH_CAPTURE_RADIUS,
+    LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS, LOOKAHEAD_HORIZON_TICKS, LookaheadCtx,
+    LookaheadOutcome, MOVE_HYSTERESIS_WU, RememberedEnemy, STAMPEDE_CAPTURE_RADIUS, SquadGroup,
     SquadGroupBuildCtx, SquadMemoryState, SquadOrderMemory, SquadSlot, SquadTask, SquadTaskKind,
     StrategicPlan, StrategicPosture, TacticalAllocation, TaskEmitCtx, TaskKey,
     allocate_squad_tasks_view, build_allocator_squads_view, build_squad_group_from_units_view,
@@ -146,6 +148,7 @@ pub struct BotBrain {
     sent_command_ticks: VecDeque<u32>,
     game_plan: Option<GamePlan>,
     strategic_plan: Option<StrategicPlan>,
+    enemy_memory: strategy::EnemyMemory,
     squad_memory: strategy::SquadMemoryState,
     micro_memory: MicroMemoryState,
 }
@@ -234,6 +237,7 @@ impl BotBrain {
             sent_command_ticks: VecDeque::with_capacity(MAX_COMMANDS_PER_SECOND + 1),
             game_plan: None,
             strategic_plan: None,
+            enemy_memory: strategy::EnemyMemory::default(),
             squad_memory: strategy::SquadMemoryState::default(),
             micro_memory: MicroMemoryState::default(),
         }
@@ -265,6 +269,10 @@ impl BotBrain {
 
     pub fn micro_memory(&self) -> &MicroMemoryState {
         &self.micro_memory
+    }
+
+    pub fn enemy_memory(&self) -> &strategy::EnemyMemory {
+        &self.enemy_memory
     }
 
     pub fn stagger_offset(&self) -> u32 {
@@ -383,6 +391,7 @@ impl BotBrain {
         }
 
         if world.is_pre_game() {
+            self.micro_memory.note_pre_game_tick(tick);
             self.ensure_game_plan(world, tick, identity.team);
             if !self.unit_trade_sent && self.remaining_budget() > 0 {
                 if !world.is_team_captain(identity.player_index, identity.team) {
@@ -480,6 +489,16 @@ impl BotBrain {
             identity.team,
         );
         snapshot.populate_human_enemy_teams(world, &self.all_bot_net_ids);
+        if self.difficulty != BotDifficulty::Easy {
+            self.enemy_memory.update_and_enrich_snapshot(
+                world,
+                &mut self.roles,
+                terrain,
+                identity.team,
+                &mut snapshot,
+                tick,
+            );
+        }
         let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
 
         if due_strategic {
