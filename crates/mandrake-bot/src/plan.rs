@@ -24,6 +24,8 @@ pub const FFA_MULTI_CLASH_VALUE_LOSS_MIN: i32 = 300;
 pub const BODY_COUNT_STALEMATE_TICKS: u32 = 1_200;
 pub const BODY_COUNT_TRAILING_STALEMATE_TICKS: u32 = 540;
 pub const KOTH_STALEMATE_TICKS: u32 = 1_200;
+pub const LMOTH_STALEMATE_TICKS: u32 = 900;
+pub const LMOTH_ENEMY_HOLD_CONTEST_TICKS: u32 = 600;
 pub const KOTH_APPROACH_RADIUS_WU: i32 = KOTH_CAPTURE_RADIUS + 12 * WORLD_UNITS_PER_CELL;
 pub const UNRETURNED_LOSS_WINDOW_TICKS: u32 = 180;
 const MAJOR_ARMY_LOSS_PCT: i32 = 25;
@@ -518,7 +520,11 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         plan.last_combat_tick = Some(start_tick);
     }
 
-    if world.game_type() == GAME_TYPE_KING_OF_THE_HILL {
+    if matches!(
+        world.game_type(),
+        GAME_TYPE_KING_OF_THE_HILL | GAME_TYPE_LAST_MAN_ON_THE_HILL
+    ) {
+        let is_lmoth = world.game_type() == GAME_TYPE_LAST_MAN_ON_THE_HILL;
         let mut our_hill = None;
         let mut enemy_holds_any = false;
         for i in 0..world.objective_flag_count() {
@@ -533,6 +539,9 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         }
         if let Some(hill_pos) = our_hill {
             plan.koth_our_hold_ticks = plan.koth_our_hold_ticks.saturating_add(dt);
+            if is_lmoth {
+                plan.koth_enemy_hold_ticks = 0;
+            }
             let enemy_approaching_hill = snapshot.enemy_points.iter().any(|&(pos, _)| {
                 distance2d(pos.0 - hill_pos.0, pos.1 - hill_pos.1) <= KOTH_APPROACH_RADIUS_WU
             });
@@ -546,6 +555,8 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         } else {
             if enemy_holds_any {
                 plan.koth_enemy_hold_ticks = plan.koth_enemy_hold_ticks.saturating_add(dt);
+            } else if is_lmoth {
+                plan.koth_enemy_hold_ticks = 0;
             }
             plan.koth_uncontested_since_tick = None;
         }
@@ -631,6 +642,20 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         return third_party;
     }
 
+    if plan.took_recent_unreturned_loss(tick, snapshot.our_value)
+        && matches!(plan.phase, GamePhase::ClaimPosition { .. })
+    {
+        let next = if snapshot.our_ranged_value > 0 {
+            GamePhase::SkirmishAndTrade
+        } else {
+            GamePhase::DecisiveCommit {
+                target_team: nearest_enemy_team,
+            }
+        };
+        plan.transition(next, tick);
+        return third_party;
+    }
+
     if close_contact
         && matches!(
             plan.phase,
@@ -693,6 +718,20 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
     let body_count_stale = world.game_type() == GAME_TYPE_BODY_COUNT
         && !protect_lead
         && plan.is_combat_stale(tick, stale_window);
+    let lmoth_enemy_held_long = world.game_type() == GAME_TYPE_LAST_MAN_ON_THE_HILL
+        && plan.koth_enemy_hold_ticks >= LMOTH_ENEMY_HOLD_CONTEST_TICKS
+        && (healthy_enemy_team_count(snapshot) <= 2
+            || (strongest_enemy > 0
+                && i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 90));
+    let lmoth_stale = world.game_type() == GAME_TYPE_LAST_MAN_ON_THE_HILL
+        && plan.is_combat_stale(tick, LMOTH_STALEMATE_TICKS)
+        && (strongest_enemy == 0
+            || i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 85);
+    let lmoth_late_advantage = world.game_type() == GAME_TYPE_LAST_MAN_ON_THE_HILL
+        && active_enemy_teams <= 2
+        && strongest_enemy > 0
+        && i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 115;
+    let lmoth_contest_ready = lmoth_enemy_held_long || lmoth_stale || lmoth_late_advantage;
 
     match plan.phase {
         GamePhase::OpeningFormUp => {}
@@ -701,7 +740,7 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
                 snapshot.army_center.0 - anchor.0,
                 snapshot.army_center.1 - anchor.1,
             );
-            if !committed && body_count_stale {
+            if !committed && (body_count_stale || lmoth_contest_ready) {
                 plan.transition(
                     GamePhase::DecisiveCommit {
                         target_team: nearest_enemy_team,
@@ -730,7 +769,10 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
             if !committed {
                 if protect_lead {
                     plan.transition(GamePhase::ProtectLead, tick);
-                } else if body_count_stale {
+                } else if body_count_stale
+                    || lmoth_enemy_held_long
+                    || (lmoth_contest_ready && !enemy_uphill_hold)
+                {
                     plan.transition(
                         GamePhase::DecisiveCommit {
                             target_team: nearest_enemy_team,

@@ -8,7 +8,8 @@ use super::{
 };
 use crate::plan::{
     GameDoctrine, GamePhase, KOTH_APPROACH_RADIUS_WU, KOTH_STALEMATE_TICKS,
-    healthy_enemy_team_count, is_1v1_underdog_all_in,
+    LMOTH_ENEMY_HOLD_CONTEST_TICKS, LMOTH_STALEMATE_TICKS, healthy_enemy_team_count,
+    is_1v1_underdog_all_in,
 };
 use crate::policy::is_lmoth_endgame_override_view;
 use crate::strategy::formation_spacing::{
@@ -325,6 +326,26 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
             });
     let outnumbered = i64::from(ctx.snapshot.our_value) * 100
         < i64::from(strongest_enemy) * i64::from(ctx.params.ffa_hold_value_ratio_pct);
+    let took_unreturned_loss = ctx
+        .game_plan
+        .is_some_and(|gp| gp.took_recent_unreturned_loss(ctx.tick, ctx.snapshot.our_value));
+    let enemy_held_long = ctx
+        .game_plan
+        .is_some_and(|gp| gp.koth_enemy_hold_ticks >= LMOTH_ENEMY_HOLD_CONTEST_TICKS);
+    let lmoth_stale = ctx
+        .game_plan
+        .is_some_and(|gp| gp.is_combat_stale(ctx.tick, LMOTH_STALEMATE_TICKS));
+    let max_weapon_range = ctx
+        .snapshot
+        .our_max_range_wu
+        .max(ctx.snapshot.enemy_max_range_wu);
+    let skirmish_range = if max_weapon_range > 4 * WORLD_UNITS_PER_CELL {
+        max_weapon_range
+            .saturating_add(2 * WORLD_UNITS_PER_CELL)
+            .clamp(12 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL)
+    } else {
+        11 * WORLD_UNITS_PER_CELL
+    };
 
     for idx in 0..ctx.world.objective_flag_count() {
         let Some(flag) = ctx.world.objective_flag(idx) else {
@@ -375,13 +396,23 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
             && i64::from(enemy_val_on_hill) * 100
                 <= i64::from(ctx.snapshot.our_value)
                     * i64::from(ctx.params.lmoth_early_push_ratio_pct);
+        let clear_holder_advantage = contested_rivals == 1
+            && i64::from(ctx.snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 115
+            && i64::from(ctx.snapshot.our_value) * 100 >= i64::from(enemy_val_on_hill) * 105;
+        let stale_or_long_hold_contest = contested_rivals == 1
+            && ((enemy_held_long
+                && i64::from(ctx.snapshot.our_value) * 100 >= i64::from(enemy_val_on_hill) * 90)
+                || (lmoth_stale
+                    && i64::from(ctx.snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 90));
         let multi_ffa_early_stage = !we_hold
             && contested_rivals >= 1
             && active_enemy_teams >= 3
             && healthy_rivals >= 3
             && ctx.world.game_state() == 2
             && ctx.world.game_timer() > LMOTH_ENDGAME_TICKS * 2
-            && non_aggressor;
+            && non_aggressor
+            && !clear_holder_advantage
+            && !stale_or_long_hold_contest;
 
         let d_threat_hill = distance2d(threat_pos.0 - hill_pos.0, threat_pos.1 - hill_pos.1);
         let close_hill_contest = d_threat_hill <= LMOTH_CAPTURE_RADIUS + 4 * WORLD_UNITS_PER_CELL;
@@ -393,18 +424,22 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
                     ep.1 - ctx.snapshot.army_center.1,
                 );
                 let d_hill = distance2d(ep.0 - hill_pos.0, ep.1 - hill_pos.1);
-                if d_army >= 13 * WORLD_UNITS_PER_CELL
-                    || d_hill <= LMOTH_CAPTURE_RADIUS + 4 * WORLD_UNITS_PER_CELL
+                if d_army >= skirmish_range
+                    || (d_hill <= LMOTH_CAPTURE_RADIUS + 4 * WORLD_UNITS_PER_CELL
+                        && d_army > 10 * WORLD_UNITS_PER_CELL)
                 {
                     return 0;
                 }
                 let (local_val, _) =
                     enemy_strength_near(ctx.snapshot, ep, 10 * WORLD_UNITS_PER_CELL);
-                if ctx.snapshot.our_value < local_val && d_army > 7 * WORLD_UNITS_PER_CELL {
+                if i64::from(ctx.snapshot.our_value) * 100 < i64::from(local_val) * 80
+                    && ctx.snapshot.our_ranged_value == 0
+                    && d_army > 10 * WORLD_UNITS_PER_CELL
+                {
                     return 0;
                 }
-                (((13 * WORLD_UNITS_PER_CELL - d_army) * 360) / (4 * WORLD_UNITS_PER_CELL))
-                    .clamp(0, 360)
+                let span = (skirmish_range / 3).max(4 * WORLD_UNITS_PER_CELL);
+                (((skirmish_range - d_army) * 420) / span).clamp(0, 420)
             })
         } else {
             0
@@ -431,7 +466,7 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
             (u, 180)
         } else if contested_rivals >= 2 {
             let hu = 340 + (clock_pct * 560) / 100 - ((100 - clock_pct) * 180) / 100;
-            let su = 860 - (clock_pct * 160) / 100;
+            let su = 860 - (clock_pct * 220) / 100;
             (hu, su)
         } else if multi_ffa_early_stage {
             (480 + (clock_pct * 300) / 100, 830)
@@ -449,15 +484,19 @@ pub(super) fn emit_lmoth_tasks<W: BotWorldView + ?Sized>(
             } else {
                 (830 + (clock_pct * 140) / 100, 420)
             }
-        } else if weak_holder {
+        } else if weak_holder || clear_holder_advantage {
             (810 + (clock_pct * 150) / 100, 440)
-        } else if decisive_commit {
+        } else if decisive_commit || stale_or_long_hold_contest {
             (800 + (clock_pct * 160) / 100, 460)
+        } else if ctx.snapshot.our_value >= enemy_val_on_hill || clock_pct >= 50 {
+            (780 + (clock_pct * 160) / 100, 460)
         } else {
-            (500 + (clock_pct * 380) / 100, 800 - (clock_pct * 120) / 100)
+            (600 + (clock_pct * 320) / 100, 740 - (clock_pct * 220) / 100)
         };
         let final_stage_urgency = if underdog_all_in {
             stage_urgency.min(180)
+        } else if took_unreturned_loss && !we_hold {
+            stage_urgency.min(280)
         } else if intruder_pressure > 0 {
             (stage_urgency - intruder_pressure).max(240)
         } else {

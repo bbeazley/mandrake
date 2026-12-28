@@ -8,6 +8,7 @@ use crate::world::{
 };
 use mandrake_rec::CommandPacket;
 
+#[derive(Clone)]
 struct LmothTestWorld {
     game_type: i16,
     game_timer: i32,
@@ -3008,5 +3009,136 @@ fn squad_stuck_recovery_triggers_and_emits_rerouted_movement() {
     assert!(
         (recovery_wps[0].1 - start_y).abs() >= 2 * WORLD_UNITS_PER_CELL,
         "first recovery waypoint must be laterally offset from blocked line: {recovery_wps:?}"
+    );
+}
+
+#[test]
+fn lmoth_staged_bot_breaks_passivity_on_approaching_harasser_and_unreturned_loss() {
+    let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS * 2 + 4_000, hill_center(), -1);
+    let bow = world.add_profile(ranged_profile(16));
+    world.add_unit(0, (6, 24), 400);
+    world.add_unit_with_def(0, (5, 24), 400, bow);
+    world.add_unit(1, (24, 24), 400);
+    world.add_unit(2, (25, 24), 400);
+
+    let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+    gp.active_play_start_tick = Some(0);
+    gp.phase = GamePhase::SkirmishAndTrade;
+    let mut mem = SquadMemoryState::default();
+
+    let t0 = LMOTH_OPENING_STAGE_TICKS + 60;
+    let staged_plan = eval_with_plan_and_memory(&world, t0, &BotParams::HARD, &gp, Some(&mem));
+    assert!(
+        matches!(
+            staged_plan.posture,
+            StrategicPosture::StageOutsideHill { .. }
+        ),
+        "expected initial StageOutsideHill while 2 rivals brawl on hill, got {:?}",
+        staged_plan.posture
+    );
+    mem.record_allocation(staged_plan.allocation.as_ref().unwrap(), t0);
+
+    let mut harass_world = world.clone();
+    harass_world.add_unit_with_def(1, (19, 24), 400, bow);
+    let harass_plan =
+        eval_with_plan_and_memory(&harass_world, t0 + 60, &BotParams::HARD, &gp, Some(&mem));
+    assert!(
+        !matches!(
+            harass_plan.posture,
+            StrategicPosture::StageOutsideHill { .. }
+        ),
+        "approaching ranged harasser within skirmish range must break StageOutsideHill inertia, got {:?}",
+        harass_plan.posture
+    );
+
+    let mut loss_world = world.clone();
+    loss_world.add_unit_with_def(1, (21, 24), 400, bow);
+    let mut loss_gp = gp.clone();
+    loss_gp.last_unreturned_loss_tick = Some(t0 + 30);
+    let loss_plan =
+        eval_with_plan_and_memory(&loss_world, t0 + 60, &BotParams::HARD, &loss_gp, Some(&mem));
+    assert!(
+        !matches!(loss_plan.posture, StrategicPosture::StageOutsideHill { .. }),
+        "recent unreturned loss must break passive StageOutsideHill lock-in, got {:?}",
+        loss_plan.posture
+    );
+}
+
+#[test]
+fn lmoth_contests_uncontested_hill_holder_and_commits_with_advantage_before_endgame() {
+    use crate::plan::{LMOTH_ENEMY_HOLD_CONTEST_TICKS, update_game_plan};
+
+    let mut world = LmothTestWorld::new(LMOTH_ENDGAME_TICKS * 2 + 4_000, hill_center(), 1);
+    world.add_unit(0, (6, 24), 400);
+    world.add_unit(0, (7, 24), 400);
+    world.add_unit(1, (24, 24), 400);
+    world.add_unit(1, (25, 24), 400);
+    world.add_unit(2, (42, 8), 400);
+    world.add_unit(2, (43, 8), 400);
+    world.add_unit(3, (42, 40), 400);
+    world.add_unit(3, (43, 40), 400);
+
+    let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+    gp.active_play_start_tick = Some(0);
+    gp.phase = GamePhase::SkirmishAndTrade;
+    gp.phase_entered_tick = 0;
+    gp.koth_enemy_hold_ticks = LMOTH_ENEMY_HOLD_CONTEST_TICKS;
+
+    let t0 = LMOTH_OPENING_STAGE_TICKS + 60;
+    let long_hold_posture = eval_with_game_plan(&world, t0, &BotParams::HARD, &gp);
+    assert!(
+        matches!(
+            long_hold_posture,
+            StrategicPosture::ControlHill {
+                capture_radius: LMOTH_CAPTURE_RADIUS,
+                ..
+            }
+        ),
+        "enemy holding LMOTH hill uncontested for 20s+ must trigger ControlHill instead of passive staging, got {long_hold_posture:?}"
+    );
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let mut tracked_gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+    tracked_gp.active_play_start_tick = Some(0);
+    tracked_gp.phase = GamePhase::SkirmishAndTrade;
+    tracked_gp.phase_entered_tick = 0;
+    tracked_gp.last_update_tick = Some(t0);
+    let _ = update_game_plan(
+        &mut tracked_gp,
+        &world,
+        t0 + LMOTH_ENEMY_HOLD_CONTEST_TICKS,
+        0,
+        &snapshot,
+        &terrain,
+        &influence,
+    );
+    assert!(
+        tracked_gp.koth_enemy_hold_ticks >= LMOTH_ENEMY_HOLD_CONTEST_TICKS,
+        "LMOTH plan must track enemy hill hold duration"
+    );
+    assert!(
+        matches!(tracked_gp.phase, GamePhase::DecisiveCommit { .. }),
+        "LMOTH plan must transition to DecisiveCommit after long uncontested enemy hill hold, got {:?}",
+        tracked_gp.phase
+    );
+
+    let mut adv_world = world.clone();
+    adv_world.add_unit(0, (8, 24), 400);
+    let mut fresh_gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+    fresh_gp.active_play_start_tick = Some(0);
+    fresh_gp.phase = GamePhase::SkirmishAndTrade;
+    let adv_posture = eval_with_game_plan(&adv_world, t0, &BotParams::HARD, &fresh_gp);
+    assert!(
+        matches!(
+            adv_posture,
+            StrategicPosture::ControlHill {
+                capture_radius: LMOTH_CAPTURE_RADIUS,
+                ..
+            }
+        ),
+        "LMOTH bot with clear strength advantage over single hill-holder must contest before endgame, got {adv_posture:?}"
     );
 }

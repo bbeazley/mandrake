@@ -81,6 +81,29 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
     let combat_stale = ctx
         .game_plan
         .is_some_and(|gp| gp.is_combat_stale(ctx.tick, stale_window));
+    let took_unreturned_loss = ctx
+        .game_plan
+        .is_some_and(|gp| gp.took_recent_unreturned_loss(ctx.tick, ctx.snapshot.our_value));
+    let lmoth_staging = ctx.world.game_type() == GAME_TYPE_LAST_MAN_ON_THE_HILL
+        && !we_hold_obj
+        && !holding_secure_zone
+        && tasks
+            .iter()
+            .any(|t| t.kind == SquadTaskKind::StageHighGround)
+        && !tasks
+            .iter()
+            .any(|t| t.kind == SquadTaskKind::HoldZone && t.base_urgency >= 780);
+    let max_weapon_range = ctx
+        .snapshot
+        .our_max_range_wu
+        .max(ctx.snapshot.enemy_max_range_wu);
+    let stage_skirmish_range = if max_weapon_range > 4 * WORLD_UNITS_PER_CELL {
+        max_weapon_range
+            .saturating_add(2 * WORLD_UNITS_PER_CELL)
+            .clamp(12 * WORLD_UNITS_PER_CELL, 20 * WORLD_UNITS_PER_CELL)
+    } else {
+        11 * WORLD_UNITS_PER_CELL
+    };
 
     let mut by_team_ord: BTreeMap<i16, Vec<&EnemyCluster>> = BTreeMap::new();
     for c in &ctx.snapshot.enemy_clusters {
@@ -97,7 +120,9 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
         });
     }
 
-    let contact_rad = if has_obj_tasks {
+    let contact_rad = if lmoth_staging {
+        stage_skirmish_range.min(18 * WORLD_UNITS_PER_CELL)
+    } else if has_obj_tasks {
         10 * WORLD_UNITS_PER_CELL
     } else {
         EMERGENCY_CONTACT_DIST_WU
@@ -198,17 +223,29 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
                             cluster.center.1 - t.goal_pos.1,
                         ) <= t.zone_radius_wu + 5 * WORLD_UNITS_PER_CELL
                 });
-                if !on_held_zone && (!is_minor_decoy || near_active_obj) {
+                if !on_held_zone && (!is_minor_decoy || near_active_obj || took_unreturned_loss) {
                     let (local_enemy_val, _) = enemy_strength_near(
                         ctx.snapshot,
                         cluster.center,
                         10 * WORLD_UNITS_PER_CELL,
                     );
-                    if ctx.snapshot.our_value >= local_enemy_val || dist <= 7 * WORLD_UNITS_PER_CELL
+                    if took_unreturned_loss {
+                        u += 260;
+                    } else if ctx.snapshot.our_value >= local_enemy_val
+                        || dist <= 7 * WORLD_UNITS_PER_CELL
+                        || (lmoth_staging
+                            && (i64::from(ctx.snapshot.our_value) * 100
+                                >= i64::from(local_enemy_val) * 85
+                                || dist <= 9 * WORLD_UNITS_PER_CELL))
                     {
                         u += 220;
                     }
                 }
+            } else if took_unreturned_loss
+                && !holding_secure_zone
+                && dist <= 20 * WORLD_UNITS_PER_CELL
+            {
+                u += 220;
             }
             if is_1v1_close_rush {
                 let rush_u = (910
@@ -232,7 +269,6 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
     let stage_intruder_pressure = if has_obj_tasks
         && ctx.params.enable_poke_and_screen
         && ctx.snapshot.our_ranged_value > 0
-        && (5 * WORLD_UNITS_PER_CELL..13 * WORLD_UNITS_PER_CELL).contains(&nearest_enemy_dist)
         && tasks
             .iter()
             .any(|t| t.kind == SquadTaskKind::StageHighGround)
@@ -240,8 +276,18 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
             .iter()
             .any(|t| t.kind == SquadTaskKind::HoldZone && t.base_urgency >= 780)
     {
-        (((13 * WORLD_UNITS_PER_CELL - nearest_enemy_dist) * 360) / (4 * WORLD_UNITS_PER_CELL))
-            .clamp(0, 360)
+        let range_pressure =
+            if (5 * WORLD_UNITS_PER_CELL..stage_skirmish_range).contains(&nearest_enemy_dist) {
+                let span = (stage_skirmish_range / 3).max(4 * WORLD_UNITS_PER_CELL);
+                (((stage_skirmish_range - nearest_enemy_dist) * 360) / span).clamp(0, 360)
+            } else {
+                0
+            };
+        if took_unreturned_loss && nearest_enemy_dist <= 20 * WORLD_UNITS_PER_CELL {
+            range_pressure.max(300)
+        } else {
+            range_pressure
+        }
     } else {
         0
     };
