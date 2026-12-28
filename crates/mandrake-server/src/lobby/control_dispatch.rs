@@ -8,8 +8,8 @@ use tracing::{info, warn};
 
 use super::unready_players;
 use crate::control::{AliasSpec, Command, Control};
-use crate::owner::Owner;
-use crate::server::{PASSWORD_MAX, Server, boot, say};
+use crate::owner::{Owner, boot_player_or_bot};
+use crate::server::{PASSWORD_MAX, Server, say};
 
 pub(super) struct LobbyControlCtx<'a> {
     pub(super) host: &'a mut Host,
@@ -153,11 +153,10 @@ impl Server {
                 );
             }
             Command::Boot { player } => {
-                let was_bot = host.is_bot(*player);
-                boot(host, *player)?;
-                if was_bot {
-                    self.bot_fill_max = false;
+                if !boot_player_or_bot(host, *player, &mut self.bot_fill_max) {
+                    return Err(format!("no player {player}"));
                 }
+                info!("the controller boots player {player}");
             }
             Command::Lock { locked } => host.set_accepting(!locked),
             Command::Password { password } => {

@@ -1880,6 +1880,7 @@ dependencies = [
  "mandrake-bot",
  "mandrake-common",
  "mandrake-conf",
+ "mandrake-host",
  "mandrake-m3-in-m2",
  "mandrake-m3-sim",
  "mandrake-net",

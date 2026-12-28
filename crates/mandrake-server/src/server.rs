@@ -9,12 +9,9 @@ use mandrake_common::FourCC;
 use mandrake_common::game_options::{CARRY_VETERANS, COOPERATIVE, VETERANS};
 use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
-use mandrake_net::game_description::{
-    FLAG_CLOSED, FLAG_PASSWORD, GameDescription, Plugin, PluginList,
-};
+use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::{ChatTo, code};
-use mandrake_net::ours::is_bot_record;
 use mandrake_net::player_data::{JoinRequest, PlayerData};
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::net_game::{log_host_event, machine_ticks};
@@ -27,7 +24,7 @@ pub use mandrake_bot::myth2::{
 };
 
 use crate::autohost;
-use crate::config::{Config, resolve_m3_plugin_list, resolve_myth2_plugin_list};
+use crate::config::Config;
 use crate::control::{self, Command, Control};
 use crate::lobby::{lobby_chat, parse_bot_chat_command};
 use crate::metaserver_host::DedicatedMetaserver;
@@ -100,11 +97,7 @@ pub fn format_room_invite_chat(room: &str, public_host: Option<&str>) -> String 
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoomPluginRef {
-    pub name: String,
-    pub checksum: u32,
-}
+pub use mandrake_host::plugins::RoomPluginRef;
 
 #[derive(Debug, Default)]
 pub struct RoomSignal {
@@ -401,73 +394,22 @@ impl Server {
     }
 
     pub(crate) fn sync_host_plugins(&self, endpoint: &Endpoint, description: &GameDescription) {
-        let max_bytes = self.config.plugins.max_download_bytes();
-        endpoint.set_peer_plugin_config(mandrake_net::plugin_transfer::PeerPluginServerConfig {
-            allow_peer_uploads: self.config.plugins.allow_peer_uploads,
-            max_plugin_bytes: max_bytes,
-            ..mandrake_net::plugin_transfer::PeerPluginServerConfig::default()
-        });
-        let mut room_refs = Vec::new();
-        let mut peer_shared = Vec::new();
-        let offered = self.config.plugins.offered_plugins.as_deref();
-        let mut active_list = description.plugins.clone();
-        active_list.remove_gameplay_versions();
-        for p in &active_list.0 {
-            if p.checksum == 0
-                || p.checksum == u32::MAX
-                || mandrake_session::net::is_built_in_plugin_name(p.checksum, &p.name)
-            {
-                continue;
-            }
-            let raw_name =
-                mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name));
-            let Ok(clean_name) =
-                mandrake_common::plugin_registry::sanitize_peer_plugin_filename(&raw_name)
-            else {
-                continue;
-            };
-            if let Some(allow) = offered
-                && !allow.iter().any(|a| a.eq_ignore_ascii_case(&clean_name))
-            {
-                continue;
-            }
-            room_refs.push(RoomPluginRef {
-                name: clean_name.clone(),
-                checksum: p.checksum,
-            });
-            if self.config.plugins.allow_peer_uploads
-                && !mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p)
-                && self.config.kind == GameKind::Myth2
-            {
-                let files = engine_tag_files(&self.game_dir, &[clean_name.as_str()]);
-                if files.missing_plugins.is_empty()
-                    && let Some(path) = files.paths.last()
-                    && let Ok(file) = std::fs::File::open(path)
-                    && mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
-                        Box::new(file),
-                        &clean_name,
-                        Some(p.checksum),
-                        max_bytes,
-                    )
-                    .is_ok()
-                    && let Ok(shared) = self.peer_hash_cache.load_shared_plugin(
-                        clean_name,
-                        p.checksum,
-                        path.clone(),
-                        max_bytes,
-                    )
-                {
-                    peer_shared.push(shared);
-                }
-            }
-        }
+        let room_refs = mandrake_host::sync_host_endpoint_peer_plugins(
+            &self.game_dir,
+            self.config.kind,
+            self.config.plugins.allow_peer_uploads,
+            self.config.plugins.max_download_bytes(),
+            self.config.plugins.offered_plugins.as_deref(),
+            &self.peer_hash_cache,
+            endpoint,
+            Some(description),
+        );
         if let Some(signal) = &self.room_signal {
             *signal
                 .active_plugins
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = room_refs;
         }
-        endpoint.set_peer_shared_plugins(peer_shared);
     }
 
     pub(crate) fn room_should_stop(&self) -> bool {
@@ -953,23 +895,8 @@ impl Server {
     }
 
     pub(crate) fn check_lobby_description(&self, d: &GameDescription) -> Result<Vec<u8>, String> {
-        match self.config.kind {
-            GameKind::Myth2 => crate::owner::check_description_with_name_and_m3(
-                &self.game_dir,
-                d,
-                self.m3_in_m2_catalog.as_deref(),
-            ),
-            GameKind::Tfl => crate::tfl_game::check_description_with_name(
-                &self.game_dir,
-                self.config.tfl_data_words,
-                d,
-            ),
-            GameKind::Myth3 => crate::m3_game::check_description_with_name(
-                &self.game_dir,
-                self.m3_foundation_checksum,
-                d,
-            ),
-        }
+        let policy = self.policy();
+        mandrake_host::validate_lobby_description(&self.game_dir, &policy, d)
     }
 
     pub(crate) fn resolve_plugins_for_target_map(
@@ -978,196 +905,17 @@ impl Server {
         d: &mut GameDescription,
     ) -> Result<(), String> {
         let plugins_dir = self.config.effective_plugins_dir();
-        let target_mesh = FourCC::new(d.parameters.mesh);
-        match self.config.kind {
-            GameKind::Myth2 => {
-                if let Some(names) = explicit_plugins {
-                    let list = resolve_myth2_plugin_list(&plugins_dir, names)
-                        .map_err(|e| e.to_string())?;
-                    d.plugins = list;
-                    d.parameters.plugin_count = d.plugins.0.len() as u16;
-                    return Ok(());
-                }
-                let base_list = if self.config.game.plugins.is_empty() {
-                    mandrake_session::net::plugins_for_map(&[])
-                } else {
-                    resolve_myth2_plugin_list(&plugins_dir, &self.config.game.plugins)
-                        .map_err(|e| e.to_string())?
-                };
-                d.plugins = base_list;
-                d.parameters.plugin_count = d.plugins.0.len() as u16;
-                if crate::owner::check_description_with_name(&self.game_dir, d).is_ok() {
-                    return Ok(());
-                }
-                let files =
-                    engine_tag_files(&self.game_dir, &[mandrake_session::catalog::DEFAULT_MAPS]);
-                if files.missing_plugins.is_empty()
-                    && let Some(path) = files.paths.last()
-                    && let Ok(file) = std::fs::File::open(path)
-                    && let Ok(archive) = TagArchive::from_reader(Box::new(file))
-                    && archive
-                        .find_tag_by_id(FourCC::new(*b"mesh"), target_mesh)
-                        .is_some()
-                {
-                    let header = archive.header();
-                    let plugin_name = mandrake_tag::tag_files::plugin_name(path)
-                        .map(|n| mandrake_rec::mac_roman::encode(&n))
-                        .unwrap_or_else(|| {
-                            mandrake_session::catalog::DEFAULT_MAPS.as_bytes().to_vec()
-                        });
-                    let default_maps_plugin = Plugin {
-                        checksum: u32::from_be_bytes(header.checksum),
-                        name: plugin_name,
-                        url: mandrake_net::player_data::until_nul(&header.description).to_vec(),
-                    };
-                    let mut extra: Vec<Plugin> = d
-                        .plugins
-                        .0
-                        .iter()
-                        .filter(|p| !p.name.is_empty() && p.checksum != u32::MAX)
-                        .cloned()
-                        .collect();
-                    extra.push(default_maps_plugin);
-                    d.plugins = PluginList::for_entry_point(
-                        Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16),
-                        &extra,
-                    );
-                    d.parameters.plugin_count = d.plugins.0.len() as u16;
-                    if crate::owner::check_description_with_name(&self.game_dir, d).is_ok() {
-                        return Ok(());
-                    }
-                }
-                if let Some(catalog) = self.m3_in_m2_catalog.as_deref()
-                    && let Some(mapset) = catalog
-                        .mapsets
-                        .iter()
-                        .find(|ms| ms.maps.iter().any(|m| m.id == target_mesh))
-                {
-                    let virtual_plugin =
-                        mandrake_session::m3_in_m2::virtual_plugin_for_mapset(mapset);
-                    let mut extra: Vec<Plugin> = d
-                        .plugins
-                        .0
-                        .iter()
-                        .filter(|p| !p.name.is_empty() && p.checksum != u32::MAX)
-                        .cloned()
-                        .collect();
-                    extra.push(virtual_plugin);
-                    d.plugins = PluginList::for_entry_point(
-                        Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16),
-                        &extra,
-                    );
-                    d.parameters.plugin_count = d.plugins.0.len() as u16;
-                }
-                Ok(())
-            }
-            GameKind::Tfl => {
-                if let Some(names) = explicit_plugins {
-                    if names.len() > 1 {
-                        return Err(
-                            "TFL supports at most 1 external plugin per map rotation entry"
-                                .to_owned(),
-                        );
-                    }
-                    let plugin = match names.first() {
-                        Some(spec) => Some(
-                            crate::config::find_tfl_plugin(&self.game_dir, spec).ok_or_else(
-                                || format!("the TFL plugin {spec:?} isn't on the server"),
-                            )?,
-                        ),
-                        None => None,
-                    };
-                    let words = mandrake_tag::tag_files::tfl_data_checksums(
-                        &self.game_dir,
-                        plugin.as_ref().map(|p| p.checksum),
-                    )
-                    .unwrap_or_else(|_| {
-                        [
-                            self.config.tfl_data_words[0],
-                            plugin.map_or(mandrake_tag::tag_files::TFL_NO_PLUGIN_CHECKSUM, |p| {
-                                p.checksum
-                            }),
-                        ]
-                    });
-                    d.foundation_checksum = !words[0];
-                    d.field_230 = words[1];
-                    return Ok(());
-                }
-                d.foundation_checksum = !self.config.tfl_data_words[0];
-                d.field_230 = self.config.tfl_data_words[1];
-                if crate::tfl_game::check_description_with_name(
-                    &self.game_dir,
-                    self.config.tfl_data_words,
-                    d,
-                )
-                .is_ok()
-                {
-                    return Ok(());
-                }
-                for cand in mandrake_tag::tag_files::tfl_external_plugins(&self.game_dir) {
-                    if crate::tfl_game::mesh_name_with_plugin(
-                        &self.game_dir,
-                        Some(&cand.path),
-                        target_mesh,
-                    )
-                    .is_some()
-                    {
-                        d.field_230 = cand.checksum;
-                        break;
-                    }
-                }
-                Ok(())
-            }
-            GameKind::Myth3 => {
-                if let Some(names) = explicit_plugins {
-                    let list =
-                        resolve_m3_plugin_list(&plugins_dir, names).map_err(|e| e.to_string())?;
-                    d.plugins = list;
-                    d.parameters.plugin_count = d.plugins.0.len() as u16;
-                    return Ok(());
-                }
-                if crate::m3_game::check_description_with_name(
-                    &self.game_dir,
-                    self.m3_foundation_checksum,
-                    d,
-                )
-                .is_ok()
-                {
-                    return Ok(());
-                }
-                d.plugins = PluginList::default();
-                d.parameters.plugin_count = 0;
-                if crate::m3_game::check_description_with_name(
-                    &self.game_dir,
-                    self.m3_foundation_checksum,
-                    d,
-                )
-                .is_ok()
-                {
-                    return Ok(());
-                }
-                let vfs = mandrake_common::game_vfs();
-                for plugin in mandrake_tag::m3::m3_installed_plugins(&self.game_dir) {
-                    let has_mesh = plugin.entry_tags.iter().any(|e| e.tag_id == target_mesh)
-                        || TagArchive::open(vfs, &plugin.path.to_string_lossy())
-                            .ok()
-                            .is_some_and(|a| {
-                                a.find_tag_by_id(FourCC::new(*b"mesh"), target_mesh)
-                                    .is_some()
-                            });
-                    if has_mesh {
-                        d.plugins = PluginList(vec![Plugin {
-                            checksum: u32::from_be_bytes(plugin.header.checksum),
-                            name: plugin.file_name.into_bytes(),
-                            url: Vec::new(),
-                        }]);
-                        d.parameters.plugin_count = 1;
-                        break;
-                    }
-                }
-                Ok(())
-            }
-        }
+        let policy = self.policy();
+        mandrake_host::resolve_plugins_for_target_map(
+            &self.game_dir,
+            &policy,
+            mandrake_host::PluginResolutionMode::Configured {
+                plugins_dir: &plugins_dir,
+                configured_plugins: &self.config.game.plugins,
+                explicit_plugins,
+            },
+            d,
+        )
     }
 }
 
@@ -1176,36 +924,10 @@ pub fn metaserver_game_snapshot(
     owner: &Owner,
     policy: &Policy,
 ) -> (GameDescription, bool) {
-    let mut desc = host.lobby().description().clone();
-    let non_bot_count = host
-        .topology()
-        .joined()
-        .filter(|p| !is_bot_record(&p.data))
-        .count()
-        .max(1);
-    desc.player_count = non_bot_count.min(u8::MAX as usize) as u8;
-    if owner.has_password(policy) {
-        desc.flags |= FLAG_PASSWORD;
-    } else {
-        desc.flags &= !FLAG_PASSWORD;
-    }
-    let has_open_or_replaceable_seat = non_bot_count < host.topology().effective_limit();
-    let locked = !host.topology().accepting() || !has_open_or_replaceable_seat;
-    if locked {
-        desc.flags |= FLAG_CLOSED;
-    } else {
-        desc.flags &= !FLAG_CLOSED;
-    }
-    (desc, locked)
+    mandrake_host::metaserver_game_snapshot(host, owner.has_password(policy))
 }
 
-pub fn metaserver_player_ids(host: &mandrake_net::endpoint::Host) -> Vec<u32> {
-    host.topology()
-        .joined()
-        .filter(|p| !is_bot_record(&p.data) && p.data.metaserver != 0 && p.data.metaserver_id > 0)
-        .map(|p| p.data.metaserver_id as u32)
-        .collect()
-}
+pub use mandrake_host::metaserver_player_ids;
 
 pub(crate) trait Postgame {
     fn poll(&mut self) -> Vec<HostEvent>;

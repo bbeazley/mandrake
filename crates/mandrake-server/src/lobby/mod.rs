@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 
-use mandrake_common::game_options::COOPERATIVE;
+use mandrake_host::HostTextCommand;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::{ChatTo, code};
-use mandrake_net::ours::{Ours, is_bot_record};
+use mandrake_net::ours::Ours;
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::net_game::log_host_event;
 use mandrake_sim::Simulation;
@@ -15,32 +15,26 @@ mod control_dispatch;
 #[cfg(test)]
 mod tests;
 
+pub use mandrake_host::commands::{
+    BOT_READY_UP_AUTOHOST_CHAT, BOT_READY_UP_OWNER_CHAT, BOT_USAGE_CHAT, BOT_WELCOME_CHAT,
+    LOBBY_HELP_CHAT,
+};
+
+pub(crate) use commands::parse_bot_chat_command;
 #[cfg(test)]
 pub(crate) use commands::{
     BotCountArg, parse_help_chat_command, parse_map_chat_command, parse_mode_chat_command,
     parse_next_chat_command,
 };
-pub(crate) use commands::{next_bot_appearance, parse_bot_chat_command};
 
-use crate::autohost::{self, Action, Autohost, Seat};
+use crate::autohost::{self, Action, Autohost};
 use crate::control::{self, Control};
 use crate::owner::Owner;
 use crate::server::{
     AUTOHOST_LINE_WAIT, LATENCY_LOG, LOBBY_POLL, LobbyCarry, LobbyEnd, Server, log_event,
     log_round_trips, metaserver_game_snapshot,
 };
-use commands::{
-    parse_help_chat_command as is_help_chat, parse_map_chat_command as map_chat,
-    parse_mode_chat_command as mode_chat, parse_next_chat_command as is_next_chat,
-};
 use control_dispatch::LobbyControlCtx;
-
-pub const BOT_WELCOME_CHAT: &str = "AI Bots: type .bot 3 (or .bot 3 hard team, .bot 0 to clear).";
-pub const BOT_USAGE_CHAT: &str = "Usage: .bot <num> (easy/normal/hard) (team/ffa)";
-pub const BOT_READY_UP_AUTOHOST_CHAT: &str =
-    "Ready Up! Click Ready to start the 20s Autohost countdown.";
-pub const BOT_READY_UP_OWNER_CHAT: &str = "Ready Up!";
-pub const LOBBY_HELP_CHAT: &str = "Commands: .bot <num/max> (easy/normal/hard) (team/ffa), .mode <bc/koth/lmoth/stb/ter/ctf/...>, .map <4cc>, .next (or !bot, !mode, !map, !next).";
 
 impl Server {
     pub(crate) fn lobby(
@@ -55,9 +49,6 @@ impl Server {
         let vets = &carry.vets;
         let opened = clock.elapsed();
         let policy = self.policy();
-        let cooperative = endpoint
-            .as_host()
-            .is_some_and(|h| h.lobby().description().parameters.options & COOPERATIVE != 0);
         let mut rule = Autohost::new(opened.as_millis() as u64);
         let mut started = false;
         let mut preloaded: Option<(NewGameData, Box<Simulation>)> = None;
@@ -82,27 +73,18 @@ impl Server {
         {
             let host = endpoint.as_host_mut().expect("a host");
             if !carry.start_now {
-                if crate::owner::human_count_on_host(host) == 0 {
-                    self.bot_fill_max = false;
-                    if !host.bot_ids().is_empty() {
-                        for id in host.bot_ids() {
-                            host.remove_bot(id);
-                        }
-                        host.set_bot_evict_cap(None);
-                        host.set_bot_team_mode(false);
-                        self.bot_difficulty = crate::bot::BotDifficulty::Normal;
-                    }
-                } else {
-                    let current_desc = host.lobby().description().clone();
-                    crate::owner::reconcile_bots_for_description_with_fill(
-                        host,
-                        &self.game_dir,
-                        &current_desc,
-                        &policy,
-                        &mut self.bot_fill_max,
-                        opened.as_millis() as u64,
-                        false,
-                    );
+                let current_desc = host.lobby().description().clone();
+                let changed = crate::owner::reconcile_bots_for_description_with_fill(
+                    host,
+                    &self.game_dir,
+                    &current_desc,
+                    &policy,
+                    &mut self.bot_fill_max,
+                    opened.as_millis() as u64,
+                    false,
+                );
+                if changed && crate::owner::human_count_on_host(host) == 0 {
+                    self.bot_difficulty = crate::bot::BotDifficulty::Normal;
                 }
             }
         }
@@ -323,6 +305,7 @@ impl Server {
                             meta_dirty = true;
                             if !started
                                 && id != 0
+                                && crate::owner::human_count_on_host(host) > 0
                                 && (!host.bot_ids().is_empty() || self.bot_fill_max)
                             {
                                 let current_desc = host.lobby().description().clone();
@@ -339,55 +322,30 @@ impl Server {
                         }
                     }
                     HostEvent::Chat { from, ref chat } => {
-                        if !started
-                            && autohost_start.is_none()
-                            && let Some(arg) = parse_bot_chat_command(chat)
-                        {
-                            if let Some(control) = &self.control {
-                                // The controller decides who may: it answers with Command::Bots.
-                                // Clients whisper .bot to the server, so it goes on whoever it was to.
+                        let parsed = (!started && autohost_start.is_none())
+                            .then(|| HostTextCommand::from_chat(chat))
+                            .flatten();
+                        match (parsed, &self.control) {
+                            (Some(HostTextCommand::Bot(_)), Some(control)) => {
                                 control.chat(from, &chat.text);
-                            } else if self.handle_lobby_bot_chat(host, owner, Some(from), &arg, now)
-                            {
-                                meta_dirty = true;
                             }
-                        } else if !started
-                            && autohost_start.is_none()
-                            && self.control.is_none()
-                            && is_help_chat(chat)
-                        {
-                            self.handle_lobby_help_chat(host, from);
-                        } else if !started
-                            && autohost_start.is_none()
-                            && self.control.is_none()
-                            && let Some(arg) = mode_chat(chat)
-                        {
-                            if self.handle_lobby_mode_chat(host, owner, &mut rule, from, &arg) {
-                                meta_dirty = true;
-                                plugins_dirty = true;
+                            (Some(cmd), None) => {
+                                let outcome = self.run_lobby_host_command(
+                                    host,
+                                    owner,
+                                    Some(&mut rule),
+                                    Some(from),
+                                    &cmd,
+                                    now,
+                                );
+                                meta_dirty |= outcome.meta_dirty;
+                                plugins_dirty |= outcome.plugins_dirty;
                             }
-                        } else if !started
-                            && autohost_start.is_none()
-                            && self.control.is_none()
-                            && let Some(arg) = map_chat(chat)
-                        {
-                            if self.handle_lobby_map_chat(host, owner, &mut rule, from, &arg) {
-                                meta_dirty = true;
-                                plugins_dirty = true;
-                            }
-                        } else if !started
-                            && autohost_start.is_none()
-                            && self.control.is_none()
-                            && is_next_chat(chat)
-                        {
-                            if self.handle_lobby_next_chat(host, owner, &mut rule, from) {
-                                meta_dirty = true;
-                                plugins_dirty = true;
-                            }
-                        } else {
-                            log_host_event("", &e, None);
-                            if let Some(control) = &self.control {
-                                lobby_chat(control, from, chat);
+                            _ => {
+                                log_host_event("", &e, None);
+                                if let Some(control) = &self.control {
+                                    lobby_chat(control, from, chat);
+                                }
                             }
                         }
                     }
@@ -395,13 +353,16 @@ impl Server {
                 }
             }
             if !started && crate::owner::human_count_on_host(host) == 0 {
-                self.bot_fill_max = false;
-                if !host.bot_ids().is_empty() {
-                    for bot_id in host.bot_ids() {
-                        host.remove_bot(bot_id);
-                    }
-                    host.set_bot_evict_cap(None);
-                    host.set_bot_team_mode(false);
+                let current_desc = host.lobby().description().clone();
+                if crate::owner::reconcile_bots_for_description_with_fill(
+                    host,
+                    &self.game_dir,
+                    &current_desc,
+                    &policy,
+                    &mut self.bot_fill_max,
+                    now,
+                    false,
+                ) {
                     self.bot_difficulty = crate::bot::BotDifficulty::Normal;
                     let _ = rule.abort();
                     autohost_start = None;
@@ -454,17 +415,7 @@ impl Server {
                 && autohost_start.is_none()
                 && self.control.is_none()
             {
-                let seats: Vec<Seat> = host
-                    .topology()
-                    .joined()
-                    .map(|p| Seat {
-                        id: i32::from(p.id),
-                        team: p.data.team,
-                        ready: autohost::counts_ready(self.config.kind, p.data.ready),
-                        bot: is_bot_record(&p.data),
-                    })
-                    .collect();
-                for action in rule.poll(now, &seats, 0, cooperative) {
+                for action in rule.poll_host(now, host) {
                     match action {
                         Action::Say(text) => {
                             info!("lobby: Autohost: {text}");
@@ -534,7 +485,6 @@ pub(super) fn unready_players(host: &mandrake_net::endpoint::Host, kind: GameKin
         .collect()
 }
 
-/// Passes on what a player says to everyone; whispers and team chat stay the players' own.
 pub(crate) fn lobby_chat(control: &Control, from: u8, chat: &mandrake_net::wire::Chat) {
     if chat.words[5] == mandrake_net::lobby::chat::ALL {
         control.chat(from, &chat.text);

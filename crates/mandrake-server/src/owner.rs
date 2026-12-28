@@ -1,44 +1,28 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 
-use mandrake_common::FourCC;
-use mandrake_common::game_options::{HOST_OBSERVER, TEAMS};
-use mandrake_m3_in_m2::M3MapsetCatalog;
+use mandrake_common::game_options::HOST_OBSERVER;
 use mandrake_net::endpoint::Host;
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::ChatTo;
 use mandrake_net::ours::{Ours, is_bot_record};
-use mandrake_tag::{MeshMapActions, MeshTag, TagArchive, engine_tag_files};
 use tracing::{info, warn};
 
-pub const SERVER_NAME: &[u8] = b"Server";
-pub const BOTS_MYTH2_ONLY_LINE: &[u8] =
-    b"Bots are only supported in Myth II, The Fallen Lords, and Myth III.";
-pub const BOTS_OWNER_ONLY_LINE: &[u8] = b"Only the game owner can change bots.";
-pub const BOTS_UNSUPPORTED_MODE_LINE: &[u8] =
-    b"Bots are only supported in non-cooperative multiplayer modes.";
-pub const BOTS_REMOVED_MODE_LINE: &[u8] =
-    b"Bots removed: bots are only supported in non-cooperative multiplayer modes.";
-pub const BOTS_TEAMS_DISABLED_LINE: &[u8] =
-    b"Bot teams require the Teams game option to be enabled.";
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PolicyKind {
-    #[default]
-    Myth2,
-    Tfl(mandrake_net::tfl::DataChecksums),
-    Myth3(u32),
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Policy {
-    pub password: Vec<u8>,
-    pub max_players: i16,
-    pub kind: PolicyKind,
-    pub m3_in_m2_catalog: Option<Arc<M3MapsetCatalog>>,
-}
+pub use mandrake_host::capacity::{
+    Policy, PolicyKind, active_human_team_count, bots_mode_supported, bots_supported_for_kind,
+    effective_playable_cap, effective_playable_cap_for_policy,
+    guest_human_count as human_count_on_host, map_army_slots, map_army_slots_for_policy,
+    max_bots_for_lobby, reconcile_bots_for_description,
+};
+pub use mandrake_host::commands::{
+    BOTS_MYTH2_ONLY_LINE, BOTS_OWNER_ONLY_LINE, BOTS_REMOVED_MODE_LINE, BOTS_TEAMS_DISABLED_LINE,
+    BOTS_UNSUPPORTED_MODE_LINE, SERVER_NAME, boot_player_or_bot,
+};
+pub use mandrake_session::lobby_validation::{
+    check_description, check_description_with_m3, check_description_with_name,
+    check_description_with_name_and_m3,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct Owner {
@@ -134,35 +118,28 @@ impl Owner {
         match ours {
             Ours::Description(raw) => match GameDescription::read(&raw)
                 .map_err(|e| e.to_string())
-                .and_then(|mut d| match policy.kind {
-                    PolicyKind::Tfl(words) => {
-                        let name =
-                            crate::tfl_game::check_description_with_name(game_dir, words, &d)?;
-                        d.map_name = name;
-                        Ok(d)
-                    }
-                    PolicyKind::Myth3(checksum) => {
-                        let name =
-                            crate::m3_game::check_description_with_name(game_dir, checksum, &d)?;
-                        d.map_name = name;
-                        d.parameters.options |= mandrake_net::m3::M3_HOST_OBSERVER;
-                        Ok(d)
-                    }
-                    PolicyKind::Myth2 => {
-                        let name = check_description_with_name_and_m3(
-                            game_dir,
-                            &d,
-                            policy.m3_in_m2_catalog.as_deref(),
-                        )?;
-                        if !name.is_empty() {
+                .and_then(|mut d| {
+                    let name = mandrake_host::validate_lobby_description(game_dir, policy, &d)?;
+                    match policy.kind {
+                        PolicyKind::Tfl(_) => {
                             d.map_name = name;
                         }
-                        if d.foundation_checksum == 0 {
-                            d.foundation_checksum = host.lobby().description().foundation_checksum;
+                        PolicyKind::Myth3(_) => {
+                            d.map_name = name;
+                            d.parameters.options |= mandrake_net::m3::M3_HOST_OBSERVER;
                         }
-                        d.parameters.options |= HOST_OBSERVER;
-                        Ok(d)
+                        PolicyKind::Myth2 => {
+                            if !name.is_empty() {
+                                d.map_name = name;
+                            }
+                            if d.foundation_checksum == 0 {
+                                d.foundation_checksum =
+                                    host.lobby().description().foundation_checksum;
+                            }
+                            d.parameters.options |= HOST_OBSERVER;
+                        }
                     }
+                    Ok(d)
                 }) {
                 Ok(mut d) => {
                     if policy.max_players > 0 && d.parameters.max_players > policy.max_players {
@@ -217,16 +194,10 @@ impl Owner {
                 Ok(id) if id != 0 && id != from && host.topology().player(id).is_some() => {
                     if host.is_bot(id) {
                         info!("lobby: the owner removes bot {id}");
-                        *bot_fill_max = false;
-                        host.remove_bot(id);
-                        if host.bot_ids().is_empty() {
-                            host.set_bot_evict_cap(None);
-                        }
                     } else {
                         info!("lobby: the owner boots player {id}");
-                        host.boot(id);
                     }
-                    true
+                    boot_player_or_bot(host, id, bot_fill_max)
                 }
                 _ => {
                     warn!("lobby: the owner can't boot player {id}");
@@ -279,181 +250,6 @@ impl Owner {
     }
 }
 
-pub use mandrake_session::lobby_validation::{
-    bots_mode_supported, bots_supported_for_kind, check_description, check_description_with_m3,
-    check_description_with_name, check_description_with_name_and_m3,
-};
-
-pub(crate) fn human_count_on_host(host: &Host) -> usize {
-    host.topology()
-        .joined()
-        .filter(|p| p.id != 0 && !is_bot_record(&p.data))
-        .count()
-}
-
-pub(crate) fn human_team_count_on_host(host: &Host) -> usize {
-    let mut solo = 0usize;
-    let mut teams = BTreeSet::new();
-    for p in host.topology().joined() {
-        if p.id == 0 || is_bot_record(&p.data) {
-            continue;
-        }
-        if p.data.team < 0 {
-            solo += 1;
-        } else {
-            teams.insert(p.data.team);
-        }
-    }
-    solo + teams.len()
-}
-
-pub fn map_army_slots(
-    game_dir: &Path,
-    d: &GameDescription,
-    m3_catalog: Option<&M3MapsetCatalog>,
-) -> Result<usize, String> {
-    let m3_match = mandrake_session::m3_in_m2::check_m3_net_plugins(
-        &d.plugins.0,
-        m3_catalog.is_some(),
-        m3_catalog,
-    )
-    .map_err(|refusal| refusal.join_notice_str())?;
-    let mut plugins = d.plugins.clone();
-    plugins.remove_gameplay_versions();
-    plugins
-        .0
-        .retain(|p| !mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p));
-    let names: Vec<String> = plugins
-        .0
-        .iter()
-        .map(|p| mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name)))
-        .collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let files = engine_tag_files(game_dir, &refs);
-    if !files.missing_plugins.is_empty() {
-        return Err(format!(
-            "the plugins {:?} aren't on the server",
-            files.missing_plugins
-        ));
-    }
-    let mesh_id = FourCC::new(d.parameters.mesh);
-    let (mesh_bytes, mesh) = match m3_match {
-        mandrake_session::m3_in_m2::M3PluginMatch::Matched(mapset) => {
-            let catalog = m3_catalog.ok_or_else(|| "Myth III catalog unavailable".to_owned())?;
-            let vfs = mandrake_common::NativeVfs::new(".");
-            let base_path = files
-                .paths
-                .first()
-                .ok_or_else(|| format!("no Myth II base archive in {}", game_dir.display()))?;
-            let overrides: Vec<TagArchive> = files.paths[1..]
-                .iter()
-                .filter_map(|p| TagArchive::open(&vfs, &p.to_string_lossy()).ok())
-                .collect();
-            let m2_layered = TagArchive::open(&vfs, &base_path.to_string_lossy())
-                .map_err(|e| format!("Myth II archive {}: {e}", base_path.display()))?
-                .with_overrides(overrides);
-            let m3_map = mandrake_m3_in_m2::load_m3_in_m2_map_from_catalog(
-                catalog,
-                mapset,
-                mesh_id,
-                &m2_layered,
-            )
-            .map_err(|e| format!("Myth III map {mesh_id}: {e}"))?;
-            (m3_map.patched_m2_bytes, m3_map.patched_m2_mesh)
-        }
-        mandrake_session::m3_in_m2::M3PluginMatch::NotM3 => {
-            let archives: Vec<TagArchive> = files
-                .paths
-                .iter()
-                .filter_map(|p| {
-                    std::fs::File::open(p)
-                        .ok()
-                        .and_then(|f| TagArchive::from_reader(Box::new(f)).ok())
-                })
-                .collect();
-            let data = archives
-                .iter()
-                .rev()
-                .find_map(|a| {
-                    a.find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
-                        .and_then(|e| a.get_tag_data(e).ok())
-                })
-                .ok_or_else(|| format!("the map {mesh_id} isn't on the server"))?;
-            let mesh = MeshTag::from_bytes(&data).map_err(|e| format!("mesh {mesh_id}: {e}"))?;
-            (data, mesh)
-        }
-    };
-    let actions = MeshMapActions::from_mesh_bytes(&mesh_bytes).ok();
-    let team_count = mesh
-        .palettes
-        .iter()
-        .filter(|p| p.marker_type == 3)
-        .fold(0i32, |n, p| n.max(i32::from(p.team_index()) + 1));
-    let (_, reserved) =
-        mandrake_sim::players::reserved_teams(actions.as_ref(), d.parameters.game_type);
-    Ok((team_count - reserved).max(0) as usize)
-}
-
-pub fn effective_playable_cap(
-    game_dir: &Path,
-    d: &GameDescription,
-    m3_catalog: Option<&M3MapsetCatalog>,
-) -> usize {
-    let army_slots = map_army_slots(game_dir, d, m3_catalog).unwrap_or(0);
-    let lobby_playable_cap = (d.parameters.max_players.max(1) as usize).saturating_sub(1);
-    army_slots.min(lobby_playable_cap)
-}
-
-pub fn map_army_slots_for_policy(game_dir: &Path, d: &GameDescription, policy: &Policy) -> usize {
-    match policy.kind {
-        PolicyKind::Myth2 => {
-            map_army_slots(game_dir, d, policy.m3_in_m2_catalog.as_deref()).unwrap_or(0)
-        }
-        PolicyKind::Tfl(words) => {
-            crate::tfl_game::map_army_slots(game_dir, words[1], d).unwrap_or(0)
-        }
-        PolicyKind::Myth3(_) => crate::m3_game::map_army_slots(game_dir, d).unwrap_or(0),
-    }
-}
-
-pub fn effective_playable_cap_for_policy(
-    game_dir: &Path,
-    d: &GameDescription,
-    policy: &Policy,
-) -> usize {
-    let lobby_playable_cap = (d.parameters.max_players.max(1) as usize).saturating_sub(1);
-    let army_slots = map_army_slots_for_policy(game_dir, d, policy);
-    army_slots.min(lobby_playable_cap)
-}
-
-pub fn max_bots_for_lobby(
-    host: &Host,
-    game_dir: &Path,
-    d: &GameDescription,
-    policy: &Policy,
-    bot_team_mode: bool,
-) -> usize {
-    if !bots_supported_for_kind(host.kind()) || !bots_mode_supported(d) {
-        return 0;
-    }
-    let lobby_playable_cap = (d.parameters.max_players.max(1) as usize).saturating_sub(1);
-    let army_slots = map_army_slots_for_policy(game_dir, d, policy);
-    let humans = human_count_on_host(host);
-    let open_seats = lobby_playable_cap.saturating_sub(humans);
-    let teams_enabled = d.parameters.options & TEAMS != 0;
-    let human_teams = if teams_enabled {
-        human_team_count_on_host(host)
-    } else {
-        humans
-    };
-    let open_army_slots = army_slots.saturating_sub(human_teams);
-    if bot_team_mode && teams_enabled {
-        if open_army_slots == 0 { 0 } else { open_seats }
-    } else {
-        open_army_slots.min(open_seats)
-    }
-}
-
 pub(crate) fn reconcile_bots_for_description_with_fill(
     host: &mut Host,
     game_dir: &Path,
@@ -463,67 +259,16 @@ pub(crate) fn reconcile_bots_for_description_with_fill(
     now_ms: u64,
     announce: bool,
 ) -> bool {
-    if !bots_supported_for_kind(host.kind()) || !bots_mode_supported(d) {
-        *bot_fill_max = false;
-        let ids = host.bot_ids();
-        host.set_bot_evict_cap(None);
-        host.set_bot_team_mode(false);
-        if ids.is_empty() {
-            return false;
-        }
-        for id in ids {
-            host.remove_bot(id);
-        }
-        if announce {
-            host.chat_as(SERVER_NAME, BOTS_REMOVED_MODE_LINE);
-        }
-        return true;
-    }
-    if d.parameters.options & TEAMS == 0 && host.bot_team_mode() {
-        host.set_bot_team_mode(false);
-    }
-    let humans = human_count_on_host(host);
-    if humans == 0 {
-        *bot_fill_max = false;
-    }
-    if host.bot_ids().is_empty() && !(*bot_fill_max && humans > 0) {
-        host.set_bot_evict_cap(None);
-        return false;
-    }
-    let max_bots = max_bots_for_lobby(host, game_dir, d, policy, host.bot_team_mode());
-    let before = host.bot_ids().len();
-    if before > max_bots {
-        while host.bot_ids().len() > max_bots {
-            let Some(&id) = host.bot_ids().last() else {
-                break;
-            };
-            host.remove_bot(id);
-        }
-    } else if *bot_fill_max && humans > 0 && before < max_bots {
-        host.set_bot_evict_cap(Some(1 + humans + max_bots));
-        while host.bot_ids().len() < max_bots {
-            let (name, colors) = crate::lobby::next_bot_appearance(host);
-            if host.add_bot(name, colors, now_ms).is_none() {
-                break;
-            }
-        }
-    }
-    let after = host.bot_ids().len();
-    if after == 0 {
-        host.set_bot_evict_cap(None);
-    } else {
-        host.set_bot_evict_cap(Some(1 + humans + max_bots));
-    }
-    if announce {
-        if after < before {
-            let line = format!("Bots reduced to {after} (max {max_bots}).");
-            host.chat_as(SERVER_NAME, line.as_bytes());
-        } else if after > before {
-            let line = format!("Bots filled to {after} (max {max_bots}).");
-            host.chat_as(SERVER_NAME, line.as_bytes());
-        }
-    }
-    after != before
+    reconcile_bots_for_description(
+        host,
+        game_dir,
+        d,
+        policy,
+        bot_fill_max,
+        now_ms,
+        announce,
+        true,
+    )
 }
 
 #[cfg(test)]

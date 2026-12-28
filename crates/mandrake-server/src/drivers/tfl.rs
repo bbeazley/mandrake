@@ -4,9 +4,8 @@ use std::time::Instant;
 use anyhow::Context;
 use mandrake_common::FourCC;
 use mandrake_common::game_options::{CARRY_VETERANS, VETERANS};
+use mandrake_host::HostBotDriver;
 use mandrake_net::endpoint::{Endpoint, Event};
-use mandrake_net::game_description::GameDescription;
-use mandrake_net::game_kind::GameKind;
 use mandrake_net::player_data::PlayerData;
 use mandrake_net::tfl::DataChecksums;
 use mandrake_rec::CommandPacket;
@@ -17,6 +16,7 @@ use mandrake_tfl_sim::TflSim;
 use mandrake_tfl_sim::net_game::NetGame;
 use tracing::{info, warn};
 
+pub use mandrake_host::capacity::tfl_map_army_slots as map_army_slots;
 pub use mandrake_session::lobby_validation::{
     check_tfl_description as check_description,
     check_tfl_description_with_name as check_description_with_name,
@@ -24,7 +24,6 @@ pub use mandrake_session::lobby_validation::{
 };
 pub use mandrake_session::tfl::film;
 
-use crate::bot::{BotMatchRoster, TflWorldView};
 use crate::match_loop::{
     DedicatedGameDriver, MatchNet, NetQueue, RestartState, SyncSummary, run_match_loop,
 };
@@ -49,31 +48,6 @@ pub fn mesh_name_with_plugin(
     let tags = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path).ok()?;
     let header = load_level(&tags, mesh)?;
     Some(mandrake_session::tfl::level_name(&tags, mesh, &header))
-}
-
-pub fn map_army_slots(
-    game_dir: &Path,
-    default_plugin_checksum: u32,
-    d: &GameDescription,
-) -> Result<usize, String> {
-    let plugin_path = resolve_plugin_for_checksum(game_dir, default_plugin_checksum, d.field_230)?;
-    let tags = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path.as_deref())
-        .map_err(|e| format!("TFL tags in {}: {e}", game_dir.display()))?;
-    let mesh_id = FourCC::new(d.parameters.mesh);
-    let entry = tags
-        .find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
-        .ok_or_else(|| format!("the map {mesh_id} isn't on the server"))?;
-    let data = tags
-        .get_tag_data(entry)
-        .map_err(|e| format!("mesh {mesh_id}: {e}"))?;
-    let mesh = mandrake_tag::tfl::TflMesh::from_bytes(&data)
-        .map_err(|e| format!("mesh {mesh_id}: {e}"))?;
-    let team_count = mesh
-        .palettes
-        .iter()
-        .filter(|p| p.marker_type == 3)
-        .fold(0i32, |n, p| n.max(i32::from(p.team_index()) + 1));
-    Ok(team_count.max(0) as usize)
 }
 
 pub fn next_level(game_dir: &Path, mesh: FourCC, end_code: i16) -> Option<FourCC> {
@@ -130,8 +104,7 @@ struct TflDriver {
     plugin_path: Option<PathBuf>,
     next_mesh: Option<(FourCC, Option<Vec<u8>>)>,
     dropped: Vec<usize>,
-    bot_roster: BotMatchRoster,
-    next_bot_tick: u32,
+    bot_driver: HostBotDriver,
 }
 
 impl DedicatedGameDriver for TflDriver {
@@ -191,23 +164,15 @@ impl DedicatedGameDriver for TflDriver {
         stop_at_tick: Option<u32>,
         room_stopped: bool,
     ) -> bool {
-        if self.bot_roster.is_empty()
+        if self.bot_driver.is_empty()
             || !net.core.started
             || room_stopped
             || alone(&net.core.endpoint)
-            || self.sim.game_over()
             || stop_at_tick.is_some_and(|t| self.sim.tick >= t)
-            || self.sim.tick < self.next_bot_tick
         {
             return false;
         }
-        self.next_bot_tick = self.sim.tick + 1;
-        let view = TflWorldView::new(&self.sim);
-        let mut sent = false;
-        for (bot_net_id, kind, payload) in self.bot_roster.tick_view_wire(&view, &view) {
-            sent |= net.host().send_bot_command(bot_net_id, kind, payload);
-        }
-        sent
+        self.bot_driver.step_tfl(&self.sim, &mut net.core.endpoint)
     }
 
     fn on_match_end(&mut self, server: &mut Server, game_over: bool) -> Option<PathBuf> {
@@ -344,25 +309,15 @@ impl Server {
             meta.on_tfl_sim_loaded(&sim, &game, &lobby_players);
         }
         let bot_ids = net.host().bot_ids();
-        let bot_overrides = if bot_ids.is_empty() {
-            crate::bot::BotOverrides::default()
-        } else {
-            let plugin_paths: Vec<PathBuf> = plugin_path.iter().cloned().collect();
-            crate::bot::resolve_bot_overrides(
-                &self.game_dir,
-                game.parameters.mesh,
-                &plugin_paths,
-                self.config.bot_params.as_deref(),
-                self.config.bot_policy.as_deref(),
-            )
-        };
-        let bot_roster = BotMatchRoster::from_world_view_with_overrides(
-            &TflWorldView::new(&sim),
-            game.parameters.seed,
+        let bot_driver = HostBotDriver::from_tfl(
+            &sim,
+            &game,
+            &self.game_dir,
+            plugin_path.as_deref(),
             &bot_ids,
-            GameKind::Tfl,
             self.bot_difficulty,
-            &bot_overrides,
+            self.config.bot_params.as_deref(),
+            self.config.bot_policy.as_deref(),
         );
         let driver = TflDriver {
             sim,
@@ -375,8 +330,7 @@ impl Server {
             plugin_path,
             next_mesh: None,
             dropped: Vec::new(),
-            bot_roster,
-            next_bot_tick: 0,
+            bot_driver,
         };
         run_match_loop(self, net, driver, owner)
     }

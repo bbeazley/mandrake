@@ -2305,3 +2305,103 @@ fn ready_up_public_chat_broadcasts_in_autohost_and_unready_guest_owner_lobbies()
     guest.leave();
     assert!(handle_own.join().unwrap().is_ok());
 }
+
+#[test]
+fn lobby_maps_filter_modes_and_unique_map_name_commands_work_on_dedicated_server() {
+    let dir = SynthGameDir::new("maps-modes-name");
+    let server = Server::new(dir.config("4arm", 0, 16, "")).unwrap();
+    let (addr, signal, handle) = spawn_lobby_server(server, Duration::from_secs(12));
+    let clock = Instant::now();
+
+    let mut owner = Endpoint::join(addr, join_request(b"Owner", b""), 0).unwrap();
+    wait_joined_and_described(&mut owner, clock, true);
+    let mut guest = Endpoint::join(addr, join_request(b"Guest", b""), 0).unwrap();
+    wait_joined_and_described(&mut guest, clock, false);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(40),
+    );
+
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".modes"));
+    guest.flush();
+    let modes_line = wait_for_chat_matching(&mut guest, clock, |t| t.starts_with("Current mode:"));
+    assert_eq!(
+        modes_line,
+        "Current mode: Body Count. Modes: bc, stb, lmoth, scav, rally, ctf, bop, ter, cap, koth, stampede, ass, hunt."
+    );
+
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".maps"));
+    guest.flush();
+    let all_maps = wait_for_chat_matching(&mut guest, clock, |t| t.starts_with("Maps (3):"));
+    assert!(all_maps.contains("Four Armies (4arm)"), "{all_maps}");
+    assert!(all_maps.contains("Two Armies (2arm)"), "{all_maps}");
+    assert!(all_maps.contains("Reserved Team (4rsv)"), "{all_maps}");
+
+    assert!(guest.joiner_mut().chat(ChatTo::Player(0), b".maps two"));
+    guest.flush();
+    let filtered = wait_for_chat_matching(&mut guest, clock, |t| {
+        t == "Maps matching \"two\" (1): Two Armies (2arm)."
+    });
+    assert_eq!(filtered, "Maps matching \"two\" (1): Two Armies (2arm).");
+
+    assert!(
+        guest
+            .joiner_mut()
+            .chat(ChatTo::Player(0), b".maps nonexistent")
+    );
+    guest.flush();
+    let no_match = wait_for_chat_matching(&mut guest, clock, |t| {
+        t == "No multiplayer maps matching \"nonexistent\"."
+    });
+    assert_eq!(no_match, "No multiplayer maps matching \"nonexistent\".");
+
+    assert!(
+        guest
+            .joiner_mut()
+            .chat(ChatTo::Player(0), b".map Two Armies")
+    );
+    guest.flush();
+    let denied = wait_for_chat_matching(&mut guest, clock, |t| {
+        t == "Only the game owner can change the map."
+    });
+    assert_eq!(denied, "Only the game owner can change the map.");
+
+    assert!(
+        owner
+            .joiner_mut()
+            .chat(ChatTo::Player(0), b".map two armies")
+    );
+    owner.flush();
+    let set_by_name =
+        wait_for_chat_matching(&mut owner, clock, |t| t == "Map set to Two Armies (2arm).");
+    assert_eq!(set_by_name, "Map set to Two Armies (2arm).");
+    let guest_saw =
+        wait_for_chat_matching(&mut guest, clock, |t| t == "Map set to Two Armies (2arm).");
+    assert_eq!(guest_saw, set_by_name);
+    let _ = drain_events_for(
+        &mut [&mut owner, &mut guest],
+        clock,
+        Duration::from_millis(50),
+    );
+    assert_eq!(
+        &owner.joiner().description().unwrap().parameters.mesh,
+        b"2arm"
+    );
+
+    assert!(owner.joiner_mut().chat(ChatTo::All, b"!map Reserved Team"));
+    owner.flush();
+    let _ = wait_for_chat_matching(&mut owner, clock, |t| {
+        t == "Map set to Reserved Team (4rsv)."
+    });
+    let _ = drain_events_for(&mut [&mut owner], clock, Duration::from_millis(50));
+    assert_eq!(
+        &owner.joiner().description().unwrap().parameters.mesh,
+        b"4rsv"
+    );
+
+    signal.stop.store(true, Ordering::Release);
+    owner.leave();
+    guest.leave();
+    assert!(handle.join().unwrap().is_ok());
+}

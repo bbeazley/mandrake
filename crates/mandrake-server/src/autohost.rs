@@ -1,111 +1,12 @@
-use mandrake_net::game_kind::GameKind;
-
-pub const NAME: &[u8] = b"Autohost";
-const SETTLE_MS: u64 = 5000;
-const COUNTDOWN_MS: u64 = 20_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Seat {
-    pub id: i32,
-    pub team: i32,
-    pub ready: bool,
-    pub bot: bool,
-}
-
-pub fn counts_ready(kind: GameKind, ready: u32) -> bool {
-    kind == GameKind::Tfl || ready != 0
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    Say(String),
-    Start { unready: Vec<i32> },
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Autohost {
-    opened: u64,
-    countdown: Option<(u64, u64)>,
-}
-
-impl Autohost {
-    pub fn new(now: u64) -> Autohost {
-        Autohost {
-            opened: now,
-            countdown: None,
-        }
-    }
-
-    pub fn holds(seats: &[Seat], local: i32, cooperative: bool) -> bool {
-        let counted: Vec<&Seat> = seats
-            .iter()
-            .filter(|s| s.id != local && s.team != local)
-            .collect();
-        let n = counted.len() as i32;
-        let mut ready = 0;
-        let mut ready_humans = 0;
-        let mut sides = 0;
-        for s in &counted {
-            if s.ready {
-                ready += 1;
-                if !s.bot {
-                    ready_humans += 1;
-                }
-                if s.team == -1 {
-                    sides += 1;
-                }
-            }
-            if s.id == s.team && seats.iter().any(|o| o.team == s.id && o.ready) {
-                sides += 1;
-            }
-        }
-        let need = ((n + 1) / 2).max(2);
-        ready_humans >= 1 && ready >= need && sides >= if cooperative { 1 } else { 2 }
-    }
-
-    pub fn abort(&mut self) -> Option<Action> {
-        self.countdown
-            .take()
-            .map(|_| Action::Say("Game start aborted.".into()))
-    }
-
-    pub fn poll(&mut self, now: u64, seats: &[Seat], local: i32, cooperative: bool) -> Vec<Action> {
-        let mut out = Vec::new();
-        if Self::holds(seats, local, cooperative) && now.saturating_sub(self.opened) >= SETTLE_MS {
-            match self.countdown {
-                None => {
-                    self.countdown = Some((now, 10));
-                    out.push(Action::Say("Game will begin in 20 seconds...".into()));
-                }
-                Some((at, _)) if now - at >= COUNTDOWN_MS => {
-                    self.countdown = None;
-                    out.push(Action::Say("Starting game...".into()));
-                    out.push(Action::Start {
-                        unready: seats
-                            .iter()
-                            .filter(|s| !s.ready && s.id != local)
-                            .map(|s| s.id)
-                            .collect(),
-                    });
-                }
-                Some((at, next)) if now - at >= next * 1000 => {
-                    self.countdown = Some((at, next + 5));
-                    out.push(Action::Say(format!(
-                        "Game will begin in {} seconds...",
-                        20 - next
-                    )));
-                }
-                Some(_) => {}
-            }
-        } else if self.countdown.take().is_some() {
-            out.push(Action::Say("Game start aborted.".into()));
-        }
-        out
-    }
-}
+pub use mandrake_host::autohost::{
+    AUTOHOST_RESTART, AUTOHOST_RESTART_LINE, Action, Autohost, NAME, Seat, counts_ready,
+    seats_from_host,
+};
 
 #[cfg(test)]
 mod tests {
+    use mandrake_net::game_kind::GameKind;
+
     use super::*;
 
     fn seat(id: i32, team: i32, ready: bool) -> Seat {

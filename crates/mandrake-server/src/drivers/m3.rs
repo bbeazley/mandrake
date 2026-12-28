@@ -3,26 +3,24 @@ use std::time::Instant;
 
 use mandrake_common::FourCC;
 use mandrake_common::game_options::{CARRY_VETERANS, COOPERATIVE, VETERANS};
+use mandrake_host::HostBotDriver;
 use mandrake_m3_sim::net_game::NetGame;
 use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim};
 use mandrake_net::endpoint::{Endpoint, Event};
-use mandrake_net::game_description::GameDescription;
-use mandrake_net::game_kind::GameKind;
-use mandrake_net::player_data::{PlayerData, until_nul};
+use mandrake_net::player_data::PlayerData;
 use mandrake_rec::CommandPacket;
 use mandrake_rec::m3::M3RecordingHeader;
 use mandrake_session::net_game::NetNews;
-use mandrake_tag::m3::M3MeshTag;
-use mandrake_tag::{MeshMapActions, TagArchive};
+use mandrake_tag::TagArchive;
 use tracing::{info, warn};
 
+pub use mandrake_host::capacity::m3_map_army_slots as map_army_slots;
 pub use mandrake_session::lobby_validation::{
     check_m3_description as check_description,
     check_m3_description_with_name as check_description_with_name, validate_m3_plugin_checksums,
 };
 pub use mandrake_session::m3::film;
 
-use crate::bot::{BotMatchRoster, M3WorldView};
 use crate::match_loop::{
     DedicatedGameDriver, MatchNet, NetQueue, RestartState, SyncSummary, run_match_loop,
 };
@@ -33,84 +31,6 @@ pub fn mesh_name(game_dir: &Path, mesh: FourCC) -> Option<Vec<u8>> {
     let archive = mandrake_tag::m3::open_m3_tags(game_dir).ok()?;
     let header = mandrake_session::m3::level_header(&archive, mesh)?;
     Some(mandrake_session::m3::level_name(&archive, mesh, &header))
-}
-
-fn m3_reserved_teams(actions: &MeshMapActions, game_type: i16) -> u32 {
-    let mut mask = 0u32;
-    let prta = u32::from_be_bytes(*b"prta");
-    for a in actions
-        .actions
-        .iter()
-        .filter(|a| a.identifier != 0 && a.tag == prta)
-    {
-        for p in &a.parameters {
-            if p.kind != 5
-                || p.count <= 1
-                || p.values.first().copied() != Some(i32::from(game_type))
-            {
-                continue;
-            }
-            for &t in p.values.iter().take(p.count as usize).skip(1) {
-                if (0..16).contains(&t) {
-                    mask |= 1u32 << (t as u32);
-                }
-            }
-        }
-    }
-    mask
-}
-
-pub fn map_army_slots(game_dir: &Path, d: &GameDescription) -> Result<usize, String> {
-    let mut plugins = d.plugins.clone();
-    plugins.remove_gameplay_versions();
-    let names: Vec<String> = plugins
-        .0
-        .iter()
-        .map(|p| String::from_utf8_lossy(until_nul(&p.name)).into_owned())
-        .collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let files = mandrake_tag::m3::m3_tag_files_with_plugins(game_dir, &refs);
-    if !files.missing_plugins.is_empty() {
-        return Err(format!(
-            "the plugins {:?} aren't on the server",
-            files.missing_plugins
-        ));
-    }
-    let archive = mandrake_tag::m3::open_m3_tag_files(game_dir, &files, false)
-        .map_err(|e| format!("cannot open Myth III tags: {e}"))?;
-    let mesh_id = FourCC::new(d.parameters.mesh);
-    let entry = archive
-        .find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
-        .ok_or_else(|| format!("the map {mesh_id} isn't on the server"))?;
-    let data = archive
-        .get_tag_data(entry)
-        .map_err(|e| format!("mesh {mesh_id}: {e}"))?;
-    let mesh = M3MeshTag::from_bytes(&data).map_err(|e| format!("mesh {mesh_id}: {e}"))?;
-    let palette_team_count = mesh
-        .mesh
-        .palettes
-        .iter()
-        .filter(|p| p.marker_type == 3 && (p.flags & 0x10) == 0)
-        .filter_map(|p| usize::try_from(p.team_index()).ok())
-        .map(|t| t + 1)
-        .max()
-        .unwrap_or(0)
-        .min(16);
-    let raw_starts = mesh.header.starting_locations.clamp(0, 16) as usize;
-    let starting_slots = if raw_starts > 0 {
-        raw_starts
-    } else {
-        palette_team_count
-    };
-    let reserved_mask = MeshMapActions::from_mesh_bytes(&data)
-        .ok()
-        .map_or(0, |actions| {
-            m3_reserved_teams(&actions, d.parameters.game_type)
-        });
-    let open = (0..starting_slots)
-        .filter(|&t| (reserved_mask & (1u32 << (t as u32))) == 0)
-        .count();
-    Ok(open)
 }
 
 fn next_level_with_name(archive: &TagArchive, mesh: FourCC) -> Option<(FourCC, Vec<u8>)> {
@@ -146,8 +66,7 @@ struct M3Driver {
     names: Vec<String>,
     dropped_players: Vec<usize>,
     next_mesh: Option<(FourCC, Vec<u8>)>,
-    bot_roster: BotMatchRoster,
-    next_bot_tick: u32,
+    bot_driver: HostBotDriver,
 }
 
 impl DedicatedGameDriver for M3Driver {
@@ -209,23 +128,15 @@ impl DedicatedGameDriver for M3Driver {
         stop_at_tick: Option<u32>,
         room_stopped: bool,
     ) -> bool {
-        if self.bot_roster.is_empty()
+        if self.bot_driver.is_empty()
             || !net.core.started
             || room_stopped
             || alone(&net.core.endpoint)
-            || self.sim.game_over()
             || stop_at_tick.is_some_and(|t| self.sim.tick >= t)
-            || self.sim.tick < self.next_bot_tick
         {
             return false;
         }
-        self.next_bot_tick = self.sim.tick + 1;
-        let view = M3WorldView::new(&self.sim);
-        let mut sent = false;
-        for (bot_net_id, kind, payload) in self.bot_roster.tick_view_wire(&view, &view) {
-            sent |= net.host().send_bot_command(bot_net_id, kind, payload);
-        }
-        sent
+        self.bot_driver.step_m3(&self.sim, &mut net.core.endpoint)
     }
 
     fn on_match_end(&mut self, server: &mut Server, game_over: bool) -> Option<PathBuf> {
@@ -346,34 +257,14 @@ impl Server {
             meta.on_m3_sim_loaded(&sim, &game, &lobby_players);
         }
         let bot_ids = net.host().bot_ids();
-        let bot_overrides = if bot_ids.is_empty() {
-            crate::bot::BotOverrides::default()
-        } else {
-            let plugin_paths: Vec<PathBuf> = if plugin_names.is_empty() {
-                Vec::new()
-            } else {
-                let base_len = mandrake_tag::m3::m3_tag_files(&self.game_dir).len();
-                mandrake_tag::m3::m3_tag_files_with_plugins(&self.game_dir, &plugin_names)
-                    .paths
-                    .into_iter()
-                    .skip(base_len)
-                    .collect()
-            };
-            crate::bot::resolve_bot_overrides(
-                &self.game_dir,
-                game.mesh_tag_id,
-                &plugin_paths,
-                self.config.bot_params.as_deref(),
-                self.config.bot_policy.as_deref(),
-            )
-        };
-        let bot_roster = BotMatchRoster::from_world_view_with_overrides(
-            &M3WorldView::new(&sim),
-            game.initial_seed,
+        let bot_driver = HostBotDriver::from_m3(
+            &sim,
+            &game,
+            &self.game_dir,
             &bot_ids,
-            GameKind::Myth3,
             self.bot_difficulty,
-            &bot_overrides,
+            self.config.bot_params.as_deref(),
+            self.config.bot_policy.as_deref(),
         );
         let driver = M3Driver {
             sim,
@@ -384,8 +275,7 @@ impl Server {
             names,
             dropped_players: Vec::new(),
             next_mesh: None,
-            bot_roster,
-            next_bot_tick: 0,
+            bot_driver,
         };
         run_match_loop(self, net, driver, owner)
     }

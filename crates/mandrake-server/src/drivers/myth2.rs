@@ -2,17 +2,14 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use mandrake_common::FourCC;
 use mandrake_common::game_options::{CARRY_VETERANS, VETERANS};
+use mandrake_host::HostBotDriver;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent};
-use mandrake_net::game_kind::GameKind;
 use mandrake_net::ours::Ours;
-use mandrake_rec::Recording;
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::net_game::{FrameStep, NetLoop, PollClock, log_host_event};
 use mandrake_sim::Simulation;
 use mandrake_sim::game_speed::{GameMode, GameSpeed, NORMAL_INDEX, NetGate};
-use mandrake_tag::engine_tag_files;
 use tracing::{info, warn};
 
 use crate::control::{self, Command};
@@ -75,50 +72,15 @@ impl Server {
         let mut net = Net::new(endpoint, clock);
         net.core.map_loaded();
         let bot_ids = net.endpoint().bot_ids();
-        let bot_overrides = if bot_ids.is_empty() {
-            crate::bot::BotOverrides::default()
-        } else {
-            let header = mandrake_net::client::film(game.clone(), &[], 0, b"Network Game");
-            let (mesh_id, plugin_paths) = match Recording::from_bytes(&header) {
-                Ok(rec) => {
-                    let plugins: Vec<&str> = rec
-                        .header
-                        .active_plugins
-                        .iter()
-                        .filter(|p| !mandrake_m3_in_m2::is_m3_virtual_url(&p.url))
-                        .map(|p| p.name.as_str())
-                        .collect();
-                    let paths = if plugins.is_empty() {
-                        Vec::new()
-                    } else {
-                        let base_len = engine_tag_files(&self.game_dir, &[]).paths.len();
-                        engine_tag_files(&self.game_dir, &plugins)
-                            .paths
-                            .into_iter()
-                            .skip(base_len)
-                            .collect()
-                    };
-                    (rec.header.mesh_tag_id, paths)
-                }
-                Err(_) => (FourCC::new([0; 4]), Vec::new()),
-            };
-            crate::bot::resolve_bot_overrides(
-                &self.game_dir,
-                mesh_id,
-                &plugin_paths,
-                self.config.bot_params.as_deref(),
-                self.config.bot_policy.as_deref(),
-            )
-        };
-        let mut bot_roster = crate::bot::BotMatchRoster::from_world_view_with_overrides(
-            &crate::bot::Myth2WorldView::new(&sim),
-            game.seed(),
+        let mut bot_driver = HostBotDriver::from_myth2(
+            &sim,
+            &game,
+            &self.game_dir,
             &bot_ids,
-            GameKind::Myth2,
             self.bot_difficulty,
-            &bot_overrides,
+            self.config.bot_params.as_deref(),
+            self.config.bot_policy.as_deref(),
         );
-        let mut next_bot_tick = 0u32;
         let mut speed = GameSpeed::new(GameMode::Network, false, NORMAL_INDEX);
         let mut polls_clock = PollClock::new(net.core.elapsed());
         let mut film: Option<PathBuf> = None;
@@ -143,8 +105,7 @@ impl Server {
                 info!("game: begins");
                 polls_clock = PollClock::new(net.core.elapsed());
                 if net.step_bots_for_tick(
-                    &mut bot_roster,
-                    &mut next_bot_tick,
+                    &mut bot_driver,
                     &sim,
                     phase,
                     self.stop_at_tick,
@@ -203,8 +164,7 @@ impl Server {
             let mut bot_sent = false;
             while frame.next_body(&mut SimNet(&mut sim)) {
                 if net.step_bots_for_tick(
-                    &mut bot_roster,
-                    &mut next_bot_tick,
+                    &mut bot_driver,
                     &sim,
                     phase,
                     self.stop_at_tick,
@@ -215,8 +175,7 @@ impl Server {
                 log_tick_commands(&sim);
                 sim.step();
                 if net.step_bots_for_tick(
-                    &mut bot_roster,
-                    &mut next_bot_tick,
+                    &mut bot_driver,
                     &sim,
                     phase,
                     self.stop_at_tick,
@@ -665,35 +624,23 @@ impl Net {
 
     fn step_bots_for_tick(
         &mut self,
-        bot_roster: &mut crate::bot::BotMatchRoster,
-        next_bot_tick: &mut u32,
+        bot_driver: &mut HostBotDriver,
         sim: &Simulation,
         phase: PlayPhase,
         stop_at_tick: Option<u32>,
         room_stopped: bool,
     ) -> bool {
-        if bot_roster.is_empty()
+        if bot_driver.is_empty()
             || !self.core.started
             || phase != PlayPhase::Active
             || self.owner_left
             || room_stopped
             || alone(self.endpoint())
-            || sim.ticks_stopped()
-            || sim.engine.game.game_over
-            || sim.engine_stop.is_some()
             || stop_at_tick.is_some_and(|t| sim.current_tick >= t)
-            || sim.current_tick < *next_bot_tick
         {
             return false;
         }
-        *next_bot_tick = sim.current_tick + 1;
-        let mut sent = false;
-        for (bot_net_id, kind, payload) in bot_roster.tick_wire(sim) {
-            sent |= self
-                .endpoint_mut()
-                .send_bot_command(bot_net_id, kind, payload);
-        }
-        sent
+        bot_driver.step_myth2(sim, self.endpoint_mut())
     }
 }
 
