@@ -596,10 +596,11 @@ receives one. Types `0x40..=0x48` (`ours::kind`, `ours::is_ours`):
 | 0x48 | `Ours::Game` | our joiner to 0xfe | u16 `GameKind` (`0` Myth II, `1` TFL, `2` Myth III) |
 
 The handshake: the server marks its own record's `field_22` with `ours::SERVER_MARK`
-(`"m2sv\0\x01"`); Mandrake clients mark theirs with `ours::CLIENT_MARK` (`"m2cl\0\x01"`), and
-server-hosted virtual bots use `ours::BOT_MARK` (`"m2bt\0\x01"`, tested with
-`ours::is_bot_record`). To the original game each of those records is an ordinary player or
-observer record. A joiner that sees the mark on player 0 (`Joiner::server_is_ours`) sends
+(`"m2sv\0\x01"`); Mandrake clients mark theirs with `ours::CLIENT_MARK` (`"m2cl\0\x01"`, tested
+with `ours::is_client_record`), and hosted virtual bots use `ours::BOT_MARK` (`"m2bt\0\x01"`,
+tested with `ours::is_bot_record`). `ours::is_mandrake_host_record` matches either `SERVER_MARK` or
+`CLIENT_MARK`. To the original game each of those records is an ordinary player or
+observer record. A joiner that sees `SERVER_MARK` on player 0 (`Joiner::server_is_ours`) sends
 `Ours::Game { kind }` followed by `Ours::Hello`
 once it has an id. The server checks that `kind` matches its hosted `GameKind` and makes the
 first matching client in the lobby the owner (`Event::Owner`, `Joiner::is_owner`); only the owner may send the
@@ -608,12 +609,15 @@ the lobby, Restart Game in the postgame). `Ours::Downloads` gives the base URL f
 each plugin at `<base><checksum as 8 lowercase hex digits>`, `{host}` standing for the host name
 the client joined by.
 
-**Dedicated-server hardening** (only when the host's own record carries the mark,
-`Host::is_dedicated`): a player may change only its own record, or end its team for another
-(`HostTopology::team_ended`; else `HostEvent::RecordRefused`); and a player's command, begin-sync,
-barrier entry to anyone but net id 0, or non-request configuration is not relayed
-(`HostEvent::NotRelayed`). A client that hosts keeps the original host's behaviour and relays
-everything.
+**Host peer hardening** (`Host::is_peer_hardened`, `Host::set_peer_hardened`): enabled by default on
+all Mandrake hosts (`Host::new` initializes it when player 0's record passes
+`ours::is_mandrake_host_record`, i.e. either `SERVER_MARK` or `CLIENT_MARK`). When enabled, a peer
+may change only its own record, or end its team for another (`HostTopology::team_ended`; else
+`HostEvent::RecordRefused`), and a peer's command, begin-sync, barrier entry to anyone but net id 0,
+or non-request configuration is not relayed (`HostEvent::NotRelayed`). Peer hardening is decoupled
+from `SERVER_MARK` / `Host::is_dedicated`, which strictly marks invisible observer server seats
+(such as dedicated servers and TFL Shift+Host autohost). Callers that need stock unhardened relay
+behaviour can turn it off explicitly with `Host::set_peer_hardened(false)`.
 
 ### Direct host-to-joiner plugin side-channel (`mandrake_net::plugin_transfer`, `M2PT`)
 

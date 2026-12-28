@@ -46,7 +46,7 @@ Client:
 
 ## Crates
 
-Twenty-six crates in `crates/`, two tools in `tools/`. All are in one Cargo workspace, edition 2024,
+Twenty-seven crates in `crates/`, two tools in `tools/`. All are in one Cargo workspace, edition 2024,
 licensed MIT OR Apache-2.0.
 
 ### Dependency graph
@@ -71,6 +71,8 @@ mandrake-m3-in-m2         -> mandrake-common, mandrake-tag
 mandrake-session          -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-net, mandrake-m3-in-m2
 mandrake-bot              -> mandrake-common, mandrake-conf, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim,
                              mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session
+mandrake-host             -> mandrake-common, mandrake-conf, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim,
+                             mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session, mandrake-bot
 mandrake-render           -> mandrake-common, mandrake-tag, mandrake-view
 mandrake-m3-render        -> mandrake-common, mandrake-render, mandrake-tag, mandrake-view
 mandrake-m3-in-m2-render  -> mandrake-common, mandrake-m3-in-m2, mandrake-m3-render, mandrake-render, mandrake-tag, mandrake-view
@@ -78,11 +80,12 @@ mandrake-dialogs          -> mandrake-common, mandrake-math, mandrake-tag, mandr
 mandrake-launcher         -> mandrake-common, mandrake-conf, mandrake-session, mandrake-tag, mandrake-m3-in-m2
 mandrake-ballistic        -> mandrake-common, mandrake-conf, mandrake-m3-in-m2, mandrake-m3-render, mandrake-render, mandrake-tag, mandrake-view
 mandrake-server           -> mandrake-common, mandrake-conf, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim,
-                             mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session, mandrake-bot
+                             mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session, mandrake-bot, mandrake-host
 mandrake-reports          -> mandrake-common
 mandrake-client           -> mandrake-common, mandrake-conf, mandrake-math, mandrake-tag, mandrake-rec, mandrake-session, mandrake-net,
                              mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-render, mandrake-m3-render,
                              mandrake-m3-in-m2-render, mandrake-view, mandrake-audio, mandrake-dialogs, mandrake-smacker, mandrake-mov
+                             (+ mandrake-bot, mandrake-host on native)
 mandrake-web              -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim (+ mandrake-client on wasm32)
 m2-tag-dump               -> mandrake-common, mandrake-tag, mandrake-sim, mandrake-rec
 m2-rec-dump               -> mandrake-rec
@@ -236,6 +239,14 @@ diagnostic tracing (`trace`), and multi-threaded self-play evaluation (`arena`).
 
 See [server.md](server.md).
 
+**mandrake-host**: shared hosting engine reused by both `mandrake-server` and native `mandrake-client`
+hosts across Myth II, The Fallen Lords, and Myth III. Provides lobby dot/bang command parsing and
+execution (`.bot`/`.bots`, `.mode`/`.modes`, `.map`/`.maps`, `.next`, `.help` in `commands`),
+army-slot capacity and bot reconciliation (`capacity`), ownerless `Autohost` and `PostgameAutohost`
+countdowns (`autohost`), single-sim in-game tactical bot stepping (`HostBotDriver` in `bot_driver`),
+map/plugin resolution and `M2PT` peer plugin sync (`plugins`), and metaserver open-seat snapshots
+excluding virtual bots (`metaserver`). See [server.md](server.md) and [client.md](client.md).
+
 **mandrake-view**: the GPU-free half of drawing. It holds the camera and the original observer motion
 (`camera`, `ObserverController`), the CPU-shaded landscape texels (`landscape`), sprite quads, view
 selection and the original draw order (`billboard`), selection frames and bars (`selection`), view
@@ -326,7 +337,8 @@ persistent multiplayer profile (`net_profile.toml` with first-run Myth II `prefe
 unified plugin preset sidecars, embedded `"mandrake.preset.toml"` `text` tags, and `--check-preset`
 validation (`conf/presets/`), missing-plugin registry & `M2PT` peer auto-fetch
 (`plugin_fetch/{mod,http,resolve,install,wasm,console}`), and network/metaserver play (`net/`,
-`tfl/`, `m3/`), around one simulation. It is a library (`mandrake_client::run`) with a native
+`tfl/`, `m3/`, including native client-hosted bots, lobby commands, and Shift+Host autohost via
+`mandrake-host` and `mandrake-bot`), around one simulation. It is a library (`mandrake_client::run`) with a native
 binary, `mandrake`. See [client.md](client.md).
 
 **mandrake-launcher**: the native `eframe`/`egui` pre-game launcher (`mandrake-launcher` binary) for
@@ -369,7 +381,7 @@ It runs `mandrake-client` unchanged. See [web.md](web.md).
 
 **mandrake-server**: the dedicated server, WebSocket proxy, and standalone metaserver.
 - `mandrake-server` binary: a headless host for Myth II, TFL, or Myth III (`server`, `lobby/`,
-  `match_loop`, `drivers/{myth2,tfl,m3}`) whose own player only observes. Runs its own sim from
+  `match_loop`, `drivers/{myth2,tfl,m3}`) built on `mandrake-host` whose own player only observes. Runs its own sim from
   stamped commands, writes one film per game (plus `.stats.json` match summary sidecars for Myth II
   and offline `--film-stats` extraction in `stats`), supports `mandrake-bot` tactical bot seats across
   all 13 non-co-op multiplayer modes controlled from the lobby with `.bot`/`.bots`, supports lobby

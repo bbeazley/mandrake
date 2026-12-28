@@ -335,9 +335,18 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
 
 - `net::NetSettings` is the player's name, team, icon, colours and last address, kept in the
   client's settings (`Request::SaveNetPlayer`).
+- **Hosting & Shift+Host autohost**: `Action::HostGame` (from both TCP/IP and Metaserver Host
+  dialogs across Myth II, TFL, and Myth III) carries `autohost: bool` (true when Shift is held on
+  Host), threaded into `NetRequest::Host { .., autohost }`. When `autohost` is true, the session
+  auto-enables an observer host seat before listening: `HOST_OBSERVER` (`0x10000`) +
+  `FLAG_NO_TEAM_CHANGE` for Myth II, `M3_HOST_OBSERVER` (`0x10000`) + `FLAG_NO_TEAM_CHANGE` for
+  Myth III, and `ours::SERVER_MARK` for TFL (making the TFL host seat an invisible observer).
+  Normal client hosts stamp `ours::CLIENT_MARK` on their player record.
 - In the lobby the session holds the game description and every player's record (`net::Lobby`)
-  and decides who may do what: `net::may_start` (everyone else ready), `net::may_change_options`,
-  `net::may_kick`, `net::description_valid`, `net::missing_plugins` (the `MissingPlugins` screen;
+  and decides who may do what: `net::may_start` (everyone else ready; when the host is an observer,
+  also allows manual Start with two or more ready bot sides even when no other human is present),
+  `net::may_change_options`, `net::may_kick` (including kicking `BOT_MARK` virtual bot rows),
+  `net::description_valid`, `net::missing_plugins` (the `MissingPlugins` screen;
   with our own dedicated server it can download them instead, `NetRequest::DownloadPlugins`). When
   entering `MissingPlugins` with `plugin_auto_fetch` enabled (or when clicking `FIND`,
   `Action::FindMissingPlugins`), the session emits `Request::ResolveMissingPlugins`, prompts with
@@ -351,18 +360,21 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
   in-progress state, and hosted network saved games carry their saved-game metadata in
   `NetSavedGame`.
 - Co-operative games with Show Narration play the level's prologue and epilogue (options `0x880`).
-- `net::is_our_server` recognises the dedicated server's invisible player record; it is never
-  shown as a player ([server.md](server.md)).
+- `net::is_our_server` recognises the dedicated server's (or TFL Shift+Host autohost's) invisible
+  `SERVER_MARK` player record; it is never shown as a player ([server.md](server.md)). On the
+  metaserver, hosted game announcements exclude `BOT_MARK` virtual bots from `player_count` so a
+  lobby stays advertised with open seats while replaceable bots remain.
 - `Action::SaveReplay` in `endi` copies the last recording as `Netgame- <name>`
   (`net::NETGAME_FILM_PREFIX`).
 - `chat_commands` implements the dot commands typed into lobby chat (`chat_commands::parse` into
-  `DotCommand`). Client-only commands print only to this machine's chat list, while dedicated-server
-  commands whisper privately to player 0 via `Request::NetChatTo(ChatTo::Player(0), ...)` when
-  `is_our_server` is in `net.lobby.players`: `DotCommand::Bot(Text)` (`.bot` / `.bots`),
-  `DotCommand::Server(Text)` (`.mode`, `.modes`, `.map`, `.maps`, `.next`), and `DotCommand::Help`
-  (`.help`, which prints local help and also forwards `.help` to player 0 on `is_our_server`
-  lobbies). `.savevets` / `.loadvets` write and read veterans tables in the `veterans` folder
-  (`chat_commands::save_veterans`, `chat_commands::load_veterans`).
+  `DotCommand`). Client-only commands print only to this machine's chat list, while host/server
+  commands (`DotCommand::Bot(Text)` for `.bot`/`.bots`, `DotCommand::Server(Text)` for `.mode`,
+  `.modes`, `.map`, `.maps`, `.next`, and `DotCommand::Help` for `.help`, which also prints local
+  help) route to `NetRequest::HostCommand(Text)` when the local peer is hosting (with host feedback
+  surfaced via `NetEvent::LocalNotice(Text)`), or whisper privately to player 0 via
+  `Request::NetChatTo(ChatTo::Player(0), ...)` when a joining peer detects a Mandrake host on
+  player 0 (`SERVER_MARK` or `CLIENT_MARK`). `.savevets` / `.loadvets` write and read veterans
+  tables in the `veterans` folder (`chat_commands::save_veterans`, `chat_commands::load_veterans`).
 
 ### Metaserver session and shared scoring (`metaserver/`, `metaserver_scoring.rs`)
 

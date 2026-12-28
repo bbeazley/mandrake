@@ -288,6 +288,23 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   host, or opening the login screen with the startup target armed when a password is needed),
   reverse-connect proxy peers with `is_private_or_special_ip` SSRF filtering, shared scoring
   (`mandrake_session::metaserver_scoring`), and chunked film uploads.
+- **Client-hosted bots & Shift+Host autohost (`net/host_runtime.rs`, native builds).** Native Myth
+  II, TFL, and Myth III client hosts share `mandrake-host` (`ClientHostRuntime`, `HostBotDriver`)
+  with `mandrake-server`:
+  - **Lobby commands & Kick:** hosts can add/configure bots with `.bot` / `.bots`, switch or list
+    game types with `.mode` / `.modes`, switch or list maps with `.map` / `.maps` (preserving active
+    compatible plugins on `.map`), print command help with `.help`, and remove individual bots with
+    the lobby **Kick** button. During active play, bots step in-process against the host's single
+    live simulation via `HostBotDriver` (overridable with `--bot-params <FILE>` and
+    `--bot-policy <FILE>` on `mandrake`, with `.bot.toml` / `.policy.toml` sidecar fallback).
+  - **Metaserver bot eviction:** hosted metaserver lobbies exclude `BOT_MARK` virtual bots from the
+    advertised player count so open seats remain visible, evicting a bot seat after a joining human
+    passes lobby admission checks.
+  - **Shift+Host autohost:** holding **Shift** while clicking **Host** in TCP/IP or Metaserver
+    hosting dialogs across Myth II, TFL, and Myth III starts an observer autohost lobby — enabling
+    `HOST_OBSERVER` for Myth II, `M3_HOST_OBSERVER` for Myth III, and an invisible ownerless
+    `SERVER_MARK` seat for TFL — driven by `mandrake-host`'s `Autohost` countdown and
+    `PostgameAutohost` auto-restart timers.
 - **Interactive lobby join, direct CLI & `mandrake://` invite links (`net/lobby_cli.rs`, `net/invite.rs`).**
   `--join-lobby HOST:PORT` (used by `mandrake-launcher`'s `Join Invite...`, `Join Server`, and local
   Server tab) launches the windowed session straight into the multiplayer lobby for `HOST:PORT`
@@ -430,7 +447,7 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `dev_console/` (`mod.rs`, `cvar.rs`, `host_common.rs`, `commands/`, `render.rs`), `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
 | Settings & presets | `conf/` (`mod.rs`, `legacy_migrate.rs`, `layered.rs`, `presets/{mod,embedded,watch}.rs`), `settings.rs`, `interface_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs`, `crash_report/` (`mod.rs`, `bundle.rs`, `digest_cache.rs`, `frame_time.rs`, `log_sink.rs`, `sentinel.rs`, `telemetry.rs`) |
-| Network & metaserver | `net/` (`mod.rs`, `connect.rs`, `play.rs`, `lobby_cli.rs`, `headless.rs`, `menu_common.rs`, `orders.rs`, `save.rs`, `invite.rs`, `download/{mod,http}.rs`, `metaserver/{mod,native,wasm}.rs`), `plugin_fetch/` (`mod.rs`, `http.rs`, `resolve.rs`, `install.rs`, `wasm.rs`, `console.rs`) |
+| Network & metaserver | `net/` (`mod.rs`, `connect.rs`, `host_runtime.rs`, `play.rs`, `lobby_cli.rs`, `headless.rs`, `menu_common.rs`, `orders.rs`, `save.rs`, `invite.rs`, `download/{mod,http}.rs`, `metaserver/{mod,native,wasm}.rs`), `plugin_fetch/` (`mod.rs`, `http.rs`, `resolve.rs`, `install.rs`, `wasm.rs`, `console.rs`) |
 | Tools | `headless/` (`mod.rs`, `input.rs`, `render.rs`, `run.rs`, `video.rs`), `video_capture.rs`, `screenshot.rs`, `film_report.rs`, `app/frame_budget.rs` |
 | The Fallen Lords | `tfl/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `scene/*`, `input.rs`, `headless.rs`, `metaserver.rs`, `dev_console_host.rs`, `replay_theater.rs`), `tfl_live.rs`, `tfl_input.rs`, `tfl_hud.rs`, `tfl_hud_selection.rs`, `tfl_minimap.rs`, `tfl_menu.rs`, `tfl_sound.rs`, `tfl_models.rs`, `tfl_objects.rs`, `tfl_net.rs`, `tfl_net_menu.rs`, and the other `tfl_*.rs` files (see [tfl.md](tfl.md)) |
 | Myth III | `m3/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `menu/`, `menu_net.rs`, `audio.rs`, `hud/{mod,bitmaps,gpu,minimap,strings}.rs`, `dev_console_host.rs`, `input.rs`, `headless.rs`, `scene.rs`, `scene/*`, `map.rs`, `skmd.rs`, `textures.rs`, `effects.rs`, `effects/*`, `enhanced_fire/*`, `ragdoll.rs`, `ragdoll/*`, `picking.rs`, `hud_sync.rs`, `recording.rs`, `net.rs`, `metaserver.rs`, `replay_theater.rs`) (see [myth3.md](myth3.md)) |

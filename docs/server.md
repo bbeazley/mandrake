@@ -71,7 +71,10 @@ parameter trainer, and film diagnostic tracer).
 | `arena` (`arena/{mod,env,runner,bench,train}.rs`) | socket-free multi-threaded lockstep self-play runner, mirrored Elo benchmark, L2-anchored policy refinement, and diagonal NES parameter trainer (`mandrake-bot-arena`) |
 | `bot_client` | standalone headless network/metaserver bot client (`BotClientConfig`, `BotExitCode`, `BotOutcome`, `MetaserverLookup`, `run`) driving 1–15 seats (`mandrake-bot`) |
 
-`mandrake-server` uses `mandrake-bot` for tactical AI seats, `mandrake-common` for shared types,
+`mandrake-server` shares its lobby command engine, bot capacity and reconciliation, `Autohost` /
+`PostgameAutohost` timers, `M2PT` peer plugin sync, metaserver open-seat snapshots, and single-sim
+`HostBotDriver` with native client hosts (`mandrake-client`) through **`mandrake-host`**. It also
+uses `mandrake-bot` for tactical AI seats, `mandrake-common` for shared types,
 VFS, and plugin/invite validation, `mandrake-conf` for reading `mandrake.toml` game paths during
 zero-config startup, `mandrake-net` for the protocol, `mandrake-session` for the shared network-game
 loop, lobby validation, default descriptions, and shared metaserver scoring builders,
@@ -293,16 +296,16 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
     broadcasts `"Ready Up! Click Ready to start the 20s Autohost countdown."` in ownerless autohost
     lobbies (or `"Ready Up!"` in owner lobbies with unready guests).
   - **`.help` (and `!help`)**: whispers `LOBBY_HELP_CHAT` listing the server's lobby chat commands.
-  - **`.mode [mode]` / `.modes` (and `!mode` / `!modes`)**: with no argument (or `help`/`?`),
-    whispers the active game type and supported mode tokens (`bc`, `stb`, `lmoth`, `scav`, `rally`,
-    `ctf`, `bop`, `ter`, `cap`, `koth`, `stampede`, `ass`, `hunt`, or `0..=12`); with a mode token,
-    validates and switches the lobby's game type (owner-only when a game owner is present), clears
-    Ready states, and reconciles bot capacity.
-  - **`.map [4cc|query]` / `.maps [query]` (and `!map` / `!maps`)**: lists the current map and
-    installed multiplayer maps (optionally filtered by substring), or switches the lobby to a
-    4-character mesh tag or unique map-name match (resolving plugins via
-    `Server::resolve_plugins_for_target_map`, including auto-attaching Myth II `Patch 1.8.5 Maps` or
-    `m3_in_m2` virtual plugins when needed).
+  - **`.mode [mode]` / `.modes` (and `!mode` / `!modes`)**: `.modes` (or `.mode` with no argument /
+    `help` / `?`) whispers the active game type and supported mode tokens (`bc`, `stb`, `lmoth`,
+    `scav`, `rally`, `ctf`, `bop`, `ter`, `cap`, `koth`, `stampede`, `ass`, `hunt`, or `0..=12`);
+    with a mode token, `.mode <mode>` validates and switches the lobby's game type (owner-only when
+    a game owner is present), clears Ready states, and reconciles bot capacity.
+  - **`.map [4cc|name]` / `.maps [query]` (and `!map` / `!maps`)**: `.maps [query]` lists the
+    current map and installed multiplayer maps (optionally filtered by substring); `.map <4cc|name>`
+    switches the lobby to a 4-character mesh tag or a unique map-name match (resolving plugins via
+    `mandrake_host::resolve_plugins_for_target_map`, including auto-attaching Myth II `Patch 1.8.5
+    Maps` or `m3_in_m2` virtual plugins when needed).
   - **`.next` (and `!next`)**: advances immediately to the next entry in `[[game.rotation]]` (owner-only
     when an owner is present; ownerless autohost lobbies also advance automatically after each
     finished match).
