@@ -51,7 +51,7 @@ pub use plan::{
     DEFAULT_MIN_COMMIT_TICKS, EMERGENCY_CONTACT_DIST_WU, FFA_CLASH_PAIR_DIST_WU,
     FFA_CLASH_VALUE_LOSS_MIN, GameDoctrine, GamePhase, GamePlan, OPENING_FORM_UP_TICKS,
     OPENING_SKIP_ENEMY_DIST_WU, ThirdPartyOpportunity, detect_third_party_opportunity,
-    is_1v1_underdog_all_in, select_doctrine, update_game_plan,
+    is_1v1_overwhelming_closeout, is_1v1_underdog_all_in, select_doctrine, update_game_plan,
 };
 pub use policy::{
     DEFAULT_TASK_B1, DEFAULT_TASK_W1, DEFAULT_TASK_W2, FormationChoice, MASKED_LOGIT, MacroAction,

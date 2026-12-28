@@ -3142,3 +3142,116 @@ fn lmoth_contests_uncontested_hill_holder_and_commits_with_advantage_before_endg
         "LMOTH bot with clear strength advantage over single hill-holder must contest before endgame, got {adv_posture:?}"
     );
 }
+
+#[test]
+fn body_count_1v1_overwhelming_lead_closes_out_instead_of_holding_or_poking() {
+    use crate::plan::{is_1v1_overwhelming_closeout, update_game_plan};
+
+    let build_world = |with_ranged: bool| {
+        let mut world = LmothTestWorld::body_count(900);
+        let bow = world.add_profile(UnitProfile {
+            role: UnitRole::RangedDirect,
+            max_range: 14 * WORLD_UNITS_PER_CELL,
+            base_speed: 30,
+            unit_weight: 220,
+            ..default_melee_profile()
+        });
+        for i in 0..8 {
+            world.add_unit(0, (10 + (i % 4), 10 + (i / 4)), 400);
+        }
+        for i in 0..3 {
+            if with_ranged {
+                world.add_unit_with_def(0, (9 + i, 9), 300, bow);
+            } else {
+                world.add_unit(0, (9 + i, 9), 400);
+            }
+        }
+        world.add_unit(1, (38, 38), 60);
+        world
+    };
+
+    for with_ranged in [false, true] {
+        let world = build_world(with_ranged);
+        let mut roles = RoleCache::default();
+        let terrain = TerrainGrid::from_world_view(&world);
+        let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+        let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+        assert!(
+            is_1v1_overwhelming_closeout(&world, 0, &snapshot),
+            "11 units vs 1 damaged enemy in Body Count must trigger overwhelming closeout (with_ranged={with_ranged})"
+        );
+
+        for doctrine in [
+            GameDoctrine::PatientThirdParty,
+            GameDoctrine::HighGroundAnchor,
+            GameDoctrine::WideFlankPincer,
+        ] {
+            let mut gp = GamePlan::new(doctrine, 0, 480);
+            gp.active_play_start_tick = Some(0);
+            gp.phase = GamePhase::DecisiveCommit {
+                target_team: Some(1),
+            };
+            gp.phase_entered_tick = 0;
+            let _ = update_game_plan(&mut gp, &world, 14_405, 0, &snapshot, &terrain, &influence);
+            assert_eq!(
+                gp.phase,
+                GamePhase::DecisiveCommit {
+                    target_team: Some(1)
+                },
+                "overwhelming 1v1 Body Count lead must stay in DecisiveCommit rather than ProtectLead (doctrine={doctrine:?}, with_ranged={with_ranged})"
+            );
+
+            let plan = eval_with_plan_and_memory(&world, 14_405, &BotParams::HARD, &gp, None);
+            assert!(
+                matches!(plan.posture, StrategicPosture::Advance { .. }),
+                "overwhelming 1v1 Body Count closeout must emit Advance, not HoldHighGround/PokeAndScreen (doctrine={doctrine:?}, with_ranged={with_ranged}, got {:?})",
+                plan.posture
+            );
+            assert_eq!(
+                plan.allocation
+                    .as_ref()
+                    .and_then(|a| a.primary_task)
+                    .map(|t| t.kind),
+                Some(SquadTaskKind::AttackCluster),
+                "overwhelming 1v1 Body Count closeout primary task must be AttackCluster (doctrine={doctrine:?}, with_ranged={with_ranged})"
+            );
+        }
+    }
+}
+
+#[test]
+fn koth_1v1_unheld_or_behind_stalemate_commits_decisively() {
+    use crate::plan::update_game_plan;
+
+    let mut world = LmothTestWorld::koth(6_000, hill_center(), -1);
+    world.add_unit(0, (10, 10), 400);
+    world.add_unit(0, (11, 10), 400);
+    world.add_unit(1, (38, 38), 400);
+    world.add_unit(1, (39, 38), 400);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+
+    let mut gp = GamePlan::new(GameDoctrine::PatientThirdParty, 0, 480);
+    gp.active_play_start_tick = Some(0);
+    gp.last_combat_tick = Some(0);
+    gp.phase = GamePhase::SkirmishAndTrade;
+    gp.phase_entered_tick = 0;
+
+    let _ = update_game_plan(
+        &mut gp,
+        &world,
+        KOTH_STALEMATE_TICKS + 60,
+        0,
+        &snapshot,
+        &terrain,
+        &influence,
+    );
+    assert!(
+        matches!(gp.phase, GamePhase::DecisiveCommit { .. }),
+        "1v1 KOTH with unheld hill after stalemate window must commit decisively, got {:?}",
+        gp.phase
+    );
+}

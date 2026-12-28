@@ -10,7 +10,7 @@ use super::{
 use crate::plan::{
     EMERGENCY_CONTACT_DIST_WU, FFA_CLASH_PAIR_DIST_WU, FFA_CLASH_VALUE_LOSS_MIN, GameDoctrine,
     GamePhase, effective_body_count_stalemate_ticks, healthy_enemy_team_count,
-    is_1v1_underdog_all_in, we_hold_any_objective_flag,
+    is_1v1_overwhelming_closeout, is_1v1_underdog_all_in, we_hold_any_objective_flag,
 };
 use crate::policy::is_lmoth_endgame_override_view;
 use crate::roles::MELEE_RANGE_THRESHOLD_WU;
@@ -53,13 +53,16 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
         )
     };
     let has_obj_tasks = tasks.iter().any(|t| t.kind.is_objective());
+    let has_urgent_obj_tasks = tasks
+        .iter()
+        .any(|t| t.kind.is_objective() && t.base_urgency >= 350);
     let has_active_obj_zone = tasks.iter().any(|t| {
         matches!(
             t.kind,
             SquadTaskKind::HoldZone | SquadTaskKind::FetchObject | SquadTaskKind::EscortTarget
         )
     });
-    let base_combat_urgency = if has_obj_tasks { 510 } else { 740 };
+    let base_combat_urgency = if has_urgent_obj_tasks { 510 } else { 740 };
     let we_hold_obj = we_hold_any_objective_flag(ctx.world, ctx.bot_team);
     let holding_secure_zone = has_obj_tasks
         && (we_hold_obj || ctx.world.objective_flag_count() == 0)
@@ -72,6 +75,21 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
         && !we_hold_obj
         && strongest_enemy > 0
         && i64::from(ctx.snapshot.our_value) * 100 <= i64::from(strongest_enemy) * 48;
+    let urgent_obj_override = tasks.iter().any(|t| {
+        matches!(
+            t.kind,
+            SquadTaskKind::HoldZone | SquadTaskKind::FetchObject | SquadTaskKind::EscortTarget
+        ) && t.base_urgency >= 900
+    });
+    let in_opening_or_committed_skirmish = ctx.game_plan.is_some_and(|gp| {
+        matches!(gp.phase, GamePhase::OpeningFormUp)
+            || (matches!(gp.phase, GamePhase::SkirmishAndTrade) && gp.is_committed(ctx.tick))
+    });
+    let closeout_hunt_1v1 = !in_opening_or_committed_skirmish
+        && is_1v1_overwhelming_closeout(ctx.world, ctx.bot_team, ctx.snapshot)
+        && !holding_secure_zone
+        && !lmoth_endgame
+        && !urgent_obj_override;
 
     let preferred_team = ctx.game_plan.and_then(|gp| match gp.phase {
         GamePhase::DecisiveCommit { target_team } => target_team,
@@ -138,6 +156,7 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
                 .copied()
                 .unwrap_or(cluster.combat_value);
             let is_minor_decoy = has_obj_tasks
+                && !closeout_hunt_1v1
                 && cluster.members.len() <= 2
                 && (i64::from(cluster.combat_value) * 3 < i64::from(team_total)
                     || i64::from(cluster.combat_value) * 4 < i64::from(ctx.snapshot.our_value));
@@ -253,6 +272,8 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
                         / (13 * WORLD_UNITS_PER_CELL))
                     .clamp(890, 965);
                 u = u.max(rush_u).min(965);
+            } else if closeout_hunt_1v1 {
+                u = u.max(if has_urgent_obj_tasks { 840 } else { 880 });
             } else if severe_underdog_1v1 && !is_minor_decoy && is_primary_enemy_force {
                 u = u.max(880);
             }
@@ -291,11 +312,12 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
     } else {
         0
     };
-    let poke_preferred = stage_intruder_pressure >= 240
-        || (!has_obj_tasks
-            && watch_target_opt.is_some_and(|(tpos, tval, _)| {
-                is_poke_and_screen_preferred(ctx, nearest_enemy_dist, tpos, tval, combat_stale)
-            }));
+    let poke_preferred = !closeout_hunt_1v1
+        && (stage_intruder_pressure >= 240
+            || (!has_obj_tasks
+                && watch_target_opt.is_some_and(|(tpos, tval, _)| {
+                    is_poke_and_screen_preferred(ctx, nearest_enemy_dist, tpos, tval, combat_stale)
+                })));
 
     let min_flank = ctx.params.flank_min_vanguard.max(3) as usize;
     let vanguard_len = ctx.snapshot.friendly_vanguard.len();
@@ -327,6 +349,8 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
         };
         let (sat, max_direct_assignees) = if is_minor_decoy {
             (((cluster.combat_value * 220) / 100).max(350), 1)
+        } else if closeout_hunt_1v1 {
+            (our_val.saturating_mul(2), 8)
         } else if is_1v1_close_rush {
             (our_val, 8)
         } else {
@@ -371,6 +395,7 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
             );
         let can_emit_flank = !is_minor_decoy
             && !is_1v1_close_rush
+            && !(closeout_hunt_1v1 && cluster.members.len() <= 3)
             && (van_can_flank || !ctx.snapshot.friendly_detonators.is_empty());
         let can_emit_scout = van_can_flank
             && ctx.params.enable_scout_decoy
@@ -448,7 +473,9 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
             None => TaskKey::for_tile(SquadTaskKind::PerchOverwatch, ctx.terrain, perch_pos),
         };
         let elev_bonus = ((elev_gain.max(0) * 90) / WORLD_UNITS_PER_CELL).clamp(0, 140);
-        let perch_urgency = if poke_preferred {
+        let perch_urgency = if closeout_hunt_1v1 {
+            200
+        } else if poke_preferred {
             825 + (elev_bonus / 2)
         } else if stage_intruder_pressure > 0 {
             485 + stage_intruder_pressure + (elev_bonus / 2)
@@ -482,7 +509,9 @@ pub(super) fn emit_combat_and_terrain_tasks<W: BotWorldView + ?Sized>(
             }
             None => TaskKey::for_tile(SquadTaskKind::ScreenBetween, ctx.terrain, screen_pos),
         };
-        let screen_urgency = if poke_preferred {
+        let screen_urgency = if closeout_hunt_1v1 {
+            200
+        } else if poke_preferred {
             795
         } else if stage_intruder_pressure > 0 {
             455 + stage_intruder_pressure
@@ -538,9 +567,15 @@ fn is_poke_and_screen_preferred<W: BotWorldView + ?Sized>(
         && strongest_enemy > 0
         && !we_hold_any_objective_flag(ctx.world, ctx.bot_team)
         && i64::from(ctx.snapshot.our_value) * 100 <= i64::from(strongest_enemy) * 48;
+    let in_opening_or_committed_skirmish = ctx.game_plan.is_some_and(|gp| {
+        matches!(gp.phase, GamePhase::OpeningFormUp)
+            || (matches!(gp.phase, GamePhase::SkirmishAndTrade) && gp.is_committed(ctx.tick))
+    });
     if !ctx.params.enable_poke_and_screen
         || ctx.snapshot.our_ranged_value <= 0
         || severe_underdog_1v1
+        || (!in_opening_or_committed_skirmish
+            && is_1v1_overwhelming_closeout(ctx.world, ctx.bot_team, ctx.snapshot))
     {
         return false;
     }
@@ -709,7 +744,14 @@ fn emit_body_count_staging_task<W: BotWorldView + ?Sized>(
         }
     }
 
-    let stage_u = if is_1v1_underdog_all_in(ctx.snapshot, false) {
+    let in_opening_or_committed_skirmish = ctx.game_plan.is_some_and(|gp| {
+        matches!(gp.phase, GamePhase::OpeningFormUp)
+            || (matches!(gp.phase, GamePhase::SkirmishAndTrade) && gp.is_committed(ctx.tick))
+    });
+    let stage_u = if is_1v1_underdog_all_in(ctx.snapshot, false)
+        || (!in_opening_or_committed_skirmish
+            && is_1v1_overwhelming_closeout(ctx.world, ctx.bot_team, ctx.snapshot))
+    {
         180
     } else if force_engage_ranged || combat_stale {
         260
@@ -974,7 +1016,9 @@ fn emit_retreat_safe_task<W: BotWorldView + ?Sized>(
         return;
     }
     let we_hold_obj = we_hold_any_objective_flag(ctx.world, ctx.bot_team);
-    if is_1v1_underdog_all_in(ctx.snapshot, we_hold_obj) {
+    if is_1v1_underdog_all_in(ctx.snapshot, we_hold_obj)
+        || is_1v1_overwhelming_closeout(ctx.world, ctx.bot_team, ctx.snapshot)
+    {
         return;
     }
     if ctx.snapshot.enemy_by_team.len() <= 1

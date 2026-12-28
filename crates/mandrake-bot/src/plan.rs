@@ -141,21 +141,21 @@ impl GamePlan {
 pub fn select_doctrine(rng: &mut BotRng, game_type: i16, enemy_teams: usize) -> GameDoctrine {
     let roll = rng.next_range(0, 100);
     if enemy_teams >= 3 {
-        if roll < 55 {
+        if roll < 28 {
             GameDoctrine::PatientThirdParty
-        } else if roll < 82 {
+        } else if roll < 52 {
             GameDoctrine::HighGroundAnchor
-        } else if roll < 93 {
+        } else if roll < 78 {
             GameDoctrine::WideFlankPincer
         } else {
             GameDoctrine::TempoPush
         }
     } else if enemy_teams >= 2 {
-        if roll < 50 {
+        if roll < 25 {
             GameDoctrine::PatientThirdParty
-        } else if roll < 75 {
+        } else if roll < 50 {
             GameDoctrine::HighGroundAnchor
-        } else if roll < 90 {
+        } else if roll < 77 {
             GameDoctrine::WideFlankPincer
         } else {
             GameDoctrine::TempoPush
@@ -342,7 +342,7 @@ fn is_protect_lead_eligible<W: BotWorldView + ?Sized>(
         world.game_type(),
         GAME_TYPE_BODY_COUNT | GAME_TYPE_KING_OF_THE_HILL | GAME_TYPE_TERRITORIES
     );
-    if !mode_ok || strongest_enemy <= 0 {
+    if !mode_ok || strongest_enemy <= 0 || is_1v1_overwhelming_closeout(world, bot_team, snapshot) {
         return false;
     }
     let late_clock = world.game_state() == 2
@@ -427,6 +427,42 @@ pub fn is_1v1_underdog_all_in(snapshot: &WorldSnapshot, we_hold_objective: bool)
     i64::from(snapshot.our_value) * 100 <= i64::from(strongest_enemy) * 48
         || (non_det_combat_units <= 4
             && i64::from(snapshot.our_value) * 100 <= i64::from(strongest_enemy) * 70)
+}
+
+pub fn is_1v1_overwhelming_closeout<W: BotWorldView + ?Sized>(
+    world: &W,
+    bot_team: i16,
+    snapshot: &WorldSnapshot,
+) -> bool {
+    if snapshot.enemy_by_team.len() != 1 {
+        return false;
+    }
+    let strongest_enemy = snapshot.enemy_by_team.values().copied().max().unwrap_or(0);
+    if strongest_enemy <= 0 {
+        return false;
+    }
+    let we_hold_obj = we_hold_any_objective_flag(world, bot_team);
+    if world.game_type() == GAME_TYPE_KING_OF_THE_HILL {
+        if let Some(lead) = world.team_objective_clock_lead(bot_team) {
+            let uncatchable =
+                world.game_state() == 2 && world.game_timer() > 0 && lead > world.game_timer();
+            if lead > 0 && (we_hold_obj || uncatchable) {
+                return false;
+            }
+        } else if we_hold_obj {
+            return false;
+        }
+    } else if we_hold_obj {
+        return false;
+    }
+    let late_clock = world.game_state() == 2
+        && world.game_time() > 0
+        && world.game_timer() > 0
+        && (world.game_timer() <= world.game_time() / 3 || world.game_timer() <= 3_600);
+    i64::from(snapshot.our_value) >= i64::from(strongest_enemy) * 3
+        || (strongest_enemy <= 400
+            && i64::from(snapshot.our_value) * 100 >= i64::from(strongest_enemy) * 180)
+        || (late_clock && i64::from(snapshot.our_value) >= i64::from(strongest_enemy) * 2)
 }
 
 fn should_play_defensive_hold(
@@ -596,6 +632,16 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         );
         return third_party;
     }
+    let overwhelming_closeout = is_1v1_overwhelming_closeout(world, bot_team, snapshot);
+    if overwhelming_closeout && matches!(plan.phase, GamePhase::ProtectLead) {
+        plan.transition(
+            GamePhase::DecisiveCommit {
+                target_team: nearest_enemy_team,
+            },
+            tick,
+        );
+        return third_party;
+    }
 
     if let Some(opp) = third_party {
         let target_val = snapshot
@@ -687,7 +733,11 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
         if !skip_opening {
             return third_party;
         }
-        let next = if enemy_uphill_hold {
+        let next = if overwhelming_closeout {
+            GamePhase::DecisiveCommit {
+                target_team: nearest_enemy_team,
+            }
+        } else if enemy_uphill_hold {
             GamePhase::SkirmishAndTrade
         } else if should_play_defensive_hold(
             plan.doctrine,
@@ -718,6 +768,24 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
     let body_count_stale = world.game_type() == GAME_TYPE_BODY_COUNT
         && !protect_lead
         && plan.is_combat_stale(tick, stale_window);
+    let koth_behind_or_tied = world.team_objective_clock_lead(bot_team).map_or(
+        plan.koth_our_hold_ticks <= plan.koth_enemy_hold_ticks,
+        |lead| lead <= 0,
+    );
+    let koth_total_enemy_val: i32 = snapshot.enemy_by_team.values().copied().sum();
+    let koth_uncontested_stale = world.game_type() == GAME_TYPE_KING_OF_THE_HILL
+        && active_enemy_teams == 1
+        && !protect_lead
+        && plan
+            .koth_uncontested_since_tick
+            .is_some_and(|since| tick.saturating_sub(since) > KOTH_STALEMATE_TICKS)
+        && (koth_behind_or_tied || snapshot.our_value >= koth_total_enemy_val);
+    let koth_behind_or_unheld_stale = world.game_type() == GAME_TYPE_KING_OF_THE_HILL
+        && active_enemy_teams == 1
+        && !protect_lead
+        && plan.is_combat_stale(tick, KOTH_STALEMATE_TICKS)
+        && (!we_hold_any_objective_flag(world, bot_team) || koth_behind_or_tied);
+    let koth_stale = koth_uncontested_stale || koth_behind_or_unheld_stale;
     let lmoth_enemy_held_long = world.game_type() == GAME_TYPE_LAST_MAN_ON_THE_HILL
         && plan.koth_enemy_hold_ticks >= LMOTH_ENEMY_HOLD_CONTEST_TICKS
         && (healthy_enemy_team_count(snapshot) <= 2
@@ -740,7 +808,9 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
                 snapshot.army_center.0 - anchor.0,
                 snapshot.army_center.1 - anchor.1,
             );
-            if !committed && (body_count_stale || lmoth_contest_ready) {
+            if !committed
+                && (overwhelming_closeout || body_count_stale || koth_stale || lmoth_contest_ready)
+            {
                 plan.transition(
                     GamePhase::DecisiveCommit {
                         target_team: nearest_enemy_team,
@@ -769,7 +839,9 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
             if !committed {
                 if protect_lead {
                     plan.transition(GamePhase::ProtectLead, tick);
-                } else if body_count_stale
+                } else if overwhelming_closeout
+                    || body_count_stale
+                    || koth_stale
                     || lmoth_enemy_held_long
                     || (lmoth_contest_ready && !enemy_uphill_hold)
                 {
@@ -831,7 +903,9 @@ pub fn update_game_plan<W: BotWorldView + ?Sized>(
             } else if !committed {
                 if protect_lead && plan.doctrine != GameDoctrine::TempoPush {
                     plan.transition(GamePhase::ProtectLead, tick);
-                } else if !body_count_stale
+                } else if !overwhelming_closeout
+                    && !body_count_stale
+                    && !koth_stale
                     && (enemy_uphill_hold
                         || (strongest_enemy > 0
                             && i64::from(snapshot.our_value) * 100
@@ -879,5 +953,36 @@ mod tests {
         gp.last_unreturned_loss_tick = Some(100);
         assert!(gp.took_recent_unreturned_loss(100 + UNRETURNED_LOSS_WINDOW_TICKS, 450));
         assert!(!gp.took_recent_unreturned_loss(100 + UNRETURNED_LOSS_WINDOW_TICKS + 1, 450));
+    }
+
+    #[test]
+    fn ffa_doctrine_distribution_balances_aggressive_and_defensive_rolls() {
+        for enemy_teams in [2usize, 3, 4] {
+            let mut counts: BTreeMap<GameDoctrine, usize> = BTreeMap::new();
+            let samples = 400usize;
+            for seed in 0..samples {
+                let mut rng = BotRng::new(0x5eed_0000 + seed as u32, (seed & 0xff) as u8);
+                *counts
+                    .entry(select_doctrine(&mut rng, GAME_TYPE_BODY_COUNT, enemy_teams))
+                    .or_insert(0) += 1;
+            }
+            let aggressive = counts.get(&GameDoctrine::TempoPush).copied().unwrap_or(0)
+                + counts
+                    .get(&GameDoctrine::WideFlankPincer)
+                    .copied()
+                    .unwrap_or(0);
+            let patient = counts
+                .get(&GameDoctrine::PatientThirdParty)
+                .copied()
+                .unwrap_or(0);
+            assert!(
+                aggressive >= (samples * 38) / 100 && aggressive <= (samples * 62) / 100,
+                "enemy_teams={enemy_teams} should roll ~45-50% aggressive doctrines, got {aggressive}/{samples} ({counts:?})"
+            );
+            assert!(
+                patient <= (samples * 38) / 100,
+                "enemy_teams={enemy_teams} must not over-roll PatientThirdParty, got {patient}/{samples} ({counts:?})"
+            );
+        }
     }
 }
