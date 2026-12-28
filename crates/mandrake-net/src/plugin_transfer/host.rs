@@ -148,6 +148,13 @@ impl PeerPluginHostState {
             .unwrap_or_else(|e| e.into_inner()) = filtered;
     }
 
+    pub fn active_plugins(&self) -> Vec<HostSharedPlugin> {
+        self.active_plugins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
     }

@@ -278,7 +278,10 @@ fn a_joiner_whose_record_says_net_id_0_is_heard_as_its_own_index() {
         i32::from(b)
     );
     g.clear();
-    assert!(g.joiner(b).send_command(3, vec![1, 2]));
+    assert!(g.joiner(b).send_command(
+        3,
+        vec![0, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 0, 4, 0],
+    ));
     g.pump(1_100);
     g.pump(1_110);
     for id in [0, a, b] {
@@ -336,7 +339,10 @@ fn a_tfl_host_and_a_tfl_joiner_play_and_the_other_games_joiner_is_refused() {
     );
 
     g.clear();
-    assert!(g.joiner(a).send_command(3, vec![1, 2]));
+    assert!(g.joiner(a).send_command(
+        3,
+        vec![0, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 0, 4, 0],
+    ));
     assert!(g.host.local_mut().send_command(4, vec![3, 4]));
     g.pump(1_100);
     g.pump(1_110);

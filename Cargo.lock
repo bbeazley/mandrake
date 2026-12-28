@@ -1728,6 +1728,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mandrake-host"
+version = "0.8.3"
+dependencies = [
+ "mandrake-bot",
+ "mandrake-common",
+ "mandrake-conf",
+ "mandrake-m3-in-m2",
+ "mandrake-m3-sim",
+ "mandrake-net",
+ "mandrake-rec",
+ "mandrake-session",
+ "mandrake-sim",
+ "mandrake-tag",
+ "mandrake-tfl-sim",
+]
+
+[[package]]
 name = "mandrake-launcher"
 version = "0.8.3"
 dependencies = [

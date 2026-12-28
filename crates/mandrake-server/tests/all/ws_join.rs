@@ -111,7 +111,10 @@ fn a_joiner_over_a_websocket_joins_and_plays_through_the_proxy() {
         e,
         Event::AllSynced { .. }
     )));
-    assert!(web.joiner.send_command(16, vec![1, 2, 3]));
+    assert!(
+        web.joiner
+            .send_command(16, mandrake_net::client::DEFAULT_FORMATION.to_vec())
+    );
     assert!(step(&mut host, &mut web, &|e| matches!(
         e,
         Event::Commands { commands, .. } if commands.iter().any(|c| c.kind == 16 && c.player == 1)

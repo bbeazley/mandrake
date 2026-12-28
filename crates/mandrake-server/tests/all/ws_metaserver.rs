@@ -542,7 +542,11 @@ target = "127.0.0.1:3453"
     assert!(step(&mut host, &mut client, &mut now_ms, &|e| {
         matches!(e, Event::AllSynced { .. })
     }));
-    assert!(client.joiner.send_command(16, vec![1, 2, 3]));
+    assert!(
+        client
+            .joiner
+            .send_command(16, mandrake_net::client::DEFAULT_FORMATION.to_vec())
+    );
     assert!(step(&mut host, &mut client, &mut now_ms, &|e| {
         matches!(
             e,

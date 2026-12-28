@@ -10,6 +10,14 @@ pub fn is_bot_record(p: &crate::player_data::PlayerData) -> bool {
     p.field_22 == BOT_MARK
 }
 
+pub fn is_client_record(p: &crate::player_data::PlayerData) -> bool {
+    p.field_22 == CLIENT_MARK
+}
+
+pub fn is_mandrake_host_record(p: &crate::player_data::PlayerData) -> bool {
+    p.field_22 == SERVER_MARK || p.field_22 == CLIENT_MARK
+}
+
 pub mod kind {
     pub const HELLO: u16 = 0x40;
     pub const OWNER: u16 = 0x41;
@@ -166,5 +174,28 @@ mod tests {
         assert!(Ours::decode(kind::DOWNLOADS, b"http://x/").is_err());
         let long = [vec![b'a'; DOWNLOADS_URL_MAX + 1], vec![0]].concat();
         assert!(Ours::decode(kind::DOWNLOADS, &long).is_err());
+    }
+
+    #[test]
+    fn record_markers_identify_bot_client_and_mandrake_host_records() {
+        let mut plain = crate::player_data::PlayerData::new(b"Plain", b"Team", [0; 8]);
+        assert!(!is_bot_record(&plain));
+        assert!(!is_client_record(&plain));
+        assert!(!is_mandrake_host_record(&plain));
+
+        plain.field_22 = CLIENT_MARK;
+        assert!(!is_bot_record(&plain));
+        assert!(is_client_record(&plain));
+        assert!(is_mandrake_host_record(&plain));
+
+        plain.field_22 = SERVER_MARK;
+        assert!(!is_bot_record(&plain));
+        assert!(!is_client_record(&plain));
+        assert!(is_mandrake_host_record(&plain));
+
+        plain.field_22 = BOT_MARK;
+        assert!(is_bot_record(&plain));
+        assert!(!is_client_record(&plain));
+        assert!(!is_mandrake_host_record(&plain));
     }
 }

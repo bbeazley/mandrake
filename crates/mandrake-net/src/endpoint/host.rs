@@ -246,6 +246,7 @@ pub struct Host {
     advertising: bool,
     after_game_ids: Option<Vec<u8>>,
     dedicated: bool,
+    peer_hardened: bool,
     closed: bool,
     midgame: Midgame,
     saved: Option<SavedGame>,
@@ -526,6 +527,7 @@ impl Host {
             advertising: true,
             after_game_ids: None,
             dedicated,
+            peer_hardened: true,
             closed: false,
             midgame: Midgame::default(),
             saved: None,
@@ -547,6 +549,14 @@ impl Host {
 
     pub fn is_dedicated(&self) -> bool {
         self.dedicated
+    }
+
+    pub fn is_peer_hardened(&self) -> bool {
+        self.peer_hardened
+    }
+
+    pub fn set_peer_hardened(&mut self, hardened: bool) {
+        self.peer_hardened = hardened;
     }
 
     fn hides_server_from(&self, id: u8) -> bool {
@@ -991,7 +1001,7 @@ impl Host {
     }
 
     fn route(&mut self, from: u8, mut m: Message, now_ms: u64) {
-        if self.dedicated && from != HOST_NET_ID && m.to != TO_HOST && !dedicated_allows(&m) {
+        if self.peer_hardened && from != HOST_NET_ID && m.to != TO_HOST && !dedicated_allows(&m) {
             if self.topology.player(from).is_some() {
                 self.events.push(HostEvent::NotRelayed {
                     from,
@@ -1004,7 +1014,7 @@ impl Host {
         if m.to != TO_HOST && self.topology.player(from).is_none() {
             return;
         }
-        if self.dedicated
+        if self.peer_hardened
             && from != HOST_NET_ID
             && m.to != TO_HOST
             && let Body::Chat(chat) = &m.body
@@ -1044,7 +1054,7 @@ impl Host {
                             chat: chat.clone(),
                         });
                     }
-                    if !(self.dedicated
+                    if !(self.peer_hardened
                         && from != HOST_NET_ID
                         && is_private_server_command_chat(chat))
                     {
@@ -1068,7 +1078,7 @@ impl Host {
             Body::PlayerDataChanged { id, player_data } if joined => {
                 let own = id == u16::from(from);
                 let changed = match u8::try_from(id) {
-                    Ok(net_id) if self.dedicated && from != HOST_NET_ID && !own => self
+                    Ok(net_id) if self.peer_hardened && from != HOST_NET_ID && !own => self
                         .topology
                         .team_ended(from, net_id, &player_data)
                         .map(|out| (net_id, out)),
@@ -1081,12 +1091,12 @@ impl Host {
                 if let Some((net_id, out)) = changed {
                     self.send_all(out);
                     self.events.push(HostEvent::PlayerChanged { id: net_id });
-                } else if self.dedicated && from != HOST_NET_ID && !own {
+                } else if self.peer_hardened && from != HOST_NET_ID && !own {
                     self.events.push(HostEvent::RecordRefused { from, id });
                 }
             }
             Body::Command(c) if joined => {
-                if self.dedicated && from != HOST_NET_ID {
+                if self.peer_hardened && from != HOST_NET_ID {
                     let wire_len = crate::wire::HEADER_SIZE
                         + crate::wire::COMMAND_HEADER_SIZE
                         + c.payload.len();
@@ -2225,6 +2235,292 @@ mod tests {
             assert_eq!(d.team, crate::player_data::NONE);
             assert_eq!(d.team_locked, 1);
             assert_eq!(d.ready, 1);
+        }
+    }
+
+    #[test]
+    fn client_host_enforces_peer_hardening_and_whisper_suppression_while_keeping_player_zero_visible()
+     {
+        for kind in [GameKind::Myth2, GameKind::Tfl, GameKind::Myth3] {
+            let mut parameters = crate::game_description::GameParameters::read(
+                &[0; crate::game_description::PARAMETERS_SIZE],
+            );
+            parameters.max_players = 8;
+            parameters.options = game_options::TEAMS;
+            parameters.mesh = *b"wabe";
+            parameters.version = match kind {
+                GameKind::Myth2 => u32::from(crate::player_data::GAMEPLAY_VERSION),
+                GameKind::Tfl => crate::game_kind::TFL_GAMEPLAY_VERSION,
+                GameKind::Myth3 => crate::game_kind::M3_GAMEPLAY_VERSION,
+            };
+            let desc = GameDescription {
+                parameters,
+                plugins: crate::game_description::PluginList::default(),
+                foundation_checksum: 0,
+                field_230: 0,
+                flags: 0,
+                player_count: 1,
+                game_name: b"ClientHost".to_vec(),
+                map_name: Vec::new(),
+            };
+            let mut host_pd = PlayerData::new(b"HostPlayer", b"HostTeam", [0; 8]);
+            host_pd.field_22 = CLIENT_MARK;
+            if kind == GameKind::Tfl {
+                host_pd.version = crate::player_data::TFL_PLAYER_VERSION;
+                host_pd.build = crate::player_data::TFL_BUILD_NUMBER;
+            } else if kind == GameKind::Myth3 {
+                host_pd.version = crate::player_data::M3_PLAYER_VERSION;
+                host_pd.build = crate::player_data::M3_BUILD_NUMBER;
+            }
+            let mode = HostMode::LAN.with_kind(kind);
+            let mut host = Host::new_with_mode(
+                HostOptions {
+                    player: JoinRequest {
+                        name: b"HostPlayer".to_vec(),
+                        password: Vec::new(),
+                        player: host_pd,
+                    },
+                    password: Vec::new(),
+                    description: desc,
+                },
+                mode,
+                3453,
+                0,
+            );
+            assert!(!host.is_dedicated());
+            assert!(host.is_peer_hardened());
+            let _ = host.poll(0);
+
+            let guest_id = host.accept().unwrap();
+            let mut guest_pd = PlayerData::new(b"Guest", b"GuestTeam", [0; 8]);
+            guest_pd.net_id = i32::from(guest_id);
+            if kind == GameKind::Tfl {
+                guest_pd.version = crate::player_data::TFL_PLAYER_VERSION;
+                guest_pd.build = crate::player_data::TFL_BUILD_NUMBER;
+            } else if kind == GameKind::Myth3 {
+                guest_pd.version = crate::player_data::M3_PLAYER_VERSION;
+                guest_pd.build = crate::player_data::M3_BUILD_NUMBER;
+            }
+            let mut guest = Joiner::new_as(
+                kind,
+                JoinRequest {
+                    name: b"Guest".to_vec(),
+                    password: Vec::new(),
+                    player: guest_pd,
+                },
+                3454,
+                0,
+            );
+            host.receive(guest_id, &guest.take_outgoing());
+            let _ = host.poll(10);
+            guest.receive(&host.take_outgoing(guest_id));
+            let _ = guest.poll(10);
+            assert!(!host.server_hidden_from(guest_id));
+            let listed_ids: Vec<u16> = guest.players().iter().map(|p| p.id).collect();
+            assert_eq!(listed_ids, vec![0, u16::from(guest_id)]);
+
+            if kind == GameKind::Tfl {
+                let stock_id = host.accept().unwrap();
+                let stock_pd = PlayerData::new(b"Stock15", b"Team", [0; 8]);
+                let mut stock = Joiner::new_as(
+                    GameKind::Myth2,
+                    JoinRequest {
+                        name: b"Stock15".to_vec(),
+                        password: Vec::new(),
+                        player: stock_pd,
+                    },
+                    3455,
+                    15,
+                );
+                host.receive(stock_id, &stock.take_outgoing());
+                let _ = host.poll(20);
+                stock.receive(&host.take_outgoing(stock_id));
+                let _ = stock.poll(20);
+                assert!(!host.server_hidden_from(stock_id));
+                let stock_listed: Vec<u16> = stock.players().iter().map(|p| p.id).collect();
+                assert!(stock_listed.contains(&0));
+                host.kick(stock_id);
+                let _ = host.poll(25);
+                guest.receive(&host.take_outgoing(guest_id));
+                let _ = guest.poll(25);
+            }
+
+            let _ = host.take_events();
+            let spoof_relay = kind
+                .encode(&Message::new(
+                    TO_ALL,
+                    guest_id,
+                    Body::Ours(Ours::Downloads(b"http://spoof.invalid/".to_vec())),
+                ))
+                .unwrap();
+            host.receive(guest_id, &spoof_relay);
+            let _ = host.poll(30);
+            let ev = host.take_events();
+            assert!(
+                ev.contains(&HostEvent::NotRelayed {
+                    from: guest_id,
+                    to: TO_ALL,
+                    kind: crate::ours::kind::DOWNLOADS,
+                }),
+                "{kind:?}: expected NotRelayed, got {ev:?}"
+            );
+
+            let mut spoof_host = host.topology().player(HOST_NET_ID).unwrap().data.clone();
+            spoof_host.appearance.name[0] = b'X';
+            let record_spoof = kind
+                .encode(&Message::new(
+                    TO_HOST,
+                    guest_id,
+                    Body::PlayerDataChanged {
+                        id: u16::from(HOST_NET_ID),
+                        player_data: spoof_host.to_bytes().to_vec(),
+                    },
+                ))
+                .unwrap();
+            host.receive(guest_id, &record_spoof);
+            let _ = host.poll(40);
+            let ev = host.take_events();
+            assert!(
+                ev.contains(&HostEvent::RecordRefused {
+                    from: guest_id,
+                    id: u16::from(HOST_NET_ID),
+                }),
+                "{kind:?}: expected RecordRefused, got {ev:?}"
+            );
+
+            for cmd_line in [
+                b".bot 2".as_slice(),
+                b".mode koth".as_slice(),
+                b".map 85gi".as_slice(),
+                b".help".as_slice(),
+            ] {
+                assert!(guest.chat(ChatTo::Player(0), cmd_line));
+                host.receive(guest_id, &guest.take_outgoing());
+                let mut local_events = host.poll(50);
+                let host_events = host.take_events();
+                local_events.extend(host.poll(51));
+                assert!(
+                    !local_events.iter().any(|e| matches!(e, Event::Chat { .. })),
+                    "{kind:?}: private server command whisper {:?} must not echo into host local chat",
+                    String::from_utf8_lossy(cmd_line)
+                );
+                assert!(
+                    host_events.iter().any(|e| matches!(
+                        e,
+                        HostEvent::Chat { from, chat }
+                            if *from == guest_id && crate::player_data::until_nul(&chat.text) == cmd_line
+                    )),
+                    "{kind:?}: HostEvent::Chat must still be emitted for {:?}",
+                    String::from_utf8_lossy(cmd_line)
+                );
+                let _ = host.take_events();
+            }
+
+            assert!(guest.chat(ChatTo::Player(0), b"hello host"));
+            host.receive(guest_id, &guest.take_outgoing());
+            let mut local_events = host.poll(60);
+            local_events.extend(host.poll(61));
+            assert!(
+                local_events.iter().any(|e| matches!(
+                    e,
+                    Event::Chat { chat, .. }
+                        if crate::player_data::until_nul(&chat.text) == b"hello host"
+                )),
+                "{kind:?}: normal whisper to player 0 must reach host local chat"
+            );
+            let _ = host.take_events();
+
+            let prestart_cmd = Message::new(
+                TO_HOST,
+                guest_id,
+                Body::Command(Command {
+                    tick: 0,
+                    kind: 2,
+                    player: 0xff,
+                    payload: vec![0, 0, 0, 0, 0, 0],
+                }),
+            )
+            .encode()
+            .unwrap();
+            host.receive(guest_id, &prestart_cmd);
+            let _ = host.poll(70);
+            assert!(
+                host.take_events().contains(&HostEvent::CommandRefused {
+                    from: guest_id,
+                    kind: 2,
+                }),
+                "{kind:?}: command before game start must be refused"
+            );
+
+            let _ = guest.set_ready(true);
+            host.receive(guest_id, &guest.take_outgoing());
+            let _ = host.poll(80);
+            host.start(0x1234);
+            host.begin_barrier(BarrierKind::Start);
+            let _ = host.poll(90);
+            guest.receive(&host.take_outgoing(guest_id));
+            let _ = guest.poll(90);
+            assert!(guest.loaded());
+            assert!(host.local_mut().loaded());
+            host.receive(guest_id, &guest.take_outgoing());
+            let _ = host.poll(100);
+            let _ = host.poll(110);
+            guest.receive(&host.take_outgoing(guest_id));
+            let _ = guest.poll(110);
+            assert!(host.server().is_running());
+
+            match kind {
+                GameKind::Myth2 => {
+                    let g = guest.new_game_data().unwrap().unwrap();
+                    assert!(!g.0.is_empty());
+                }
+                GameKind::Tfl => {
+                    let g = guest.tfl_new_game().unwrap().unwrap();
+                    assert_eq!(g.players.len(), 2);
+                    assert!(g.players.iter().any(|p| p.net_id == 0));
+                }
+                GameKind::Myth3 => {
+                    let g = guest.m3_new_game().unwrap().unwrap();
+                    assert_eq!(g.players.len(), 2);
+                    let p0 = g.players.iter().find(|p| p.net_id == 0).unwrap();
+                    assert!(!p0.is_observer());
+                }
+            }
+
+            let _ = host.take_events();
+            let bad_cmd = Message::new(
+                TO_HOST,
+                guest_id,
+                Body::Command(Command {
+                    tick: 0,
+                    kind: 2,
+                    player: 0xff,
+                    payload: vec![0, 0],
+                }),
+            )
+            .encode()
+            .unwrap();
+            host.receive(guest_id, &bad_cmd);
+            let _ = host.poll(120);
+            assert!(
+                host.take_events().contains(&HostEvent::CommandRefused {
+                    from: guest_id,
+                    kind: 2,
+                }),
+                "{kind:?}: malformed in-game command must be refused on client host"
+            );
+
+            host.set_peer_hardened(false);
+            assert!(!host.is_peer_hardened());
+            host.receive(guest_id, &bad_cmd);
+            let _ = host.poll(130);
+            assert!(
+                !host
+                    .take_events()
+                    .iter()
+                    .any(|e| matches!(e, HostEvent::CommandRefused { .. })),
+                "{kind:?}: disabling peer_hardened skips command hardening"
+            );
         }
     }
 }
