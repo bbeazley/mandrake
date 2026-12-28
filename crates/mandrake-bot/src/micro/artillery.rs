@@ -124,6 +124,7 @@ pub(super) fn handle_friendly_fire_gate_and_artillery<
                     && lead_dist >= WORLD_UNITS_PER_CELL
                     && impact_dist >= profile.min_range
                     && impact_dist <= profile.max_range
+                    && !is_self_blast_unsafe(art_pos, impact, &profile, ff_margin_wu)
                     && !(check_wet && is_impact_wet_with_roll(world, art_pos, impact))
                     && !artillery_corridor_blocked(
                         world, bot_team, art_idx, art_pos, impact, &profile,
@@ -292,11 +293,25 @@ fn clamp_point_to_range(origin: (i32, i32), pt: (i32, i32), max_range: i32) -> (
 }
 
 fn effective_artillery_ff_margin_wu(profile: &UnitProfile, params: &BotParams) -> i32 {
+    let base = params
+        .ff_margin_wu
+        .max(WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 4);
     if profile.homing_explosive {
-        params.ff_margin_wu.saturating_add(2 * WORLD_UNITS_PER_CELL)
+        base.saturating_add(2 * WORLD_UNITS_PER_CELL)
     } else {
-        params.ff_margin_wu
+        base
     }
+}
+
+fn is_self_blast_unsafe(
+    art_pos: (i32, i32),
+    impact: (i32, i32),
+    profile: &UnitProfile,
+    ff_margin_wu: i32,
+) -> bool {
+    profile.blast_radius > 0
+        && distance2d(art_pos.0 - impact.0, art_pos.1 - impact.1)
+            <= profile.blast_radius + ff_margin_wu.max(WORLD_UNITS_PER_CELL / 2)
 }
 
 fn artillery_corridor_radius_wu(profile: &UnitProfile) -> i32 {
@@ -498,6 +513,9 @@ fn find_best_edge_blast_point_view<W: BotWorldView + ?Sized>(
                 if pt_dist < profile.min_range || pt_dist > profile.max_range {
                     continue;
                 }
+                if is_self_blast_unsafe(art_pos, pt, profile, ff_margin_wu) {
+                    continue;
+                }
                 if check_wet && is_impact_wet_with_roll(world, art_pos, pt) {
                     continue;
                 }
@@ -651,6 +669,9 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
         if profile.homing_explosive {
             return true;
         }
+        if is_self_blast_unsafe(art.position, art.attack_location, profile, ff_margin_wu) {
+            return true;
+        }
         if check_wet && is_impact_wet_with_roll(world, art.position, art.attack_location) {
             return true;
         }
@@ -689,6 +710,9 @@ fn is_active_artillery_aim_unsafe<W: BotWorldView + ?Sized>(
             target_unit.velocity,
             profile.projectile_speed,
         );
+        if is_self_blast_unsafe(art.position, impact, profile, ff_margin_wu) {
+            return true;
+        }
         if check_wet && is_impact_wet_with_roll(world, art.position, impact) {
             return true;
         }
@@ -745,7 +769,8 @@ fn unsafe_auto_engage_enemy_pos<W: BotWorldView + ?Sized>(
         enemy.velocity,
         profile.projectile_speed,
     );
-    let is_unsafe = (check_wet && is_impact_wet_with_roll(world, art.position, impact))
+    let is_unsafe = is_self_blast_unsafe(art.position, impact, profile, ff_margin_wu)
+        || (check_wet && is_impact_wet_with_roll(world, art.position, impact))
         || artillery_corridor_blocked(world, bot_team, art_idx, art.position, impact, profile)
         || friendly_fire_score_projected_view(
             world,
@@ -851,6 +876,9 @@ pub fn find_best_safe_artillery_target_view<W: BotWorldView + ?Sized>(
             enemy.velocity,
             profile.projectile_speed,
         );
+        if is_self_blast_unsafe(art_pos, impact, profile, ff_margin_wu) {
+            continue;
+        }
         let impact_wet = check_wet && is_impact_wet_with_roll(world, art_pos, impact);
         if impact_wet && params.wet_dud_penalty >= 2_000 {
             continue;

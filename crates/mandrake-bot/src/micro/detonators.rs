@@ -17,6 +17,8 @@ use crate::strategy::{
 use crate::terrain::{MediaDepth, PathOptions, TerrainGrid};
 use crate::world::{BotCommandEncoder, BotWorldView};
 
+const DETONATOR_ALLY_LEAD_TICKS: i32 = 12;
+
 struct DetonatorEscapeQuery<'a> {
     det_pos: (i32, i32),
     friendly_center: (i32, i32),
@@ -119,13 +121,27 @@ pub(super) fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandE
             } else if u.is_friendly_or_allied_present(world, bot_team) {
                 let p = roles.unit_profile(world, idx);
                 let val = u.combat_value(&p);
+                let ff_val = p.unit_weight.max(val);
+                let d_ally = if u.velocity != (0, 0) {
+                    let proj = (
+                        u.position
+                            .0
+                            .saturating_add(u.velocity.0.saturating_mul(DETONATOR_ALLY_LEAD_TICKS)),
+                        u.position
+                            .1
+                            .saturating_add(u.velocity.1.saturating_mul(DETONATOR_ALLY_LEAD_TICKS)),
+                    );
+                    point_to_segment_distance(det.position, u.position, proj)
+                } else {
+                    d
+                };
                 if p.role != UnitRole::Detonator {
                     has_other_friendly_or_allied_non_det = true;
                     all_friendly_non_det_positions.push(u.position);
-                    if d <= blast {
-                        core_friendly_val = core_friendly_val.saturating_add(val);
-                    } else if d <= fringe_outer {
-                        fringe_friendly_val = fringe_friendly_val.saturating_add(val);
+                    if d_ally <= blast {
+                        core_friendly_val = core_friendly_val.saturating_add(ff_val);
+                    } else if d_ally <= fringe_outer {
+                        fringe_friendly_val = fringe_friendly_val.saturating_add(ff_val);
                     }
                     if d <= safe_clearance {
                         let w = i64::from(val.max(1));
@@ -139,6 +155,9 @@ pub(super) fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandE
                     }
                 } else {
                     has_other_friendly_or_allied_det = true;
+                    if d_ally <= blast {
+                        core_friendly_val = core_friendly_val.saturating_add(ff_val);
+                    }
                 }
             }
         }
@@ -159,8 +178,8 @@ pub(super) fn handle_detonator_specials<W: BotWorldView + ?Sized, E: BotCommandE
                 && (det.health < det.max_health || enemy_swinging_close);
             let last_stand = (det.hp_percent() <= 55 || melee_pinned)
                 && enemy_eff >= cost
-                && core_ff * 3 <= enemy_eff
-                && weighted_ff * 2 < enemy_eff;
+                && core_ff * 4 <= enemy_eff
+                && weighted_ff * 3 <= enemy_eff;
             let etiquette_concede_pop = !world.is_pre_game()
                 && det_profile.self_detonation_untargeted
                 && snapshot.friendly_detonators.len() == 1

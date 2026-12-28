@@ -4,26 +4,30 @@ use mandrake_rec::{CommandPacket, WORLD_UNITS_PER_CELL};
 use mandrake_sim::engine_move::distance2d;
 
 use super::artillery::{has_friendly_in_firing_corridor_view, is_impact_wet_with_roll};
-use super::ballistics::{friendly_fire_score_with_weights_view, projected_impact_point_view};
-use super::evasion::radial_step_away;
+use super::ballistics::{friendly_fire_score_projected_view, projected_impact_point_view};
+use super::evasion::{point_to_segment_distance, radial_step_away};
 use super::focus_fire::{enemy_ball_carrier_bonus, enemy_vip_bonus};
 use super::kiting::choose_best_kite_destination;
 use super::{
-    ActiveWightPop, COMBAT_SPECIAL_COOLDOWN_TICKS, HEAL_TARGET_RESERVATION_TICKS,
-    HEALER_SPECIAL_COOLDOWN_TICKS, KITE_MOVE_PROTECT_TICKS, MicroTickCtx,
-    RANGED_FOCUS_SWITCH_COOLDOWN_TICKS, SATCHEL_RETREAT_DELAY_TICKS, SATCHEL_TRAP_COOLDOWN_TICKS,
-    SCAVENGE_EXPLOSIVE_PRIORITY_THRESHOLD, SCAVENGED_CLOSE_IN_COOLDOWN_TICKS,
-    SCAVENGED_CLOSE_IN_DEST_HYSTERESIS_TICKS, SCAVENGED_CLOSE_IN_MAX_DIST_WU,
-    SCAVENGED_EQUIP_COOLDOWN_TICKS, SCAVENGED_USE_COOLDOWN_TICKS, SPECIAL_COOLDOWN_TICKS,
-    SPECIAL_ORDER_PROTECT_TICKS, SatchelRetreat, WIGHT_POP_CARRIER_MAX_RECRUIT_DIST_WU,
-    WIGHT_POP_CARRIER_STAGE_DIST_WU, WIGHT_POP_ENEMY_ABORT_DIST_WU, WIGHT_POP_MAX_CARRIERS,
-    WIGHT_POP_OPENING_SECS, WIGHT_POP_SCOOP_MAX_SECS, WIGHT_POP_SCOOP_SETTLE_SECS,
+    ActiveWightPop, COMBAT_SPECIAL_COOLDOWN_TICKS, FRIENDLY_DETONATOR_FF_MIN_VALUE,
+    HEAL_TARGET_RESERVATION_TICKS, HEALER_SPECIAL_COOLDOWN_TICKS, KITE_MOVE_PROTECT_TICKS,
+    MicroTickCtx, RANGED_FOCUS_SWITCH_COOLDOWN_TICKS, SATCHEL_RETREAT_DELAY_TICKS,
+    SATCHEL_TRAP_COOLDOWN_TICKS, SCAVENGE_EXPLOSIVE_PRIORITY_THRESHOLD,
+    SCAVENGED_CLOSE_IN_COOLDOWN_TICKS, SCAVENGED_CLOSE_IN_DEST_HYSTERESIS_TICKS,
+    SCAVENGED_CLOSE_IN_MAX_DIST_WU, SCAVENGED_EQUIP_COOLDOWN_TICKS, SCAVENGED_USE_COOLDOWN_TICKS,
+    SPECIAL_COOLDOWN_TICKS, SPECIAL_ORDER_PROTECT_TICKS, SatchelRetreat,
+    WIGHT_POP_CARRIER_MAX_RECRUIT_DIST_WU, WIGHT_POP_CARRIER_STAGE_DIST_WU,
+    WIGHT_POP_ENEMY_ABORT_DIST_WU, WIGHT_POP_MAX_CARRIERS, WIGHT_POP_OPENING_SECS,
+    WIGHT_POP_SCOOP_MAX_SECS, WIGHT_POP_SCOOP_SETTLE_SECS,
 };
 use crate::commands::{GENERAL_SPECIAL, TARGET_FLAG_SPECIAL};
 use crate::params::BotParams;
 use crate::roles::{DEFAULT_PROJECTILE_SPEED_WU, RoleCache, UnitRole};
 use crate::strategy::GAME_TYPE_ASSASSIN;
 use crate::world::{BotCommandEncoder, BotWorldView, HealerAction, UnitSpecialAction};
+
+const SATCHEL_ALLY_LEAD_TICKS: i32 = 20;
+const UNTARGETED_SPECIAL_ALLY_LEAD_TICKS: i32 = 12;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SpecialWeaponSpec {
@@ -705,13 +709,27 @@ pub(super) fn handle_satchel_traps<W: BotWorldView + ?Sized, E: BotCommandEncode
             continue;
         }
 
-        let safe_radius = blast_radius + WORLD_UNITS_PER_CELL;
+        let safe_radius = blast_radius + params.ff_margin_wu.max(WORLD_UNITS_PER_CELL);
         let friendly_in_blast = (0..world.unit_count()).any(|idx| {
             idx != u_idx
                 && world.unit(idx).is_some_and(|other| {
-                    other.is_friendly_or_allied_present(world, bot_team)
-                        && distance2d(other.position.0 - drop_pos.0, other.position.1 - drop_pos.1)
-                            <= safe_radius
+                    if !other.is_friendly_or_allied_present(world, bot_team) {
+                        return false;
+                    }
+                    let d_ally = if other.velocity != (0, 0) {
+                        let proj = (
+                            other.position.0.saturating_add(
+                                other.velocity.0.saturating_mul(SATCHEL_ALLY_LEAD_TICKS),
+                            ),
+                            other.position.1.saturating_add(
+                                other.velocity.1.saturating_mul(SATCHEL_ALLY_LEAD_TICKS),
+                            ),
+                        );
+                        point_to_segment_distance(drop_pos, other.position, proj)
+                    } else {
+                        distance2d(other.position.0 - drop_pos.0, other.position.1 - drop_pos.1)
+                    };
+                    d_ally <= safe_radius
                 })
         });
         if friendly_in_blast {
@@ -1543,11 +1561,13 @@ fn find_scavenged_close_in_position<W: BotWorldView + ?Sized>(
         if check_wet && world.is_point_wet_for_explosives(enemy.position) {
             continue;
         }
-        let ff = friendly_fire_score_with_weights_view(
+        let ff = friendly_fire_score_projected_view(
             world,
             roles,
             bot_team,
+            shooter_pos,
             enemy.position,
+            spec.projectile_speed.max(DEFAULT_PROJECTILE_SPEED_WU),
             blast_radius_wu,
             params.ff_margin_wu,
             params.ff_ally_weight_pct,
@@ -1649,11 +1669,13 @@ pub(super) fn find_best_safe_special_target<W: BotWorldView + ?Sized>(
             {
                 continue;
             }
-            let score = friendly_fire_score_with_weights_view(
+            let score = friendly_fire_score_projected_view(
                 world,
                 roles,
                 bot_team,
+                shooter_pos,
                 impact,
+                projectile_speed.max(DEFAULT_PROJECTILE_SPEED_WU),
                 blast_radius_wu,
                 params.ff_margin_wu,
                 params.ff_ally_weight_pct,
@@ -1755,12 +1777,38 @@ fn evaluate_untargeted_special<W: BotWorldView + ?Sized>(
             let p = roles.unit_profile(world, idx);
             enemy_value = enemy_value.saturating_add(u.combat_value(&p));
             enemy_count += 1;
-        } else if friendly_fire_hazard
-            && d <= ally_radius
-            && u.is_friendly_or_allied_present(world, bot_team)
-        {
-            let p = roles.unit_profile(world, idx);
-            friendly_value = friendly_value.saturating_add(u.combat_value(&p));
+        } else if friendly_fire_hazard && u.is_friendly_or_allied_present(world, bot_team) {
+            let d_ally = if u.velocity != (0, 0) {
+                let proj = (
+                    u.position.0.saturating_add(
+                        u.velocity
+                            .0
+                            .saturating_mul(UNTARGETED_SPECIAL_ALLY_LEAD_TICKS),
+                    ),
+                    u.position.1.saturating_add(
+                        u.velocity
+                            .1
+                            .saturating_mul(UNTARGETED_SPECIAL_ALLY_LEAD_TICKS),
+                    ),
+                );
+                point_to_segment_distance(origin, u.position, proj)
+            } else {
+                d
+            };
+            if d_ally <= ally_radius {
+                let p = roles.unit_profile(world, idx);
+                let base_val = p.unit_weight.max(u.combat_value(&p));
+                let unit_val = if p.role == UnitRole::Detonator {
+                    base_val
+                        .saturating_mul(4)
+                        .max(FRIENDLY_DETONATOR_FF_MIN_VALUE)
+                } else if d_ally <= radius {
+                    base_val.saturating_add(base_val / 2)
+                } else {
+                    base_val
+                };
+                friendly_value = friendly_value.saturating_add(unit_val);
+            }
         }
     }
 

@@ -1953,3 +1953,239 @@ fn kiting_forbid_kiting_exit_in_allocation_keeps_ranged_unit_inside_objective_ri
         "forbid_kiting_exit on allocated SquadTask must prevent kiting outside capture ring even with generic posture: {locked_orders:?}"
     );
 }
+
+#[test]
+fn special_target_rejects_moving_ally_entering_blast_during_flight() {
+    let shooter = PickupTestWorld::unit(0, 101, 0, (10, 20));
+    let mut charging_ally = PickupTestWorld::unit(1, 102, 0, (15, 20));
+    charging_ally.velocity = (96, 0);
+    let enemy = PickupTestWorld::unit(2, 201, 1, (20, 20));
+
+    let world = PickupTestWorld::new(vec![shooter, charging_ally, enemy], Vec::new());
+    let mut roles = RoleCache::default();
+    let spec = SpecialWeaponSpec {
+        min_range_wu: 2 * WORLD_UNITS_PER_CELL,
+        range_wu: 12 * WORLD_UNITS_PER_CELL,
+        blast_radius_wu: 2 * WORLD_UNITS_PER_CELL,
+        projectile_speed: 256,
+        media_extinguished: false,
+        high_arc: true,
+        require_high_value_or_cluster: false,
+        min_value_threshold: 0,
+        prefer_ranged_artillery: false,
+        preferred_target_id: None,
+    };
+
+    let target = find_best_safe_special_target(&world, &mut roles, 0, 0, &spec, &BotParams::HARD);
+    assert!(
+        target.is_none(),
+        "explosive special target search must reject shot when charging ally enters blast during flight: {target:?}"
+    );
+}
+
+#[test]
+fn artillery_segment_prediction_avoids_fast_crossing_ally() {
+    let mut art = PickupTestWorld::unit(0, 101, 0, (10, 20));
+    art.definition = 1;
+    let mut crossing_ally = PickupTestWorld::unit(1, 102, 0, (16, 16));
+    crossing_ally.velocity = (96, 96);
+    let enemy = PickupTestWorld::unit(2, 201, 1, (20, 20));
+
+    let world = PickupTestWorld {
+        units: vec![art, crossing_ally, enemy],
+        items: Vec::new(),
+        flights: Vec::new(),
+        profiles: vec![
+            default_melee_profile(),
+            PickupTestWorld::artillery_profile(),
+        ],
+        scavenged_actions: BTreeMap::new(),
+        combat_special_actions: BTreeMap::new(),
+    };
+    let mut roles = RoleCache::default();
+    let profile = PickupTestWorld::artillery_profile();
+
+    let score = friendly_fire_score_projected_view(
+        &world,
+        &mut roles,
+        0,
+        art.position,
+        enemy.position,
+        profile.projectile_speed,
+        profile.blast_radius,
+        BotParams::HARD.ff_margin_wu,
+        BotParams::HARD.ff_ally_weight_pct,
+    );
+    assert!(
+        score <= 0,
+        "ally crossing through blast zone during flight must score non-positive, got {score}"
+    );
+}
+
+#[test]
+fn easy_difficulty_artillery_withholds_near_friendly_and_blocks_self_blast() {
+    const {
+        assert!(BotParams::EASY.ff_ally_weight_pct >= 200);
+        assert!(BotParams::EASY.ff_margin_wu >= 768);
+    }
+
+    let mut close_art_profile = PickupTestWorld::artillery_profile();
+    close_art_profile.min_range = 0;
+
+    let mut art = PickupTestWorld::unit(0, 101, 0, (12, 20));
+    art.definition = 1;
+    art.has_target_order = true;
+    art.target_slot = Some(1);
+    let close_enemy = PickupTestWorld::unit(1, 201, 1, (13, 20));
+
+    let world = PickupTestWorld {
+        units: vec![art, close_enemy],
+        items: Vec::new(),
+        flights: Vec::new(),
+        profiles: vec![default_melee_profile(), close_art_profile],
+        scavenged_actions: BTreeMap::new(),
+        combat_special_actions: BTreeMap::new(),
+    };
+    let mut roles = RoleCache::default();
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let terrain = TerrainGrid::from_world_view(&world);
+    let mut memory = MicroMemoryState::default();
+    let mut rng = BotRng::new(1, 1);
+
+    let safe_target = find_best_safe_artillery_target_view(
+        &world,
+        &mut roles,
+        0,
+        0,
+        &close_art_profile,
+        &BotParams::EASY,
+        &TacticalPolicyNet::TRAINED_V3,
+    );
+    assert!(
+        safe_target.is_none(),
+        "artillery with min_range=0 must reject self-blast target: {safe_target:?}"
+    );
+
+    let cmds = handle_friendly_fire_gate_and_artillery(
+        &mut MicroTickCtx {
+            world: &world,
+            encoder: &world,
+            tick: 100,
+            bot_net_id: 1,
+            bot_team: 0,
+            params: &BotParams::EASY,
+            policy: &TacticalPolicyNet::TRAINED_V3,
+            focus_pos: art.position,
+            terrain: &terrain,
+            roles: &mut roles,
+            snapshot: &snapshot,
+            strategic_plan: None,
+            rng: &mut rng,
+            memory: &mut memory,
+        },
+        4,
+    );
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(cmds[0].payload, CommandPayload::General(ref g) if g.unit_ids == vec![101]),
+        "easy artillery actively aiming inside self-blast radius must be stopped: {cmds:?}"
+    );
+}
+
+#[test]
+fn small_squad_core_blast_and_wounded_friendly_are_gated() {
+    let mut art = PickupTestWorld::unit(0, 101, 0, (10, 20));
+    art.definition = 1;
+    let mut wounded_ally = PickupTestWorld::unit(1, 102, 0, (18, 20));
+    wounded_ally.health = 40;
+    wounded_ally.max_health = 220;
+    let enemy1 = PickupTestWorld::unit(2, 201, 1, (19, 20));
+    let enemy2 = PickupTestWorld::unit(3, 202, 1, (19, 21));
+
+    let world = PickupTestWorld {
+        units: vec![art, wounded_ally, enemy1, enemy2],
+        items: Vec::new(),
+        flights: Vec::new(),
+        profiles: vec![
+            default_melee_profile(),
+            PickupTestWorld::artillery_profile(),
+        ],
+        scavenged_actions: BTreeMap::new(),
+        combat_special_actions: BTreeMap::new(),
+    };
+    let mut roles = RoleCache::default();
+    let profile = PickupTestWorld::artillery_profile();
+
+    let score = friendly_fire_score_projected_view(
+        &world,
+        &mut roles,
+        0,
+        art.position,
+        enemy1.position,
+        profile.projectile_speed,
+        profile.blast_radius,
+        BotParams::HARD.ff_margin_wu,
+        BotParams::HARD.ff_ally_weight_pct,
+    );
+    assert!(
+        score <= 0,
+        "small-squad explosive shot with wounded ally in core blast must be gated, got {score}"
+    );
+}
+
+#[test]
+fn detonator_withholds_pop_when_friendly_charging_into_blast() {
+    let mut det = PickupTestWorld::unit(0, 101, 0, (20, 20));
+    det.definition = 1;
+    let mut charging_ally = PickupTestWorld::unit(1, 102, 0, (16, 20));
+    charging_ally.velocity = (128, 0);
+    let enemy1 = PickupTestWorld::unit(2, 201, 1, (21, 20));
+    let enemy2 = PickupTestWorld::unit(3, 202, 1, (20, 21));
+
+    let world = PickupTestWorld {
+        units: vec![det, charging_ally, enemy1, enemy2],
+        items: Vec::new(),
+        flights: Vec::new(),
+        profiles: vec![
+            default_melee_profile(),
+            PickupTestWorld::detonator_profile(),
+        ],
+        scavenged_actions: BTreeMap::new(),
+        combat_special_actions: BTreeMap::new(),
+    };
+    let mut roles = RoleCache::default();
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let terrain = TerrainGrid::from_world_view(&world);
+    let mut memory = MicroMemoryState::default();
+    let mut rng = BotRng::new(1, 1);
+
+    let cmds = handle_detonator_specials(
+        &mut MicroTickCtx {
+            world: &world,
+            encoder: &world,
+            tick: 100,
+            bot_net_id: 1,
+            bot_team: 0,
+            params: &BotParams::HARD,
+            policy: &TacticalPolicyNet::TRAINED_V3,
+            focus_pos: det.position,
+            terrain: &terrain,
+            roles: &mut roles,
+            snapshot: &snapshot,
+            strategic_plan: None,
+            rng: &mut rng,
+            memory: &mut memory,
+        },
+        4,
+    );
+    let popped = cmds.iter().any(|pkt| {
+        matches!(
+            pkt.payload,
+            CommandPayload::General(ref g) if g.unit_ids.contains(&101)
+        )
+    });
+    assert!(
+        !popped,
+        "detonator must withhold pop when a friendly is charging into its blast radius: {cmds:?}"
+    );
+}
