@@ -1174,8 +1174,8 @@ fn metaserver_snapshot_bot_ping_and_bot_command_stamping() {
     };
     let (snap_desc, locked) = metaserver_game_snapshot(&host, &owner, &policy);
     assert_eq!(
-        snap_desc.player_count, 2,
-        "snapshot player_count must count server observer + 1 human, excluding the 3 bots"
+        snap_desc.player_count, 1,
+        "snapshot player_count must count only the 1 human guest, excluding server observer and bots"
     );
     assert!(
         !locked && snap_desc.flags & FLAG_CLOSED == 0,

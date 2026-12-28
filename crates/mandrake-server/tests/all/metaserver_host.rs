@@ -383,7 +383,7 @@ fn myth3_dedicated_server_registers_on_metaserver_and_accepts_direct_and_proxy_j
     assert_eq!(listed_blob.foundation_checksum, expected_checksum);
     assert_eq!(listed_blob.game_name, b"M3 Dedicated Test");
     assert_eq!(listed_blob.map_name, b"Synthetic M3 Arena");
-    assert_eq!(listed_blob.player_count, 1);
+    assert_eq!(listed_blob.player_count, 0);
 
     let mut join_player = PlayerData::new(b"Shiver", b"Wolf", [0; 8]);
     join_player.version = M3_PLAYER_VERSION;
@@ -432,12 +432,12 @@ fn myth3_dedicated_server_registers_on_metaserver_and_accepts_direct_and_proxy_j
             .get(&game_id)
             .and_then(|g| g.game_blob().ok())
             .map(|b| b.player_count);
-        if count == Some(2) {
+        if count == Some(1) {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "metaserver player_count did not update to 2 (got {count:?})"
+            "metaserver player_count did not update to 1 (got {count:?})"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -519,12 +519,12 @@ fn myth3_dedicated_server_registers_on_metaserver_and_accepts_direct_and_proxy_j
             .get(&game_id)
             .and_then(|g| g.game_blob().ok())
             .map(|b| b.player_count);
-        if count == Some(3) {
+        if count == Some(2) {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "metaserver player_count did not update to 3 after reverse-connect (got {count:?})"
+            "metaserver player_count did not update to 2 after reverse-connect (got {count:?})"
         );
         thread::sleep(Duration::from_millis(5));
     }

@@ -336,9 +336,10 @@ or `.m2rec` / `.tflrec` / `.m3rec` film formats:
   `min(army_slots - human_teams, max_players - 1 - humans)`, while in `team` mode all bots share 1
   army slot and scale up to `max_players - 1 - humans` whenever at least 1 army slot is open. While
   replaceable bot seats exist, the host stays open and unlocked on the metaserver
-  (`metaserver_game_snapshot`, excluding bots from `player_count` and `metaserver_player_ids`); a
-  bot is evicted only after a joining human's `JoinRequest` passes password, gameplay-version, and
-  metaserver checks.
+  (`metaserver_game_snapshot`, excluding both bots and a dedicated server's observer seat from
+  advertised `player_count` so an empty lobby reports `0`, and excluding bots from
+  `metaserver_player_ids`); a bot is evicted only after a joining human's `JoinRequest` passes
+  password, gameplay-version, and metaserver checks.
 - **Bot-only team isolation and automatic `Detach` delegation**: every bot `PlayerData` record
   carries `mandrake_net::ours::BOT_MARK` with `team_locked = 1`, `ready = 1`, and the game's
   matching player version/build (surviving bots return to the reopened lobby after postgame with

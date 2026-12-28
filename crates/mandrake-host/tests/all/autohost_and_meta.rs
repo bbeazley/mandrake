@@ -10,7 +10,7 @@ use mandrake_host::metaserver::{metaserver_game_snapshot, metaserver_player_ids}
 use mandrake_net::endpoint::{Host, HostMode, HostOptions, Joiner};
 use mandrake_net::game_description::{FLAG_CLOSED, FLAG_PASSWORD};
 use mandrake_net::game_kind::GameKind;
-use mandrake_net::ours::CLIENT_MARK;
+use mandrake_net::ours::{CLIENT_MARK, SERVER_MARK};
 use mandrake_net::player_data::{JoinRequest, PlayerData};
 
 use crate::support::{SynthM2Dir, connect_guest, m2_description, make_host};
@@ -239,4 +239,106 @@ fn metaserver_snapshot_keeps_bot_filled_lobby_open_and_excludes_bots_from_counts
     assert_eq!(manual_snap.player_count, 3);
     assert!(manual_locked);
     assert_ne!(manual_snap.flags & FLAG_CLOSED, 0);
+}
+
+#[test]
+fn dedicated_metaserver_snapshot_excludes_observer_seat_from_player_count() {
+    let dir = SynthM2Dir::new("dedicated-meta-snapshot");
+    let desc = m2_description(*b"4arm", b"Four Armies", 4, HOST_OBSERVER);
+    let mut srv_pd = PlayerData::new(b"DedicatedServer", b"Server", [0; 8]);
+    srv_pd.field_22 = SERVER_MARK;
+    srv_pd.metaserver = 1;
+    srv_pd.metaserver_id = 1000;
+    let mut host = Host::new_with_mode(
+        HostOptions {
+            player: JoinRequest {
+                name: b"DedicatedServer".to_vec(),
+                password: Vec::new(),
+                player: srv_pd,
+            },
+            password: Vec::new(),
+            description: desc.clone(),
+        },
+        HostMode::METASERVER.with_kind(GameKind::Myth2),
+        3453,
+        0,
+    );
+    let _ = host.poll(0);
+    assert!(host.is_dedicated());
+
+    let (empty_snap, empty_locked) = metaserver_game_snapshot(&host, false);
+    assert_eq!(empty_snap.player_count, 0);
+    assert_eq!(empty_snap.parameters.max_players, 4);
+    assert!(!empty_locked);
+    assert_eq!(empty_snap.flags & FLAG_CLOSED, 0);
+
+    let policy = Policy {
+        password: Vec::new(),
+        max_players: 4,
+        kind: PolicyKind::Myth2,
+        m3_in_m2_catalog: None,
+    };
+    let mut fill_max = true;
+    assert!(reconcile_bots_for_description(
+        &mut host,
+        &dir.root,
+        &desc,
+        &policy,
+        &mut fill_max,
+        10,
+        false,
+        false,
+    ));
+    assert_eq!(host.bot_ids().len(), 3);
+
+    let (bot_snap, bot_locked) = metaserver_game_snapshot(&host, false);
+    assert_eq!(bot_snap.player_count, 0);
+    assert!(!bot_locked);
+    assert_eq!(bot_snap.flags & FLAG_CLOSED, 0);
+
+    for i in 0..3u8 {
+        let gid = host
+            .accept_outbound_peer()
+            .expect("accept dedicated metaserver guest");
+        let name = format!("Guest{i}");
+        let mut gpd = PlayerData::new(name.as_bytes(), b"Team", [0; 8]);
+        gpd.net_id = i32::from(gid);
+        gpd.metaserver = 1;
+        gpd.metaserver_id = 3000 + i32::from(i);
+        let mut joiner = Joiner::new_with_greeting(
+            GameKind::Myth2,
+            JoinRequest {
+                name: name.into_bytes(),
+                password: Vec::new(),
+                player: gpd,
+            },
+            0,
+            20 + u64::from(i) * 10,
+            false,
+        );
+        host.receive(gid, &joiner.take_outgoing());
+        let _ = host.poll(25 + u64::from(i) * 10);
+        reconcile_bots_for_description(
+            &mut host,
+            &dir.root,
+            &desc,
+            &policy,
+            &mut fill_max,
+            25 + u64::from(i) * 10,
+            false,
+            false,
+        );
+
+        let (snap, locked) = metaserver_game_snapshot(&host, false);
+        assert_eq!(snap.player_count, i + 1);
+        assert_eq!(snap.parameters.max_players, 4);
+        if i < 2 {
+            assert!(!locked);
+            assert_eq!(snap.flags & FLAG_CLOSED, 0);
+        } else {
+            assert!(host.bot_ids().is_empty());
+            assert!(locked);
+            assert_ne!(snap.flags & FLAG_CLOSED, 0);
+        }
+    }
 }
