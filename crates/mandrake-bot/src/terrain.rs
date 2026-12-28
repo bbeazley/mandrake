@@ -158,8 +158,13 @@ impl TerrainGrid {
                         }
 
                         let halves = i32::from(sample.walkable_halves.min(2));
-                        walkable_halves += halves;
-                        if halves > 0 {
+                        let non_deep_halves = if sample.media == MediaDepth::Deep {
+                            0
+                        } else {
+                            halves
+                        };
+                        walkable_halves += non_deep_halves;
+                        if non_deep_halves > 0 {
                             z_sum += i64::from(sample.ground_z);
                             z_count += 1;
                         }
@@ -172,6 +177,7 @@ impl TerrainGrid {
                     }
                 }
 
+                let total_cells = total_halves / 2;
                 let passable_per_mille = if total_halves > 0 {
                     ((walkable_halves * 1000) / total_halves).clamp(0, 1000) as u16
                 } else {
@@ -184,9 +190,12 @@ impl TerrainGrid {
                 } else {
                     0
                 };
-                let media = if deep_cells > 0 {
+                let media = if deep_cells > 0
+                    && (deep_cells * 2 >= total_cells
+                        || passable_per_mille < MIN_WALKABLE_PER_MILLE)
+                {
                     MediaDepth::Deep
-                } else if shallow_cells > 0 {
+                } else if shallow_cells > 0 || deep_cells > 0 {
                     MediaDepth::Shallow
                 } else {
                     MediaDepth::Dry
@@ -319,12 +328,12 @@ impl TerrainGrid {
     ) -> (i32, i32) {
         let dist_to_goal = distance2d(goal.0 - origin.0, goal.1 - origin.1);
         if dist_to_goal <= 7 * WORLD_UNITS_PER_CELL {
-            let goal_tile = self.tile_at_world(goal.0, goal.1);
-            if goal_tile.is_walkable() && goal_tile.media != MediaDepth::Deep {
+            let goal_idx = self.tile_index_at_world(goal.0, goal.1);
+            if self.is_tile_passable(goal_idx) {
                 return goal;
             }
         }
-        let desired = if dist_to_goal <= max_step_wu || max_step_wu <= 0 {
+        let straight_desired = if dist_to_goal <= max_step_wu || max_step_wu <= 0 {
             goal
         } else {
             let dx =
@@ -334,30 +343,147 @@ impl TerrainGrid {
             (origin.0 + dx as i32, origin.1 + dy as i32)
         };
 
-        let search_radius = 6 * WORLD_UNITS_PER_CELL;
-        let mut best: Option<(i64, (i32, i32))> = None;
-        for (idx, tile) in self.tiles.iter().enumerate() {
-            if !tile.is_walkable() {
-                continue;
-            }
-            let d = distance2d(tile.center.0 - desired.0, tile.center.1 - desired.1);
-            if d > search_radius {
-                continue;
-            }
-            let media_penalty = match tile.media {
-                MediaDepth::Dry => 0i64,
-                MediaDepth::Shallow => 300,
-                MediaDepth::Deep => 2_500,
+        let mut path_guided = false;
+        let desired = if dist_to_goal > 7 * WORLD_UNITS_PER_CELL && !self.tiles.is_empty() {
+            let start_idx = self.tile_index_at_world(origin.0, origin.1);
+            let raw_goal_idx = self.tile_index_at_world(goal.0, goal.1);
+            let (effective_goal, goal_idx) = if self.is_tile_passable(raw_goal_idx) {
+                (goal, raw_goal_idx)
+            } else if let Some(snapped_idx) = self.nearest_passable_tile(raw_goal_idx, origin) {
+                (self.tiles[snapped_idx].center, snapped_idx)
+            } else {
+                (goal, raw_goal_idx)
             };
-            let score =
-                -i64::from(d) + i64::from(tile.mean_z) * 2 + i64::from(tile.passable_per_mille) / 2
-                    - i64::from(influence.enemy_threat[idx]) / 4
+            let direct_clear = self.is_tile_passable(goal_idx)
+                && self.is_direct_segment_clear(
+                    origin,
+                    effective_goal,
+                    start_idx,
+                    goal_idx,
+                    None,
+                    PathOptions::default(),
+                );
+            if !direct_clear {
+                if let Some(tile_path) =
+                    self.astar_tile_path(start_idx, goal_idx, None, PathOptions::default())
+                {
+                    path_guided = true;
+                    let target_step = if max_step_wu > 0 {
+                        max_step_wu
+                    } else {
+                        dist_to_goal
+                    };
+                    self.point_along_tile_path(origin, &tile_path, target_step)
+                } else {
+                    straight_desired
+                }
+            } else {
+                straight_desired
+            }
+        } else {
+            straight_desired
+        };
+
+        if self.tiles.is_empty() {
+            return desired;
+        }
+
+        let search_radius = if path_guided {
+            4 * WORLD_UNITS_PER_CELL
+        } else {
+            6 * WORLD_UNITS_PER_CELL
+        };
+        let desired_idx = self.tile_index_at_world(desired.0, desired.1);
+        let dtx = (desired_idx % self.grid_width) as i32;
+        let dty = (desired_idx / self.grid_width) as i32;
+        let tile_span = (search_radius / TILE_WORLD_UNITS) + 1;
+        let x0 = (dtx - tile_span).max(0) as usize;
+        let x1 = (dtx + tile_span).min(self.grid_width as i32 - 1) as usize;
+        let y0 = (dty - tile_span).max(0) as usize;
+        let y1 = (dty + tile_span).min(self.grid_height as i32 - 1) as usize;
+
+        let mut best: Option<(i64, (i32, i32))> = None;
+        for ty in y0..=y1 {
+            for tx in x0..=x1 {
+                let idx = ty * self.grid_width + tx;
+                if !self.is_tile_passable(idx) {
+                    continue;
+                }
+                let tile = &self.tiles[idx];
+                let d = distance2d(tile.center.0 - desired.0, tile.center.1 - desired.1);
+                if d > search_radius {
+                    continue;
+                }
+                if path_guided
+                    && !self.is_direct_segment_clear(
+                        desired,
+                        tile.center,
+                        desired_idx,
+                        idx,
+                        None,
+                        PathOptions::default(),
+                    )
+                {
+                    continue;
+                }
+                let media_penalty = match tile.media {
+                    MediaDepth::Dry => 0i64,
+                    MediaDepth::Shallow => 300,
+                    MediaDepth::Deep => 2_500,
+                };
+                let threat = influence.enemy_threat.get(idx).copied().unwrap_or(0);
+                let score = -i64::from(d)
+                    + i64::from(tile.mean_z) * 2
+                    + i64::from(tile.passable_per_mille) / 2
+                    - i64::from(threat) / 4
                     - media_penalty;
-            if best.is_none_or(|(b, _)| score > b) {
-                best = Some((score, tile.center));
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, tile.center));
+                }
             }
         }
         best.map_or(desired, |(_, pos)| pos)
+    }
+
+    fn point_along_tile_path(
+        &self,
+        origin: (i32, i32),
+        tile_path: &[usize],
+        target_step_wu: i32,
+    ) -> (i32, i32) {
+        let mut prev = origin;
+        let mut acc = 0i32;
+        let mut last_passable = origin;
+        for &idx in tile_path.iter().skip(1) {
+            if !self.is_tile_passable(idx) {
+                continue;
+            }
+            let pos = self.tiles[idx].center;
+            acc = acc.saturating_add(distance2d(pos.0 - prev.0, pos.1 - prev.1));
+            last_passable = pos;
+            prev = pos;
+            if acc >= target_step_wu {
+                return pos;
+            }
+        }
+        last_passable
+    }
+
+    pub fn is_direct_segment_passable(&self, from: (i32, i32), to: (i32, i32)) -> bool {
+        if self.tiles.is_empty() {
+            return true;
+        }
+        let from_idx = self.tile_index_at_world(from.0, from.1);
+        let to_idx = self.tile_index_at_world(to.0, to.1);
+        self.is_tile_passable(to_idx)
+            && self.is_direct_segment_clear(
+                from,
+                to,
+                from_idx,
+                to_idx,
+                None,
+                PathOptions::default(),
+            )
     }
 
     pub fn choose_support_perch(
@@ -693,25 +819,217 @@ impl TerrainGrid {
         {
             return vec![goal];
         }
-        if distance2d(goal.0 - start.0, goal.1 - start.1) <= 8 * WORLD_UNITS_PER_CELL {
+
+        let start_idx = self.tile_index_at_world(start.0, start.1);
+        let raw_goal_idx = self.tile_index_at_world(goal.0, goal.1);
+        let (effective_goal, goal_idx) = if self.is_tile_passable(raw_goal_idx) {
+            (goal, raw_goal_idx)
+        } else if let Some(snapped_idx) = self.nearest_passable_tile(raw_goal_idx, start) {
+            (self.tiles[snapped_idx].center, snapped_idx)
+        } else {
+            (goal, raw_goal_idx)
+        };
+
+        if start_idx == goal_idx {
+            return vec![effective_goal];
+        }
+
+        if self.is_direct_segment_clear(
+            start,
+            effective_goal,
+            start_idx,
+            goal_idx,
+            influence,
+            options,
+        ) {
+            return vec![effective_goal];
+        }
+
+        let Some(tile_path) = self.astar_tile_path(start_idx, goal_idx, influence, options) else {
+            return vec![effective_goal];
+        };
+
+        let final_goal = if tile_path.last().copied() == Some(goal_idx) {
+            effective_goal
+        } else {
+            self.tiles[*tile_path.last().unwrap_or(&goal_idx)].center
+        };
+
+        self.simplify_tile_path(
+            start,
+            final_goal,
+            &tile_path,
+            influence,
+            options,
+            max_waypoints,
+        )
+    }
+
+    pub fn plan_stuck_recovery_waypoints(
+        &self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        influence: Option<&InfluenceGrid>,
+        options: PathOptions,
+        stuck_count: u8,
+    ) -> Vec<(i32, i32)> {
+        let max_waypoints = options.max_waypoints.clamp(1, MAX_WAYPOINTS);
+        if self.tiles.is_empty()
+            || self.grid_width == 0
+            || self.grid_height == 0
+            || max_waypoints <= 1
+        {
             return vec![goal];
         }
 
         let start_idx = self.tile_index_at_world(start.0, start.1);
-        let goal_idx = self.tile_index_at_world(goal.0, goal.1);
-        if start_idx == goal_idx {
-            return vec![goal];
-        }
-
-        if self.is_direct_segment_clear(start, goal, start_idx, goal_idx, influence, options) {
-            return vec![goal];
-        }
-
-        let Some(tile_path) = self.astar_tile_path(start_idx, goal_idx, influence, options) else {
-            return vec![goal];
+        let raw_goal_idx = self.tile_index_at_world(goal.0, goal.1);
+        let (effective_goal, goal_idx) = if self.is_tile_passable(raw_goal_idx) {
+            (goal, raw_goal_idx)
+        } else if let Some(snapped_idx) = self.nearest_passable_tile(raw_goal_idx, start) {
+            (self.tiles[snapped_idx].center, snapped_idx)
+        } else {
+            (goal, raw_goal_idx)
         };
 
-        self.simplify_tile_path(start, goal, &tile_path, influence, options, max_waypoints)
+        let dx = effective_goal.0 - start.0;
+        let dy = effective_goal.1 - start.1;
+        let dist = distance2d(dx, dy).max(1);
+        let side = if stuck_count % 2 == 1 { 1i64 } else { -1i64 };
+        let lat = if stuck_count <= 2 {
+            6 * WORLD_UNITS_PER_CELL
+        } else {
+            9 * WORLD_UNITS_PER_CELL
+        };
+        let max_x = (self.cell_width * WORLD_UNITS_PER_CELL - WORLD_UNITS_PER_CELL / 2)
+            .max(WORLD_UNITS_PER_CELL / 2);
+        let max_y = (self.cell_height * WORLD_UNITS_PER_CELL - WORLD_UNITS_PER_CELL / 2)
+            .max(WORLD_UNITS_PER_CELL / 2);
+
+        let offsets: [(i64, i64); 7] = [
+            (i64::from(lat) / 2, side * i64::from(lat)),
+            (0, side * i64::from(lat)),
+            (-i64::from(lat) / 2, side * i64::from(lat)),
+            (i64::from(lat) / 2, -side * i64::from(lat)),
+            (0, -side * i64::from(lat)),
+            (-i64::from(lat) / 2, -side * i64::from(lat)),
+            (-i64::from(lat), 0),
+        ];
+
+        for &(fwd_off, lat_off) in &offsets {
+            let fx = (i64::from(dx) * fwd_off) / i64::from(dist);
+            let fy = (i64::from(dy) * fwd_off) / i64::from(dist);
+            let lx = (-i64::from(dy) * lat_off) / i64::from(dist);
+            let ly = (i64::from(dx) * lat_off) / i64::from(dist);
+            let cand = (
+                (start.0 + (fx + lx) as i32).clamp(WORLD_UNITS_PER_CELL / 2, max_x),
+                (start.1 + (fy + ly) as i32).clamp(WORLD_UNITS_PER_CELL / 2, max_y),
+            );
+            let cand_idx = self.tile_index_at_world(cand.0, cand.1);
+            if cand_idx == start_idx || !self.is_tile_passable(cand_idx) {
+                continue;
+            }
+            if options.avoid_wet && self.tiles[cand_idx].media != MediaDepth::Dry {
+                continue;
+            }
+            let detour = self.tiles[cand_idx].center;
+            if !self.is_direct_segment_clear(
+                start,
+                detour,
+                start_idx,
+                cand_idx,
+                None,
+                PathOptions::default(),
+            ) {
+                continue;
+            }
+            let tail_opts = PathOptions {
+                max_waypoints: max_waypoints.saturating_sub(1).max(1),
+                ..options
+            };
+            let tail = self.plan_waypoints(detour, effective_goal, influence, tail_opts);
+            let mut out = Vec::with_capacity(1 + tail.len());
+            out.push(detour);
+            for wp in tail {
+                if out.last().copied() != Some(wp) {
+                    out.push(wp);
+                }
+            }
+            if out.len() > max_waypoints {
+                let last = out.pop().unwrap_or(effective_goal);
+                out.truncate(max_waypoints - 1);
+                if out.last().copied() != Some(last) {
+                    out.push(last);
+                }
+            }
+            return out;
+        }
+
+        if let Some(tile_path) = self.astar_tile_path(start_idx, goal_idx, influence, options) {
+            let final_goal = if tile_path.last().copied() == Some(goal_idx) {
+                effective_goal
+            } else {
+                self.tiles[*tile_path.last().unwrap_or(&goal_idx)].center
+            };
+            return self.simplify_tile_path(
+                start,
+                final_goal,
+                &tile_path,
+                influence,
+                options,
+                max_waypoints,
+            );
+        }
+        vec![effective_goal]
+    }
+
+    fn nearest_passable_tile(&self, target_idx: usize, bias_toward: (i32, i32)) -> Option<usize> {
+        if self.is_tile_passable(target_idx) {
+            return Some(target_idx);
+        }
+        let gw = self.grid_width as i32;
+        let gh = self.grid_height as i32;
+        let tx = (target_idx % self.grid_width) as i32;
+        let ty = (target_idx / self.grid_width) as i32;
+        let max_radius = 8.min(gw.max(gh));
+
+        for radius in 1..=max_radius {
+            let mut best: Option<(i64, usize)> = None;
+            let x0 = (tx - radius).max(0);
+            let x1 = (tx + radius).min(gw - 1);
+            let y0 = (ty - radius).max(0);
+            let y1 = (ty + radius).min(gh - 1);
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if (nx - tx).abs().max((ny - ty).abs()) != radius {
+                        continue;
+                    }
+                    let idx = (ny as usize) * self.grid_width + (nx as usize);
+                    if !self.is_tile_passable(idx) {
+                        continue;
+                    }
+                    let tile = &self.tiles[idx];
+                    let d_target = i64::from(nx - tx).pow(2) + i64::from(ny - ty).pow(2);
+                    let d_bias = i64::from(distance2d(
+                        tile.center.0 - bias_toward.0,
+                        tile.center.1 - bias_toward.1,
+                    ));
+                    let wet_pen = if tile.media == MediaDepth::Dry {
+                        0
+                    } else {
+                        512
+                    };
+                    let key = d_target * 1_000_000 + d_bias + wet_pen;
+                    if best.is_none_or(|(b, _)| key < b) {
+                        best = Some((key, idx));
+                    }
+                }
+            }
+            if let Some((_, idx)) = best {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn is_tile_passable(&self, idx: usize) -> bool {
@@ -834,6 +1152,9 @@ impl TerrainGrid {
         let gw = self.grid_width as i32;
         let gh = self.grid_height as i32;
         let mut expansions = 0usize;
+        let start_impassable = !self.is_tile_passable(start_idx);
+        let mut best_closest_idx = start_idx;
+        let mut best_closest_h = self.octile_heuristic(start_idx, goal_idx);
 
         while let Some(current) = open.pop() {
             if closed[current.idx] {
@@ -854,6 +1175,13 @@ impl TerrainGrid {
             }
 
             closed[current.idx] = true;
+            if current.idx != start_idx && self.is_tile_passable(current.idx) {
+                let h = self.octile_heuristic(current.idx, goal_idx);
+                if h < best_closest_h {
+                    best_closest_h = h;
+                    best_closest_idx = current.idx;
+                }
+            }
             expansions += 1;
             if expansions > max_expansions {
                 break;
@@ -884,7 +1212,7 @@ impl TerrainGrid {
                 if next_idx != goal_idx && !self.is_tile_passable(next_idx) {
                     continue;
                 }
-                if dx != 0 && dy != 0 {
+                if dx != 0 && dy != 0 && !(current.idx == start_idx && start_impassable) {
                     let ortho_a = (cy as usize) * self.grid_width + (nx as usize);
                     let ortho_b = (ny as usize) * self.grid_width + (cx as usize);
                     if !self.is_tile_passable(ortho_a) || !self.is_tile_passable(ortho_b) {
@@ -922,6 +1250,20 @@ impl TerrainGrid {
                     });
                 }
             }
+        }
+
+        if best_closest_idx != start_idx {
+            let mut path = Vec::new();
+            let mut cur = best_closest_idx;
+            while cur != usize::MAX {
+                path.push(cur);
+                if cur == start_idx {
+                    break;
+                }
+                cur = came_from[cur];
+            }
+            path.reverse();
+            return Some(path);
         }
 
         None
@@ -1351,6 +1693,220 @@ mod tests {
             east_stage,
             grid.tile(12, 9).unwrap().center,
             "east approach should still prefer the elevated ridge on its own side"
+        );
+    }
+
+    struct CellGridWorld {
+        width: i32,
+        height: i32,
+        cells: Vec<crate::world::CellTerrainSample>,
+    }
+
+    impl BotWorldView for CellGridWorld {
+        fn current_tick(&self) -> u32 {
+            0
+        }
+        fn is_game_over(&self) -> bool {
+            false
+        }
+        fn is_pre_game(&self) -> bool {
+            false
+        }
+        fn game_type(&self) -> i16 {
+            0
+        }
+        fn game_state(&self) -> i16 {
+            0
+        }
+        fn game_timer(&self) -> i32 {
+            0
+        }
+        fn game_time(&self) -> i32 {
+            0
+        }
+        fn resolve_player(&self, _net_id: u8) -> Option<crate::world::BotPlayerInfo> {
+            None
+        }
+        fn teams_are_allied(&self, team_a: i16, team_b: i16) -> bool {
+            team_a == team_b
+        }
+        fn map_cells(&self) -> (i32, i32) {
+            (self.width, self.height)
+        }
+        fn has_terrain_cells(&self) -> bool {
+            true
+        }
+        fn has_terrain_heights(&self) -> bool {
+            true
+        }
+        fn sample_cell_terrain(&self, cx: i32, cy: i32) -> crate::world::CellTerrainSample {
+            let idx = (cy * self.width + cx) as usize;
+            self.cells[idx]
+        }
+        fn sample_ground_z(&self, _pos: (i32, i32)) -> i32 {
+            0
+        }
+        fn is_point_wet_for_explosives(&self, pos: (i32, i32)) -> bool {
+            let cx = (pos.0 / WORLD_UNITS_PER_CELL).clamp(0, self.width - 1);
+            let cy = (pos.1 / WORLD_UNITS_PER_CELL).clamp(0, self.height - 1);
+            self.sample_cell_terrain(cx, cy).media != MediaDepth::Dry
+        }
+        fn has_clear_ballistic_los(
+            &self,
+            _shooter_pos: (i32, i32),
+            _shooter_z: i32,
+            _target_pos: (i32, i32),
+            _target_z: i32,
+            _high_arc: bool,
+        ) -> bool {
+            true
+        }
+        fn definition_count(&self) -> usize {
+            0
+        }
+        fn classify_definition(&self, _def_idx: usize) -> crate::roles::UnitProfile {
+            unreachable!()
+        }
+        fn unit_count(&self) -> usize {
+            0
+        }
+        fn unit(&self, _slot: usize) -> Option<crate::world::UnitView> {
+            None
+        }
+        fn flight_count(&self) -> usize {
+            0
+        }
+        fn flight(&self, _index: usize) -> Option<crate::world::ProjectileFlightView> {
+            None
+        }
+        fn objective_flag_count(&self) -> usize {
+            0
+        }
+        fn objective_flag(&self, _index: usize) -> Option<crate::world::ObjectiveFlagView> {
+            None
+        }
+    }
+
+    #[test]
+    fn from_world_view_shoreline_with_few_deep_cells_stays_passable() {
+        let mut cells = vec![
+            crate::world::CellTerrainSample {
+                ground_z: 100,
+                walkable_halves: 2,
+                media: MediaDepth::Dry,
+                killed: false,
+            };
+            12 * 4
+        ];
+
+        // Tile (0, 0): 2 deep cells + 14 walkable dry cells -> passable shoreline (Shallow)
+        for cell in cells.iter_mut().take(2) {
+            *cell = crate::world::CellTerrainSample {
+                ground_z: -400,
+                walkable_halves: 0,
+                media: MediaDepth::Deep,
+                killed: false,
+            };
+        }
+
+        // Tile (1, 0): 10 deep cells + 6 walkable dry cells -> Deep / impassable
+        let mut marked = 0;
+        for cy in 0..4 {
+            for cx in 4..8 {
+                if marked < 10 {
+                    cells[cy * 12 + cx] = crate::world::CellTerrainSample {
+                        ground_z: -400,
+                        walkable_halves: 2,
+                        media: MediaDepth::Deep,
+                        killed: false,
+                    };
+                    marked += 1;
+                }
+            }
+        }
+
+        let world = CellGridWorld {
+            width: 12,
+            height: 4,
+            cells,
+        };
+        let grid = TerrainGrid::from_world_view(&world);
+
+        let shore_tile = grid.tile(0, 0).unwrap();
+        assert!(shore_tile.is_walkable());
+        assert_eq!(shore_tile.media, MediaDepth::Shallow);
+        assert!(grid.is_tile_passable(0));
+        assert_eq!(shore_tile.mean_z, 100);
+
+        let deep_tile = grid.tile(1, 0).unwrap();
+        assert_eq!(deep_tile.media, MediaDepth::Deep);
+        assert!(!grid.is_tile_passable(1));
+
+        let dry_tile = grid.tile(2, 0).unwrap();
+        assert_eq!(dry_tile.media, MediaDepth::Dry);
+        assert_eq!(dry_tile.passable_per_mille, 1000);
+        assert!(grid.is_tile_passable(2));
+    }
+
+    #[test]
+    fn choose_vanguard_anchor_routes_out_of_u_shaped_cove() {
+        let mut grid = synthetic_grid(20, 20);
+        // U-shaped cove trapping origin=(4, 10) on north, east, and south; open to the west.
+        for ty in 6..=14 {
+            set_tile(&mut grid, 7, ty, 0, MediaDepth::Deep);
+        }
+        for tx in 2..=7 {
+            set_tile(&mut grid, tx, 6, 0, MediaDepth::Deep);
+            set_tile(&mut grid, tx, 14, 0, MediaDepth::Deep);
+        }
+
+        let origin = grid.tile(4, 10).unwrap().center;
+        let goal = grid.tile(14, 10).unwrap().center;
+        let influence = grid.build_influence(&[], &[]);
+
+        let anchor =
+            grid.choose_vanguard_anchor(origin, goal, 16 * WORLD_UNITS_PER_CELL, &influence);
+        let anchor_idx = grid.tile_index_at_world(anchor.0, anchor.1);
+        assert!(
+            grid.is_tile_passable(anchor_idx),
+            "anchor must be passable, got {anchor:?}"
+        );
+        // Must route west out of the cove instead of snapping against the east dead-end wall.
+        assert!(
+            anchor.0 < origin.0,
+            "expected anchor to route west out of cove (origin={origin:?}), got {anchor:?}"
+        );
+    }
+
+    #[test]
+    fn plan_waypoints_snaps_impassable_goal_to_nearest_passable_tile() {
+        let mut grid = synthetic_grid(16, 16);
+        for ty in 0..16 {
+            for tx in 11..16 {
+                set_tile(&mut grid, tx, ty, 0, MediaDepth::Deep);
+            }
+        }
+        for ty in 4..12 {
+            set_tile(&mut grid, 6, ty, 0, MediaDepth::Dry);
+        }
+
+        let start = grid.tile(2, 8).unwrap().center;
+        let off_shore_goal = grid.tile(14, 8).unwrap().center;
+        let waypoints = grid.plan_waypoints(start, off_shore_goal, None, PathOptions::default());
+
+        assert!(
+            waypoints.len() >= 2,
+            "expected routed waypoints around wall to shore, got {waypoints:?}"
+        );
+        let final_wp = *waypoints.last().unwrap();
+        let final_idx = grid.tile_index_at_world(final_wp.0, final_wp.1);
+        assert!(
+            grid.is_tile_passable(final_idx),
+            "final waypoint must be snapped to a passable shore tile, got {final_wp:?}"
+        );
+        assert_ne!(
+            final_wp, off_shore_goal,
+            "must not return impassable offshore goal"
         );
     }
 }

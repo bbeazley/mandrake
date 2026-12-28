@@ -89,6 +89,9 @@ pub(super) fn melee_under_ranged_threat(
 
 pub(super) const STALLED_SQUAD_REISSUE_TICKS: u32 = 180;
 pub(super) const STALLED_SQUAD_GOAL_TOLERANCE_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
+pub(super) const SQUAD_STUCK_MIN_GOAL_DIST_WU: i32 = 4 * WORLD_UNITS_PER_CELL;
+pub(super) const SQUAD_STUCK_PROGRESS_WINDOW_TICKS: u32 = 120;
+pub(super) const SQUAD_STUCK_MIN_PROGRESS_WU: i32 = 2 * WORLD_UNITS_PER_CELL;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SquadMoveProposal {
@@ -99,6 +102,41 @@ pub(super) struct SquadMoveProposal {
     pub unit_count: usize,
     pub tick: u32,
     pub hysteresis_wu: i32,
+}
+
+pub(super) fn update_squad_stuck_progress(
+    mem: &mut SquadOrderMemory,
+    squad_center: (i32, i32),
+    goal: (i32, i32),
+    tick: u32,
+) -> bool {
+    if distance2d(squad_center.0 - goal.0, squad_center.1 - goal.1) <= SQUAD_STUCK_MIN_GOAL_DIST_WU
+    {
+        mem.progress_anchor = Some(squad_center);
+        mem.progress_tick = tick;
+        mem.stuck_count = 0;
+        return false;
+    }
+    let Some(anchor) = mem.progress_anchor else {
+        mem.progress_anchor = Some(squad_center);
+        mem.progress_tick = tick;
+        mem.stuck_count = 0;
+        return false;
+    };
+    let moved = distance2d(squad_center.0 - anchor.0, squad_center.1 - anchor.1);
+    if moved >= SQUAD_STUCK_MIN_PROGRESS_WU {
+        mem.progress_anchor = Some(squad_center);
+        mem.progress_tick = tick;
+        mem.stuck_count = 0;
+        return false;
+    }
+    if tick.saturating_sub(mem.progress_tick) >= SQUAD_STUCK_PROGRESS_WINDOW_TICKS {
+        mem.stuck_count = mem.stuck_count.saturating_add(1);
+        mem.progress_anchor = Some(squad_center);
+        mem.progress_tick = tick;
+        return true;
+    }
+    false
 }
 
 pub(super) fn should_send_squad_move(mem: &SquadOrderMemory, prop: &SquadMoveProposal) -> bool {
@@ -283,7 +321,9 @@ pub(super) fn partition_stretched_vanguard<W: BotWorldView + ?Sized>(
     let adx = threat_pos.0 - bulk_center.0;
     let ady = threat_pos.1 - bulk_center.1;
     let alen = distance2d(adx, ady);
-    if alen < 2 * WORLD_UNITS_PER_CELL {
+    if alen < 2 * WORLD_UNITS_PER_CELL
+        || !terrain.is_direct_segment_passable(bulk_center, threat_pos)
+    {
         return None;
     }
 

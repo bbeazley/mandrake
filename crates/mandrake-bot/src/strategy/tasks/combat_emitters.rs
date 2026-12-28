@@ -743,9 +743,18 @@ fn compute_flank_and_scout_goals<W: BotWorldView + ?Sized>(
             MediaDepth::Shallow => -400,
             MediaDepth::Deep => -8_000,
         };
-        walk + media + i64::from(tile.mean_z) * 4
+        let reach = if ctx.terrain.is_direct_segment_passable(center_goal, pt) {
+            0i64
+        } else {
+            -12_000
+        };
+        walk + media + reach + i64::from(tile.mean_z) * 4
     };
-    let (flank_goal, opp_perp) = if score_side(left_anchor) >= score_side(right_anchor) {
+    let left_score = score_side(left_anchor);
+    let right_score = score_side(right_anchor);
+    let (flank_goal, opp_perp) = if left_score.max(right_score) <= -12_000 {
+        (center_goal, (-perp_x, -perp_y))
+    } else if left_score >= right_score {
         (left_anchor, (-perp_x, -perp_y))
     } else {
         (right_anchor, (perp_x, perp_y))

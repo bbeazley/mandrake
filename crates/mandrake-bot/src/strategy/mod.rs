@@ -237,6 +237,9 @@ pub struct SquadOrderMemory {
     pub last_formation: Option<i16>,
     pub last_tick: u32,
     pub unit_count: usize,
+    pub progress_anchor: Option<(i32, i32)>,
+    pub progress_tick: u32,
+    pub stuck_count: u8,
 }
 
 #[derive(Debug, Clone, Default)]

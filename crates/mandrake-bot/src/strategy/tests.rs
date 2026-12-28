@@ -2851,3 +2851,162 @@ fn universal_task_continuity_inertia_holds_against_minor_noise_and_yields_to_end
         "endgame must-hold urgency must override universal task inertia"
     );
 }
+
+#[test]
+fn squad_stuck_recovery_triggers_and_emits_rerouted_movement() {
+    struct CapturingEncoder {
+        moves: std::cell::RefCell<Vec<Vec<(i32, i32)>>>,
+    }
+
+    impl BotCommandEncoder for CapturingEncoder {
+        fn encode_movement(
+            &self,
+            bot_net_id: u8,
+            _unit_ids: &[u16],
+            waypoints: &[(i32, i32)],
+            _formation: Option<i16>,
+            _facing: Option<u16>,
+        ) -> Option<CommandPacket> {
+            self.moves.borrow_mut().push(waypoints.to_vec());
+            Some(CommandPacket::parse(
+                0,
+                bot_net_id,
+                mandrake_rec::CommandType::Movement.to_u8(),
+                &[],
+            ))
+        }
+        fn encode_target(
+            &self,
+            _bot_net_id: u8,
+            _flags: u16,
+            _attacker_ids: &[u16],
+            _target_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_attack_location(
+            &self,
+            _bot_net_id: u8,
+            _point: (i32, i32),
+            _special: bool,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_general(
+            &self,
+            _bot_net_id: u8,
+            _action: u16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_pick_up(
+            &self,
+            _bot_net_id: u8,
+            _object_index: i16,
+            _object_id: i16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+        fn encode_inventory(
+            &self,
+            _bot_net_id: u8,
+            _projectile_definition: i16,
+            _slot: i16,
+            _unit_ids: &[u16],
+        ) -> Option<CommandPacket> {
+            None
+        }
+    }
+
+    let mut world = V4TestWorld::new(GAME_TYPE_BODY_COUNT);
+    world.add_unit(0, (12, 24), 0);
+    world.add_unit(0, (13, 24), 0);
+    world.add_unit(1, (44, 24), 0);
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let plan = StrategicPlan {
+        mode: GameModeKind::BodyCount,
+        posture: StrategicPosture::Advance {
+            target_pos: V4TestWorld::cell_center(44, 24),
+        },
+        allocation: None,
+        our_value: 200,
+        total_enemy_value: 100,
+        active_enemy_teams: 1,
+        learned_macro: None,
+        recommended_formation: None,
+        doctrine: None,
+        phase: None,
+        updated_tick: 100,
+    };
+
+    let encoder = CapturingEncoder {
+        moves: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut memory = SquadMemoryState::default();
+    let micro_memory = MicroMemoryState::default();
+
+    let first = issue_squad_tactical_orders_view(
+        &mut SquadOrderCtx {
+            world: &world,
+            encoder: &encoder,
+            tick: 100,
+            bot_net_id: 1,
+            params: &BotParams::NORMAL,
+            roles: &mut roles,
+            plan: &plan,
+            snapshot: &snapshot,
+            terrain: &terrain,
+            influence: &influence,
+            micro_memory: &micro_memory,
+            memory: &mut memory,
+        },
+        4,
+    );
+    assert_eq!(first.len(), 1);
+    assert_eq!(memory.vanguard.stuck_count, 0);
+
+    // Squad fails to move over 120 ticks while still > 4 cells from goal.
+    let recovered = issue_squad_tactical_orders_view(
+        &mut SquadOrderCtx {
+            world: &world,
+            encoder: &encoder,
+            tick: 100 + formation_spacing::SQUAD_STUCK_PROGRESS_WINDOW_TICKS,
+            bot_net_id: 1,
+            params: &BotParams::NORMAL,
+            roles: &mut roles,
+            plan: &plan,
+            snapshot: &snapshot,
+            terrain: &terrain,
+            influence: &influence,
+            micro_memory: &micro_memory,
+            memory: &mut memory,
+        },
+        4,
+    );
+    assert_eq!(
+        recovered.len(),
+        1,
+        "stuck squad must emit a rerouted recovery movement command"
+    );
+    assert_eq!(memory.vanguard.stuck_count, 1);
+
+    let moves = encoder.moves.borrow();
+    assert_eq!(moves.len(), 2);
+    let recovery_wps = &moves[1];
+    assert!(
+        recovery_wps.len() >= 2,
+        "recovery move must include a lateral detour waypoint, got {recovery_wps:?}"
+    );
+    let start_y = snapshot.army_center.1;
+    assert!(
+        (recovery_wps[0].1 - start_y).abs() >= 2 * WORLD_UNITS_PER_CELL,
+        "first recovery waypoint must be laterally offset from blocked line: {recovery_wps:?}"
+    );
+}

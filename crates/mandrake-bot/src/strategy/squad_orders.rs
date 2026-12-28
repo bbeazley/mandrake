@@ -10,7 +10,7 @@ use super::formation_spacing::{
     is_enemy_aoe_nearby, is_melee_locked_in_close_combat, is_overextended_vanguard_unit,
     merge_unsafe_flank_wings, offset_relative_to_axis, partition_stretched_vanguard,
     record_squad_move, resolve_support_squad_goal, ring_rim_goal, separate_squad_goal,
-    should_send_squad_move, squad_center_for_indices,
+    should_send_squad_move, squad_center_for_indices, update_squad_stuck_progress,
 };
 use super::posture_bridge::synthesize_assignments_from_posture;
 use super::tasks::{SquadSlot, SquadTaskKind};
@@ -207,13 +207,15 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
                 })
             });
 
-        {
+        let (stuck_triggered, stuck_count) = {
             let mem = ctx.memory.slot_mut(assigned.slot);
             if mem.last_task_key != Some(assigned.task.key) {
                 mem.last_task_key = Some(assigned.task.key);
                 mem.task_entered_tick = ctx.tick;
             }
-        }
+            let triggered = update_squad_stuck_progress(mem, start, goal, ctx.tick);
+            (triggered, mem.stuck_count)
+        };
         let formation = choose_squad_formation(
             ctx.snapshot,
             ctx.params,
@@ -232,8 +234,9 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
             tick: ctx.tick,
             hysteresis_wu,
         };
-        let should_move =
-            in_deep_water || should_send_squad_move(ctx.memory.slot(assigned.slot), &proposal);
+        let should_move = in_deep_water
+            || stuck_triggered
+            || should_send_squad_move(ctx.memory.slot(assigned.slot), &proposal);
         if !should_move {
             continue;
         }
@@ -257,12 +260,18 @@ pub fn issue_squad_tactical_orders_view<W: BotWorldView + ?Sized, E: BotCommandE
 
         if emitted_pkt.is_none() {
             let (use_inf, path_opts) = path_options_for_assignment(assigned);
-            let waypoints = ctx.terrain.plan_waypoints(
-                start,
-                goal,
-                use_inf.then_some(ctx.influence),
-                path_opts,
-            );
+            let waypoints = if stuck_count > 0 {
+                ctx.terrain.plan_stuck_recovery_waypoints(
+                    start,
+                    goal,
+                    use_inf.then_some(ctx.influence),
+                    path_opts,
+                    stuck_count,
+                )
+            } else {
+                ctx.terrain
+                    .plan_waypoints(start, goal, use_inf.then_some(ctx.influence), path_opts)
+            };
             emitted_pkt = ctx.encoder.encode_movement(
                 ctx.bot_net_id,
                 &unit_ids,
