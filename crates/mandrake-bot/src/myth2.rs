@@ -59,6 +59,9 @@ const ATTACK_FLAG_SPECIAL: u16 = 0x0080;
 const ATTACK_FLAG3C_FRIENDLY_SPECIAL: u16 = 0x0001;
 const MONSTER_DEF_FLAG_UNDEAD: u32 = 0x0000_0400;
 const DEEP_MEDIA_THRESHOLD_WU: i32 = 96;
+const TERRAIN_DWARF_DEPTH_NIBBLE: usize = 0;
+const TERRAIN_HUMAN_DEPTH_NIBBLE: usize = 1;
+const TERRAIN_GIANT_DEPTH_NIBBLE: usize = 2;
 const TERRAIN_DEEP_MEDIA_NIBBLE: usize = 3;
 
 pub struct Myth2WorldView<'a> {
@@ -1064,21 +1067,30 @@ fn classify_cell_media(
     if !flag_media && depth <= 0 {
         return MediaDepth::Dry;
     }
-    if has_coverage_spans && depth <= 0 {
+    if has_coverage_spans && (!flag_media || depth <= 0) {
         let wx = cx * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2;
         let wy = cy * WORLD_UNITS_PER_CELL + WORLD_UNITS_PER_CELL / 2;
         if !world.media.point_is_media(wx, wy) {
             return MediaDepth::Dry;
         }
     }
-    if depth >= DEEP_MEDIA_THRESHOLD_WU {
+    let (hi, lo) = cell_terrain_types(flags);
+    if hi == TERRAIN_DEEP_MEDIA_NIBBLE
+        || lo == TERRAIN_DEEP_MEDIA_NIBBLE
+        || hi == TERRAIN_GIANT_DEPTH_NIBBLE
+        || lo == TERRAIN_GIANT_DEPTH_NIBBLE
+    {
         return MediaDepth::Deep;
     }
-    if depth <= 0 && flag_media {
-        let (hi, lo) = cell_terrain_types(flags);
-        if (1..=3).contains(&hi) || (1..=3).contains(&lo) {
-            return MediaDepth::Deep;
-        }
+    if hi == TERRAIN_DWARF_DEPTH_NIBBLE
+        || lo == TERRAIN_DWARF_DEPTH_NIBBLE
+        || hi == TERRAIN_HUMAN_DEPTH_NIBBLE
+        || lo == TERRAIN_HUMAN_DEPTH_NIBBLE
+    {
+        return MediaDepth::Shallow;
+    }
+    if depth >= DEEP_MEDIA_THRESHOLD_WU {
+        return MediaDepth::Deep;
     }
     MediaDepth::Shallow
 }

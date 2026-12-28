@@ -849,15 +849,9 @@ impl TerrainGrid {
             return vec![effective_goal];
         };
 
-        let final_goal = if tile_path.last().copied() == Some(goal_idx) {
-            effective_goal
-        } else {
-            self.tiles[*tile_path.last().unwrap_or(&goal_idx)].center
-        };
-
         self.simplify_tile_path(
             start,
-            final_goal,
+            effective_goal,
             &tile_path,
             influence,
             options,
@@ -966,14 +960,9 @@ impl TerrainGrid {
         }
 
         if let Some(tile_path) = self.astar_tile_path(start_idx, goal_idx, influence, options) {
-            let final_goal = if tile_path.last().copied() == Some(goal_idx) {
-                effective_goal
-            } else {
-                self.tiles[*tile_path.last().unwrap_or(&goal_idx)].center
-            };
             return self.simplify_tile_path(
                 start,
-                final_goal,
+                effective_goal,
                 &tile_path,
                 influence,
                 options,
@@ -1153,8 +1142,6 @@ impl TerrainGrid {
         let gh = self.grid_height as i32;
         let mut expansions = 0usize;
         let start_impassable = !self.is_tile_passable(start_idx);
-        let mut best_closest_idx = start_idx;
-        let mut best_closest_h = self.octile_heuristic(start_idx, goal_idx);
 
         while let Some(current) = open.pop() {
             if closed[current.idx] {
@@ -1175,13 +1162,6 @@ impl TerrainGrid {
             }
 
             closed[current.idx] = true;
-            if current.idx != start_idx && self.is_tile_passable(current.idx) {
-                let h = self.octile_heuristic(current.idx, goal_idx);
-                if h < best_closest_h {
-                    best_closest_h = h;
-                    best_closest_idx = current.idx;
-                }
-            }
             expansions += 1;
             if expansions > max_expansions {
                 break;
@@ -1250,20 +1230,6 @@ impl TerrainGrid {
                     });
                 }
             }
-        }
-
-        if best_closest_idx != start_idx {
-            let mut path = Vec::new();
-            let mut cur = best_closest_idx;
-            while cur != usize::MAX {
-                path.push(cur);
-                if cur == start_idx {
-                    break;
-                }
-                cur = came_from[cur];
-            }
-            path.reverse();
-            return Some(path);
         }
 
         None
@@ -1908,5 +1874,71 @@ mod tests {
             final_wp, off_shore_goal,
             "must not return impassable offshore goal"
         );
+    }
+
+    #[test]
+    fn plan_waypoints_preserves_goal_when_coarse_grid_disconnects_island() {
+        let mut grid = synthetic_grid(20, 20);
+        for ty in 6..=14 {
+            for tx in 6..=14 {
+                let on_moat = tx == 6 || tx == 14 || ty == 6 || ty == 14;
+                if on_moat {
+                    set_tile(&mut grid, tx, ty, 0, MediaDepth::Deep);
+                }
+            }
+        }
+
+        let start = grid.tile(2, 10).unwrap().center;
+        let island_goal = grid.tile(10, 10).unwrap().center;
+
+        let waypoints = grid.plan_waypoints(start, island_goal, None, PathOptions::default());
+        assert_eq!(
+            waypoints.last().copied(),
+            Some(island_goal),
+            "disconnected coarse goal must never be dropped onto the near shore: {waypoints:?}"
+        );
+
+        let recovery =
+            grid.plan_stuck_recovery_waypoints(start, island_goal, None, PathOptions::default(), 1);
+        assert_eq!(
+            recovery.last().copied(),
+            Some(island_goal),
+            "stuck recovery must still end at the disconnected goal: {recovery:?}"
+        );
+    }
+
+    #[test]
+    fn classify_cell_media_respects_wadeable_water_nibbles_and_coverage() {
+        use mandrake_sim::engine_rng::EngineWorld;
+        use mandrake_sim::passability::CELL_MEDIA;
+
+        let mut world = EngineWorld::default();
+        world.cells.width = 4;
+        world.cells.height = 4;
+        world.cells.flags = vec![0x0077; 16];
+        world.cells.models = vec![-1; 16];
+        world.heights = vec![(0, -25); 16].into();
+
+        // Cell (0, 0): Dwarf-depth water (nibble 0) with depth = 103 (> 96) -> Shallow
+        world.cells.flags[0] = CELL_MEDIA;
+        world.heights[0] = (-128, -25);
+
+        // Cell (1, 0): Human-depth water (nibble 1) with depth = 220 -> Shallow
+        world.cells.flags[1] = CELL_MEDIA | 0x0011;
+        world.heights[1] = (-245, -25);
+
+        // Cell (2, 0): Giant-depth water (nibble 2) with depth = 450 -> Deep
+        world.cells.flags[2] = CELL_MEDIA | 0x0022;
+        world.heights[2] = (-475, -25);
+
+        // Cell (3, 0): Deep water (nibble 3) with depth = 1100 -> Deep
+        world.cells.flags[3] = CELL_MEDIA | 0x0033;
+        world.heights[3] = (-1125, -25);
+
+        let view = Myth2EngineWorldView::new(&world);
+        assert_eq!(view.sample_cell_terrain(0, 0).media, MediaDepth::Shallow);
+        assert_eq!(view.sample_cell_terrain(1, 0).media, MediaDepth::Shallow);
+        assert_eq!(view.sample_cell_terrain(2, 0).media, MediaDepth::Deep);
+        assert_eq!(view.sample_cell_terrain(3, 0).media, MediaDepth::Deep);
     }
 }
