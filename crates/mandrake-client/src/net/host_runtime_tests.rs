@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1087,6 +1087,15 @@ fn make_m2_host_loop(
 }
 
 fn join_tcp_guest(kind: GameKind, addr: SocketAddr, name: &[u8], use_greeting: bool) -> Endpoint {
+    let addr = if addr.ip().is_unspecified() {
+        let ip = match addr.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        SocketAddr::new(ip, addr.port())
+    } else {
+        addr
+    };
     let mut pd = PlayerData::new(name, name, [0; 8]);
     pd.field_22 = CLIENT_MARK;
     if !use_greeting {
