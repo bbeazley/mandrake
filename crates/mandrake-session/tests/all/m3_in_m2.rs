@@ -208,6 +208,7 @@ fn host_and_open_options(session: &mut Session) {
         name: text("M3 Room"),
         password: Text::default(),
         port: 3453,
+        autohost: false,
     });
     session.game_event(GameEvent::Net(NetEvent::Listening));
     session.act(Action::OpenOptions);

@@ -502,6 +502,7 @@ pub(crate) enum SessionBridge {
         password: Text,
         port: u16,
         room_id: i16,
+        autohost: bool,
     },
     LaunchJoin {
         address: Text,
@@ -525,12 +526,14 @@ impl std::fmt::Debug for SessionBridge {
                 password: _,
                 port,
                 room_id,
+                autohost,
             } => f
                 .debug_struct("LaunchHost")
                 .field("name", name)
                 .field("password", &"<REDACTED>")
                 .field("port", port)
                 .field("room_id", room_id)
+                .field("autohost", autohost)
                 .finish(),
             Self::LaunchJoin {
                 address,

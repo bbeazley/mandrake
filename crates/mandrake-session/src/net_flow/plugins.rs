@@ -273,6 +273,7 @@ impl Session {
         }
         let mut lobby = Lobby {
             host: false,
+            autohost: false,
             owner,
             local_id: id,
             players,

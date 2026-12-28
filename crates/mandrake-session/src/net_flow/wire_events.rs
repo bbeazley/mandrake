@@ -132,7 +132,7 @@ impl Session {
             (State::Net(NetState::HostOrJoin(h)), NetEvent::Listening) if h.hosting => {
                 self.state = State::Net(NetState::Lobby);
                 if let (Some(ms), Some(net)) = (&mut self.metaserver, &self.net) {
-                    ms.on_host_listening(&net.lobby.description);
+                    ms.on_host_listening(&net.lobby.description, net.lobby.metaserver_locked());
                 }
             }
             (State::Net(NetState::HostOrJoin(h)), NetEvent::HostFailed(reason)) if h.hosting => {
@@ -225,7 +225,10 @@ impl Session {
                 self.state = State::Net(NetState::Lobby);
                 self.take_next_map();
                 if let (Some(ms), Some(net)) = (&mut self.metaserver, &self.net) {
-                    ms.on_return_to_lobby_after_game(&net.lobby.description, net.lobby.locked);
+                    ms.on_return_to_lobby_after_game(
+                        &net.lobby.description,
+                        net.lobby.metaserver_locked(),
+                    );
                 }
             }
             (State::Playing(_) | State::Net(NetState::EndBarrier), NetEvent::NextMap(mesh))
@@ -241,6 +244,9 @@ impl Session {
                 }
             }
 
+            (_, NetEvent::LocalNotice(line)) if self.net.is_some() => {
+                self.chat_reply(&line.0);
+            }
             (state, NetEvent::Chat { name, text, kind }) if self.net.is_some() => match state {
                 State::Net(
                     NetState::Lobby
@@ -405,12 +411,22 @@ impl Session {
                         }));
                         return;
                     }
+                } else if self.game_kind == GameKind::Tfl
+                    && description.field_230 != self.tfl_data[1]
+                {
+                    let _ = self.switch_tfl_plugin(description.field_230);
                 }
+                let mut host_desc_changed = false;
                 if let Some(net) = &mut self.net {
+                    let prev = net.lobby.description.clone();
                     net.lobby.description = *description;
                     net.lobby.refresh();
+                    host_desc_changed = net.lobby.host && net.lobby.description != prev;
                 }
                 self.describe_net_game();
+                if host_desc_changed {
+                    self.sync_metaserver_hosted_game();
+                }
                 if matches!(self.state, State::Net(NetState::MissingPlugins(_)))
                     && let Some(net) = &self.net
                 {

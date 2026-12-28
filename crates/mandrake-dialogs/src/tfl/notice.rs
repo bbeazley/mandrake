@@ -132,6 +132,7 @@ mod tests {
         let description = mandrake_session::net::GameDescription::read(&[0u8; 0x23e]).unwrap();
         let lobby = mandrake_session::net::Lobby {
             host: false,
+            autohost: false,
             owner: false,
             local_id: 1,
             players: Vec::new(),

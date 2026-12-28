@@ -202,6 +202,14 @@ impl Args {
         self.metaserver_guest
     }
 
+    pub fn bot_params(&self) -> Option<&std::path::Path> {
+        self.bot_params.as_deref()
+    }
+
+    pub fn bot_policy(&self) -> Option<&std::path::Path> {
+        self.bot_policy.as_deref()
+    }
+
     pub(crate) fn interactive_join_address(&self) -> Option<&str> {
         self.join_lobby
             .as_deref()

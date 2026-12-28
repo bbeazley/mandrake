@@ -119,12 +119,37 @@ impl Session {
         }
     }
 
+    fn apply_autohost_observer_seat(
+        game_kind: GameKind,
+        autohost: bool,
+        description: &mut GameDescription,
+        me: &mut PlayerData,
+    ) {
+        if !autohost {
+            return;
+        }
+        match game_kind {
+            GameKind::Myth2 => {
+                description.parameters.options |= mandrake_common::game_options::HOST_OBSERVER;
+                me.flags |= mandrake_net::lobby::FLAG_NO_TEAM_CHANGE;
+            }
+            GameKind::Myth3 => {
+                description.parameters.options |= crate::net::M3_HOST_OBSERVER;
+                me.flags |= mandrake_net::lobby::FLAG_NO_TEAM_CHANGE;
+            }
+            GameKind::Tfl => {
+                me.field_22 = mandrake_net::ours::SERVER_MARK;
+            }
+        }
+    }
+
     pub(in crate::session) fn host_metaserver_game(
         &mut self,
         name: Text,
         password: Text,
         port: u16,
         room_id: i16,
+        autohost: bool,
     ) {
         let settings = self.net_settings_mut();
         if settings.port != port {
@@ -136,8 +161,10 @@ impl Session {
         description.parameters.field_28 = room_id as u16;
         let mut me = self.our_player_data();
         me.net_id = crate::net::HOST_ID;
+        Self::apply_autohost_observer_seat(self.game_kind, autohost, &mut description, &mut me);
         let mut lobby = Lobby {
             host: true,
+            autohost,
             owner: false,
             local_id: crate::net::HOST_ID,
             players: vec![me.clone()],
@@ -155,6 +182,7 @@ impl Session {
             password,
             player: Box::new(me),
             description: Box::new(description),
+            autohost,
         });
         self.describe_net_game();
         let mut hoj = match self.host_or_join() {
@@ -201,18 +229,26 @@ impl Session {
             .map(|l| (l.id, l.name))
     }
 
-    pub(in crate::session) fn host_game(&mut self, name: Text, password: Text, port: u16) {
+    pub(in crate::session) fn host_game(
+        &mut self,
+        name: Text,
+        password: Text,
+        port: u16,
+        autohost: bool,
+    ) {
         let settings = self.net_settings_mut();
         if settings.port != port {
             settings.port = port;
             let settings = settings.clone();
             self.requests.push(Request::SaveNetPlayer(settings));
         }
-        let description = self.build_host_description(&name, &password);
+        let mut description = self.build_host_description(&name, &password);
         let mut me = self.our_player_data();
         me.net_id = crate::net::HOST_ID;
+        Self::apply_autohost_observer_seat(self.game_kind, autohost, &mut description, &mut me);
         let mut lobby = Lobby {
             host: true,
+            autohost,
             owner: false,
             local_id: crate::net::HOST_ID,
             players: vec![me.clone()],
@@ -230,6 +266,7 @@ impl Session {
             password,
             player: Box::new(me),
             description: Box::new(description),
+            autohost,
         });
         self.describe_net_game();
         if let State::Net(NetState::HostOrJoin(h)) = &mut self.state {

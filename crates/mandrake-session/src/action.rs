@@ -84,6 +84,7 @@ pub enum Action {
         name: Text,
         password: Text,
         port: u16,
+        autohost: bool,
     },
     JoinByAddress {
         address: Text,
@@ -204,11 +205,13 @@ impl std::fmt::Debug for Action {
                 name,
                 password: _,
                 port,
+                autohost,
             } => f
                 .debug_struct("HostGame")
                 .field("name", name)
                 .field("password", &"<REDACTED>")
                 .field("port", port)
+                .field("autohost", autohost)
                 .finish(),
             Self::JoinByAddress {
                 address,
@@ -367,6 +370,7 @@ mod debug_redaction_tests {
                 name: Text(b"Arena".to_vec()),
                 password: Text(secret_bytes.to_vec()),
                 port: 3453,
+                autohost: false,
             },
             Action::JoinByAddress {
                 address: Text(b"127.0.0.1:3453".to_vec()),

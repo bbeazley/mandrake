@@ -213,6 +213,7 @@ impl Pipe {
                 password,
                 player,
                 description,
+                ..
             } => {
                 if port == 0 {
                     self.peers[i]
@@ -401,8 +402,10 @@ impl Pipe {
                 self.answer_barrier(i);
             }
             NetRequest::ForceEnd(_) => {}
-            NetRequest::TradeUnits(_) | NetRequest::NetSave(_) | NetRequest::SwitchTflPlugin(_) => {
-            }
+            NetRequest::HostCommand(_)
+            | NetRequest::TradeUnits(_)
+            | NetRequest::NetSave(_)
+            | NetRequest::SwitchTflPlugin(_) => {}
         }
     }
 
@@ -710,6 +713,7 @@ fn hosting_opens_the_lobby_on_listening_or_reports_the_failure() {
             name: text("A game"),
             password: Text::default(),
             port: 0,
+            autohost: false,
         },
     );
     let NetScreen::HostOrJoin(dialog) = pipe.net(peer) else {
@@ -726,6 +730,7 @@ fn hosting_opens_the_lobby_on_listening_or_reports_the_failure() {
             name: text("A game"),
             password: Text::default(),
             port: 3453,
+            autohost: false,
         },
     );
     let lobby = pipe.lobby(peer);
@@ -1774,6 +1779,7 @@ fn a_failed_load_leaves_the_game() {
         name: text("A game"),
         password: Text::default(),
         port: 3453,
+        autohost: false,
     });
     s.game_event(GameEvent::Net(NetEvent::Listening));
     s.act(Action::StartNetGame);
@@ -2897,6 +2903,7 @@ fn coop_network_plugin_reusing_base_mesh_id_uses_plugin_level() {
         name: text("Coop"),
         password: Text::default(),
         port: 3453,
+        autohost: false,
     });
     session.game_event(GameEvent::Net(NetEvent::Listening));
     session.act(Action::OpenOptions);
@@ -3259,6 +3266,7 @@ fn default_maps_in_base_mapset_attach_plugin_on_choose_describe_and_load() {
             name: text("Match"),
             password: Text::default(),
             port: 3453,
+            autohost: false,
         });
         let _ = s.take_requests();
         s.game_event(GameEvent::Net(NetEvent::Listening));

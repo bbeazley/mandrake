@@ -1,6 +1,10 @@
 pub(crate) mod connect;
 pub(crate) mod download;
 pub(crate) mod headless;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod host_runtime;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod host_runtime_tests;
 pub(crate) mod invite;
 pub(crate) mod lobby_cli;
 pub(crate) mod menu_common;

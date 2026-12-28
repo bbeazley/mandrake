@@ -2,6 +2,7 @@ pub mod common;
 #[path = "../../../mandrake-common/tests/support/require_data.rs"]
 pub mod test_data;
 
+mod client_host;
 mod cutscenes;
 mod film_manage;
 mod films;

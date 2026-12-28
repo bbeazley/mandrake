@@ -1209,6 +1209,7 @@ fn m3_wire_identity_game_blob_teams_and_score_verified_on_loopback() {
                     password,
                     player,
                     description,
+                    ..
                 }) => {
                     let ep = Endpoint::host_at_with_mode(
                         SocketAddr::from(([127, 0, 0, 1], port)),

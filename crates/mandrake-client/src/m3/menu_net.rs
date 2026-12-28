@@ -69,7 +69,7 @@ impl HeldGameWindow for M3NetWindow {
 
     fn poll_in_menu(&mut self) -> Vec<NetEvent> {
         let tick = self.tick();
-        self.play.poll(tick);
+        self.play.poll_in_menu(tick);
         self.play.take_session_events()
     }
 
@@ -104,6 +104,12 @@ pub struct M3MenuNet {
     archive: Arc<TagArchive>,
     waker: Option<mandrake_net::transport::Waker>,
     barrier_waiting: Option<i32>,
+    #[cfg(not(target_arch = "wasm32"))]
+    host_runtime: Option<crate::net_game::host_runtime::ClientHostRuntime>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    bot_params: Option<PathBuf>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    bot_policy: Option<PathBuf>,
 }
 
 impl M3MenuNet {
@@ -150,6 +156,10 @@ impl M3MenuNet {
             archive,
             waker: None,
             barrier_waiting: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_runtime: None,
+            bot_params: None,
+            bot_policy: None,
         }
     }
 
@@ -164,6 +174,11 @@ impl M3MenuNet {
 
     pub fn set_metaserver_startup_requested(&mut self, requested: bool) {
         self.metaserver_startup_requested = requested;
+    }
+
+    pub fn set_bot_overrides(&mut self, bot_params: Option<PathBuf>, bot_policy: Option<PathBuf>) {
+        self.bot_params = bot_params;
+        self.bot_policy = bot_policy;
     }
 
     pub fn foundation_checksum(&self) -> u32 {
@@ -346,8 +361,20 @@ impl M3MenuNet {
     }
 
     pub fn poll(&mut self) -> Vec<NetEvent> {
-        self.held
-            .poll("m3 net: host: ", Some(&mut self.barrier_waiting), None)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.held.poll_with_host_runtime(
+                self.host_runtime.as_mut(),
+                "m3 net: host: ",
+                Some(&mut self.barrier_waiting),
+                None,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.held
+                .poll("m3 net: host: ", Some(&mut self.barrier_waiting), None)
+        }
     }
 
     fn new_loop(&self, endpoint: Endpoint) -> NetLoop {
@@ -449,9 +476,11 @@ impl M3MenuNet {
                 password,
                 player,
                 description,
+                autohost,
             }) => {
                 self.leave();
                 self.pending_proxy_peers.clear();
+                let host_password = password.0.clone();
                 let options = build_host_options(*player, password.0, *description);
                 let mode = if on_metaserver {
                     HostMode::METASERVER.with_kind(GameKind::Myth3)
@@ -459,15 +488,32 @@ impl M3MenuNet {
                     HostMode::LAN.with_kind(GameKind::Myth3)
                 };
                 self.clock = Instant::now();
-                match Endpoint::host_with_mode(port, options, mode, 0) {
+                match Endpoint::host_with_mode(port, options.clone(), mode, 0) {
                     Ok(mut endpoint) => {
                         info!("m3 net: hosting on {:?}", endpoint.listen_addr());
                         endpoint.set_internal_messages(self.internal.clone());
                         if let Some(waker) = &self.waker {
                             endpoint.set_waker(Some(waker.clone()));
                         }
-                        self.held = HeldEndpoint::Lobby(Box::new(self.new_loop(endpoint)));
+                        let policy = mandrake_host::Policy {
+                            password: host_password,
+                            max_players: options.description.parameters.max_players,
+                            kind: mandrake_host::PolicyKind::Myth3(self.foundation_checksum),
+                            m3_in_m2_catalog: None,
+                        };
+                        let mut rt = crate::net_game::host_runtime::ClientHostRuntime::new(
+                            self.game_dir.clone(),
+                            policy,
+                            autohost,
+                            self.bot_params.clone(),
+                            self.bot_policy.clone(),
+                            false,
+                            0,
+                        );
                         out.push(NetEvent::Listening);
+                        out.extend(rt.on_host_opened(&endpoint, &options.description));
+                        self.host_runtime = Some(rt);
+                        self.held = HeldEndpoint::Lobby(Box::new(self.new_loop(endpoint)));
                     }
                     Err(e) => {
                         warn!("m3 net: listening on port {port}: {e}");
@@ -520,6 +566,13 @@ impl M3MenuNet {
                 }
             },
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Request::Net(ref net_req) = request
+            && let Some(rt) = self.host_runtime.as_mut()
+            && let Some(events) = rt.handle_host_request(core, net_req, true, "m3 net")
+        {
+            return events;
+        }
         dispatch_menu_request(core, request, true, "m3 net");
         out
     }
@@ -566,6 +619,16 @@ impl M3MenuNet {
                     play.header.mesh_tag_id
                 );
                 let mut window = Box::new(M3NetWindow::new(args, play, self.clock));
+                #[cfg(not(target_arch = "wasm32"))]
+                window.set_bot_config(
+                    self.host_runtime
+                        .as_ref()
+                        .map(crate::net_game::host_runtime::ClientHostRuntime::match_bot_config),
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(rt) = self.host_runtime.as_mut() {
+                    rt.on_map_loaded();
+                }
                 match window.load(game_dir) {
                     Ok((map, sim)) => Ok((window, map, sim)),
                     Err(err) => {
@@ -576,6 +639,16 @@ impl M3MenuNet {
             }
             HeldEndpoint::Game(mut window) => {
                 info!("m3 net: starting next map on existing endpoint");
+                #[cfg(not(target_arch = "wasm32"))]
+                window.set_bot_config(
+                    self.host_runtime
+                        .as_ref()
+                        .map(crate::net_game::host_runtime::ClientHostRuntime::match_bot_config),
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(rt) = self.host_runtime.as_mut() {
+                    rt.on_map_loaded();
+                }
                 match window.next_map(game_dir) {
                     Ok((map, sim)) => Ok((window, map, sim)),
                     Err(err) => {
@@ -591,12 +664,21 @@ impl M3MenuNet {
     pub fn hold(&mut self, window: Box<M3NetWindow>) {
         self.sync_counter = window.play.net.sync_counter();
         self.survivors = window.play.survivors().to_vec();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rt) = self.host_runtime.as_mut()
+            && window.play.is_over()
+        {
+            rt.on_map_over(&window.play);
+        }
         self.held = HeldEndpoint::Game(window);
     }
 
     pub fn leave(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.pending_proxy_peers.clear();
+        {
+            self.pending_proxy_peers.clear();
+            self.host_runtime = None;
+        }
         self.barrier_waiting = None;
         self.held.leave("m3 net");
     }

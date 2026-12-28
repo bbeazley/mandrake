@@ -66,6 +66,7 @@ pub trait NetPipe {
                 name: text("A game"),
                 password: text(password),
                 port: 3453,
+                autohost: false,
             },
         );
         self.lobby(peer);

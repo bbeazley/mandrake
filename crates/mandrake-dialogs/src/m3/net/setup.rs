@@ -19,7 +19,7 @@ use crate::screens::{OpenScreen, ScreenFrame};
 
 #[derive(Debug, Clone)]
 pub(super) enum PendingAction {
-    Host,
+    Host { autohost: bool },
     JoinLan(Text),
     JoinIp(Text),
     MetaserverConnect,
@@ -125,10 +125,11 @@ impl NetSetupScreen {
 
     pub(super) fn dispatch_action_for_hoj(&mut self, action: PendingAction, out: &mut Vec<Action>) {
         match action {
-            PendingAction::Host => out.push(Action::HostGame {
+            PendingAction::Host { autohost } => out.push(Action::HostGame {
                 name: Text(self.default_game_name.clone()),
                 password: Text::default(),
                 port: self.port,
+                autohost,
             }),
             PendingAction::JoinLan(address) => out.push(Action::JoinLanGame {
                 address,
@@ -448,7 +449,13 @@ impl OpenScreen for NetSetupScreen {
                     return;
                 }
                 (LANN, LANN_HOST) if idle => {
-                    self.trigger_net_op(net, PendingAction::Host, &mut frame.out.actions);
+                    self.trigger_net_op(
+                        net,
+                        PendingAction::Host {
+                            autohost: frame.input.shift_held,
+                        },
+                        &mut frame.out.actions,
+                    );
                     return;
                 }
                 (LANN, LANN_JOIN) if idle => {

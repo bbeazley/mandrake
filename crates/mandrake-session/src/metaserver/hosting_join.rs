@@ -33,7 +33,7 @@ impl MetaserverSession {
         }
     }
 
-    pub(crate) fn on_host_listening(&mut self, description: &GameDescription) {
+    pub(crate) fn on_host_listening(&mut self, description: &GameDescription, locked: bool) {
         let Some(ctx) = &mut self.active_game else {
             return;
         };
@@ -45,7 +45,7 @@ impl MetaserverSession {
         let game_kind = ctx.game_kind;
         ctx.game_advertised = true;
         ctx.in_progress = false;
-        let blob = build_hosted_game_blob(description, room_id, game_kind, false, false);
+        let blob = build_hosted_game_blob(description, room_id, game_kind, locked, false);
         self.requests.push(MetaserverRequest::SetInGame(true));
         self.requests.push(MetaserverRequest::SyncGameAdd {
             port,
@@ -268,6 +268,7 @@ impl MetaserverSession {
             password,
             port,
             room_id,
+            autohost,
         }
     }
 

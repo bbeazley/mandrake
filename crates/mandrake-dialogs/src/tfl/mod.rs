@@ -165,6 +165,7 @@ mod tests {
             name: Text(b"Game".to_vec()),
             password: Text::default(),
             port: 3453,
+            autohost: false,
         });
         session.game_event(GameEvent::Net(NetEvent::Listening));
         session.act(Action::OpenOptions);

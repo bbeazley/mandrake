@@ -400,6 +400,7 @@ impl Open {
                                 name: Text(name),
                                 password: Text(password),
                                 port: port_of(dialog.edit_text_slice(PORT)),
+                                autohost: frame.input.shift_held,
                             }
                         }
                     });
@@ -785,5 +786,93 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn myth2_tcp_host_button_sets_autohost_from_shift_held() {
+        use mandrake_session::{FrameInput, FrameOutput};
+        use mandrake_tag::{DialogDefinition, DialogItem, Rect};
+
+        let make_item = |kind: &[u8; 4], id: u32| DialogItem {
+            kind: FourCC(*kind),
+            field_04: 0,
+            id,
+            fields_08: [0; 4],
+            rect: Rect::new(0, 0, 100, 100),
+            name: Vec::new(),
+        };
+        let inet_def = DialogDefinition {
+            version: 1,
+            rect: Rect::new(0, 0, 400, 400),
+            items: vec![
+                make_item(b"butt", OK as u32),
+                make_item(b"butt", CANCEL as u32),
+                make_item(b"edit", NAME as u32),
+                make_item(b"list", LAN_LIST as u32),
+                make_item(b"edit", PASSWORD as u32),
+                make_item(b"edit", ADDRESS as u32),
+                make_item(b"edit", PORT as u32),
+                make_item(b"chek", JOIN_BY_ADDRESS as u32),
+                make_item(b"radi", JOIN_RADIO as u32),
+                make_item(b"radi", HOST_RADIO as u32),
+            ],
+        };
+        let mut res = Resources::from_source(|_, _| None);
+        let mut stack = DialogStack::new();
+        let mut dialog = Dialog::new(&inet_def, INET, FLAGS, &mut res);
+        show_half(&mut dialog, Half::Host, &mut res);
+        dialog.set_edit_text(NAME, b"Gimble Host");
+        dialog.set_edit_text(PASSWORD, b"secret");
+        dialog.set_edit_text(PORT, b"3455");
+        dialog.set_enabled(OK, true);
+        stack.push(dialog);
+
+        let mut open = Open {
+            address: Vec::new(),
+            joining_address: Vec::new(),
+            joining_lan: false,
+            checked: false,
+            notice: None,
+            joining_since: None,
+            lan: LanList::default(),
+            direct: false,
+        };
+        let hoj = HostOrJoin::default();
+        let hits = [crate::core::Hit {
+            dialog: INET,
+            item: OK,
+        }];
+        for shift_held in [false, true] {
+            let input = FrameInput {
+                now_ms: 0,
+                size: (800, 600),
+                events: &[],
+                sound_busy: false,
+                shift_held,
+                ctrl_held: false,
+            };
+            let mut out = FrameOutput::default();
+            open.frame(
+                &Screen::Net(NetScreen::HostOrJoin(&hoj)),
+                &mut ScreenFrame {
+                    stack: &mut stack,
+                    res: &mut res,
+                    input: &input,
+                    now_tick: 0,
+                    ticks: 0,
+                    hits: &hits,
+                    out: &mut out,
+                },
+            );
+            assert_eq!(
+                out.actions,
+                [Action::HostGame {
+                    name: Text(b"Gimble Host".to_vec()),
+                    password: Text(b"secret".to_vec()),
+                    port: 3455,
+                    autohost: shift_held,
+                }]
+            );
+        }
     }
 }

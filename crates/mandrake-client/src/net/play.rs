@@ -134,6 +134,12 @@ pub(crate) struct NetPlay {
     pub(crate) restore: Option<save::Restore>,
     pub(crate) host_save: Option<save::HostRestore>,
     save_told: (Option<bool>, Option<u32>),
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) host_runtime: Option<super::host_runtime::ClientHostRuntime>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) bot_driver: Option<mandrake_host::HostBotDriver>,
+    #[cfg(not(target_arch = "wasm32"))]
+    bot_sent_in_batch: bool,
 }
 
 impl std::ops::Deref for NetPlay {
@@ -179,6 +185,12 @@ impl NetPlay {
             restore: None,
             host_save: None,
             save_told: (None, None),
+            #[cfg(not(target_arch = "wasm32"))]
+            host_runtime: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bot_driver: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bot_sent_in_batch: false,
         }
     }
 
@@ -233,6 +245,17 @@ impl NetPlay {
     }
 
     fn host_events(&mut self, tick: Option<u32>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if tick.is_none()
+            && let Some(rt) = self.host_runtime.as_mut()
+        {
+            let extra = rt.poll_menu(&mut self.core, "net: host: ");
+            if self.forward {
+                self.session_events.extend(extra);
+            }
+            self.tell_barrier_waiting();
+            return;
+        }
         let Some(host) = self.core.endpoint.as_host_mut() else {
             return;
         };
@@ -240,6 +263,75 @@ impl NetPlay {
             mandrake_session::net_game::log_host_event("net: host: ", &e, tick);
         }
         self.tell_barrier_waiting();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_host_allow_peer_uploads(&mut self, allow: bool) -> bool {
+        let Some(rt) = self.host_runtime.as_mut() else {
+            return false;
+        };
+        rt.set_allow_peer_uploads(allow);
+        rt.sync_peer_plugins(&self.core.endpoint, None);
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dispatch_host_request(
+        &mut self,
+        request: &mandrake_session::net::NetRequest,
+        send_vets: bool,
+        log_prefix: &str,
+    ) -> Option<Vec<mandrake_session::net::NetEvent>> {
+        let rt = self.host_runtime.as_mut()?;
+        rt.handle_host_request(&mut self.core, request, send_vets, log_prefix)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn step_bots(&mut self, sim: &Simulation) -> bool {
+        if !self.is_host()
+            || !self.core.started
+            || self.restore.is_some()
+            || sim.ticks_stopped()
+            || sim.engine.game.game_over
+            || sim.engine_stop.is_some()
+        {
+            return false;
+        }
+        if self.bot_driver.is_none() {
+            let bot_ids = self.core.endpoint.bot_ids();
+            if bot_ids.is_empty() {
+                return false;
+            }
+            let Some(rt) = self.host_runtime.as_ref() else {
+                return false;
+            };
+            let Some(game) = self.game.as_ref() else {
+                return false;
+            };
+            let cfg = rt.match_bot_config();
+            self.bot_driver = Some(mandrake_host::HostBotDriver::from_myth2(
+                sim,
+                game,
+                &cfg.game_dir,
+                &bot_ids,
+                cfg.difficulty,
+                cfg.bot_params.as_deref(),
+                cfg.bot_policy.as_deref(),
+            ));
+        }
+        self.bot_driver
+            .as_mut()
+            .is_some_and(|driver| driver.step_myth2(sim, &mut self.core.endpoint))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_stamped_into_sim(&mut self, sim: &mut Simulation) {
+        let (_, events) = self.core.poll_events(Some(&mut SimNet(sim)), |_| {});
+        for event in &events {
+            self.note(event);
+        }
+        self.host_events(Some(sim.current_tick));
+        self.core.end_poll(Some(&mut SimNet(sim)));
     }
 
     fn tell_barrier_waiting(&mut self) {
@@ -283,6 +375,11 @@ impl NetPlay {
         self.game_over_told = false;
         self.trading = (false, false);
         self.postgame = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bot_driver = None;
+            self.bot_sent_in_batch = false;
+        }
         self.joining = self.core.endpoint.joiner().joining_mid_game();
         if self.joining {
             info!("net: joining the game in progress: the history first, muted");
@@ -410,6 +507,10 @@ impl NetPlay {
     pub(crate) fn after_body(&mut self, sim: &mut Simulation) -> bool {
         if self.restore.is_some() {
             return self.after_restore_body(sim);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.step_bots(sim) {
+            self.bot_sent_in_batch = true;
         }
         if !self.joining {
             return false;
@@ -633,12 +734,25 @@ impl NetPlay {
     }
 
     pub(crate) fn map_loaded(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rt) = self.host_runtime.as_mut() {
+            rt.on_map_loaded();
+        }
         self.core.map_loaded();
     }
 
     pub(crate) fn map_over(&mut self) {
         self.postgame = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bot_driver = None;
+            self.bot_sent_in_batch = false;
+        }
         self.core.map_over();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rt) = self.host_runtime.as_mut() {
+            rt.on_map_over(&self.core);
+        }
     }
 
     pub(crate) fn end_given_up(&self) -> bool {
@@ -665,6 +779,10 @@ impl NetPlay {
         }
         self.host_events(Some(sim.current_tick));
         self.core.end_poll(Some(&mut SimNet(sim)));
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.step_bots(sim) {
+            self.poll_stamped_into_sim(sim);
+        }
         sim.set_loaded_from_network_save(self.restore.is_some());
         self.stats.frame_cost += begun.elapsed();
         news
@@ -741,6 +859,15 @@ impl NetPlay {
                 in_flight.push_back(Instant::now());
                 info!("net: sent {} at tick {tick}", c.command_type.name());
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if self.step_bots(sim) {
+                    self.bot_sent_in_batch = true;
+                }
+                if std::mem::take(&mut self.bot_sent_in_batch) {
+                    self.poll_stamped_into_sim(sim);
+                }
+            }
         }
         let frame = std::mem::take(&mut self.stats.frame_cost) + begun.elapsed();
         self.stats.cost_frames += 1;

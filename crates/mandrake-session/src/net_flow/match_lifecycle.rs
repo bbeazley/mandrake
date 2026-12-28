@@ -89,11 +89,13 @@ impl Session {
         let player_metaserver_ids: Vec<u32> = lobby
             .players
             .iter()
-            .filter(|p| p.metaserver != 0 && p.metaserver_id >= 0)
+            .filter(|p| {
+                !mandrake_net::ours::is_bot_record(p) && p.metaserver != 0 && p.metaserver_id >= 0
+            })
             .map(|p| p.metaserver_id as u32)
             .collect();
         let meta_desc = lobby.description.clone();
-        let meta_locked = lobby.locked;
+        let meta_locked = lobby.metaserver_locked();
         let start = NetGameStart {
             new_game_data,
             local_id: lobby.local_id,
@@ -442,9 +444,12 @@ impl Session {
         };
         let options = net.lobby.description.parameters.options;
         let table = net.veterans.as_deref().unwrap_or_default();
-        let on_our_server = net.lobby.players.iter().any(crate::net::is_our_server);
+        let is_host = net.lobby.host;
+        let on_mandrake_host = net.lobby.players.iter().any(|p| {
+            p.net_id == crate::net::HOST_ID && mandrake_net::ours::is_mandrake_host_record(p)
+        }) || net.lobby.players.iter().any(crate::net::is_our_server);
         let lines = match &command {
-            DotCommand::Vets => vec![dot::vets_line(net.lobby.host, options, table.len()).to_vec()],
+            DotCommand::Vets => vec![dot::vets_line(is_host, options, table.len()).to_vec()],
             DotCommand::SaveVets(name) => {
                 let request = NetRequest::SaveVeterans {
                     name: name.clone(),
@@ -453,9 +458,7 @@ impl Session {
                 self.net_push(request);
                 return;
             }
-            DotCommand::LoadVets(name)
-                if !net.lobby.host || options & game_options::COOPERATIVE == 0 =>
-            {
+            DotCommand::LoadVets(name) if !is_host || options & game_options::COOPERATIVE == 0 => {
                 vec![dot::load_line(&name.0, Err(LoadRefused::NotCoopHost))]
             }
             DotCommand::LoadVets(name) => {
@@ -463,7 +466,11 @@ impl Session {
                 return;
             }
             DotCommand::Bot(line) => {
-                if on_our_server {
+                if is_host {
+                    self.net_push(NetRequest::HostCommand(line.clone()));
+                    return;
+                }
+                if on_mandrake_host {
                     self.requests
                         .push(Request::NetChatTo(ChatTo::Player(0), line.clone()));
                     return;
@@ -471,20 +478,25 @@ impl Session {
                 vec![dot::BOTS_DEDICATED_ONLY.to_vec()]
             }
             DotCommand::Server(line) => {
-                if on_our_server {
+                if is_host {
+                    self.net_push(NetRequest::HostCommand(line.clone()));
+                } else if on_mandrake_host {
                     self.requests
                         .push(Request::NetChatTo(ChatTo::Player(0), line.clone()));
                 }
                 return;
             }
             DotCommand::Help => {
-                if on_our_server {
+                let lines = dot::lines(&command, &net.lobby, &local);
+                if is_host {
+                    self.net_push(NetRequest::HostCommand(Text(b".help".to_vec())));
+                } else if on_mandrake_host {
                     self.requests.push(Request::NetChatTo(
                         ChatTo::Player(0),
                         Text(b".help".to_vec()),
                     ));
                 }
-                dot::lines(&command, &net.lobby, &local)
+                lines
             }
             command => dot::lines(command, &net.lobby, &local),
         };

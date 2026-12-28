@@ -714,6 +714,7 @@ fn tfl_session_end_to_end_metaserver_login_room_chat_host_join_score_and_return(
                     password,
                     player,
                     description,
+                    ..
                 }) => {
                     assert!(session.active_game_is_metaserver());
                     assert!(!session.active_game_uses_greeting());

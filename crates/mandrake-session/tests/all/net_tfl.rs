@@ -644,6 +644,7 @@ fn tfl_session_reloads_maps_when_switching_real_synthetic_gor_plugin() {
         name: text("Game"),
         password: text(""),
         port: 3453,
+        autohost: false,
     });
     session.game_event(GameEvent::Net(NetEvent::Listening));
     session.act(Action::OpenOptions);
@@ -805,6 +806,7 @@ fn tfl_coop_mapsets_expose_visited_and_all_solo_levels_across_plugin_switch() {
         name: text("Coop"),
         password: text(""),
         port: 3453,
+        autohost: false,
     });
     session.game_event(GameEvent::Net(NetEvent::Listening));
     session.act(Action::OpenOptions);
@@ -1009,6 +1011,7 @@ fn tfl_plugin_switch_orders_campaign_and_mp_maps_with_v0_stli_and_style_codes() 
         name: text("Campaign"),
         password: text(""),
         port: 3453,
+        autohost: false,
     });
     session.game_event(GameEvent::Net(NetEvent::Listening));
     session.act(Action::OpenOptions);

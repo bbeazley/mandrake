@@ -151,7 +151,85 @@ impl<W: HeldGameWindow> HeldEndpoint<W> {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn poll(
+        &mut self,
+        host_log_prefix: &str,
+        barrier_waiting: Option<&mut Option<i32>>,
+        debug_log_prefix: Option<&str>,
+    ) -> Vec<NetEvent> {
+        self.poll_inner(host_log_prefix, barrier_waiting, debug_log_prefix)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_with_host_runtime(
+        &mut self,
+        host_runtime: Option<&mut crate::net_game::host_runtime::ClientHostRuntime>,
+        host_log_prefix: &str,
+        barrier_waiting: Option<&mut Option<i32>>,
+        debug_log_prefix: Option<&str>,
+    ) -> Vec<NetEvent> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Lobby(core) => {
+                let (_, events) = core.poll_events(None, |_| {});
+                core.end_poll(None);
+                if let Some(prefix) = debug_log_prefix {
+                    for e in &events {
+                        tracing::debug!("{prefix}: {e:?}");
+                    }
+                }
+                let mut out: Vec<NetEvent> =
+                    events.iter().filter_map(NetEvent::from_endpoint).collect();
+                match host_runtime {
+                    Some(rt) => out.extend(rt.poll_menu(core, host_log_prefix)),
+                    None => {
+                        if let Some(host) = core.endpoint.as_host_mut() {
+                            for e in host.take_events() {
+                                mandrake_session::net_game::log_host_event(
+                                    host_log_prefix,
+                                    &e,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(last) = barrier_waiting
+                    && let Some(waiting_event) = poll_barrier_waiting(core, last)
+                {
+                    out.push(waiting_event);
+                }
+                out
+            }
+            Self::Game(w) => {
+                let mut out = w.poll_in_menu();
+                match host_runtime {
+                    Some(rt) => out.extend(rt.poll_menu(w.core_mut(), host_log_prefix)),
+                    None => {
+                        if let Some(host) = w.core_mut().endpoint.as_host_mut() {
+                            for e in host.take_events() {
+                                mandrake_session::net_game::log_host_event(
+                                    host_log_prefix,
+                                    &e,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(last) = barrier_waiting
+                    && let Some(waiting_event) = poll_barrier_waiting(w.core_mut(), last)
+                {
+                    out.push(waiting_event);
+                }
+                out
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn poll_inner(
         &mut self,
         host_log_prefix: &str,
         barrier_waiting: Option<&mut Option<i32>>,

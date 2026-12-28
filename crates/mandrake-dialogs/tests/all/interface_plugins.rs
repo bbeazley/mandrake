@@ -218,6 +218,7 @@ fn minimal_lobby() -> Lobby {
     let description = host_description(&Text(b"Test".to_vec()), &Text::default(), 0);
     Lobby {
         host: false,
+        autohost: false,
         owner: false,
         local_id: 1,
         players: Vec::new(),

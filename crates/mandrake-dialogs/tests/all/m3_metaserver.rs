@@ -1766,6 +1766,7 @@ fn render_real_m3_lobby_screen() {
 
     let lobby = Lobby {
         host: true,
+        autohost: false,
         owner: true,
         local_id: HOST_ID,
         players: vec![
@@ -2601,6 +2602,7 @@ fn m3_lobby_uses_scaled_fonts_and_player_padding() {
     };
     let lobby = Lobby {
         host: true,
+        autohost: false,
         owner: true,
         local_id: HOST_ID,
         players: Vec::new(),

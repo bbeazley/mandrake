@@ -209,10 +209,15 @@ impl TflNetPlay {
         )
     }
 
-    fn poll_into(core: &mut NetLoop, net: &mut NetGame, tick: u32) -> (NetNews, Vec<Event>) {
+    fn poll_into(
+        core: &mut NetLoop,
+        net: &mut NetGame,
+        tick: u32,
+        drain_host_events: bool,
+    ) -> (NetNews, Vec<Event>) {
         let mut sim = Incoming { net, tick };
         let (news, events) = core.poll_events(Some(&mut sim), |_| {});
-        if let Some(host) = core.endpoint.as_host_mut() {
+        if drain_host_events && let Some(host) = core.endpoint.as_host_mut() {
             for e in host.take_events() {
                 mandrake_session::net_game::log_host_event("net: host: ", &e, Some(tick));
             }
@@ -223,7 +228,13 @@ impl TflNetPlay {
     }
 
     pub(crate) fn poll(&mut self, tick: u32) -> NetNews {
-        let (news, events) = Self::poll_into(&mut self.core, &mut self.net, tick);
+        let (news, events) = Self::poll_into(&mut self.core, &mut self.net, tick, true);
+        self.note(&events);
+        news
+    }
+
+    pub(crate) fn poll_in_menu(&mut self, tick: u32) -> NetNews {
+        let (news, events) = Self::poll_into(&mut self.core, &mut self.net, tick, false);
         self.note(&events);
         news
     }
@@ -239,14 +250,14 @@ impl TflNetPlay {
         let step = if polls > 0 {
             self.net
                 .frame(sim, polls.min(i16::MAX as u32) as i16, false, |n| {
-                    seen = Some(Self::poll_into(core, n, tick));
+                    seen = Some(Self::poll_into(core, n, tick, true));
                 })?
         } else {
             None
         };
         let (news, events) = match seen {
             Some(s) => s,
-            None => Self::poll_into(&mut self.core, &mut self.net, tick),
+            None => Self::poll_into(&mut self.core, &mut self.net, tick, true),
         };
         self.note(&events);
         Ok((news, step))
@@ -602,6 +613,10 @@ pub(crate) struct TflNetWindow {
     pub(crate) strings: Vec<Vec<u8>>,
     trade: Option<mandrake_session::screen::UnitTrading>,
     trading: (bool, bool),
+    #[cfg(not(target_arch = "wasm32"))]
+    bot_config: Option<crate::net_game::host_runtime::MatchBotConfig>,
+    #[cfg(not(target_arch = "wasm32"))]
+    bot_driver: Option<mandrake_host::HostBotDriver>,
 }
 
 pub(crate) const STRING_PLAYER_LEFT: usize = crate::net_game::STRING_PLAYER_LEFT;
@@ -637,7 +652,19 @@ impl TflNetWindow {
             strings: Vec::new(),
             trade: None,
             trading: (false, false),
+            #[cfg(not(target_arch = "wasm32"))]
+            bot_config: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            bot_driver: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_bot_config(
+        &mut self,
+        bot_config: Option<crate::net_game::host_runtime::MatchBotConfig>,
+    ) {
+        self.bot_config = bot_config;
     }
 
     pub(crate) fn trading_events(
@@ -732,6 +759,27 @@ impl TflNetWindow {
             .and_then(|sim| trade_offer(sim, &map.archive));
         if let Some(sim) = replay.as_ref().and_then(crate::tfl_game::TflReplay::sim) {
             self.play.set_up_done(sim);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let bot_ids = self.play.endpoint.bot_ids();
+                self.bot_driver = if self.play.is_host()
+                    && !bot_ids.is_empty()
+                    && let Some(cfg) = self.bot_config.as_ref()
+                {
+                    Some(mandrake_host::HostBotDriver::from_tfl(
+                        sim,
+                        &self.play.new_game,
+                        &cfg.game_dir,
+                        plugin.as_deref(),
+                        &bot_ids,
+                        cfg.difficulty,
+                        cfg.bot_params.as_deref(),
+                        cfg.bot_policy.as_deref(),
+                    ))
+                } else {
+                    None
+                };
+            }
             info!(
                 "net: the players: {:?}, local player {}, local team {:?}, leads {:?}; the map is \
                  loaded in {} ms",
@@ -797,6 +845,15 @@ impl TflNetWindow {
         let Some(sim) = r.sim() else {
             return out;
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if (news.started || out.stepped > 0)
+            && !self.film_written
+            && self.stopped.is_none()
+            && let Some(driver) = self.bot_driver.as_mut()
+            && driver.step_tfl(sim, &mut self.play.core_mut().endpoint)
+        {
+            let _ = self.play.poll(sim.tick);
+        }
         let tick = sim.tick;
         self.tick = tick;
         if let Some(total) = self.take_new_oos_count() {
@@ -916,6 +973,10 @@ impl TflNetWindow {
         self.reported = false;
         self.tick = 0;
         self.next_order = self.script_every;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bot_driver = None;
+        }
     }
 
     pub(crate) fn next_map(

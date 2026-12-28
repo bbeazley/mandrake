@@ -182,6 +182,7 @@ impl Menus {
             cli_metaserver_host.clone(),
         );
         net.set_host_defaults(net_settings.port, initial_game_name.clone());
+        net.set_bot_overrides(args.bot_params.clone(), args.bot_policy.clone());
         net.set_metaserver_startup_requested(StartupFlow::suppresses_auto_server_or_intro(args));
         if !std::sync::Arc::ptr_eq(&archive, &base_archive) {
             net.set_base_archive(base_archive);

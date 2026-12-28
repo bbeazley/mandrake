@@ -543,6 +543,20 @@ pub struct Args {
     pub(crate) net_host: Option<u16>,
 
     #[arg(
+        long = "bot-params",
+        value_name = "FILE",
+        help = "Override tactical bot parameter TOML file for client-hosted games"
+    )]
+    pub(crate) bot_params: Option<PathBuf>,
+
+    #[arg(
+        long = "bot-policy",
+        value_name = "FILE",
+        help = "Override tactical bot policy TOML file for client-hosted games"
+    )]
+    pub(crate) bot_policy: Option<PathBuf>,
+
+    #[arg(
         long,
         requires = "net_host",
         help = "--net-host's game is co-operative: game option 0x80 over --net-description's. \

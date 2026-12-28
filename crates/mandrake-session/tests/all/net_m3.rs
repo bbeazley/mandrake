@@ -409,6 +409,7 @@ fn m3_full_host_and_joiner_flow_with_options_unit_trading_postgame_and_restart()
             name: text("Wolf Age Match"),
             password: text(""),
             port: 3453,
+            autohost: false,
         },
     );
     let lobby = pipe.lobby(h);

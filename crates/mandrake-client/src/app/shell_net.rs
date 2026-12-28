@@ -61,100 +61,14 @@ pub(crate) fn sync_host_peer_plugins_for_allow_flag(
     endpoint: &Endpoint,
     description: Option<&mandrake_net::game_description::GameDescription>,
 ) {
-    let max_bytes = crate::settings::download_settings().max_bytes.clamp(
-        1024 * 1024,
-        mandrake_common::plugin_registry::DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES,
-    );
-    endpoint.set_peer_plugin_config(mandrake_net::plugin_transfer::PeerPluginServerConfig {
+    crate::net_game::host_runtime::sync_endpoint_peer_plugins_with_cache(
         allow_peer_uploads,
-        max_plugin_bytes: max_bytes,
-        ..mandrake_net::plugin_transfer::PeerPluginServerConfig::default()
-    });
-    if !allow_peer_uploads {
-        endpoint.set_peer_shared_plugins(Vec::new());
-        return;
-    }
-    let desc = match description {
-        Some(d) => d,
-        None => match endpoint.as_host() {
-            Some(host) => host.lobby().description(),
-            None => return,
-        },
-    };
-    let mut shared = Vec::new();
-    let mut active_list = desc.plugins.clone();
-    active_list.remove_gameplay_versions();
-    for p in &active_list.0 {
-        if p.checksum == 0
-            || p.checksum == u32::MAX
-            || mandrake_session::net::is_built_in_plugin_name(p.checksum, &p.name)
-            || mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p)
-        {
-            continue;
-        }
-        let raw_name =
-            mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name));
-        let Ok(clean_name) =
-            mandrake_common::plugin_registry::sanitize_peer_plugin_filename(&raw_name)
-        else {
-            tracing::debug!("peer-plugins: skipping unsafe plugin name `{raw_name}`");
-            continue;
-        };
-        let files = mandrake_tag::tag_files::engine_tag_files(game_dir, &[clean_name.as_str()]);
-        if !files.missing_plugins.is_empty() {
-            warn!("peer-plugins: active plugin `{clean_name}` not found on disk for sharing");
-            continue;
-        }
-        let Some(path) = files.paths.last() else {
-            continue;
-        };
-        let file = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(err) => {
-                warn!("peer-plugins: failed to open `{clean_name}` for sharing: {err}");
-                continue;
-            }
-        };
-        match mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
-            Box::new(file),
-            &clean_name,
-            Some(p.checksum),
-            max_bytes,
-        ) {
-            Ok(v) if v.header_type == mandrake_tag::tag_files::TYPE_PLUGIN => {}
-            Ok(v) => {
-                tracing::debug!(
-                    "peer-plugins: skipping `{clean_name}` with non-plugin header type 0x{:08x}",
-                    v.header_type
-                );
-                continue;
-            }
-            Err(err) => {
-                warn!(
-                    "peer-plugins: active plugin `{clean_name}` (0x{:08x}) failed verification for sharing: {err}",
-                    p.checksum
-                );
-                continue;
-            }
-        }
-        match peer_hash_cache.load_shared_plugin(
-            clean_name.clone(),
-            p.checksum,
-            path.clone(),
-            max_bytes,
-        ) {
-            Ok(entry) => shared.push(entry),
-            Err(err) => {
-                warn!("peer-plugins: failed to load `{clean_name}` for sharing: {err}");
-            }
-        }
-    }
-    info!(
-        "peer-plugins: sharing {} active plugin(s) (max {} bytes)",
-        shared.len(),
-        max_bytes
+        game_dir,
+        mandrake_net::game_kind::GameKind::Myth2,
+        peer_hash_cache,
+        endpoint,
+        description,
     );
-    endpoint.set_peer_shared_plugins(shared);
 }
 
 impl Myth2Scene {
@@ -227,6 +141,17 @@ impl Myth2Scene {
         if let Request::Net(r) = &request
             && self.owner_request(r)
         {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Request::Net(r) = &request
+            && let Some(events) = self
+                .net_play()
+                .and_then(|net| net.dispatch_host_request(r, true, "net"))
+        {
+            if !events.is_empty() {
+                self.net_events(shell, events, event_loop);
+            }
             return;
         }
         match request {
@@ -374,6 +299,7 @@ impl Myth2Scene {
                 password,
                 player,
                 description,
+                autohost,
             }) => {
                 self.connecting = None;
                 self.pending_proxy_peers.clear();
@@ -389,25 +315,46 @@ impl Myth2Scene {
                 } else {
                     HostMode::LAN
                 };
+                let host_password = password.0.clone();
                 let options =
                     crate::net_menu_common::build_host_options(*player, password.0, *description);
                 self.net_clock = Instant::now();
                 match Endpoint::host_with_mode(port, options.clone(), mode, 0) {
                     Ok(endpoint) => {
                         info!("net: hosting on {:?}", endpoint.listen_addr());
-                        if let Some(menu) = self.menu.as_ref() {
-                            sync_host_peer_plugins_with(
-                                &shell.args,
-                                menu.game_dir(),
-                                &self.peer_hash_cache,
-                                &endpoint,
-                                Some(&options.description),
-                            );
-                        }
+                        let mut init_events = vec![NetEvent::Listening];
+                        let game_dir = self
+                            .menu
+                            .as_ref()
+                            .map(|m| m.game_dir().to_path_buf())
+                            .unwrap_or_default();
+                        let m3_in_m2_catalog = self
+                            .menu
+                            .as_ref()
+                            .filter(|m| m.session.m3_in_m2_enabled())
+                            .and_then(|m| m.session.m3_in_m2_catalog().cloned())
+                            .map(std::sync::Arc::new);
+                        let policy = mandrake_host::Policy {
+                            password: host_password,
+                            max_players: options.description.parameters.max_players,
+                            kind: mandrake_host::PolicyKind::Myth2,
+                            m3_in_m2_catalog,
+                        };
+                        let mut rt = crate::net_game::host_runtime::ClientHostRuntime::new(
+                            game_dir,
+                            policy,
+                            autohost,
+                            shell.args.bot_params.clone(),
+                            shell.args.bot_policy.clone(),
+                            shell.args.plugins_settings.allow_peer_uploads,
+                            0,
+                        );
+                        init_events.extend(rt.on_host_opened(&endpoint, &options.description));
                         let mut net = NetPlay::new(endpoint, self.net_clock, true);
                         net.set_internal_messages(self.internal_messages());
+                        net.host_runtime = Some(rt);
                         self.pending_net = Some(net);
-                        self.net_events(shell, vec![NetEvent::Listening], event_loop);
+                        self.net_events(shell, init_events, event_loop);
                     }
                     Err(e) => {
                         warn!("net: listening on port {port}: {e}");
@@ -1797,9 +1744,12 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
             if let Some(net) = self
                 .scene
                 .app
-                .as_ref()
-                .and_then(|app| app.net.as_ref())
-                .or(self.scene.pending_net.as_ref())
+                .as_mut()
+                .and_then(|app| app.net.as_mut())
+                .or(self.scene.pending_net.as_mut())
+                && !net.set_host_allow_peer_uploads(
+                    self.shell.args.plugins_settings.allow_peer_uploads,
+                )
             {
                 sync_host_peer_plugins_with(
                     &self.shell.args,

@@ -1398,6 +1398,17 @@ impl Myth2Scene {
         );
         host.args.carried_rankings = rankings;
         host.args.carried_initializers = veterans.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rt) = self
+            .app
+            .as_mut()
+            .and_then(|app| app.net.as_mut())
+            .and_then(|net| net.host_runtime.as_mut())
+        {
+            let block =
+                (!veterans.is_empty()).then(|| mandrake_rec::writer::initializer_block(&veterans));
+            rt.set_carried_vets(block);
+        }
         let Some(menu) = self.menu.as_mut() else {
             return;
         };

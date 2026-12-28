@@ -57,6 +57,7 @@ impl Default for NetSettings {
 impl NetSettings {
     pub fn player_data(&self) -> PlayerData {
         let mut p = PlayerData::new(&self.name.0, &self.team.0, self.colors);
+        p.field_22 = mandrake_net::ours::CLIENT_MARK;
         p.appearance.field_00 = self.icon;
         p
     }
@@ -157,7 +158,9 @@ pub enum NetRequest {
         password: Text,
         player: Box<PlayerData>,
         description: Box<GameDescription>,
+        autohost: bool,
     },
+    HostCommand(Text),
     Join {
         address: Text,
         request: Box<JoinRequest>,
@@ -207,13 +210,16 @@ impl std::fmt::Debug for NetRequest {
                 password: _,
                 player,
                 description,
+                autohost,
             } => f
                 .debug_struct("Host")
                 .field("port", port)
                 .field("password", &"<REDACTED>")
                 .field("player", player)
                 .field("description", description)
+                .field("autohost", autohost)
                 .finish(),
+            Self::HostCommand(text) => f.debug_tuple("HostCommand").field(text).finish(),
             Self::Join { address, request } => f
                 .debug_struct("Join")
                 .field("address", address)
@@ -293,6 +299,7 @@ pub enum NetEvent {
         text: Text,
         kind: ChatKind,
     },
+    LocalNotice(Text),
     Latencies(Vec<(i32, u16)>),
     VeteransSaved {
         name: Text,
@@ -550,6 +557,7 @@ impl std::ops::Deref for LobbyScreen<'_> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lobby {
     pub host: bool,
+    pub autohost: bool,
     pub owner: bool,
     pub local_id: i32,
     pub players: Vec<PlayerData>,
@@ -595,7 +603,7 @@ impl Lobby {
         let Some(me) = self.player_by_wire_id(local) else {
             return off;
         };
-        let fixed = me.flags & mandrake_net::lobby::FLAG_NO_TEAM_CHANGE != 0;
+        let fixed = me.flags & mandrake_net::lobby::FLAG_NO_TEAM_CHANGE != 0 || is_our_server(me);
         if me.team == -1 {
             let open = chosen
                 .and_then(|id| self.player_by_wire_id(id))
@@ -678,10 +686,24 @@ impl Lobby {
         self.refresh();
     }
 
+    pub fn non_bot_player_count(&self) -> usize {
+        self.players
+            .iter()
+            .filter(|p| !mandrake_net::ours::is_bot_record(p))
+            .count()
+    }
+
+    pub fn metaserver_locked(&self) -> bool {
+        let max_players = (self.description.parameters.max_players.max(1) as usize)
+            .min(mandrake_net::game_description::MAX_PLAYERS);
+        self.locked || self.non_bot_player_count().max(1) >= max_players
+    }
+
     pub(crate) fn refresh(&mut self) {
         self.can_start = may_start(self);
         self.host_controls = may_change_options(self);
-        self.description.player_count = self.players.len().min(u8::MAX as usize) as u8;
+        let non_bot_count = self.non_bot_player_count().max(1);
+        self.description.player_count = non_bot_count.min(u8::MAX as usize) as u8;
     }
 }
 
@@ -941,16 +963,63 @@ pub fn is_our_server(p: &PlayerData) -> bool {
     p.net_id == HOST_ID && p.field_22 == mandrake_net::ours::SERVER_MARK
 }
 
-pub fn may_start(lobby: &Lobby) -> bool {
-    if GameKind::of(&lobby.description) == GameKind::Tfl {
-        return may_change_options(lobby);
+fn lobby_host_is_observer(lobby: &Lobby) -> bool {
+    let kind = GameKind::of(&lobby.description);
+    let options = lobby.description.parameters.options;
+    lobby.players.iter().any(is_our_server)
+        || (kind == GameKind::Myth2 && options & game_options::HOST_OBSERVER != 0)
+        || (kind == GameKind::Myth3 && options & M3_HOST_OBSERVER != 0)
+}
+
+fn lobby_has_enough_participants(lobby: &Lobby) -> bool {
+    if !lobby_host_is_observer(lobby) {
+        return !lobby.players.is_empty();
     }
-    may_change_options(lobby)
-        && lobby
-            .players
-            .iter()
-            .filter(|p| p.net_id != lobby.local_id && !(lobby.owner && p.net_id == HOST_ID))
-            .all(|p| p.ready != 0)
+    let options = lobby.description.parameters.options;
+    let teams_enabled = options & game_options::TEAMS != 0;
+    let cooperative = options & game_options::COOPERATIVE != 0;
+    let mut active_humans = 0usize;
+    let mut active_bots = 0usize;
+    let mut solo_sides = 0usize;
+    let mut team_sides = std::collections::BTreeSet::new();
+    for p in &lobby.players {
+        if p.net_id == HOST_ID || (teams_enabled && p.team == HOST_ID) {
+            continue;
+        }
+        if mandrake_net::ours::is_bot_record(p) {
+            active_bots += 1;
+        } else {
+            active_humans += 1;
+        }
+        if !teams_enabled || p.team < 0 {
+            solo_sides += 1;
+        } else {
+            team_sides.insert(p.team);
+        }
+    }
+    if active_humans >= 1 {
+        return true;
+    }
+    let sides = solo_sides + team_sides.len();
+    if cooperative {
+        active_bots >= 1 && sides >= 1
+    } else {
+        active_bots >= 2 && sides >= 2
+    }
+}
+
+pub fn may_start(lobby: &Lobby) -> bool {
+    if !may_change_options(lobby) || !lobby_has_enough_participants(lobby) {
+        return false;
+    }
+    if GameKind::of(&lobby.description) == GameKind::Tfl {
+        return true;
+    }
+    lobby
+        .players
+        .iter()
+        .filter(|p| p.net_id != lobby.local_id && !(lobby.owner && p.net_id == HOST_ID))
+        .all(|p| p.ready != 0)
 }
 
 pub fn may_change_options(lobby: &Lobby) -> bool {
@@ -1331,6 +1400,7 @@ mod tfl_lobby_tests {
         };
         let mut lobby = Lobby {
             host: true,
+            autohost: false,
             owner: false,
             local_id: HOST_ID,
             players: vec![player(HOST_ID), player(1)],
@@ -1396,6 +1466,7 @@ mod tfl_lobby_tests {
         for local_id in [0, 1, 2] {
             let lobby = Lobby {
                 host: local_id == 0,
+                autohost: false,
                 owner: false,
                 local_id,
                 players: vec![host.clone(), member.clone(), solo.clone()],
@@ -1506,6 +1577,7 @@ mod m3_lobby_tests {
         );
         let mut lobby = Lobby {
             host: true,
+            autohost: false,
             owner: false,
             local_id: HOST_ID,
             players: vec![player(HOST_ID, 0), player(1, 0)],
@@ -1537,6 +1609,7 @@ mod m3_lobby_tests {
             password: Text(secret_bytes.to_vec()),
             player: Box::new(PlayerData::new(b"Host", b"Team", [0; 8])),
             description: Box::new(desc.clone()),
+            autohost: false,
         };
         let join = NetRequest::Join {
             address: Text(b"127.0.0.1:3453".to_vec()),

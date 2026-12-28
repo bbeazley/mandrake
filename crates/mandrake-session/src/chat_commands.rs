@@ -146,7 +146,7 @@ pub fn userid_lines(lobby: &Lobby) -> Vec<Vec<u8>> {
     lobby
         .players
         .iter()
-        .filter(|p| !crate::net::is_our_server(p))
+        .filter(|p| !crate::net::is_our_server(p) && !mandrake_net::ours::is_bot_record(p))
         .map(|p| format_userid_line(player_name(p), p.metaserver_id as u32))
         .collect()
 }

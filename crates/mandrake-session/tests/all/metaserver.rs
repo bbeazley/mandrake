@@ -1128,6 +1128,7 @@ fn lobby_userid_command_formats_lan_and_metaserver_games() {
     lan_host.net_id = HOST_ID;
     let lan_lobby = Lobby {
         host: true,
+        autohost: false,
         owner: false,
         local_id: HOST_ID,
         players: vec![lan_host],
@@ -1156,6 +1157,7 @@ fn lobby_userid_command_formats_lan_and_metaserver_games() {
 
     let meta_lobby = Lobby {
         host: true,
+        autohost: false,
         owner: false,
         local_id: HOST_ID,
         players: vec![meta_host, meta_joiner],

@@ -395,6 +395,7 @@ impl M3Menus {
             net_settings_path.clone(),
             cli_metaserver_host.clone(),
         );
+        net.set_bot_overrides(args.bot_params.clone(), args.bot_policy.clone());
         net.set_metaserver_startup_requested(StartupFlow::suppresses_auto_server_or_intro(args));
         let initial_game_name = super::metaserver::default_m3_game_name(&net_settings);
         let startup_flow = StartupFlow::arm(

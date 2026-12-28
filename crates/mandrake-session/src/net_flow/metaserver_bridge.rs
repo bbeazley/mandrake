@@ -184,8 +184,9 @@ impl Session {
                 password,
                 port,
                 room_id,
+                autohost,
             } => {
-                self.host_metaserver_game(name, password, port, room_id);
+                self.host_metaserver_game(name, password, port, room_id, autohost);
             }
             SessionBridge::LaunchJoin { address, password } => {
                 self.join(address, password);
@@ -223,7 +224,7 @@ impl Session {
         if let (Some(ms), Some(net)) = (&mut self.metaserver, &self.net)
             && net.lobby.host
         {
-            ms.sync_hosted_game(&net.lobby.description, net.lobby.locked);
+            ms.sync_hosted_game(&net.lobby.description, net.lobby.metaserver_locked());
         }
     }
 

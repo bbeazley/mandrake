@@ -651,6 +651,7 @@ impl InetOpen {
                         name: Text(edit_text(dialog, GAME_NAME)),
                         password: Text(edit_text(dialog, PASSWORD)),
                         port: crate::screens::net_join::port_of(dialog.edit_text_slice(PORT)),
+                        autohost: frame.input.shift_held,
                     });
                 }
                 INET_CANCEL => frame.out.actions.push(Action::Cancel),
@@ -1063,5 +1064,82 @@ mod tests {
             },
         );
         assert_eq!(out.actions, [Action::Ok]);
+    }
+
+    #[test]
+    fn tfl_tcp_create_button_sets_autohost_from_shift_held() {
+        use mandrake_session::{FrameInput, FrameOutput};
+        use mandrake_tag::{DialogDefinition, DialogItem, Rect};
+
+        let make_item = |kind: &[u8; 4], id: u32| DialogItem {
+            kind: FourCC(*kind),
+            field_04: 0,
+            id,
+            fields_08: [0; 4],
+            rect: Rect::new(0, 0, 100, 100),
+            name: Vec::new(),
+        };
+        let inet_def = DialogDefinition {
+            version: 1,
+            rect: Rect::new(0, 0, 400, 400),
+            items: vec![
+                make_item(b"butt", CREATE as u32),
+                make_item(b"butt", INET_CANCEL as u32),
+                make_item(b"edit", GAME_NAME as u32),
+                make_item(b"butt", JOIN as u32),
+                make_item(b"list", LAN_LIST as u32),
+                make_item(b"edit", PASSWORD as u32),
+                make_item(b"edit", ADDRESS as u32),
+                make_item(b"edit", PORT as u32),
+                make_item(b"chek", JOIN_BY_ADDRESS as u32),
+            ],
+        };
+        let mut res = Resources::from_source(|_, _| None);
+        let mut stack = DialogStack::tfl();
+        let mut dialog = Dialog::new(&inet_def, INET, FLAGS, &mut res);
+        dialog.set_edit_text(GAME_NAME, b"Carnage Host");
+        dialog.set_edit_text(PASSWORD, b"pw");
+        dialog.set_edit_text(PORT, b"3456");
+        update_buttons(&mut dialog);
+        stack.push(dialog);
+
+        let mut inet_open = InetOpen::default();
+        let hoj = HostOrJoin::default();
+        let hits = [crate::core::Hit {
+            dialog: INET,
+            item: CREATE,
+        }];
+        for shift_held in [false, true] {
+            let input = FrameInput {
+                now_ms: 0,
+                size: (640, 480),
+                events: &[],
+                sound_busy: false,
+                shift_held,
+                ctrl_held: false,
+            };
+            let mut out = FrameOutput::default();
+            inet_open.frame(
+                &NetScreen::HostOrJoin(&hoj),
+                &mut ScreenFrame {
+                    stack: &mut stack,
+                    res: &mut res,
+                    input: &input,
+                    now_tick: 0,
+                    ticks: 0,
+                    hits: &hits,
+                    out: &mut out,
+                },
+            );
+            assert_eq!(
+                out.actions,
+                [Action::HostGame {
+                    name: Text(b"Carnage Host".to_vec()),
+                    password: Text(b"pw".to_vec()),
+                    port: 3456,
+                    autohost: shift_held,
+                }]
+            );
+        }
     }
 }

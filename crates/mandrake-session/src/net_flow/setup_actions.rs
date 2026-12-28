@@ -438,7 +438,8 @@ impl Session {
                 name,
                 password,
                 port,
-            } => self.host_game(name, password, port),
+                autohost,
+            } => self.host_game(name, password, port, autohost),
             Action::Cancel => self.state = State::Net(self.net_player()),
             action => tracing::debug!(?action, screen = "host or join", "session: ignored"),
         }
@@ -576,7 +577,10 @@ impl Session {
             Action::Ok => {
                 self.state = State::Net(NetState::Lobby);
                 if let (Some(ms), Some(net)) = (&mut self.metaserver, &self.net) {
-                    ms.on_return_to_lobby_after_game(&net.lobby.description, net.lobby.locked);
+                    ms.on_return_to_lobby_after_game(
+                        &net.lobby.description,
+                        net.lobby.metaserver_locked(),
+                    );
                 }
             }
             Action::Leave => {
@@ -681,14 +685,19 @@ impl Session {
             }
             Action::StartNetGame if lobby.can_start => self.start_net_game(),
             Action::Kick(id) if may_kick(lobby, id) => {
-                if lobby.host {
+                let kicked_is_bot = lobby
+                    .player(id)
+                    .is_some_and(mandrake_net::ours::is_bot_record);
+                if lobby.host && !kicked_is_bot {
                     let lowered = mandrake_net::lobby::boot_unready(
                         &lobby.net_players(),
                         lobby.local_id as u16,
                         id,
                     );
                     for p in lobby.players.iter_mut() {
-                        if lowered.iter().any(|&l| i32::from(l) == p.net_id) {
+                        if !mandrake_net::ours::is_bot_record(p)
+                            && lowered.iter().any(|&l| i32::from(l) == p.net_id)
+                        {
                             p.ready = 0;
                         }
                     }
