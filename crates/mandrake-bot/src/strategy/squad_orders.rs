@@ -332,7 +332,8 @@ fn handle_vanguard_cohesion_and_regroup<W: BotWorldView + ?Sized, E: BotCommandE
     for a in assignments {
         if a.role != UnitRole::MeleeVanguard
             || a.slot == SquadSlot::VipSelf
-            || (a.task.pickup_object.is_some() && a.unit_indices.len() == 1)
+            || ((a.task.pickup_object.is_some() || a.task.kind == SquadTaskKind::FetchObject)
+                && a.unit_indices.len() == 1)
         {
             continue;
         }
@@ -636,7 +637,7 @@ fn resolve_assignment_goal<W: BotWorldView + ?Sized, E: BotCommandEncoder + ?Siz
     match assigned.role {
         UnitRole::MeleeVanguard => {
             if assigned.task.pickup_object.is_some()
-                || (assigned.task.kind == SquadTaskKind::FetchObject && active_indices.len() == 1)
+                || assigned.task.kind == SquadTaskKind::FetchObject
             {
                 return assigned.task.goal_pos;
             }

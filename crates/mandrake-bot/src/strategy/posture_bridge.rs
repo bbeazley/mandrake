@@ -269,7 +269,13 @@ fn derive_rally_posture<W: BotWorldView + ?Sized>(
     let screen_pos = allocation
         .candidates
         .iter()
-        .find(|t| t.kind == SquadTaskKind::ScreenBetween)
+        .find(|t| t.kind == SquadTaskKind::HoldZone)
+        .or_else(|| {
+            allocation
+                .candidates
+                .iter()
+                .find(|t| t.kind == SquadTaskKind::ScreenBetween)
+        })
         .map_or(first.goal_pos, |t| t.goal_pos);
 
     StrategicPosture::RallyFlags {

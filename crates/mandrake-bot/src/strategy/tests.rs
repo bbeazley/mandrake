@@ -3255,3 +3255,234 @@ fn koth_1v1_unheld_or_behind_stalemate_commits_decisively() {
         gp.phase
     );
 }
+
+#[test]
+fn flag_rally_defends_touched_flag_when_needy_enemy_approaches_final_flag() {
+    let mut world = V4TestWorld::new(GAME_TYPE_FLAG_RALLY);
+    let archer = world.add_profile(ranged_profile(14));
+    for i in 0..5 {
+        world.add_unit(0, (16 + i, 24), 0);
+    }
+    world.add_unit(0, (15, 23), archer);
+    world.add_unit(0, (15, 25), archer);
+
+    for i in 0..4 {
+        world.add_unit(1, (28 + i, 24), 0);
+    }
+
+    world.add_flag((20, 24), -1, -1);
+    world.flags[0].touched_mask = 1 << 0;
+    world.add_flag((36, 12), -1, -1);
+    world.flags[1].touched_mask = 1 << 1;
+    world.add_flag((36, 36), -1, -1);
+    world.flags[2].touched_mask = 1 << 1;
+
+    let tasks = emit_for_world(&world, &BotParams::HARD, None);
+    let def_task = tasks
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::HoldZone && t.goal_pos == world.flags[0].position)
+        .expect("must emit HoldZone defense on touched flag that enemy needs to win");
+    assert!(
+        def_task.base_urgency >= 940,
+        "critical final-flag defense urgency should be >= 940, got {}",
+        def_task.base_urgency
+    );
+    assert!(
+        def_task.forbid_kiting_exit,
+        "critical final-flag defense must forbid kiting exit"
+    );
+    assert!(
+        def_task.saturation_value >= 800,
+        "critical final-flag defense should have high army saturation, got {}",
+        def_task.saturation_value
+    );
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let mut alloc_ctx = AllocationCtx {
+        world: &world,
+        tick: 120,
+        bot_team: 0,
+        params: &BotParams::HARD,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        roles: &mut roles,
+        policy: None,
+        policy_eval: None,
+        game_plan: None,
+        squad_memory: None,
+    };
+    let squads = build_allocator_squads_view(&mut alloc_ctx, &tasks);
+    let alloc = allocate_squad_tasks_view(&mut alloc_ctx, &squads, &tasks);
+    assert!(
+        alloc.assignments.iter().any(|a| {
+            a.role == UnitRole::MeleeVanguard
+                && a.task.kind == SquadTaskKind::HoldZone
+                && a.task.goal_pos == world.flags[0].position
+        }),
+        "vanguard must be assigned to defend enemy's final needed flag, got {:?}",
+        alloc
+            .assignments
+            .iter()
+            .map(|a| (a.slot, a.task.kind, a.task.goal_pos))
+            .collect::<Vec<_>>()
+    );
+
+    let mut far_world = V4TestWorld::new(GAME_TYPE_FLAG_RALLY);
+    for i in 0..4 {
+        far_world.add_unit(0, (8 + i, 8), 0);
+    }
+    for i in 0..4 {
+        far_world.add_unit(1, (38 + i, 38), 0);
+    }
+    far_world.add_flag((40, 40), -1, -1);
+    far_world.flags[0].touched_mask = 1 << 0;
+    far_world.add_flag((12, 8), -1, -1);
+    far_world.flags[1].touched_mask = 1 << 1;
+    far_world.add_flag((24, 12), -1, -1);
+    far_world.flags[2].touched_mask = 1 << 1;
+    far_world.add_flag((24, 24), -1, -1);
+    far_world.flags[3].touched_mask = 0;
+    far_world.add_flag((28, 30), -1, -1);
+    far_world.flags[4].touched_mask = 0;
+
+    let far_tasks = emit_for_world(&far_world, &BotParams::HARD, None);
+    assert!(
+        !far_tasks.iter().any(|t| {
+            t.kind == SquadTaskKind::HoldZone && t.goal_pos == far_world.flags[0].position
+        }),
+        "must not pull army across the map to defend a faraway non-critical flag when behind"
+    );
+}
+
+#[test]
+fn flag_rally_pushes_contested_untouched_flag_with_army_saturation() {
+    let mut world = V4TestWorld::new(GAME_TYPE_FLAG_RALLY);
+    let archer = world.add_profile(ranged_profile(14));
+    for i in 0..5 {
+        world.add_unit(0, (12 + i, 24), 0);
+    }
+    world.add_unit(0, (11, 23), archer);
+    world.add_unit(0, (11, 25), archer);
+
+    for i in 0..4 {
+        world.add_unit(1, (24 + i, 24), 0);
+    }
+
+    world.add_flag((24, 24), -1, -1);
+    world.flags[0].object_index = 42;
+    world.flags[0].object_identifier = 777;
+    world.add_flag((38, 12), -1, -1);
+    world.add_flag((38, 36), -1, -1);
+    world.add_flag((40, 24), -1, -1);
+
+    let mut roles = RoleCache::default();
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let tasks = emit_for_world(&world, &BotParams::HARD, None);
+    let contested_fetch = tasks
+        .iter()
+        .find(|t| t.kind == SquadTaskKind::FetchObject && t.goal_pos == world.flags[0].position)
+        .expect("must emit FetchObject for contested untouched flag");
+    assert_eq!(
+        contested_fetch.pickup_object, None,
+        "stationary Flag Rally flag must not emit PickUp even when object_index/id are set"
+    );
+    assert!(
+        contested_fetch.saturation_value >= (snapshot.our_value * 60) / 100,
+        "contested untouched flag must have real combat saturation (>= 60% of {}), got {}",
+        snapshot.our_value,
+        contested_fetch.saturation_value
+    );
+    assert!(
+        contested_fetch.max_assignees >= 5,
+        "contested untouched flag must allow full army assignment, got {}",
+        contested_fetch.max_assignees
+    );
+    assert!(
+        contested_fetch.base_urgency >= 900,
+        "contested untouched flag must have high urgency, got {}",
+        contested_fetch.base_urgency
+    );
+}
+
+#[test]
+fn flag_rally_tags_multiple_uncontested_flags_above_random_combat() {
+    let mut world = V4TestWorld::new(GAME_TYPE_FLAG_RALLY);
+    let archer = world.add_profile(ranged_profile(14));
+    for i in 0..6 {
+        world.add_unit(0, (10 + i, 24), 0);
+    }
+    world.add_unit(0, (9, 23), archer);
+    world.add_unit(0, (9, 25), archer);
+
+    for i in 0..4 {
+        world.add_unit(1, (40 + i, 24), 0);
+    }
+
+    world.add_flag((16, 16), -1, -1);
+    world.add_flag((16, 32), -1, -1);
+    world.add_flag((24, 24), -1, -1);
+    world.add_flag((32, 16), -1, -1);
+
+    let tasks = emit_for_world(&world, &BotParams::HARD, None);
+    let mut fetches: Vec<&SquadTask> = tasks
+        .iter()
+        .filter(|t| t.kind == SquadTaskKind::FetchObject)
+        .collect();
+    fetches.sort_by_key(|t| std::cmp::Reverse(t.base_urgency));
+    assert_eq!(fetches.len(), 4, "must emit FetchObject for all 4 flags");
+
+    let max_screen_or_combat = tasks
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.kind,
+                SquadTaskKind::ScreenBetween | SquadTaskKind::AttackCluster
+            )
+        })
+        .map(|t| t.base_urgency)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        fetches[1].base_urgency > max_screen_or_combat
+            && fetches[2].base_urgency > max_screen_or_combat,
+        "secondary/tertiary uncontested flags ({}, {}) must stay above screen/combat ({max_screen_or_combat})",
+        fetches[1].base_urgency,
+        fetches[2].base_urgency
+    );
+
+    let mut roles = RoleCache::default();
+    let terrain = TerrainGrid::from_world_view(&world);
+    let snapshot = build_world_snapshot_view(&world, &mut roles, 0, 0);
+    let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+    let mut alloc_ctx = AllocationCtx {
+        world: &world,
+        tick: 60,
+        bot_team: 0,
+        params: &BotParams::HARD,
+        snapshot: &snapshot,
+        terrain: &terrain,
+        influence: &influence,
+        roles: &mut roles,
+        policy: None,
+        policy_eval: None,
+        game_plan: None,
+        squad_memory: None,
+    };
+    let squads = build_allocator_squads_view(&mut alloc_ctx, &tasks);
+    let alloc = allocate_squad_tasks_view(&mut alloc_ctx, &squads, &tasks);
+    let distinct_fetch_goals: std::collections::BTreeSet<(i32, i32)> = alloc
+        .assignments
+        .iter()
+        .filter(|a| a.task.kind == SquadTaskKind::FetchObject)
+        .map(|a| a.task.goal_pos)
+        .collect();
+    assert!(
+        distinct_fetch_goals.len() >= 2,
+        "multiple squads should split to tag uncontested flags in parallel, got {:?}",
+        distinct_fetch_goals
+    );
+}

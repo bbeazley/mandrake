@@ -751,7 +751,7 @@ pub(super) fn is_team_ours_or_allied<W: BotWorldView + ?Sized>(
 }
 
 pub(super) fn flag_pickup_object(flag: &ObjectiveFlagView) -> Option<(i16, i16)> {
-    (flag.object_index >= 0 && flag.object_identifier != 0)
+    (flag.is_movable_ball && flag.object_index >= 0 && flag.object_identifier != 0)
         .then_some((flag.object_index, flag.object_identifier))
 }
 

@@ -18,9 +18,9 @@ use crate::strategy::formation_spacing::{
 };
 use crate::strategy::snapshot::{friendly_unit_count, nearest_enemy_position};
 use crate::strategy::{
-    EnemyCluster, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS, LMOTH_ENDGAME_TICKS,
-    LMOTH_HILL_WATCH_EXIT_HYSTERESIS_WU, LMOTH_OPENING_STAGE_TICKS, MAX_ADVANCE_STEP_WU,
-    STAMPEDE_CAPTURE_RADIUS,
+    EnemyCluster, GAME_TYPE_FLAG_RALLY, KOTH_CAPTURE_RADIUS, LMOTH_CAPTURE_RADIUS,
+    LMOTH_ENDGAME_TICKS, LMOTH_HILL_WATCH_EXIT_HYSTERESIS_WU, LMOTH_OPENING_STAGE_TICKS,
+    MAX_ADVANCE_STEP_WU, STAMPEDE_CAPTURE_RADIUS,
 };
 use crate::terrain::MediaDepth;
 use crate::world::{BotWorldView, ObjectiveFlagView};
@@ -752,12 +752,18 @@ pub(super) fn emit_rally_tasks<W: BotWorldView + ?Sized>(
     tasks: &mut Vec<SquadTask>,
 ) {
     let our_val = ctx.snapshot.our_value.max(300);
+    let is_flag_rally = ctx.world.game_type() == GAME_TYPE_FLAG_RALLY;
+    let mut all_flags: Vec<(usize, ObjectiveFlagView)> = Vec::new();
     let mut untouched: Vec<(usize, ObjectiveFlagView, i32)> = Vec::new();
+    let mut our_touched_count: usize = 0;
     for idx in 0..ctx.world.objective_flag_count() {
         let Some(flag) = ctx.world.objective_flag(idx) else {
             continue;
         };
-        if !flag.touched_by_team(ctx.bot_team) {
+        all_flags.push((idx, flag));
+        if flag.touched_by_team(ctx.bot_team) {
+            our_touched_count += 1;
+        } else {
             let d = distance2d(
                 flag.position.0 - ctx.snapshot.army_center.0,
                 flag.position.1 - ctx.snapshot.army_center.1,
@@ -767,10 +773,49 @@ pub(super) fn emit_rally_tasks<W: BotWorldView + ?Sized>(
     }
     untouched.sort_by_key(|&(idx, _, d)| (d, idx));
 
-    for (rank, &(idx, flag, _)) in untouched.iter().take(4).enumerate() {
+    let our_remaining = untouched.len();
+    let final_push = our_remaining <= 2;
+
+    for (rank, &(idx, flag, dist_from_army)) in untouched.iter().take(5).enumerate() {
         let threat_pos =
             nearest_enemy_position(ctx.snapshot, flag.position).unwrap_or(primary_threat);
-        let urgency = 890 - (rank as i32 * 130) + (clock_pct * 110) / 100;
+        let (enemy_val_near, enemy_cnt_near) =
+            enemy_strength_near(ctx.snapshot, flag.position, 8 * WORLD_UNITS_PER_CELL);
+        let contested = enemy_cnt_near > 0 || enemy_val_near > 0;
+
+        let (urgency, sat, max_assignees, forbid_kiting_exit) = if our_remaining == 1 {
+            let u = (970 + (clock_pct * 20) / 100).min(990);
+            let s = if contested {
+                ((our_val * 90) / 100)
+                    .max((enemy_val_near * 140) / 100)
+                    .min(our_val)
+                    .max(450)
+            } else {
+                ((our_val * 80) / 100).max(400)
+            };
+            (u, s, 6, true)
+        } else if contested {
+            let u = (935 - (rank as i32 * 30) + (clock_pct * 45) / 100).clamp(850, 975);
+            let s = ((our_val * 70) / 100)
+                .max((enemy_val_near * 130) / 100)
+                .min((our_val * 90) / 100)
+                .max(450);
+            let lock = final_push || dist_from_army <= 10 * WORLD_UNITS_PER_CELL;
+            (u, s, 6, lock)
+        } else if final_push {
+            let u = (925 - (rank as i32 * 35) + (clock_pct * 50) / 100).clamp(860, 975);
+            let (s, max_a) = if rank == 0 {
+                (((our_val * 60) / 100).max(400), 6)
+            } else {
+                (360, 3)
+            };
+            (u, s, max_a, true)
+        } else {
+            let u = (910 - (rank as i32 * 35) + (clock_pct * 50) / 100).clamp(790, 960);
+            let lock = dist_from_army <= 8 * WORLD_UNITS_PER_CELL;
+            (u, 360, 3, lock)
+        };
+
         push_or_upgrade_task(
             tasks,
             SquadTask::new(
@@ -779,14 +824,14 @@ pub(super) fn emit_rally_tasks<W: BotWorldView + ?Sized>(
                 threat_pos,
                 2 * WORLD_UNITS_PER_CELL,
                 urgency,
-                360,
+                sat,
             )
             .with_pickup(flag_pickup_object(&flag))
-            .with_assignees(1, 3)
-            .with_ring(true, false),
+            .with_assignees(1, max_assignees)
+            .with_ring(true, forbid_kiting_exit),
         );
 
-        if rank == 0 && !ctx.snapshot.enemy_points.is_empty() {
+        if rank == 0 && !contested && !final_push && !ctx.snapshot.enemy_points.is_empty() {
             let mid = (
                 (flag.position.0 + threat_pos.0) / 2,
                 (flag.position.1 + threat_pos.1) / 2,
@@ -804,11 +849,158 @@ pub(super) fn emit_rally_tasks<W: BotWorldView + ?Sized>(
                     screen_pos,
                     threat_pos,
                     3 * WORLD_UNITS_PER_CELL,
-                    720,
+                    680,
                     (our_val * 55) / 100,
                 )
                 .with_assignees(0, 4),
             );
+        }
+    }
+
+    if is_flag_rally && !all_flags.is_empty() && !ctx.snapshot.enemy_by_team.is_empty() {
+        emit_flag_rally_defense_tasks(
+            ctx,
+            &all_flags,
+            our_touched_count,
+            untouched.first().map_or(i32::MAX, |&(_, _, d)| d),
+            our_val,
+            tasks,
+        );
+    }
+}
+
+fn emit_flag_rally_defense_tasks<W: BotWorldView + ?Sized>(
+    ctx: &TaskEmitCtx<'_, W>,
+    all_flags: &[(usize, ObjectiveFlagView)],
+    our_touched_count: usize,
+    nearest_untouched_dist: i32,
+    our_val: i32,
+    tasks: &mut Vec<SquadTask>,
+) {
+    let total_flags = all_flags.len();
+    let mut enemy_remaining: Vec<(i16, usize)> =
+        Vec::with_capacity(ctx.snapshot.enemy_by_team.len());
+    let mut min_enemy_remaining = total_flags;
+    for &enemy_team in ctx.snapshot.enemy_by_team.keys() {
+        let rem = all_flags
+            .iter()
+            .filter(|(_, f)| !f.touched_by_team(enemy_team))
+            .count();
+        min_enemy_remaining = min_enemy_remaining.min(rem);
+        enemy_remaining.push((enemy_team, rem));
+    }
+
+    let best_enemy_touched = total_flags.saturating_sub(min_enemy_remaining);
+    let ahead_or_tied = our_touched_count >= best_enemy_touched;
+    let denial_radius_wu = 4 * WORLD_UNITS_PER_CELL;
+
+    for &(idx, flag) in all_flags {
+        if flag.is_movable_ball || !flag.touched_by_team(ctx.bot_team) {
+            continue;
+        }
+
+        let mut best_emergency: Option<(usize, i32, (i32, i32))> = None;
+        let mut nearest_needy: Option<(i32, (i32, i32), usize)> = None;
+
+        for u_idx in 0..ctx.world.unit_count() {
+            let Some(u) = ctx.world.unit(u_idx) else {
+                continue;
+            };
+            if !u.is_enemy_perceivable(ctx.world, ctx.bot_team) || flag.touched_by_team(u.team) {
+                continue;
+            }
+            let Some(&(_, team_rem)) = enemy_remaining.iter().find(|&&(t, _)| t == u.team) else {
+                continue;
+            };
+            let d = distance2d(
+                u.position.0 - flag.position.0,
+                u.position.1 - flag.position.1,
+            );
+            if nearest_needy.is_none_or(|(bd, _, _)| d < bd) {
+                nearest_needy = Some((d, u.position, team_rem));
+            }
+            if team_rem <= 2 && best_emergency.is_none_or(|(br, bd, _)| (team_rem, d) < (br, bd)) {
+                best_emergency = Some((team_rem, d, u.position));
+            }
+        }
+
+        let our_dist = distance2d(
+            flag.position.0 - ctx.snapshot.army_center.0,
+            flag.position.1 - ctx.snapshot.army_center.1,
+        );
+
+        if let Some((team_rem, enemy_dist, threat_pos)) = best_emergency {
+            let urgent_intercept = enemy_dist <= 22 * WORLD_UNITS_PER_CELL
+                || (team_rem == 1
+                    && (our_dist <= 26 * WORLD_UNITS_PER_CELL
+                        || our_dist <= enemy_dist + 10 * WORLD_UNITS_PER_CELL));
+            if urgent_intercept {
+                let urgency = if team_rem == 1 {
+                    if enemy_dist <= 16 * WORLD_UNITS_PER_CELL {
+                        975
+                    } else {
+                        955
+                    }
+                } else if enemy_dist <= 14 * WORLD_UNITS_PER_CELL {
+                    955
+                } else {
+                    940
+                };
+                let (enemy_val_near, _) =
+                    enemy_strength_near(ctx.snapshot, flag.position, 10 * WORLD_UNITS_PER_CELL);
+                let sat = ((our_val * 80) / 100)
+                    .max((enemy_val_near * 130) / 100)
+                    .min(our_val)
+                    .max(400);
+                push_or_upgrade_task(
+                    tasks,
+                    SquadTask::new(
+                        TaskKey::for_flag(SquadTaskKind::HoldZone, idx),
+                        flag.position,
+                        threat_pos,
+                        denial_radius_wu,
+                        urgency,
+                        sat,
+                    )
+                    .with_assignees(1, 6)
+                    .with_ring(true, true),
+                );
+                continue;
+            }
+        }
+
+        if let Some((enemy_dist, threat_pos, _)) = nearest_needy
+            && enemy_dist <= 16 * WORLD_UNITS_PER_CELL
+        {
+            let close_enough = (ahead_or_tied && our_dist <= 20 * WORLD_UNITS_PER_CELL)
+                || our_dist <= 12 * WORLD_UNITS_PER_CELL;
+            let pulls_away_when_behind =
+                !ahead_or_tied && nearest_untouched_dist + 8 * WORLD_UNITS_PER_CELL < our_dist;
+            if close_enough && !pulls_away_when_behind {
+                let base_u = if ahead_or_tied { 860 } else { 825 };
+                let prox_bonus =
+                    ((16 * WORLD_UNITS_PER_CELL - enemy_dist) * 40) / (16 * WORLD_UNITS_PER_CELL);
+                let urgency = (base_u + prox_bonus).clamp(820, 900);
+                let sat_pct = if enemy_dist <= 10 * WORLD_UNITS_PER_CELL {
+                    65
+                } else {
+                    55
+                };
+                let sat = ((our_val * sat_pct) / 100).max(360);
+                push_or_upgrade_task(
+                    tasks,
+                    SquadTask::new(
+                        TaskKey::for_flag(SquadTaskKind::HoldZone, idx),
+                        flag.position,
+                        threat_pos,
+                        denial_radius_wu,
+                        urgency,
+                        sat,
+                    )
+                    .with_assignees(1, 4)
+                    .with_ring(true, enemy_dist <= 8 * WORLD_UNITS_PER_CELL),
+                );
+            }
         }
     }
 }

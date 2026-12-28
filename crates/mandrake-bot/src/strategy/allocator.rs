@@ -100,7 +100,11 @@ pub fn role_task_affinity(role: UnitRole, slot: SquadSlot, task: &SquadTask) -> 
             SquadTaskKind::EscortTarget => 135,
             SquadTaskKind::FetchObject => match slot {
                 SquadSlot::VanguardScout => 265,
-                SquadSlot::VanguardFlank if task.pickup_object.is_some() => 265,
+                SquadSlot::VanguardFlank
+                    if task.pickup_object.is_some() || task.saturation_value <= 420 =>
+                {
+                    265
+                }
                 _ => 125,
             },
             SquadTaskKind::AttackCluster => match sub_axis {
