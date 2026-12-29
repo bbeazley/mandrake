@@ -158,6 +158,14 @@
   .touch-btn.is-active { background: rgba(201, 162, 90, 0.28); border-color: var(--accent-hi);
     color: var(--accent-hi); box-shadow: 0 0 0 1px var(--accent) inset, 0 2px 10px rgba(0, 0, 0, 0.45); }
   .touch-seg-btn.is-active { box-shadow: 0 0 0 1px var(--accent) inset; }
+  .touch-keyboard { min-height: 40px; min-width: 48px; font-size: 20px; }
+  .touch-presets { top: 50%; right: calc(10px + env(safe-area-inset-right)); transform: translateY(-50%);
+    flex-direction: column; }
+  .touch-preset { min-width: 48px; min-height: 48px; font-size: 15px; }
+  .touch-btn.touch-preset.is-saved { background: rgba(110, 170, 90, 0.4); border-color: #9fd27f; color: #d8f5c8; }
+  .touch-keyboard-input { position: fixed; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0;
+    margin: 0; opacity: 0; resize: none; overflow: hidden; font-size: 16px; color: transparent;
+    background: transparent; caret-color: transparent; pointer-events: none; z-index: 0; }
 
   #report-modal { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center;
     justify-content: center; padding: 16px; background: rgba(5, 6, 8, 0.78);
