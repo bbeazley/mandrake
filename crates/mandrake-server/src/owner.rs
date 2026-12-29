@@ -6,7 +6,7 @@ use mandrake_net::endpoint::Host;
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::ChatTo;
-use mandrake_net::ours::{Ours, is_bot_record};
+use mandrake_net::ours::{Ours, is_any_bot_record};
 use tracing::{info, warn};
 
 pub use mandrake_host::capacity::{
@@ -57,7 +57,7 @@ impl Owner {
             || host
                 .topology()
                 .player(from)
-                .is_some_and(|p| is_bot_record(&p.data))
+                .is_some_and(|p| is_any_bot_record(&p.data))
         {
             return;
         }
@@ -339,6 +339,35 @@ mod tests {
         assert_eq!(o.id(), None);
         o.hello(&mut h, 2, 1, true, GameKind::Myth2);
         assert_eq!(o.id(), Some(2));
+    }
+
+    #[test]
+    fn a_remote_bot_cannot_claim_ownership() {
+        use mandrake_net::endpoint::Joiner;
+        use mandrake_net::ours::REMOTE_BOT_MARK;
+
+        let mut h = host();
+        let id = h.accept().unwrap();
+        let mut player = PlayerData::new(b"RemoteBot", b"Bots", [0; 8]);
+        player.field_22 = REMOTE_BOT_MARK;
+        let request = JoinRequest {
+            name: b"RemoteBot".to_vec(),
+            password: Vec::new(),
+            player,
+        };
+        let mut joiner = Joiner::new(request, 0x1001, 0);
+        for now in [5, 15, 25] {
+            h.receive(id, &joiner.take_outgoing());
+            h.poll(now);
+            joiner.receive(&h.take_outgoing(id));
+            joiner.poll(now);
+        }
+        assert!(h.topology().player(id).is_some());
+        assert!(!h.is_bot(id));
+
+        let mut o = Owner::default();
+        o.hello(&mut h, id, 1, true, GameKind::Myth2);
+        assert_eq!(o.id(), None, "remote bot must not claim ownership");
     }
 
     fn policy() -> Policy {

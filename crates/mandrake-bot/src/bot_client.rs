@@ -361,11 +361,17 @@ pub fn parse_cli_args_with_env(
                 meta_addr = Some(next_val(&mut i, "--metaserver")?);
             }
             "--meta-login" => {
-                meta_logins = next_val(&mut i, "--meta-login")?
+                meta_logins.clear();
+                for login in next_val(&mut i, "--meta-login")?
                     .split(',')
-                    .map(|l| l.trim().to_owned())
+                    .map(str::trim)
                     .filter(|l| !l.is_empty())
-                    .collect();
+                {
+                    if meta_logins.iter().any(|existing| existing == login) {
+                        return Err(format!("--meta-login: {login:?} is listed twice"));
+                    }
+                    meta_logins.push(login.to_owned());
+                }
             }
             "--meta-accounts" => {
                 meta_accounts = Some(PathBuf::from(next_val(&mut i, "--meta-accounts")?));

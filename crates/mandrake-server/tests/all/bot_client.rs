@@ -1019,6 +1019,11 @@ fn one_metaserver_account_per_seat() {
     let err = parse_cli_args_with_env(&args, None, Some("pw")).unwrap_err();
     assert!(err.contains("--count 3"), "{err}");
 
+    let mut args = s(&base);
+    args.extend(s(&["--meta-login", "bot-a,bot-a"]));
+    let err = parse_cli_args_with_env(&args, None, Some("pw")).unwrap_err();
+    assert!(err.contains("listed twice"), "{err}");
+
     // One shared account keeps the old behaviour: every seat joins as it, logged in once.
     let mut args = s(&base);
     args.extend(s(&["--meta-login", "bot-a", "--count", "2"]));
