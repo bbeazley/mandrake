@@ -145,6 +145,8 @@ Data & Lifecycle:
   --games <N>                 Max completed games, 0 = stay across restarts (default: 0)
   --lobby-timeout <SECS>      Exit cleanly if lobby does not start, 0 = none (default: 180)
   --idle-leave-secs <SECS>    Exit cleanly if no humans remain, 0 = disabled (default: 10)
+  --leave-out-of-sync         Leave a match as soon as it goes out of sync (saying so in chat, in
+                              Myth II), instead of playing on to its end
   --films-dir <PATH>          Optional directory to save recorded films";
 
 #[repr(u8)]
@@ -261,6 +263,8 @@ pub struct BotClientConfig {
     pub max_games: u32,
     pub lobby_timeout: Duration,
     pub idle_leave: Duration,
+    /// Leave a match as soon as it goes out of sync, instead of playing on to its end.
+    pub leave_out_of_sync: bool,
     pub films_dir: Option<PathBuf>,
     pub validate_assets: bool,
 }
@@ -287,6 +291,7 @@ impl Default for BotClientConfig {
             max_games: 0,
             lobby_timeout: Duration::from_secs(DEFAULT_LOBBY_TIMEOUT_SECS),
             idle_leave: Duration::from_secs(DEFAULT_IDLE_LEAVE_SECS),
+            leave_out_of_sync: false,
             films_dir: None,
             validate_assets: true,
         }
@@ -423,6 +428,7 @@ pub fn parse_cli_args_with_env(
                     format!("invalid --difficulty {raw:?}: expected easy, normal, or hard")
                 })?;
             }
+            "--leave-out-of-sync" => cfg.leave_out_of_sync = true,
             "--team" => cfg.team_mode = true,
             "--ffa" => cfg.team_mode = false,
             "--name" => {
@@ -1713,6 +1719,38 @@ struct MatchOutcome {
     in_postgame: bool,
 }
 
+/// What a bot says in chat before it leaves a match that went out of sync.
+const OUT_OF_SYNC_CHAT: &[u8] = b"I'm out of sync, so I'm leaving the game.";
+
+/// Myth II's in-game chat command, as mandrake-client's `command_bar::CHAT_COMMAND`.
+const M2_CHAT_COMMAND: u8 = 10;
+
+/// A Myth II chat command's data, to everyone: a big-endian team flag of 0, then the text and a NUL,
+/// as mandrake-client's `command_bar::chat_command_data`.
+fn m2_chat_data(text: &[u8]) -> Vec<u8> {
+    let mut d = 0u16.to_be_bytes().to_vec();
+    d.extend_from_slice(text);
+    d.push(0);
+    d
+}
+
+/// The outcome of leaving a match because it went out of sync (`--leave-out-of-sync`).
+fn left_out_of_sync(
+    game: &str,
+    tick: u32,
+    out_of_sync: usize,
+    film: Option<PathBuf>,
+) -> MatchOutcome {
+    MatchOutcome {
+        exit_code: BotExitCode::RuntimeError,
+        reason: format!("{game} match went out of sync at tick {tick}; left it"),
+        out_of_sync,
+        film,
+        stay_for_next: false,
+        in_postgame: false,
+    }
+}
+
 fn send_bot_commands_to_seats(
     primary_id: Option<u8>,
     primary_ep: &mut Endpoint,
@@ -2027,6 +2065,29 @@ fn play_myth2(
         }
         sim.net_end_of_batch(frame.step.requested);
         core.send_outgoing(&mut SimNet(&mut sim), Vec::new(), |_| {});
+
+        if config.leave_out_of_sync && !sim.out_of_sync.is_empty() && !sim.engine.game.game_over {
+            info!(
+                "bot-client: Myth II match out of sync at tick {}; leaving",
+                sim.current_tick
+            );
+            if core
+                .endpoint
+                .joiner_mut()
+                .send_command(M2_CHAT_COMMAND, m2_chat_data(OUT_OF_SYNC_CHAT))
+            {
+                core.endpoint.flush();
+            }
+            core.endpoint.leave();
+            leave_all(seats);
+            carry.m2_veterans.clear();
+            return left_out_of_sync(
+                "Myth II",
+                sim.current_tick,
+                sim.out_of_sync.len(),
+                film_path,
+            );
+        }
 
         if let Some(stop) = &sim.engine_stop {
             let reason = format!("Myth II sim stopped at tick {}: {stop}", sim.current_tick);
@@ -2472,6 +2533,17 @@ fn play_tfl(
             core.map_over();
         }
 
+        if config.leave_out_of_sync && !tfl_net.out_of_sync.is_empty() && !sim.game_over() {
+            info!(
+                "bot-client: TFL match out of sync at tick {}; leaving",
+                sim.tick
+            );
+            core.endpoint.leave();
+            leave_all(seats);
+            carry.tfl_survivors.clear();
+            return left_out_of_sync("TFL", sim.tick as u32, tfl_net.out_of_sync.len(), film_path);
+        }
+
         if core.ended || (written && core.end_given_up()) {
             let oos = tfl_net.out_of_sync.len();
             carry.tfl_sync_counter = tfl_net.sync_counter();
@@ -2772,6 +2844,22 @@ fn play_m3(
                 }
             }
             core.map_over();
+        }
+
+        if config.leave_out_of_sync && !m3_net.out_of_sync.is_empty() && !sim.game_over() {
+            info!(
+                "bot-client: Myth III match out of sync at tick {}; leaving",
+                sim.tick
+            );
+            core.endpoint.leave();
+            leave_all(seats);
+            carry.m3_veterans.clear();
+            return left_out_of_sync(
+                "Myth III",
+                sim.tick as u32,
+                m3_net.out_of_sync.len(),
+                film_path,
+            );
         }
 
         if core.ended || (written && core.end_given_up()) {
@@ -3083,6 +3171,19 @@ mod tests {
             .collect();
         assert_eq!(non_horizon, vec![(12, &[30][..]), (15, &[40][..])]);
         seat.endpoint.leave();
+    }
+
+    #[test]
+    fn leave_out_of_sync_is_off_unless_asked_and_chats_like_the_client() {
+        let run = |args: &[&str]| match parse_cli_args(
+            &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        ) {
+            Ok(CliParseResult::Run(cfg)) => cfg.leave_out_of_sync,
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        assert!(!run(&["127.0.0.1:3453"]));
+        assert!(run(&["127.0.0.1:3453", "--leave-out-of-sync"]));
+        assert_eq!(m2_chat_data(b"hi"), b"\0\0hi\0");
     }
 
     #[test]
