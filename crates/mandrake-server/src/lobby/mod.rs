@@ -48,6 +48,7 @@ impl Server {
     ) -> anyhow::Result<LobbyEnd> {
         let vets = &carry.vets;
         let opened = clock.elapsed();
+        self.trades.asked.clear();
         let policy = self.policy();
         let mut rule = Autohost::new(opened.as_millis() as u64);
         let mut started = false;
@@ -99,9 +100,11 @@ impl Server {
             let now = clock.elapsed().as_millis() as u64;
             self.update_room_players(endpoint);
             if self.room_should_stop() {
+                self.trades.asked.clear();
                 return Ok(LobbyEnd::Shutdown);
             }
             if lobby_timeout.is_some_and(|t| clock.elapsed() - opened > t) {
+                self.trades.asked.clear();
                 return Ok(LobbyEnd::TimedOut);
             }
             for event in endpoint.poll(now) {
@@ -111,6 +114,7 @@ impl Server {
                         code: code::START,
                         ..
                     } if started && kind == GameKind::Tfl => {
+                        self.trades.asked.clear();
                         return Ok(match endpoint.joiner().tfl_new_game() {
                             Some(Ok(g)) => LobbyEnd::StartTfl(g),
                             other => {
@@ -127,6 +131,7 @@ impl Server {
                         code: code::START,
                         ..
                     } if started && kind == GameKind::Myth3 => {
+                        self.trades.asked.clear();
                         return Ok(match endpoint.joiner().m3_new_game() {
                             Some(Ok(g)) => LobbyEnd::StartM3(Box::new(g)),
                             other => {
@@ -151,6 +156,7 @@ impl Server {
                                 warn!(
                                     "lobby: the start is refused, every player is dropped: {why}"
                                 );
+                                self.trades.asked.clear();
                                 return Ok(LobbyEnd::Refused(why));
                             }
                         };
@@ -296,9 +302,11 @@ impl Server {
                         log_host_event("", &e, None);
                     }
                     HostEvent::PlayerLeft { id, joined, .. } => {
+                        self.trades.asked.remove(&id);
                         let was_owner = owner.left(id);
                         log_host_event("", &e, None);
                         if was_owner {
+                            self.trades.asked.clear();
                             return Ok(LobbyEnd::OwnerLeft);
                         }
                         if joined {
@@ -390,6 +398,7 @@ impl Server {
                 meta_dirty: &mut meta_dirty,
                 plugins_dirty: &mut plugins_dirty,
             }) {
+                self.trades.asked.clear();
                 return Ok(LobbyEnd::Shutdown);
             }
             let password = !self.config.game.password.is_empty();
@@ -405,6 +414,7 @@ impl Server {
             if line_passed_on && let Some((unready, _, _)) = autohost_start.take() {
                 for id in unready {
                     info!("lobby: player {id} isn't ready: removed");
+                    self.trades.asked.remove(&(id as u8));
                     host.kick(id as u8);
                 }
                 match self.start_loaded(host, vets) {

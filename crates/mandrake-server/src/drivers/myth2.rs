@@ -59,6 +59,7 @@ impl Server {
                     Err(e) => {
                         let why = format!("{e:#}");
                         warn!("game: the start is refused, every player is dropped: {why}");
+                        self.trades.asked.clear();
                         endpoint.leave();
                         return Ok((GameResult::refused(why), Next::Leave));
                     }
@@ -498,6 +499,8 @@ struct Net {
     said: Vec<(u8, Vec<u8>)>,
     /// Players who asked for an automatic trade, in any chat, whispers included.
     autotrades: Vec<u8>,
+    /// Teams for which an automatic trade command has already been sent during planning time.
+    autotraded_teams: std::collections::BTreeSet<i16>,
 }
 
 impl Net {
@@ -511,6 +514,7 @@ impl Net {
             force_end: None,
             said: Vec::new(),
             autotrades: Vec::new(),
+            autotraded_teams: std::collections::BTreeSet::new(),
         }
     }
 
@@ -529,6 +533,16 @@ impl Net {
             .ok_or_else(|| "the game isn't running".to_owned())
     }
 
+    /// Whispers a line to a single player via host chat, keeping public in-game chat clean.
+    fn whisper(&mut self, player: u8, text: &str) {
+        let encoded = control::chat_text(text);
+        self.host().chat_as_to(
+            crate::owner::SERVER_NAME,
+            mandrake_net::lobby::ChatTo::Player(u16::from(player)),
+            &encoded,
+        );
+    }
+
     /// Makes the trades due as planning begins: for captains who asked in the lobby, and with `auto`
     /// for every team a person captains. Only that it happened is said, not what was traded.
     fn start_trades(&mut self, sim: &Simulation, trades: &crate::trades::Trades) {
@@ -543,7 +557,7 @@ impl Net {
         let due = trades.due(sim, is_bot);
         let mut made = 0;
         for player in due {
-            match crate::trades::autotrade(sim, player) {
+            match crate::trades::autotrade_once(sim, player, &mut self.autotraded_teams) {
                 Ok((team, counts)) => {
                     info!("game: automatic trade for team {team}, captain {player}: {counts:?}");
                     let now_ms = self.core.now_ms();
@@ -569,7 +583,7 @@ impl Net {
 
     /// Makes a team's trade when its captain asks, sent as the captain.
     fn autotrade(&mut self, sim: &Simulation, player: u8) {
-        match crate::trades::autotrade(sim, player) {
+        match crate::trades::autotrade_once(sim, player, &mut self.autotraded_teams) {
             Ok((team, counts)) => {
                 info!(
                     "game: player {player} asked for an automatic trade for team {team}: {counts:?}"
@@ -585,7 +599,7 @@ impl Net {
             }
             Err(why) => {
                 info!("game: player {player}'s automatic trade: {why}");
-                let _ = self.say(&why);
+                self.whisper(player, &why);
             }
         }
     }
@@ -808,5 +822,155 @@ fn log_tick_commands(sim: &Simulation) {
             ),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use mandrake_net::endpoint::{HostMode, HostOptions};
+    use mandrake_net::player_data::{JoinRequest, PlayerData};
+    use mandrake_sim::players::{Player, Team};
+
+    fn join_request(name: &[u8]) -> JoinRequest {
+        JoinRequest {
+            name: name.to_vec(),
+            password: Vec::new(),
+            player: PlayerData::new(name, b"Team", [0; 8]),
+        }
+    }
+
+    fn drain_chats(ep: &mut Endpoint, now_ms: u64) -> Vec<String> {
+        ep.poll(now_ms)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                Event::Chat { chat, .. } => Some(
+                    String::from_utf8_lossy(mandrake_net::player_data::until_nul(&chat.text))
+                        .into_owned(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn autotrade_errors_whisper_only_to_requester_and_dedupe_in_flight_team() {
+        let clock = Instant::now();
+        let description = mandrake_session::net::host_description(
+            &mandrake_session::Text(b"Test".to_vec()),
+            &mandrake_session::Text::default(),
+            0,
+        );
+        let options = HostOptions {
+            password: Vec::new(),
+            player: join_request(b"Server"),
+            description,
+        };
+        let host_ep = Endpoint::host_at_with_mode(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            options,
+            HostMode::LAN,
+            0,
+        )
+        .unwrap();
+        let addr = host_ep.listen_addr().unwrap();
+        let mut net = Net::new(host_ep, clock);
+        let mut alice = Endpoint::join(addr, join_request(b"Alice"), 0).unwrap();
+        let mut carol = Endpoint::join(addr, join_request(b"Carol"), 0).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while net.host().topology().joined().count() < 3 {
+            assert!(Instant::now() < deadline, "timed out waiting for joiners");
+            let now = clock.elapsed().as_millis() as u64;
+            let _ = net.core.endpoint.poll(now);
+            let _ = alice.poll(now);
+            let _ = carol.poll(now);
+            net.core.endpoint.flush();
+            alice.flush();
+            carol.flush();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let player_id = |host: &mandrake_net::endpoint::Host, name: &[u8]| -> u8 {
+            host.topology()
+                .joined()
+                .find(|p| mandrake_net::player_data::until_nul(&p.data.appearance.name) == name)
+                .unwrap()
+                .id as u8
+        };
+        let alice_id = player_id(net.host(), b"Alice");
+        let carol_id = player_id(net.host(), b"Carol");
+
+        // Drain any join-time traffic before testing autotrade whispers.
+        let now = clock.elapsed().as_millis() as u64;
+        let _ = drain_chats(&mut alice, now);
+        let _ = drain_chats(&mut carol, now);
+
+        net.core.started = true;
+        let mut sim = Simulation::new(0);
+        sim.engine.game.state = 0;
+        let make_player = |id, team| Player {
+            flags: 0,
+            field_09: 0,
+            team,
+            field_0b: team,
+            id,
+        };
+        sim.engine.players.players = vec![
+            make_player(i32::from(alice_id), 0),
+            make_player(i32::from(carol_id), 0),
+        ];
+        sim.engine.players.teams = vec![Team {
+            flags: 0,
+            players: 2,
+            player: 0,
+        }];
+
+        // Non-captain Carol asks for /autotrade: only Carol receives the whispered error.
+        net.autotrade(&sim, carol_id);
+        let mut alice_chats = Vec::new();
+        let mut carol_chats = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while carol_chats.is_empty() {
+            assert!(Instant::now() < deadline, "Carol did not receive whisper");
+            let now = clock.elapsed().as_millis() as u64;
+            let _ = net.core.endpoint.poll(now);
+            net.core.endpoint.flush();
+            alice_chats.extend(drain_chats(&mut alice, now));
+            carol_chats.extend(drain_chats(&mut carol, now));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(carol_chats, vec!["Only the team's captain can trade."]);
+        assert!(
+            alice_chats.is_empty(),
+            "other players must not see Carol's autotrade error: {alice_chats:?}"
+        );
+
+        // Team 0 already has an in-flight autotrade: captain Alice gets whispered error, no duplicate trade.
+        net.autotraded_teams.insert(0);
+        carol_chats.clear();
+        net.autotrade(&sim, alice_id);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alice_chats.is_empty() {
+            assert!(Instant::now() < deadline, "Alice did not receive whisper");
+            let now = clock.elapsed().as_millis() as u64;
+            let _ = net.core.endpoint.poll(now);
+            net.core.endpoint.flush();
+            alice_chats.extend(drain_chats(&mut alice, now));
+            carol_chats.extend(drain_chats(&mut carol, now));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(alice_chats, vec!["Your team has traded already."]);
+        assert!(
+            carol_chats.is_empty(),
+            "other players must not see Alice's duplicate autotrade error: {carol_chats:?}"
+        );
+
+        alice.leave();
+        carol.leave();
+        net.core.endpoint.leave();
     }
 }

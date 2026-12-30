@@ -51,6 +51,16 @@ pub fn asks_autotrade(text: &[u8]) -> bool {
 /// The trade the server makes for the team of `player` (a network id) when its captain asks: as the server's own bots
 /// trade, for now. The error is what to tell them.
 pub fn autotrade(sim: &Simulation, player: u8) -> Result<(i16, Vec<i16>), String> {
+    autotrade_once(sim, player, &mut BTreeSet::new())
+}
+
+/// Like [`autotrade`], but rejects teams already in `sent_teams` (for trades still in flight
+/// before the simulation applies `UnitAdjustment`) and records the team on success.
+pub fn autotrade_once(
+    sim: &Simulation,
+    player: u8,
+    sent_teams: &mut BTreeSet<i16>,
+) -> Result<(i16, Vec<i16>), String> {
     if !sim.trading_time() {
         return Err("Trades are made during planning time.".into());
     }
@@ -64,6 +74,9 @@ pub fn autotrade(sim: &Simulation, player: u8) -> Result<(i16, Vec<i16>), String
     let team = who.team;
     if !world.is_team_captain(who.player_index, team) {
         return Err("Only the team's captain can trade.".into());
+    }
+    if sent_teams.contains(&team) {
+        return Err("Your team has traded already.".into());
     }
     let view = world
         .unit_trading_view(team)
@@ -80,6 +93,7 @@ pub fn autotrade(sim: &Simulation, player: u8) -> Result<(i16, Vec<i16>), String
         &mut rng,
     )
     .ok_or("There's no trade to make.")?;
+    sent_teams.insert(team);
     Ok((team, counts))
 }
 
@@ -200,6 +214,47 @@ mod tests {
             asked: [5].into(),
         };
         assert_eq!(bot_asked.due(&sim, is_bot), vec![4, 5]);
+    }
+
+    #[test]
+    fn autotrade_once_rejects_in_flight_team_before_sim_applies_trade() {
+        use mandrake_sim::players::{Player, Team};
+        let mut sim = Simulation::new(0);
+        sim.engine.game.state = 0;
+        let player = |id, team| Player {
+            flags: 0,
+            field_09: 0,
+            team,
+            field_0b: team,
+            id,
+        };
+        sim.engine.players.players = vec![player(1, 0), player(2, 0), player(3, 1)];
+        sim.engine.players.teams = vec![
+            Team {
+                flags: 0,
+                players: 2,
+                player: 0,
+            },
+            Team {
+                flags: 0,
+                players: 1,
+                player: 2,
+            },
+        ];
+        let mut sent = BTreeSet::from([0]);
+        assert_eq!(
+            autotrade_once(&sim, 1, &mut sent),
+            Err("Your team has traded already.".into())
+        );
+        assert_eq!(
+            autotrade_once(&sim, 2, &mut sent),
+            Err("Only the team's captain can trade.".into())
+        );
+        assert_eq!(
+            autotrade_once(&sim, 3, &mut sent),
+            Err("This game has no unit trading.".into())
+        );
+        assert_eq!(sent, BTreeSet::from([0]));
     }
 
     #[test]

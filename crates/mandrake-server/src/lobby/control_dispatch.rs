@@ -44,6 +44,7 @@ impl Server {
                         ids => {
                             for id in ids {
                                 info!("lobby: player {id} isn't ready: removed");
+                                self.trades.asked.remove(&id);
                                 host.kick(id);
                             }
                             match self.start_loaded(host, vets) {
@@ -160,6 +161,7 @@ impl Server {
                 if !boot_player_or_bot(host, *player, &mut self.bot_fill_max) {
                     return Err(format!("no player {player}"));
                 }
+                self.trades.asked.remove(player);
                 info!("the controller boots player {player}");
             }
             Command::Lock { locked } => host.set_accepting(!locked),

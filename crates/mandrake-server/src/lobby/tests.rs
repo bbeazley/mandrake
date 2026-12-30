@@ -1945,3 +1945,115 @@ fn default_maps_auto_attach_strip_failed_rotation_index_and_control_bots_error()
     host_ep.leave();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn lobby_removes_booted_player_from_trades_asked_and_clears_on_exit() {
+    let signal = Arc::new(RoomSignal::default());
+    let mut server = test_server(None, Arc::clone(&signal));
+    server.ownerless = true;
+    let mut host_ep = Endpoint::host_at_with_mode(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        server.options(),
+        HostMode::LAN,
+        0,
+    )
+    .unwrap();
+    let addr = host_ep.listen_addr().unwrap();
+    let mut alice = Endpoint::join(addr, test_join_request(b"Alice"), 0).unwrap();
+    let mut carol = Endpoint::join(addr, test_join_request(b"Carol"), 0).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while host_ep.as_host().unwrap().topology().joined().count() < 3 {
+        assert!(Instant::now() < deadline, "timed out waiting for joiners");
+        let _ = host_ep.poll(0);
+        let _ = alice.poll(0);
+        let _ = carol.poll(0);
+        host_ep.flush();
+        alice.flush();
+        carol.flush();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let find_id = |host: &mandrake_net::endpoint::Host, name: &[u8]| -> u8 {
+        host.topology()
+            .joined()
+            .find(|p| mandrake_net::player_data::until_nul(&p.data.appearance.name) == name)
+            .unwrap()
+            .id as u8
+    };
+    let alice_id = find_id(host_ep.as_host().unwrap(), b"Alice");
+    let carol_id = find_id(host_ep.as_host().unwrap(), b"Carol");
+
+    server.trades.asked.insert(alice_id);
+    server.trades.asked.insert(carol_id);
+    let mut owner = Owner::default();
+    server
+        .lobby_command(
+            host_ep.as_host_mut().unwrap(),
+            &mut owner,
+            &crate::control::Command::Boot { player: alice_id },
+        )
+        .unwrap();
+    assert!(!server.trades.asked.contains(&alice_id));
+    assert!(server.trades.asked.contains(&carol_id));
+
+    alice.leave();
+    let clock = Instant::now();
+    let stop_signal = Arc::clone(&signal);
+    let handle = std::thread::spawn(move || {
+        let mut refused = Vec::new();
+        let end = server
+            .lobby(
+                &mut host_ep,
+                clock,
+                Some(Duration::from_secs(5)),
+                &mut owner,
+                &LobbyCarry::default(),
+                &mut refused,
+            )
+            .unwrap();
+        host_ep.leave();
+        (end, server.trades.asked)
+    });
+
+    // Carol asks for /autotrade in the live lobby, then the lobby shuts down; `asked` must be cleared.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !carol
+        .joiner_mut()
+        .chat(mandrake_net::lobby::ChatTo::All, b"/autotrade")
+    {
+        assert!(Instant::now() < deadline, "Carol could not send chat");
+        let _ = carol.poll(clock.elapsed().as_millis() as u64);
+        carol.flush();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    carol.flush();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_reply = false;
+    let mut seen_events = Vec::new();
+    while !saw_reply {
+        assert!(
+            Instant::now() < deadline,
+            "Carol did not receive ASKED_IN_LOBBY (alice_id={alice_id}, carol_id={carol_id}); seen={seen_events:?}"
+        );
+        for ev in carol.poll(clock.elapsed().as_millis() as u64) {
+            seen_events.push(format!("{ev:?}"));
+            if let Event::Chat { chat, .. } = ev
+                && mandrake_net::player_data::until_nul(&chat.text)
+                    == crate::trades::ASKED_IN_LOBBY.as_bytes()
+            {
+                saw_reply = true;
+            }
+        }
+        carol.flush();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    stop_signal.stop.store(true, Ordering::Release);
+    carol.leave();
+
+    let (end, asked) = handle.join().unwrap();
+    assert!(matches!(end, LobbyEnd::Shutdown));
+    assert!(
+        asked.is_empty(),
+        "lobby exit must clear trades.asked, got {asked:?}"
+    );
+}
