@@ -739,7 +739,7 @@ export function installTouchControls({
     }
     trackLasso(action);
     const m = mods();
-    canvas.dispatchEvent(new PointerEvent(action.event, {
+    const init = {
       bubbles: true,
       cancelable: true,
       pointerId: 1,
@@ -752,7 +752,11 @@ export function installTouchControls({
       shiftKey: m.shiftKey,
       ctrlKey: m.ctrlKey,
       altKey: m.altKey,
-    }));
+    };
+    // winit reads a move from its coalesced events where the browser has them, and a page's own
+    // event has none unless it is given them: without this the game never sees a drag.
+    if (action.event === 'pointermove') init.coalescedEvents = [new PointerEvent('pointermove', init)];
+    canvas.dispatchEvent(new PointerEvent(action.event, init));
     if (action.event === 'pointerup' && ctrlArmed) {
       // The game reads Ctrl once a tick: keep it down a moment past the release.
       ctrlArmed = false;
@@ -1239,15 +1243,24 @@ export function installTouchControls({
       downAt = pressedAt;
       presetPresses++;
       releaseWanted = false;
-      pressKeySpec(ACTION_KEYS.presetModifier);
-      later(PRESET_STEP_MS, () => {
-        if (!heldKeys.has(ACTION_KEYS.presetModifier.code)) return;
-        pressKeySpec(digit);
-        digitDown = true;
-        pressedAt = performance.now();
-        if (releaseWanted) later(PRESET_STEP_MS, finish);
-      });
-      savedTimer = later(PRESET_STEP_MS + PRESET_SAVE_MS, () => {
+      const begin = () => {
+        pressKeySpec(ACTION_KEYS.presetModifier);
+        later(PRESET_STEP_MS, () => {
+          if (!heldKeys.has(ACTION_KEYS.presetModifier.code)) return;
+          pressKeySpec(digit);
+          digitDown = true;
+          pressedAt = performance.now();
+          if (releaseWanted) later(PRESET_STEP_MS, finish);
+        });
+      };
+      // The game enters its preset mode as the modifier goes down: still down from the press
+      // before (a quick double tap), it is let go first, for a tick.
+      const fresh = !heldKeys.has(ACTION_KEYS.presetModifier.code);
+      if (!fresh) releaseKeySpec(ACTION_KEYS.presetModifier);
+      if (fresh) begin();
+      else later(PRESET_STEP_MS / 2, begin);
+      const lag = fresh ? 0 : PRESET_STEP_MS / 2;
+      savedTimer = later(lag + PRESET_STEP_MS + PRESET_SAVE_MS, () => {
         savedTimer = null;
         if (activeId !== null) btn.classList.add('is-saved');
       });
