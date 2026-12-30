@@ -402,6 +402,11 @@ impl PresetKeys {
                         });
                     }
                     out
+                } else if p.recall_held && !self.tfl_countdown {
+                    // The preset key is down: the number is the preset's. Its poll already
+                    // recalled the group (with nothing selected, the first tick the number was
+                    // down) and left preset mode; the press is not a formation as well.
+                    Vec::new()
                 } else {
                     vec![PresetEffect::Formation {
                         formation,
@@ -625,6 +630,29 @@ pub fn double_tap_words(
 mod tests {
     use super::*;
     use crate::selection_input::{LEFT_HELD, SHIFT};
+
+    #[test]
+    fn a_number_with_the_preset_key_down_is_never_a_formation() {
+        let poll = |recall_held: bool| PresetPoll {
+            elapsed: 1,
+            recall_held,
+            number: Some(0),
+            mode: crate::command_bar::SELECTION_MODE_NORMAL,
+            alternate: false,
+            mouse_busy: false,
+            selection_empty: false,
+            look: false,
+            replay: false,
+        };
+        let mut keys = PresetKeys::default();
+        // The preset key and 1 with nothing selected: the poll recalls group 1 and leaves preset
+        // mode before the press is dispatched.
+        assert_eq!(keys.number_press(0, false, poll(true)), Vec::new());
+        assert_eq!(
+            keys.number_press(0, false, poll(false)),
+            vec![PresetEffect::Formation { formation: 0, in_place: false }]
+        );
+    }
 
     #[test]
     fn rebinding_moves_the_special_ability() {
