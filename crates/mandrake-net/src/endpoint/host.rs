@@ -1686,6 +1686,21 @@ impl Host {
         self.send_command(c);
     }
 
+    /// Sends a command for a player, as though they had sent it: what the server does on a player's
+    /// behalf, such as a team captain's unit trade. It goes out at the host's current tick.
+    pub fn send_as(&mut self, player: u8, kind: u8, payload: Vec<u8>, now_ms: u64) {
+        let c = self.server.send_own(
+            Command {
+                kind,
+                player,
+                tick: 0,
+                payload,
+            },
+            now_ms,
+        );
+        self.send_command(c);
+    }
+
     pub fn set_tick_override(&mut self, tick: Option<u32>) {
         self.server.set_tick_override(tick);
     }

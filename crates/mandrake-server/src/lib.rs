@@ -19,4 +19,5 @@ pub mod server;
 pub mod site;
 pub mod stats;
 pub mod tfl_game;
+pub mod trades;
 pub mod ws;
