@@ -205,8 +205,9 @@ pub fn tfl_game_score_from_parts(
                 player: r.player,
                 kills: r.kills,
                 losses: r.losses,
-                damage_dealt: r.damage,
-                damage_taken,
+                // The statistics keep damage in 1/256 trade points; the original game reports whole ones.
+                damage_dealt: mandrake_sim::statistics::format_damage(r.damage),
+                damage_taken: mandrake_sim::statistics::format_damage(damage_taken),
             }
         })
         .collect();

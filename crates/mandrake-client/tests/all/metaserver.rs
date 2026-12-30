@@ -936,8 +936,10 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
             parent: -1,
             kills: 15,
             losses: 3,
-            damage_dealt: 4200,
-            damage_taken: 1100,
+            // Statistics hold 1/256 trade points: these are a real 1.8.5 host's
+            // figures, which reported 55 and 34.
+            damage_dealt: 14063,
+            damage_taken: 8772,
             ..Default::default()
         },
         PlayerRanking {
@@ -945,8 +947,10 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
             parent: -1,
             kills: 3,
             losses: 15,
-            damage_dealt: 1100,
-            damage_taken: 4200,
+            // Own units hurt count against damage dealt, so it can go negative
+            // (the same host reported -3 and 69).
+            damage_dealt: -841,
+            damage_taken: 17582,
             ..Default::default()
         },
     ];
@@ -986,6 +990,10 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
     assert_eq!(score_pkt.players[0].metaserver_id, 101);
     assert_eq!(score_pkt.players[0].finished, 1);
     assert_eq!(score_pkt.players[0].units_killed, 15);
+    assert_eq!(score_pkt.players[0].damage_given, 55);
+    assert_eq!(score_pkt.players[0].damage_taken, 34);
+    assert_eq!(score_pkt.players[1].damage_given, -3);
+    assert_eq!(score_pkt.players[1].damage_taken, 69);
     assert_eq!(score_pkt.players[1].metaserver_id, 202);
     assert_eq!(score_pkt.players[1].finished, 0);
     assert_eq!(score_pkt.players[1].units_lost, 15);
