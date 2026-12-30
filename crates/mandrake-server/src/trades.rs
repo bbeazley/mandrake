@@ -18,22 +18,21 @@ pub fn asks_autotrade(text: &[u8]) -> bool {
     )
 }
 
-/// The trade the server makes for `player`'s team when its captain asks: as the server's own bots
+/// The trade the server makes for the team of `player` (a network id) when its captain asks: as the server's own bots
 /// trade, for now. The error is what to tell them.
 pub fn autotrade(sim: &Simulation, player: u8) -> Result<(i16, Vec<i16>), String> {
     if !sim.trading_time() {
         return Err("Trades are made during planning time.".into());
     }
-    let team = sim
-        .engine
-        .players
-        .players
-        .get(usize::from(player))
-        .map(|p| i16::from(p.team))
-        .filter(|&t| t >= 0)
-        .ok_or("You aren't on a team.")?;
+    // `player` is the network id, which commands carry; the engine's player table is in another
+    // order, and keeps the network id in each player's `id`.
     let world = Myth2WorldView::new(sim);
-    if !world.is_team_captain(i16::from(player), team) {
+    let who = world
+        .resolve_player(player)
+        .filter(|p| p.team >= 0)
+        .ok_or("You aren't on a team.")?;
+    let team = who.team;
+    if !world.is_team_captain(who.player_index, team) {
         return Err("Only the team's captain can trade.".into());
     }
     let view = world
@@ -81,6 +80,50 @@ mod tests {
         for no in [&b"autotrade"[..], b"/autotrader", b"/trade", b""] {
             assert!(!asks_autotrade(no), "{no:?}");
         }
+    }
+
+    /// Commands carry network ids; the engine's player table is in another order. Here the human
+    /// (network id 1) is at index 0 and not its team's captain, and the bot (network id 2) is at
+    /// index 1 and captains its own team.
+    #[test]
+    fn players_are_found_by_network_id() {
+        use mandrake_sim::players::{Player, Team};
+        let mut sim = Simulation::new(0);
+        sim.engine.game.state = 0;
+        let player = |id, team| Player {
+            flags: 0,
+            field_09: 0,
+            team,
+            field_0b: team,
+            id,
+        };
+        sim.engine.players.players = vec![player(1, 0), player(2, 1), player(3, 0)];
+        sim.engine.players.teams = vec![
+            Team {
+                flags: 0,
+                players: 2,
+                player: 2,
+            },
+            Team {
+                flags: 4,
+                players: 1,
+                player: 1,
+            },
+        ];
+        assert_eq!(
+            autotrade(&sim, 1),
+            Err("Only the team's captain can trade.".into())
+        );
+        assert_eq!(
+            autotrade(&sim, 2),
+            Err("This game has no unit trading.".into())
+        );
+        assert_eq!(autotrade(&sim, 9), Err("You aren't on a team.".into()));
+        sim.engine.game.state = 1;
+        assert_eq!(
+            autotrade(&sim, 3),
+            Err("Trades are made during planning time.".into())
+        );
     }
 
     #[test]
