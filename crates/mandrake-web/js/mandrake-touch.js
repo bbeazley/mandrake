@@ -8,8 +8,10 @@
 //           Zoom is on buttons, never a pinch. A three-finger tap clears the selection.
 // Pencil:   the left mouse button, precisely, with hover moving the cursor. While it touches the
 //           screen and briefly after, finger touches are ignored, so a resting palm does nothing.
-// Buttons:  orbit, zoom, Ctrl (tap: attack ground with the next click; hold: Ctrl while held),
-//           unit commands (scatter among them) and formations, Follow (the camera keeps the units
+// Buttons:  a thumb stick that pans the camera, zoom, Shift and Ctrl (each: a tap holds it for the
+//           next click; held, it is down while the button is), unit commands (scatter among them),
+//           Detach (with the teammates to give the units to as big buttons, when the game asks)
+//           and formations, Follow (the camera keeps the units
 //           selected then where they are on the screen; a camera drag moves where), preset groups
 //           1-5 (tap recalls, double tap recalls and centres the camera, hold saves), a keyboard
 //           button that brings up the system keyboard, and Whisper and Yell, which start a chat
@@ -40,6 +42,7 @@ export const ACTION_KEYS = {
   attackGround: control('ControlLeft', 'Control', 1),
   center: control('KeyH'),
   scatter: control('KeyB'),
+  detach: control('Backslash'),
   chat: control('KeyY'),
   stop: control('Space'),
   guard: control('KeyG'),
@@ -87,6 +90,15 @@ const ZOOM_REPEAT_MS = 110;
 const CTRL_TAP_MS = 300;
 // A drag is a lasso when it comes back near its start, around a shape of at least this size.
 const LASSO_MIN_SIZE_PX = 50;
+// ...and its end is within this share of its size of its start (or LASSO_GAP_PX), having gone at
+// least LASSO_LENGTH times its size.
+const LASSO_GAP = 0.55;
+const LASSO_GAP_PX = 60;
+const LASSO_LENGTH = 1.6;
+// The thumb stick: its knob goes this far from the middle; less than STICK_DEADZONE of that pans
+// nothing.
+const STICK_RADIUS_PX = 42;
+const STICK_DEADZONE = 0.12;
 const LASSO_POINT_STEP_PX = 6;
 const LASSO_MAX_POINTS = 240;
 
@@ -482,7 +494,7 @@ export function isLassoPath(points) {
   const [sx, sy] = points[0];
   const [ex, ey] = points[points.length - 1];
   const gap = Math.hypot(ex - sx, ey - sy);
-  return gap <= Math.max(40, size * 0.35) && length >= size * 1.8;
+  return gap <= Math.max(LASSO_GAP_PX, size * LASSO_GAP) && length >= size * LASSO_LENGTH;
 }
 
 // --- The on-screen keyboard -----------------------------------------------------------------
@@ -757,11 +769,12 @@ export function installTouchControls({
   });
   const dpr = () => win.devicePixelRatio || 1;
   const heldKeys = new Map();
-  let shiftLatched = false;
-  // Ctrl is down until the next click is let go: attack ground, once.
-  let ctrlArmed = false;
-  // The Ctrl button is held down: Ctrl is, for every click until it is let go.
-  let ctrlHeld = false;
+  // Shift and Ctrl (attack ground): `armed`, a tap holds the key until the next click is let go;
+  // `held`, the button is held down, and the key with it, for every click until it is let go.
+  const shiftMod = { spec: ACTION_KEYS.shift, armed: false, held: false };
+  const ctrlMod = { spec: ACTION_KEYS.attackGround, armed: false, held: false };
+  const modifiers = [shiftMod, ctrlMod];
+  const modDown = (m) => m.armed || m.held;
   let following = false;
   let controlsExpanded = true;
   let deadlineTimer = null;
@@ -772,7 +785,7 @@ export function installTouchControls({
   const palms = new Set();
 
   const mods = () => ({
-    shiftKey: shiftLatched || heldKeys.has(ACTION_KEYS.shift.code),
+    shiftKey: heldKeys.has(ACTION_KEYS.shift.code),
     ctrlKey: heldKeys.has(ACTION_KEYS.attackGround.code),
     altKey: heldKeys.has(ACTION_KEYS.presetModifier.code),
   });
@@ -819,13 +832,15 @@ export function installTouchControls({
     // event has none unless it is given them: without this the game never sees a drag.
     if (action.event === 'pointermove') init.coalescedEvents = [new PointerEvent('pointermove', init)];
     canvas.dispatchEvent(new PointerEvent(action.event, init));
-    if (action.event === 'pointerup' && ctrlArmed && !ctrlHeld) {
-      // The game reads Ctrl once a tick: keep it down a moment past the release.
-      ctrlArmed = false;
-      later(PRESET_STEP_MS, () => {
-        if (!ctrlArmed) releaseKeySpec(ACTION_KEYS.attackGround);
-      });
-      syncButtonStates();
+    for (const m of modifiers) {
+      if (action.event === 'pointerup' && m.armed && !m.held) {
+        // The game reads the key once a tick: it stays down a moment past the release.
+        m.armed = false;
+        later(PRESET_STEP_MS, () => {
+          if (!modDown(m)) releaseKeySpec(m.spec);
+        });
+        syncButtonStates();
+      }
     }
   };
 
@@ -1095,9 +1110,11 @@ export function installTouchControls({
     timers.clear();
     for (const [, spec] of heldKeys) dispatchKey('keyup', spec);
     heldKeys.clear();
-    shiftLatched = false;
-    ctrlArmed = false;
-    ctrlHeld = false;
+    for (const m of modifiers) {
+      m.armed = false;
+      m.held = false;
+    }
+    resetStick();
     palms.clear();
     penDown = false;
     for (const b of presetButtons) b.classList.remove('is-active', 'is-saved');
@@ -1132,26 +1149,27 @@ export function installTouchControls({
   const keyboardBtn = makeBtn('⌨', 'Show the keyboard', 'touch-keyboard');
   const whisperBtn = makeBtn('Whisper', 'Whisper to your team (Y)', 'touch-chat');
   const yellBtn = makeBtn('Yell', 'Yell to everyone (Shift+Y)', 'touch-chat');
-  const orbitLeftBtn = makeBtn('↶ Q', 'Orbit camera left', 'touch-orbit');
-  const orbitRightBtn = makeBtn('E ↷', 'Orbit camera right', 'touch-orbit');
   const scoresBtn = makeBtn('F7', 'Scores: tap to toggle, hold to show', 'touch-scores');
   const zoomInBtn = makeBtn('＋', 'Zoom in', 'touch-zoom');
   const zoomOutBtn = makeBtn('－', 'Zoom out', 'touch-zoom');
-  topCluster.append(toggleBtn, keyboardBtn, whisperBtn, yellBtn, orbitLeftBtn, orbitRightBtn,
-    zoomInBtn, zoomOutBtn, scoresBtn);
+  topCluster.append(toggleBtn, keyboardBtn, whisperBtn, yellBtn, zoomInBtn, zoomOutBtn, scoresBtn);
 
   const bottomLeft = doc.createElement('div');
   bottomLeft.className = 'touch-cluster touch-bottom-left';
 
-  const modeGroup = doc.createElement('div');
-  modeGroup.className = 'touch-seg';
-  const selBtn = makeBtn('Sel', 'Select mode (left click)', 'touch-seg-btn');
-  const ordBtn = makeBtn('Ord', 'Order mode (right click)', 'touch-seg-btn');
-  modeGroup.append(selBtn, ordBtn);
+  // The thumb stick: a ring and its knob.
+  const stick = doc.createElement('div');
+  stick.className = 'touch-stick';
+  stick.setAttribute('aria-label', 'Pan the camera');
+  const knob = doc.createElement('div');
+  knob.className = 'touch-stick-knob';
+  stick.append(knob);
+  stick.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+  stick.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  const shiftBtn = makeBtn('Shift', 'Toggle Shift modifier', 'touch-mod');
+  const shiftBtn = makeBtn('Shift', 'Shift: tap for the next click, hold for every click', 'touch-mod');
   const ctrlBtn = makeBtn('Ctrl', 'Ctrl: tap for the next click (attack ground), hold for every click', 'touch-ctrl');
-  bottomLeft.append(ctrlBtn, modeGroup, shiftBtn);
+  bottomLeft.append(stick, ctrlBtn, shiftBtn);
 
   const bottomRight = doc.createElement('div');
   bottomRight.className = 'touch-cluster touch-bottom-right';
@@ -1163,7 +1181,13 @@ export function installTouchControls({
   const guardBtn = makeBtn('Guard', 'Guard units (G)', 'touch-action');
   const followBtn = makeBtn('Follow', 'Follow the selected units with the camera', 'touch-action touch-follow');
   followBtn.hidden = !engineFollow;
-  bottomRight.append(specBtn, formBtn, scatterBtn, stopBtn, guardBtn, followBtn);
+  const detachBtn = makeBtn('Detach', 'Detach units to a teammate (\\)', 'touch-action');
+  bottomRight.append(specBtn, formBtn, scatterBtn, detachBtn, stopBtn, guardBtn, followBtn);
+
+  // Detach's teammates, big, while the game asks which of them gets the units.
+  const detachCluster = doc.createElement('div');
+  detachCluster.className = 'touch-cluster touch-detach';
+  detachCluster.hidden = true;
 
   // The formations, over the unit commands while Form is open.
   const formCluster = doc.createElement('div');
@@ -1184,7 +1208,7 @@ export function installTouchControls({
     presetCluster.append(b);
   }
 
-  root.append(topCluster, bottomLeft, bottomRight, formCluster, presetCluster);
+  root.append(topCluster, bottomLeft, bottomRight, formCluster, detachCluster, presetCluster);
   doc.body.append(root);
 
   const keyboard = installKeyboard({ canvas, doc, win, button: keyboardBtn });
@@ -1240,8 +1264,6 @@ export function installTouchControls({
     });
   };
 
-  bindHoldButton(orbitLeftBtn, ACTION_KEYS.orbitLeft);
-  bindHoldButton(orbitRightBtn, ACTION_KEYS.orbitRight);
   bindHoldButton(specBtn, ACTION_KEYS.special);
   bindHoldButton(stopBtn, ACTION_KEYS.stop);
   bindHoldButton(guardBtn, ACTION_KEYS.guard);
@@ -1256,7 +1278,7 @@ export function installTouchControls({
     pressKeySpec(ACTION_KEYS.shift);
     tapKey(ACTION_KEYS.chat);
     later(PRESET_STEP_MS, () => {
-      if (!shiftLatched) releaseKeySpec(ACTION_KEYS.shift);
+      if (!modDown(shiftMod)) releaseKeySpec(ACTION_KEYS.shift);
     });
   });
 
@@ -1413,7 +1435,7 @@ export function installTouchControls({
           pressKeySpec(ACTION_KEYS.scores);
           later(PRESET_STEP_MS, () => {
             releaseKeySpec(ACTION_KEYS.scores);
-            if (!shiftLatched) releaseKeySpec(ACTION_KEYS.shift);
+            if (!modDown(shiftMod)) releaseKeySpec(ACTION_KEYS.shift);
           });
         });
       }
@@ -1438,16 +1460,10 @@ export function installTouchControls({
   }
 
   const syncButtonStates = () => {
-    const mode = gestures.getMode();
-    selBtn.classList.toggle('is-active', mode === 'sel');
-    selBtn.setAttribute('aria-pressed', String(mode === 'sel'));
-    ordBtn.classList.toggle('is-active', mode === 'ord');
-    ordBtn.setAttribute('aria-pressed', String(mode === 'ord'));
-
-    shiftBtn.classList.toggle('is-active', shiftLatched);
-    shiftBtn.setAttribute('aria-pressed', String(shiftLatched));
-    ctrlBtn.classList.toggle('is-active', ctrlArmed || ctrlHeld);
-    ctrlBtn.setAttribute('aria-pressed', String(ctrlArmed || ctrlHeld));
+    shiftBtn.classList.toggle('is-active', modDown(shiftMod));
+    shiftBtn.setAttribute('aria-pressed', String(modDown(shiftMod)));
+    ctrlBtn.classList.toggle('is-active', modDown(ctrlMod));
+    ctrlBtn.setAttribute('aria-pressed', String(modDown(ctrlMod)));
     followBtn.classList.toggle('is-active', following);
     followBtn.setAttribute('aria-pressed', String(following));
     formBtn.classList.toggle('is-active', !formCluster.hidden);
@@ -1455,14 +1471,13 @@ export function installTouchControls({
     toggleBtn.textContent = controlsExpanded ? 'Hide' : 'Touch';
     toggleBtn.setAttribute('aria-expanded', String(controlsExpanded));
     toggleBtn.setAttribute('aria-label', controlsExpanded ? 'Hide touch controls' : 'Show touch controls');
-    orbitLeftBtn.hidden = !controlsExpanded;
-    orbitRightBtn.hidden = !controlsExpanded;
     scoresBtn.hidden = !controlsExpanded;
     whisperBtn.hidden = !controlsExpanded;
     yellBtn.hidden = !controlsExpanded;
     bottomLeft.hidden = !controlsExpanded;
     bottomRight.hidden = !controlsExpanded;
     if (!controlsExpanded) formCluster.hidden = true;
+    if (!controlsExpanded) detachCluster.hidden = true;
     presetCluster.hidden = !controlsExpanded;
   };
 
@@ -1488,18 +1503,10 @@ export function installTouchControls({
     controlsExpanded = !controlsExpanded;
   });
 
-  bindTap(selBtn, () => gestures.setMode('sel'));
-  bindTap(ordBtn, () => gestures.setMode('ord'));
-
-  bindTap(shiftBtn, () => {
-    shiftLatched = !shiftLatched;
-    if (shiftLatched) pressKeySpec(ACTION_KEYS.shift);
-    else releaseKeySpec(ACTION_KEYS.shift);
-  });
-
-  // Ctrl: a tap holds it until the next click is let go (attack ground there), and a second tap
-  // takes it back; held, it is down while the button is, for as many clicks as are made.
-  {
+  // Shift and Ctrl: a tap holds the key until the next click is let go (attack ground there,
+  // for Ctrl), and a second tap takes it back; held, the key is down while the button is, for as
+  // many clicks as are made.
+  const bindModifierButton = (btn, m) => {
     let activeId = null;
     let downAt = 0;
     let wasArmed = false;
@@ -1508,44 +1515,149 @@ export function installTouchControls({
     const release = (e) => {
       if (activeId === null || (e?.pointerId !== undefined && e.pointerId !== activeId)) return;
       activeId = null;
-      ctrlHeld = false;
+      m.held = false;
       const tap = performance.now() - downAt < CTRL_TAP_MS && clicks === 0;
       canvas.removeEventListener('pointerup', onClick);
       if (tap && !wasArmed) {
-        ctrlArmed = true;
+        m.armed = true;
       } else {
-        ctrlArmed = false;
-        // A click made while it was held is read a tick later: Ctrl stays down that long.
+        m.armed = false;
+        // A click made while it was held is read a tick later: the key stays down that long.
         later(PRESET_STEP_MS, () => {
-          if (!ctrlArmed && !ctrlHeld) releaseKeySpec(ACTION_KEYS.attackGround);
+          if (!modDown(m)) releaseKeySpec(m.spec);
         });
       }
       syncButtonStates();
     };
-    ctrlBtn.addEventListener('pointerdown', (e) => {
+    btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       if (!isActive() || activeId !== null) return;
       activeId = e.pointerId;
-      try { ctrlBtn.setPointerCapture?.(e.pointerId); } catch {}
+      try { btn.setPointerCapture?.(e.pointerId); } catch {}
       downAt = performance.now();
-      wasArmed = ctrlArmed;
-      ctrlArmed = false;
-      ctrlHeld = true;
+      wasArmed = m.armed;
+      m.armed = false;
+      m.held = true;
       clicks = 0;
       // The game's own pointer events (the overlay's, sent to the canvas) count the clicks.
       canvas.addEventListener('pointerup', onClick);
-      pressKeySpec(ACTION_KEYS.attackGround);
+      pressKeySpec(m.spec);
       syncButtonStates();
     });
-    ctrlBtn.addEventListener('pointerup', (e) => {
+    btn.addEventListener('pointerup', (e) => {
       e.preventDefault();
       e.stopPropagation();
       release(e);
     });
-    ctrlBtn.addEventListener('pointercancel', release);
-    ctrlBtn.addEventListener('lostpointercapture', release);
+    btn.addEventListener('pointercancel', release);
+    btn.addEventListener('lostpointercapture', release);
+  };
+  bindModifierButton(shiftBtn, shiftMod);
+  bindModifierButton(ctrlBtn, ctrlMod);
+
+  // The thumb stick pans the camera: with the game's hook as fast as it is pushed (the square of
+  // it), else on the movement keys.
+  const engineStick = typeof engine?.setPan === 'function';
+  let stickId = null;
+  const stickKeys = new Map();
+  const stickPan = (x, y) => {
+    if (engineStick) {
+      try { engine.setPan(x, y); } catch {}
+      return;
+    }
+    const want = new Map();
+    if (y < -0.4) want.set(PAN_KEYS.forward.code, PAN_KEYS.forward);
+    if (y > 0.4) want.set(PAN_KEYS.backward.code, PAN_KEYS.backward);
+    if (x < -0.4) want.set(PAN_KEYS.left.code, PAN_KEYS.left);
+    if (x > 0.4) want.set(PAN_KEYS.right.code, PAN_KEYS.right);
+    for (const [code, spec] of stickKeys) if (!want.has(code)) { releaseKeySpec(spec); stickKeys.delete(code); }
+    for (const [code, spec] of want) if (!stickKeys.has(code)) { pressKeySpec(spec); stickKeys.set(code, spec); }
+  };
+  const moveStick = (e) => {
+    const r = stick.getBoundingClientRect();
+    let dx = e.clientX - (r.left + r.width / 2);
+    let dy = e.clientY - (r.top + r.height / 2);
+    const d = Math.hypot(dx, dy);
+    if (d > STICK_RADIUS_PX) {
+      dx *= STICK_RADIUS_PX / d;
+      dy *= STICK_RADIUS_PX / d;
+    }
+    knob.style.transform = `translate(${dx}px, ${dy}px)`;
+    const push = Math.min(1, d / STICK_RADIUS_PX);
+    if (push < STICK_DEADZONE) stickPan(0, 0);
+    else stickPan(dx / STICK_RADIUS_PX, dy / STICK_RADIUS_PX);
+  };
+  function resetStick() {
+    stickId = null;
+    knob.style.transform = '';
+    stick.classList.remove('is-active');
+    stickPan(0, 0);
   }
+  stick.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isActive() || stickId !== null) return;
+    stickId = e.pointerId;
+    try { stick.setPointerCapture?.(e.pointerId); } catch {}
+    stick.classList.add('is-active');
+    moveStick(e);
+  });
+  stick.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== stickId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    moveStick(e);
+  });
+  const stickUp = (e) => {
+    if (e.pointerId !== stickId) return;
+    e.preventDefault?.();
+    resetStick();
+  };
+  stick.addEventListener('pointerup', stickUp);
+  stick.addEventListener('pointercancel', stickUp);
+  stick.addEventListener('lostpointercapture', stickUp);
+
+  // Detach: the game's key; with more than one teammate the game asks which, and the overlay puts
+  // them up as big buttons (the number keys underneath: 1 the first, Shift for the eleventh on).
+  bindTap(detachBtn, () => tapKey(ACTION_KEYS.detach));
+  const engineDetach = typeof engine?.detachChoices === 'function';
+  let detachShown = '';
+  const showDetachChoices = (names) => {
+    const key = names.join('\n');
+    if (key === detachShown) return;
+    detachShown = key;
+    detachCluster.replaceChildren();
+    if (names.length === 0) {
+      detachCluster.hidden = true;
+      return;
+    }
+    const label = doc.createElement('div');
+    label.className = 'touch-detach-label';
+    label.textContent = 'Detach to';
+    detachCluster.append(label);
+    names.forEach((name, i) => {
+      if (!name) return;
+      const b = makeBtn(name, `Detach the selected units to ${name}`, 'touch-detach-choice');
+      bindTap(b, () => {
+        const shifted = i >= 10;
+        const digit = presetKey(((shifted ? i - 10 : i) + 1) % 10);
+        if (shifted) pressKeySpec(ACTION_KEYS.shift);
+        tapKey(digit);
+        if (shifted) later(PRESET_STEP_MS, () => { if (!modDown(shiftMod)) releaseKeySpec(ACTION_KEYS.shift); });
+        detachCluster.hidden = true;
+      });
+      detachCluster.append(b);
+    });
+    detachCluster.hidden = !controlsExpanded;
+  };
+  const detachPoll = engineDetach ? win.setInterval(() => {
+    let names = [];
+    if (isActive()) {
+      try { names = [...engine.detachChoices()]; } catch {}
+    }
+    showDetachChoices(names);
+  }, 200) : null;
 
   // Follow: the camera keeps the units selected now where they are on the screen; the game stops
   // it when they are gone, and the button follows the game.
@@ -1713,6 +1825,7 @@ export function installTouchControls({
       releaseAllOverlayKeys();
       if (deadlineTimer !== null) win.clearTimeout(deadlineTimer);
       if (followPoll !== null) win.clearInterval(followPoll);
+      if (detachPoll !== null) win.clearInterval(detachPoll);
       observer?.disconnect();
       keyboard.destroy();
       lassoCanvas.remove();

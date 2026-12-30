@@ -375,6 +375,29 @@ impl ClientApp {
         }
     }
 
+    /// The teammates the page may offer as buttons while the game asks where the units go
+    /// (`touch_input::detach_choices`), in the order `pick` takes them.
+    pub(in crate::app) fn offer_detach_choices(&self) {
+        let names = if self.selection_mode() == SELECTION_MODE_DETACH {
+            let players = &self.sim.engine.players;
+            self.sim
+                .teammates()
+                .into_iter()
+                .map(|i| {
+                    let i = i as usize;
+                    let gone = players.players.get(i).is_none_or(|p| p.flags & 4 != 0);
+                    match players.names.get(i) {
+                        Some(n) if !gone => mandrake_common::mac_roman::decode_c(n),
+                        _ => String::new(),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        crate::touch_input::set_detach_choices(names);
+    }
+
     pub(super) fn detach_number(&mut self, number: usize, shift: bool) -> bool {
         if self.selection_mode() != SELECTION_MODE_DETACH {
             return false;

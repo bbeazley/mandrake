@@ -608,6 +608,7 @@ impl ClientApp {
                     self.dispatch_press(action, shift);
                 }
             }
+            self.offer_detach_choices();
 
             self.physics_accumulator -= tick_interval;
             polls += 1;

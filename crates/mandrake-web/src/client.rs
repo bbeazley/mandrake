@@ -237,6 +237,19 @@ pub fn set_touch_follow(on: bool) {
     mandrake_client::touch_input::set_follow(on);
 }
 
+/// The touch overlay's thumb stick: (x, y) from -1 to 1, right and down; (0, 0) let go.
+#[wasm_bindgen]
+pub fn set_touch_pan(x: f32, y: f32) {
+    mandrake_client::touch_input::set_pan(x, y);
+}
+
+/// While the game asks which teammate gets the units being detached, their names in the order
+/// the number keys pick them (an empty name cannot take them); empty otherwise.
+#[wasm_bindgen]
+pub fn touch_detach_choices() -> Vec<String> {
+    mandrake_client::touch_input::detach_choices()
+}
+
 /// Whether the camera is following units: it stops by itself when they are gone.
 #[wasm_bindgen]
 pub fn touch_following() -> bool {
