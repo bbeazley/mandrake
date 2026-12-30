@@ -84,8 +84,10 @@ pub fn camera_touch(phase: u8, x: f32, y: f32) {
 /// The lasso being drawn, as x, y pairs; fewer than three points clears it.
 pub fn set_lasso(points: &[f32]) {
     let poly: Vec<(i16, i16)> = points
-        .chunks_exact(2)
-        .map(|p| (p[0].round() as i16, p[1].round() as i16))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[x, y]| (x.round() as i16, y.round() as i16))
         .collect();
     if let Ok(mut l) = LASSO.lock() {
         *l = (poly.len() >= 3).then_some(poly);
@@ -435,10 +437,9 @@ pub(crate) fn step_follow(
     if request.on
         && !on
         && let Ok(mut r) = FOLLOW_REQUEST.lock()
+        && r.started == request.started
     {
-        if r.started == request.started {
-            r.on = false;
-        }
+        r.on = false;
     }
 }
 

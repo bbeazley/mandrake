@@ -798,8 +798,10 @@ fn a_lasso_bands_from_an_order_drag_and_selects_inside_it_at_release() {
 fn a_slow_finger_drag_from_the_ground_with_units_selected_is_a_gesture() {
     for finger in [false, true] {
         let mut b = ActionBuilder::default();
-        let mut m = SelectionMachine::default();
-        m.alternate_unit_selection = finger;
+        let mut m = SelectionMachine {
+            alternate_unit_selection: finger,
+            ..SelectionMachine::default()
+        };
         let mut w = World {
             units: vec![(1, 120, 100)],
             ..World::default()
