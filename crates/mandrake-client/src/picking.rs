@@ -755,6 +755,26 @@ impl Myth2Picks<'_> {
         )
     }
 
+    fn lasso_units(
+        &self,
+        scene: &PickScene,
+        rect: selection::PixelRect,
+        lasso: &[(i16, i16)],
+    ) -> Vec<u32> {
+        let Some((world, sprite_mgr)) = self.drawn() else {
+            return Vec::new();
+        };
+        drawn_units_in(
+            world,
+            scene.camera,
+            sprite_mgr,
+            scene.viewport,
+            rect,
+            Some(lasso),
+            |id| self.sim.band_eligible(id),
+        )
+    }
+
     fn gesture_point(&self, scene: &PickScene, cursor: (i16, i16)) -> Option<(i32, i32)> {
         let (top, bottom) = self.bars;
         let (w, h) = (scene.viewport.0 as i32, scene.viewport.1 as i32);
@@ -816,6 +836,14 @@ impl selection_input::SelectionWorld for PickWorld<'_> {
     fn band_units(&mut self, rect: selection::PixelRect) -> Vec<u32> {
         match &self.game {
             GamePicks::Myth2(g) => g.band_units(&self.scene, rect),
+            GamePicks::Tfl(g) => g.band_units(&self.scene, rect),
+        }
+    }
+
+    fn lasso_units(&mut self, lasso: &[(i16, i16)]) -> Vec<u32> {
+        let rect = crate::touch_input::polygon_bounds(lasso);
+        match &self.game {
+            GamePicks::Myth2(g) => g.lasso_units(&self.scene, rect, lasso),
             GamePicks::Tfl(g) => g.band_units(&self.scene, rect),
         }
     }
@@ -919,6 +947,20 @@ pub(crate) fn drawn_units_in_rect(
     rect: selection::PixelRect,
     keep: impl Fn(u32) -> bool,
 ) -> Vec<u32> {
+    drawn_units_in(world, camera, sprite_mgr, viewport, rect, None, keep)
+}
+
+/// The drawn units whose sprites meet `rect` and, with a lasso, whose sprites' middles are inside
+/// it; nearest first.
+fn drawn_units_in(
+    world: &WorldView,
+    camera: &Camera,
+    sprite_mgr: &ClientSpriteManager,
+    viewport: (u32, u32),
+    rect: selection::PixelRect,
+    lasso: Option<&[(i16, i16)]>,
+    keep: impl Fn(u32) -> bool,
+) -> Vec<u32> {
     let pick = [
         rect.left.max(0) as f32,
         rect.top.max(0) as f32,
@@ -946,6 +988,11 @@ pub(crate) fn drawn_units_in_rect(
             let sprite = drawn_monster_sprite(o, world, camera, sprite_mgr)?;
             let [l, t, r, b] = sprite_screen_rect(&sprite, camera, viewport)?;
             if !(pick[0] < r && pick[2] > l && pick[1] < b && pick[3] > t) {
+                return None;
+            }
+            if let Some(lasso) = lasso
+                && !crate::touch_input::polygon_contains(lasso, ((l + r) * 0.5, (t + b) * 0.5))
+            {
                 return None;
             }
             let p = sprite.position;

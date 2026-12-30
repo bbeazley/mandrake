@@ -165,6 +165,7 @@ impl ClientApp {
             game_options_high: self.sim.game_options_high,
             selection_mode,
         };
+        machine.set_lasso(crate::touch_input::lasso());
         let before = machine.state();
         let (left, right) = if before == selection_input::State::Idle {
             (
@@ -184,6 +185,9 @@ impl ClientApp {
             machine.update(&action, &mut world, &mut selection)
         };
         let after = machine.state();
+        if outcome == selection_input::Outcome::Released(selection_input::State::Band) {
+            crate::touch_input::clear_lasso();
+        }
         let f = action.flags;
         let mouse_busy = if before == selection_input::State::Idle {
             f.test(selection_input::LEFT_PRESSED) || f.test(selection_input::RIGHT_PRESSED)

@@ -768,3 +768,24 @@ fn test_monster_press_rules() {
         MonsterPress::Through
     );
 }
+
+#[test]
+fn a_lasso_bands_from_an_order_drag_and_selects_inside_it_at_release() {
+    let mut b = ActionBuilder::default();
+    let mut m = SelectionMachine::default();
+    let mut w = World {
+        units: vec![(1, 50, 50), (2, 300, 300)],
+        ..World::default()
+    };
+    let mut sel = vec![9];
+    m.update(&poll(&mut b, (100, 100), false), &mut w, &mut sel);
+    m.update(&poll(&mut b, (100, 100), true), &mut w, &mut sel);
+    m.update(&poll(&mut b, (60, 100), true), &mut w, &mut sel);
+    assert_ne!(m.state(), State::Band, "a drag with units selected is an order's");
+    m.set_lasso(Some(vec![(100, 100), (20, 20), (100, 20), (100, 99)]));
+    m.update(&poll(&mut b, (100, 99), true), &mut w, &mut sel);
+    assert_eq!(m.state(), State::Band);
+    let out = m.update(&poll(&mut b, (100, 99), false), &mut w, &mut sel);
+    assert_eq!(out, Outcome::Released(State::Band));
+    assert_eq!(sel, [1]);
+}

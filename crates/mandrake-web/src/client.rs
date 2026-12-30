@@ -200,3 +200,18 @@ pub fn compute_report_signature(
 pub fn detect_recording_game(preferred_game: Option<String>, bytes: &[u8]) -> Option<String> {
     crate::report::detect_film_game(preferred_game.as_deref(), bytes).map(str::to_owned)
 }
+
+/// The touch overlay's two-finger camera drag, in the canvas's physical pixels: phase 0 the
+/// fingers' midpoint (the first starts a drag), 1 lifted (orbit to face the way it went), 2 lifted
+/// without that.
+#[wasm_bindgen]
+pub fn touch_camera(phase: u8, x: f32, y: f32) {
+    mandrake_client::touch_input::camera_touch(phase, x, y);
+}
+
+/// The lasso the touch overlay is drawing, x, y pairs in physical pixels: the band selects within
+/// it. Empty for the rectangle.
+#[wasm_bindgen]
+pub fn set_touch_lasso(points: Vec<f32>) {
+    mandrake_client::touch_input::set_lasso(&points);
+}

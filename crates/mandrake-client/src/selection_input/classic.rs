@@ -315,6 +315,23 @@ impl SelectionMachine {
         world: &mut dyn SelectionWorld,
         selection: &mut Vec<u32>,
     ) {
+        // A lasso is a band wherever it started (on a unit, or as an order's drag): the player
+        // drew round what they want.
+        if self.lasso.is_some()
+            && !self.gesture_button
+            && matches!(
+                self.state,
+                State::ClickPending | State::Gesture | State::BandArmed
+            )
+        {
+            let f = action.flags;
+            if !f.test(SHIFT) && !f.test(ALT) {
+                selection.clear();
+            }
+            self.saved_selection = selection.clone();
+            self.pressed_unit = None;
+            self.state = State::Band;
+        }
         let pending = self.state == State::ClickPending;
         let threshold = match self.state {
             State::ClickPending | State::Gesture
@@ -381,8 +398,13 @@ impl SelectionMachine {
         selection: &mut Vec<u32>,
     ) {
         let subtract = self.anchor.flags.test(ALT);
-        self.bounds = band_rect(self.anchor.cursor, action.cursor);
-        let picked = world.band_units(self.bounds);
+        let picked = if let Some(lasso) = self.lasso.as_deref() {
+            self.bounds = crate::touch_input::polygon_bounds(lasso);
+            world.lasso_units(lasso)
+        } else {
+            self.bounds = band_rect(self.anchor.cursor, action.cursor);
+            world.band_units(self.bounds)
+        };
         let mut wanted = self.saved_selection.clone();
         let cap = self.rules.selection_cap;
         for id in picked {

@@ -62,6 +62,10 @@ pub enum PressTarget {
 pub trait SelectionWorld {
     fn press_target(&mut self, cursor: (i16, i16)) -> PressTarget;
     fn band_units(&mut self, rect: PixelRect) -> Vec<u32>;
+    /// The units a lasso (a closed screen polygon) takes in; by default its bounding rectangle's.
+    fn lasso_units(&mut self, lasso: &[(i16, i16)]) -> Vec<u32> {
+        self.band_units(crate::touch_input::polygon_bounds(lasso))
+    }
     fn polygon_target(&mut self, cursor: (i16, i16)) -> PressTarget {
         self.gesture_point(cursor)
             .map_or(PressTarget::Nothing, |point| PressTarget::Ground { point })

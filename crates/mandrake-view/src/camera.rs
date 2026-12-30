@@ -692,6 +692,31 @@ impl ObserverController {
         self.yaw = (self.yaw + rotation).rem_euclid(TAU);
     }
 
+    /// Moves the camera by (dx, dz) and then orbits it by `orbit` radians (left is positive), held
+    /// by the map's edges and the explored test as a tick's motion is. For a direct drag; keep each
+    /// shift within a cell.
+    pub fn shift_within(
+        &mut self,
+        dx: f32,
+        dz: f32,
+        orbit: f32,
+        limits: Option<&ObserverLimits>,
+        explored: Option<&dyn Fn(i32, i32, u16) -> bool>,
+    ) {
+        let edges =
+            limits.map(|l| l.edges((self.yaw - core::f32::consts::FRAC_PI_2).rem_euclid(TAU)));
+        if dx != 0.0 || dz != 0.0 {
+            self.motion_pass(limits.zip(edges), explored, false, dx, dz, 0.0);
+        }
+        if orbit != 0.0 {
+            let r = myth_observer::ORBIT_PIVOT_DISTANCE;
+            let f0 = Self::forward(self.yaw);
+            let f1 = Self::forward(self.yaw + orbit);
+            let (ox, oz) = (r * (f0[0] - f1[0]), r * (f0[1] - f1[1]));
+            self.motion_pass(limits.zip(edges), explored, true, ox, oz, orbit);
+        }
+    }
+
     pub fn orbit_by(&mut self, angle: f32) {
         let r = myth_observer::ORBIT_PIVOT_DISTANCE;
         let f0 = Self::forward(self.yaw);
