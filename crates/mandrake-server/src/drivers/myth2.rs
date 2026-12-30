@@ -99,6 +99,8 @@ impl Server {
             owner_left,
             stopped,
         };
+        // The trades captains asked for, and the controller's, are made on the first tick.
+        let mut trades_due = true;
         loop {
             let begun = Instant::now();
             if net.poll(&mut sim, owner) {
@@ -113,6 +115,13 @@ impl Server {
                 ) {
                     let _ = net.poll(&mut sim, owner);
                 }
+            }
+            if trades_due && net.core.started && sim.current_tick > 0 {
+                trades_due = false;
+                if sim.trading_time() {
+                    net.start_trades(&sim, &self.trades);
+                }
+                self.trades.asked.clear();
             }
             for player in std::mem::take(&mut net.autotrades) {
                 net.autotrade(&sim, player);
@@ -134,6 +143,10 @@ impl Server {
                             text, player: None, ..
                         } => net.say(text),
                         Command::Boot { player } => net.boot(*player),
+                        Command::Trades { auto } => {
+                            self.trades.auto = *auto;
+                            Ok(serde_json::Value::Null)
+                        }
                         Command::End => net
                             .controller_end(&mut sim)
                             .then_some(serde_json::Value::Null)
@@ -514,6 +527,44 @@ impl Net {
                 .send_command(mandrake_rec::CommandType::Chat.to_u8(), payload);
         sent.then_some(serde_json::Value::Null)
             .ok_or_else(|| "the game isn't running".to_owned())
+    }
+
+    /// Makes the trades due as planning begins: for captains who asked in the lobby, and with `auto`
+    /// for every team a person captains. Only that it happened is said, not what was traded.
+    fn start_trades(&mut self, sim: &Simulation, trades: &crate::trades::Trades) {
+        let host = self.host();
+        let is_bot = |id: u8| {
+            host.is_bot(id)
+                || host
+                    .topology()
+                    .player(id)
+                    .is_some_and(|p| mandrake_net::ours::is_any_bot_record(&p.data))
+        };
+        let due = trades.due(sim, is_bot);
+        let mut made = 0;
+        for player in due {
+            match crate::trades::autotrade(sim, player) {
+                Ok((team, counts)) => {
+                    info!("game: automatic trade for team {team}, captain {player}: {counts:?}");
+                    let now_ms = self.core.now_ms();
+                    self.host().send_as(
+                        player,
+                        mandrake_rec::CommandType::UnitAdjustment.to_u8(),
+                        crate::trades::unit_adjustment_payload(&counts),
+                        now_ms,
+                    );
+                    made += 1;
+                }
+                Err(why) => info!("game: no automatic trade for captain {player}: {why}"),
+            }
+        }
+        if made > 0 {
+            let _ = self.say(if made == 1 {
+                "Automatic trade made for a team."
+            } else {
+                "Automatic trades made."
+            });
+        }
     }
 
     /// Makes a team's trade when its captain asks, sent as the captain.

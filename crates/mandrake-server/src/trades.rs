@@ -6,6 +6,36 @@ use mandrake_bot::{
     BotDifficulty, BotRng, BotWorldView, Myth2WorldView, RoleCache, plan_unit_trade,
 };
 use mandrake_sim::Simulation;
+use std::collections::BTreeSet;
+
+/// What a captain who asks in the lobby is told.
+pub const ASKED_IN_LOBBY: &str =
+    "If you captain a team, its trade is made for you when the game starts.";
+
+/// Trades to make for captains when a game starts.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Trades {
+    /// For every team a person captains (the controller's `trades` command).
+    pub auto: bool,
+    /// Network ids of players who asked with `/autotrade` in the lobby, for this game.
+    pub asked: BTreeSet<u8>,
+}
+
+impl Trades {
+    /// The network ids of the captains to trade for as planning begins: teams that haven't traded,
+    /// whose captain asked, or a person (no bot: bots trade for themselves) with `auto`.
+    pub fn due(&self, sim: &Simulation, is_bot: impl Fn(u8) -> bool) -> Vec<u8> {
+        let players = &sim.engine.players;
+        players
+            .teams
+            .iter()
+            .filter(|t| t.flags & 4 == 0)
+            .filter_map(|t| players.players.get(usize::try_from(t.player).ok()?))
+            .filter_map(|p| u8::try_from(p.id).ok())
+            .filter(|&id| self.asked.contains(&id) || (self.auto && !is_bot(id)))
+            .collect()
+    }
+}
 
 /// Whether a chat line asks for an automatic trade: `/autotrade` or `.autotrade`.
 pub fn asks_autotrade(text: &[u8]) -> bool {
@@ -124,6 +154,52 @@ mod tests {
             autotrade(&sim, 3),
             Err("Trades are made during planning time.".into())
         );
+    }
+
+    /// Who gets a trade as planning begins: a captain who asked, or with `auto` every captain who
+    /// isn't a bot; never a team that has traded.
+    #[test]
+    fn trades_are_due_for_captains_who_asked_or_all_people_with_auto() {
+        use mandrake_sim::players::{Player, Team};
+        let mut sim = Simulation::new(0);
+        let player = |id, team| Player {
+            flags: 0,
+            field_09: 0,
+            team,
+            field_0b: team,
+            id,
+        };
+        let team = |player, flags| Team {
+            flags,
+            players: 1,
+            player,
+        };
+        // Captains: network id 4 (a person), 5 (a bot), 6 (a person whose team traded already).
+        sim.engine.players.players = vec![player(4, 0), player(5, 1), player(6, 2), player(7, 0)];
+        sim.engine.players.teams = vec![team(0, 0), team(1, 0), team(2, 4)];
+        let is_bot = |id| id == 5;
+
+        let none = Trades::default();
+        assert!(none.due(&sim, is_bot).is_empty());
+        let asked = Trades {
+            auto: false,
+            asked: [4, 7, 6].into(),
+        };
+        assert_eq!(
+            asked.due(&sim, is_bot),
+            vec![4],
+            "7 isn't a captain; 6's team traded"
+        );
+        let auto = Trades {
+            auto: true,
+            asked: BTreeSet::new(),
+        };
+        assert_eq!(auto.due(&sim, is_bot), vec![4]);
+        let bot_asked = Trades {
+            auto: true,
+            asked: [5].into(),
+        };
+        assert_eq!(bot_asked.due(&sim, is_bot), vec![4, 5]);
     }
 
     #[test]
