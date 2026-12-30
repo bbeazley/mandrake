@@ -8,7 +8,8 @@
 //           Zoom is on buttons, never a pinch. A three-finger tap clears the selection.
 // Pencil:   the left mouse button, precisely, with hover moving the cursor. While it touches the
 //           screen and briefly after, finger touches are ignored, so a resting palm does nothing.
-// Buttons:  a thumb stick that pans the camera, zoom, Shift and Ctrl (each: a tap holds it for the
+// Buttons:  full screen (where the browser allows it and the page is not already an app), a thumb
+//           stick that pans the camera, zoom, Shift and Ctrl (each: a tap holds it for the
 //           next click; held, it is down while the button is), unit commands (scatter among them),
 //           Detach (with the teammates to give the units to as big buttons, when the game asks)
 //           and formations, Follow (the camera keeps the units
@@ -724,6 +725,7 @@ function installKeyboard({ canvas, doc, win, button }) {
 
   return {
     hide,
+    bindTapButton,
     /// A button that starts a chat message (`start`, which presses the game's keys) and brings
     /// up the keyboard for it, closing it again once the message is sent.
     bindChatButton(btn, start) {
@@ -1146,13 +1148,14 @@ export function installTouchControls({
   topCluster.className = 'touch-cluster touch-top-left';
 
   const toggleBtn = makeBtn('Hide', 'Hide touch controls', 'touch-toggle');
+  const fullscreenBtn = makeBtn('⛶', 'Full screen', 'touch-fullscreen');
   const keyboardBtn = makeBtn('⌨', 'Show the keyboard', 'touch-keyboard');
   const whisperBtn = makeBtn('Whisper', 'Whisper to your team (Y)', 'touch-chat');
   const yellBtn = makeBtn('Yell', 'Yell to everyone (Shift+Y)', 'touch-chat');
   const scoresBtn = makeBtn('F7', 'Scores: tap to toggle, hold to show', 'touch-scores');
   const zoomInBtn = makeBtn('＋', 'Zoom in', 'touch-zoom');
   const zoomOutBtn = makeBtn('－', 'Zoom out', 'touch-zoom');
-  topCluster.append(toggleBtn, keyboardBtn, whisperBtn, yellBtn, zoomInBtn, zoomOutBtn, scoresBtn);
+  topCluster.append(toggleBtn, fullscreenBtn, keyboardBtn, whisperBtn, yellBtn, zoomInBtn, zoomOutBtn, scoresBtn);
 
   const bottomLeft = doc.createElement('div');
   bottomLeft.className = 'touch-cluster touch-bottom-left';
@@ -1268,6 +1271,35 @@ export function installTouchControls({
   bindHoldButton(stopBtn, ACTION_KEYS.stop);
   bindHoldButton(guardBtn, ACTION_KEYS.guard);
   bindHoldButton(scatterBtn, ACTION_KEYS.scatter);
+
+  // Full screen: the whole page, browser bars gone. Only from a tap's own handler (touchend),
+  // which is where Safari allows it; not offered where it cannot be, or in a home-screen app,
+  // which already is.
+  const fsRoot = doc.documentElement;
+  const fsElement = () => doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+  const fsEnabled = Boolean(doc.fullscreenEnabled ?? doc.webkitFullscreenEnabled)
+    && typeof (fsRoot.requestFullscreen ?? fsRoot.webkitRequestFullscreen) === 'function';
+  const runningAsApp = Boolean(win.navigator?.standalone)
+    || ['fullscreen', 'standalone'].some((m) => win.matchMedia?.(`(display-mode: ${m})`)?.matches);
+  fullscreenBtn.hidden = !fsEnabled || runningAsApp;
+  const syncFullscreen = () => {
+    const on = fsElement() !== null;
+    fullscreenBtn.classList.toggle('is-active', on);
+    fullscreenBtn.setAttribute('aria-pressed', String(on));
+    fullscreenBtn.setAttribute('aria-label', on ? 'Leave full screen' : 'Full screen');
+  };
+  keyboard.bindTapButton(fullscreenBtn, () => {
+    try {
+      if (fsElement()) {
+        (doc.exitFullscreen ?? doc.webkitExitFullscreen)?.call(doc);
+      } else {
+        const p = (fsRoot.requestFullscreen ?? fsRoot.webkitRequestFullscreen).call(fsRoot);
+        p?.catch?.(() => {});
+      }
+    } catch {}
+  });
+  doc.addEventListener('fullscreenchange', syncFullscreen);
+  doc.addEventListener('webkitfullscreenchange', syncFullscreen);
 
   // Whisper and Yell: the chat key (with Shift for a yell), then the keyboard to type on.
   keyboard.bindChatButton(whisperBtn, () => {
@@ -1840,6 +1872,8 @@ export function installTouchControls({
       canvas.removeEventListener('touchend', onCanvasTouchBlock, pointerOpts);
       canvas.removeEventListener('touchcancel', onCanvasTouchBlock, pointerOpts);
       doc.removeEventListener('visibilitychange', onVisibilityChange);
+      doc.removeEventListener('fullscreenchange', syncFullscreen);
+      doc.removeEventListener('webkitfullscreenchange', syncFullscreen);
       win.removeEventListener('blur', onBlur);
       root.remove();
     },

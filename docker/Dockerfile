@@ -12,6 +12,7 @@ COPY Cargo.toml Cargo.lock LICENSE-MIT LICENSE-APACHE ./
 COPY crates crates
 COPY tools tools
 COPY scripts/web/client.html scripts/web/client.js scripts/web/stamp.sh scripts/web/
+COPY scripts/web/app/ scripts/web/app/
 COPY docker/third-party-licenses.sh docker/
 RUN cargo build --release --locked -p mandrake-server --bin mandrake-server --bin mandrake-ws-proxy \
  && mkdir -p /out \
@@ -32,6 +33,7 @@ RUN M2_REVISION="$REVISION" M2_REVISION_DATE="$REVISION_DATE" \
     done \
  && cp scripts/web/client.html /out/web/index.html \
  && cp scripts/web/client.js /out/web/ \
+ && cp scripts/web/app/* /out/web/ \
  && cp crates/mandrake-client/mandrake.original.toml crates/mandrake-client/mandrake.modernretro.toml /out/web/ \
  && cp crates/mandrake-web/js/*.js /out/web/js/ \
  && sh scripts/web/stamp.sh /out/web \
