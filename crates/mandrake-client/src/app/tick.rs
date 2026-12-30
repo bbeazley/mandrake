@@ -111,6 +111,7 @@ impl ClientApp {
             return;
         }
         crate::unit_anim::follow_renamed(&mut self.selected_unit_ids, &renamed);
+        crate::touch_input::follow_renamed(&renamed);
         if let Some((ids, _)) = self.hud_selection.as_mut() {
             crate::unit_anim::follow_renamed(ids, &renamed);
         }

@@ -229,6 +229,9 @@ impl ClientApp {
             controls::sum_axes(&[keys, edge, wheel]),
             visibility,
         );
+        if !self.camera_control.user_camera_locked() {
+            self.step_touch_follow();
+        }
         self.place_camera_at_observer();
     }
 
@@ -343,6 +346,43 @@ impl ClientApp {
 
     /// The page's two-finger drag (`touch_input`): the ground under the fingers stays under them.
     fn step_touch_camera(&mut self) {
+        self.with_touch_host(|host, _, _| crate::touch_input::step_camera(host));
+    }
+
+    /// Following units from the page (`touch_input`), after the camera's other movement.
+    fn step_touch_follow(&mut self) {
+        let frame = self.camera_frame();
+        self.with_touch_host(|host, engine, selection| {
+            let mut focus = |units: &mut Vec<u32>| {
+                units.retain(|&id| engine.monster_index_by_identifier(id as u16).is_some());
+                let (mut sum, mut n) = ([0.0f32; 2], 0.0f32);
+                for &id in units.iter() {
+                    let Some(i) = engine.monster_index_by_identifier(id as u16) else {
+                        continue;
+                    };
+                    let m = &engine.monsters[i];
+                    let p = frame.from_engine([
+                        m.position.0 as f32,
+                        m.position.1 as f32,
+                        m.object.z as f32,
+                    ]);
+                    sum = [sum[0] + p[0], sum[1] + p[2]];
+                    n += 1.0;
+                }
+                (n > 0.0).then(|| [sum[0] / n, sum[1] / n])
+            };
+            crate::touch_input::step_follow(host, selection, &mut focus);
+        });
+    }
+
+    fn with_touch_host(
+        &mut self,
+        f: impl FnOnce(
+            &mut dyn crate::touch_input::TouchCameraHost,
+            &mandrake_sim::engine_rng::EngineWorld,
+            &[u32],
+        ),
+    ) {
         struct Host<'a> {
             observer: &'a mut mandrake_view::camera::ObserverController,
             camera: &'a mandrake_view::camera::Camera,
@@ -357,7 +397,10 @@ impl ClientApp {
                 crate::picking::ray_terrain_intersection(o, d, self.mesh).map(|p| [p[0], p[2]])
             }
             fn position(&self) -> ([f32; 2], f32) {
-                ([self.observer.origin[0], self.observer.origin[2]], self.observer.yaw)
+                (
+                    [self.observer.origin[0], self.observer.origin[2]],
+                    self.observer.yaw,
+                )
             }
             fn shift(&mut self, dx: f32, dz: f32, orbit: f32) {
                 camera_control::shift_user_observer(
@@ -376,7 +419,7 @@ impl ClientApp {
             control: &self.camera_control,
             visibility: self.minimap.as_ref().map(|m| &m.vis),
         };
-        crate::touch_input::step_camera(&mut host);
+        f(&mut host, &self.sim.engine, &self.selected_unit_ids);
     }
 
     pub(crate) fn place_camera_at_observer(&mut self) {

@@ -650,7 +650,10 @@ mod tests {
         assert_eq!(keys.number_press(0, false, poll(true)), Vec::new());
         assert_eq!(
             keys.number_press(0, false, poll(false)),
-            vec![PresetEffect::Formation { formation: 0, in_place: false }]
+            vec![PresetEffect::Formation {
+                formation: 0,
+                in_place: false
+            }]
         );
     }
 

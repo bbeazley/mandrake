@@ -230,6 +230,19 @@ pub fn touch_camera_preview() -> Vec<f32> {
     mandrake_client::touch_input::camera_preview().to_vec()
 }
 
+/// Follows the units selected now with the camera, keeping them where they are on the screen (a
+/// camera drag moves where), or stops.
+#[wasm_bindgen]
+pub fn set_touch_follow(on: bool) {
+    mandrake_client::touch_input::set_follow(on);
+}
+
+/// Whether the camera is following units: it stops by itself when they are gone.
+#[wasm_bindgen]
+pub fn touch_following() -> bool {
+    mandrake_client::touch_input::following()
+}
+
 /// A formation definition for the next game (a `form` tag's data, or a loose tag file); used
 /// unless an add-on is chosen. Returns whether it took.
 #[wasm_bindgen]
