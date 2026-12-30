@@ -915,6 +915,21 @@ fn advance_user_observer(
     observer.advance_within(control.limits.as_ref(), test);
 }
 
+/// Moves the user's camera directly (a touch drag), within the same limits as its own motion.
+pub fn shift_user_observer(
+    control: &CameraControl,
+    observer: &mut ObserverController,
+    (dx, dz, orbit): (f32, f32, f32),
+    visibility: Option<&crate::minimap::Visibility>,
+) {
+    let on_explored = |x: i32, y: i32, facing: u16| {
+        visibility.is_some_and(|v| v.view_on_explored_cell(x, y, facing))
+    };
+    let test: Option<&dyn Fn(i32, i32, u16) -> bool> =
+        (control.explored_only && visibility.is_some()).then_some(&on_explored);
+    observer.shift_within(dx, dz, orbit, control.limits.as_ref(), test);
+}
+
 pub fn shake_camera(
     control: &mut CameraControl,
     camera: &mut mandrake_view::camera::Camera,

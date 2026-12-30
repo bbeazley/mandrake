@@ -34,6 +34,7 @@ export const ACTION_KEYS = {
   guard: control('KeyG'),
   shift: control('ShiftLeft', 'Shift', 1),
   clearSelection: control('Backquote'),
+  scores: control('F7'),
   presetModifier: control('AltLeft', 'Alt', 1),
 };
 
@@ -54,6 +55,12 @@ const PEN_PALM_MS = 450;
 // long enough to be seen.
 const PRESET_STEP_MS = 80;
 const PRESET_SAVE_MS = 600;
+// A tap on the scores button toggles them (Shift+F7); held longer, they show while it is held.
+const SCORES_TAP_MS = 250;
+// A drag is a lasso when it comes back near its start, around a shape of at least this size.
+const LASSO_MIN_SIZE_PX = 50;
+const LASSO_POINT_STEP_PX = 6;
+const LASSO_MAX_POINTS = 240;
 
 export function parseTouchEnabled(search, isCoarse) {
   const params = new URLSearchParams(search ?? '');
@@ -81,6 +88,9 @@ export function createGestureController(options = {}) {
   const pinchDeadzone = options.pinchDeadzone ?? PINCH_DEADZONE_PX;
   const pinchStep = options.pinchStep ?? PINCH_STEP_PX;
   const turn = options.turn === 'orbit' || options.turn === 'none' ? options.turn : 'turn';
+  // With the game's touch camera the fingers hold the ground (camera actions); without it they
+  // are a joystick on the movement keys.
+  const engineCamera = Boolean(options.engineCamera);
 
   let mode = options.mode === 'ord' ? 'ord' : 'sel';
   // idle | pending (one finger, nothing sent yet) | single (a mouse button is down) |
@@ -95,6 +105,9 @@ export function createGestureController(options = {}) {
   let gesture = null; // null until it is a 'pan' or a 'zoom'
   let pinchAccum = 0;
   let triple = null; // { t0, moved }
+  let travel = 0; // how far the fingers' midpoint went, against how far they spread
+  let spreadTotal = 0;
+  let lastMid = null;
   const heldPan = new Map();
 
   const buttonForMode = () => (mode === 'ord' ? { button: 2, buttons: 2 } : { button: 0, buttons: 1 });
@@ -144,17 +157,26 @@ export function createGestureController(options = {}) {
     single = null;
   };
 
-  const enterMulti = () => {
+  const enterMulti = (out) => {
     multiIds = [...pointers.keys()].slice(0, 2);
     const m = pairMetrics();
     origin = m ? { x: m.cx, y: m.cy } : null;
     pinchAnchor = m ? m.dist : 0;
     gesture = null;
     pinchAccum = 0;
+    travel = 0;
+    spreadTotal = 0;
+    lastMid = origin;
     state = 'multi';
+    if (engineCamera && m) out.push({ type: 'camera', phase: 0, x: m.cx, y: m.cy });
   };
 
-  const leaveMulti = (out) => {
+  // `face`: the drag ended as a drag (orbit to face the way it went), not as a pinch or a tap.
+  const leaveMulti = (out, face = false) => {
+    if (engineCamera && multiIds) {
+      const dragged = face && travel > spreadTotal;
+      out.push({ type: 'camera', phase: dragged ? 1 : 2, x: 0, y: 0 });
+    }
     releasePan(out);
     multiIds = null;
     origin = null;
@@ -218,17 +240,17 @@ export function createGestureController(options = {}) {
           break;
         case 'pending':
           single = null;
-          enterMulti();
+          enterMulti(out);
           break;
         case 'single':
           releaseSingle(out);
-          enterMulti();
+          enterMulti(out);
           break;
         case 'multi':
           enterTriple(now, out);
           break;
         case 'cooldown':
-          if (pointers.size === 2) enterMulti();
+          if (pointers.size === 2) enterMulti(out);
           break;
         default:
           break;
@@ -270,7 +292,22 @@ export function createGestureController(options = {}) {
         const dy = m.cy - origin.y;
         const spread = m.dist - pinchAnchor;
 
-        if (gesture === null) {
+        if (engineCamera) {
+          // The game keeps the ground under the fingers; a pinch zooms as well.
+          if (lastMid) travel += Math.hypot(m.cx - lastMid.x, m.cy - lastMid.y);
+          lastMid = { x: m.cx, y: m.cy };
+          out.push({ type: 'camera', phase: 0, x: m.cx, y: m.cy });
+          if (gesture !== 'zoom' && Math.abs(spread) >= pinchDeadzone) {
+            gesture = 'zoom';
+            pinchAccum = spread > 0 ? spread - pinchDeadzone : spread + pinchDeadzone;
+            spreadTotal += Math.abs(spread);
+            pinchAnchor = m.dist;
+          } else if (gesture === 'zoom') {
+            pinchAccum += spread;
+            spreadTotal += Math.abs(spread);
+            pinchAnchor = m.dist;
+          }
+        } else if (gesture === null) {
           if (Math.abs(spread) >= pinchDeadzone && Math.abs(spread) >= Math.hypot(dx, dy)) {
             gesture = 'zoom';
             pinchAccum = spread > 0 ? spread - pinchDeadzone : spread + pinchDeadzone;
@@ -283,7 +320,7 @@ export function createGestureController(options = {}) {
           pinchAnchor = m.dist;
         }
 
-        if (gesture === 'pan') {
+        if (!engineCamera && gesture === 'pan') {
           // A joystick: the keys stay down while the fingers are away from where they started.
           const desired = new Map();
           const add = (spec) => desired.set(spec.code, spec);
@@ -341,7 +378,7 @@ export function createGestureController(options = {}) {
 
       pointers.delete(id);
       if (state === 'multi') {
-        leaveMulti(out);
+        leaveMulti(out, true);
         state = 'cooldown';
       }
       settle(now, out);
@@ -386,6 +423,24 @@ export function createGestureController(options = {}) {
       return out;
     },
   };
+}
+
+/// Does a drawn path (CSS pixels) close into a lasso, rather than a band's straight drag?
+export function isLassoPath(points) {
+  if (points.length < 8) return false;
+  let [l, t, r, b] = [Infinity, Infinity, -Infinity, -Infinity];
+  let length = 0;
+  for (let i = 0; i < points.length; i++) {
+    const [x, y] = points[i];
+    l = Math.min(l, x); t = Math.min(t, y); r = Math.max(r, x); b = Math.max(b, y);
+    if (i > 0) length += Math.hypot(x - points[i - 1][0], y - points[i - 1][1]);
+  }
+  const size = Math.hypot(r - l, b - t);
+  if (size < LASSO_MIN_SIZE_PX) return false;
+  const [sx, sy] = points[0];
+  const [ex, ey] = points[points.length - 1];
+  const gap = Math.hypot(ex - sx, ey - sy);
+  return gap <= Math.max(40, size * 0.35) && length >= size * 1.8;
 }
 
 // --- The on-screen keyboard -----------------------------------------------------------------
@@ -614,6 +669,9 @@ export function installTouchControls({
   enabled,
   isGameActive = () => true,
   isModalOpen = () => false,
+  // The game's touch hooks, if this build has them: touchCamera(phase, x, y) and setLasso(points),
+  // both in the canvas's physical pixels.
+  engine = null,
   doc = globalThis.document,
   win = globalThis.window,
 }) {
@@ -621,10 +679,14 @@ export function installTouchControls({
     return { enabled: false, syncUi() {}, destroy() {} };
   }
 
+  const engineCamera = typeof engine?.touchCamera === 'function';
+  const engineLasso = typeof engine?.setLasso === 'function';
   const gestures = createGestureController({
     mode: 'sel',
     turn: parseTwoFingerTurn(win.location?.search),
+    engineCamera,
   });
+  const dpr = () => win.devicePixelRatio || 1;
   const heldKeys = new Map();
   let shiftLatched = false;
   let atkLatched = false;
@@ -659,6 +721,7 @@ export function installTouchControls({
   };
 
   const dispatchPointer = (action) => {
+    trackLasso(action);
     const m = mods();
     canvas.dispatchEvent(new PointerEvent(action.event, {
       bubbles: true,
@@ -716,6 +779,10 @@ export function installTouchControls({
         }
       } else if (a.type === 'wheel') {
         dispatchWheel(a.deltaY);
+      } else if (a.type === 'camera' && engineCamera) {
+        try {
+          engine.touchCamera(a.phase, a.x * dpr(), a.y * dpr());
+        } catch {}
       }
     }
     scheduleDeadline();
@@ -742,6 +809,94 @@ export function installTouchControls({
     timers.add(t);
     return t;
   };
+
+  // --- The lasso: a left-button drag that comes back round to its start ---
+  const lassoCanvas = doc.createElement('canvas');
+  lassoCanvas.className = 'touch-lasso';
+  doc.body.append(lassoCanvas);
+  const lassoCtx = lassoCanvas.getContext?.('2d') ?? null;
+  let lassoPath = null; // CSS pixels, while the left button is down
+  let lassoSent = false;
+  let lassoFade = null;
+
+  const sendLasso = (points) => {
+    if (!engineLasso) return;
+    try {
+      const flat = new Float32Array(points.length * 2);
+      points.forEach(([x, y], i) => {
+        flat[i * 2] = x * dpr();
+        flat[i * 2 + 1] = y * dpr();
+      });
+      engine.setLasso(flat);
+    } catch {}
+  };
+
+  const drawLasso = (closed) => {
+    if (!lassoCtx) return;
+    const w = win.innerWidth;
+    const h = win.innerHeight;
+    if (lassoCanvas.width !== Math.round(w * dpr()) || lassoCanvas.height !== Math.round(h * dpr())) {
+      lassoCanvas.width = Math.round(w * dpr());
+      lassoCanvas.height = Math.round(h * dpr());
+    }
+    lassoCtx.setTransform(dpr(), 0, 0, dpr(), 0, 0);
+    lassoCtx.clearRect(0, 0, w, h);
+    if (!lassoPath || lassoPath.length < 2) return;
+    lassoCtx.beginPath();
+    lassoCtx.moveTo(lassoPath[0][0], lassoPath[0][1]);
+    for (const [x, y] of lassoPath.slice(1)) lassoCtx.lineTo(x, y);
+    if (closed) lassoCtx.closePath();
+    lassoCtx.lineWidth = 2;
+    lassoCtx.setLineDash(closed ? [] : [6, 5]);
+    lassoCtx.strokeStyle = closed ? 'rgba(232, 200, 120, 0.95)' : 'rgba(232, 200, 120, 0.55)';
+    if (closed) {
+      lassoCtx.fillStyle = 'rgba(232, 200, 120, 0.12)';
+      lassoCtx.fill();
+    }
+    lassoCtx.stroke();
+  };
+
+  function trackLasso(action) {
+    if (!engineLasso) return;
+    if (action.event === 'pointerdown' && action.button === 0) {
+      if (lassoFade !== null) win.clearTimeout(lassoFade);
+      lassoFade = null;
+      lassoPath = [[action.x, action.y]];
+      lassoSent = false;
+      sendLasso([]);
+      drawLasso(false);
+      return;
+    }
+    if (!lassoPath) return;
+    if (action.event === 'pointermove' && (action.buttons & 1)) {
+      const [lx, ly] = lassoPath[lassoPath.length - 1];
+      if (Math.hypot(action.x - lx, action.y - ly) < LASSO_POINT_STEP_PX) return;
+      if (lassoPath.length >= LASSO_MAX_POINTS) {
+        lassoPath = lassoPath.filter((_, i) => i % 2 === 0);
+      }
+      lassoPath.push([action.x, action.y]);
+      const closed = isLassoPath(lassoPath);
+      if (closed) {
+        sendLasso(lassoPath);
+        lassoSent = true;
+      } else if (lassoSent) {
+        sendLasso([]);
+        lassoSent = false;
+      }
+      drawLasso(closed);
+      return;
+    }
+    if (action.event === 'pointerup') {
+      // The game takes the lasso with the release, and drops it itself.
+      const closed = lassoSent;
+      drawLasso(closed);
+      lassoPath = null;
+      lassoFade = win.setTimeout(() => {
+        lassoFade = null;
+        drawLasso(false);
+      }, closed ? 250 : 0);
+    }
+  }
 
   const isActive = () => Boolean(isGameActive() && !isModalOpen());
 
@@ -787,7 +942,8 @@ export function installTouchControls({
   const keyboardBtn = makeBtn('⌨', 'Show the keyboard', 'touch-keyboard');
   const orbitLeftBtn = makeBtn('↶ Q', 'Orbit camera left', 'touch-orbit');
   const orbitRightBtn = makeBtn('E ↷', 'Orbit camera right', 'touch-orbit');
-  topCluster.append(toggleBtn, keyboardBtn, orbitLeftBtn, orbitRightBtn);
+  const scoresBtn = makeBtn('F7', 'Scores: tap to toggle, hold to show', 'touch-scores');
+  topCluster.append(toggleBtn, keyboardBtn, orbitLeftBtn, orbitRightBtn, scoresBtn);
 
   const bottomLeft = doc.createElement('div');
   bottomLeft.className = 'touch-cluster touch-bottom-left';
@@ -946,6 +1102,45 @@ export function installTouchControls({
   };
   presetButtons.forEach((b, i) => bindPresetButton(b, i + 1));
 
+  // Scores: held, F7 shows them while it is down, as the key does; a tap toggles them on or off.
+  {
+    let activeId = null;
+    let downAt = 0;
+    const release = (e) => {
+      if (activeId === null || (e?.pointerId !== undefined && e.pointerId !== activeId)) return;
+      activeId = null;
+      scoresBtn.classList.remove('is-active');
+      releaseKeySpec(ACTION_KEYS.scores);
+      if (performance.now() - downAt < SCORES_TAP_MS) {
+        later(40, () => {
+          pressKeySpec(ACTION_KEYS.shift);
+          pressKeySpec(ACTION_KEYS.scores);
+          later(PRESET_STEP_MS, () => {
+            releaseKeySpec(ACTION_KEYS.scores);
+            if (!shiftLatched) releaseKeySpec(ACTION_KEYS.shift);
+          });
+        });
+      }
+    };
+    scoresBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!isActive() || activeId !== null) return;
+      activeId = e.pointerId;
+      try { scoresBtn.setPointerCapture?.(e.pointerId); } catch {}
+      downAt = performance.now();
+      scoresBtn.classList.add('is-active');
+      pressKeySpec(ACTION_KEYS.scores);
+    });
+    scoresBtn.addEventListener('pointerup', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      release(e);
+    });
+    scoresBtn.addEventListener('pointercancel', release);
+    scoresBtn.addEventListener('lostpointercapture', release);
+  }
+
   const syncButtonStates = () => {
     const mode = gestures.getMode();
     selBtn.classList.toggle('is-active', mode === 'sel');
@@ -963,6 +1158,7 @@ export function installTouchControls({
     toggleBtn.setAttribute('aria-label', controlsExpanded ? 'Hide touch controls' : 'Show touch controls');
     orbitLeftBtn.hidden = !controlsExpanded;
     orbitRightBtn.hidden = !controlsExpanded;
+    scoresBtn.hidden = !controlsExpanded;
     bottomLeft.hidden = !controlsExpanded;
     bottomRight.hidden = !controlsExpanded;
     presetCluster.hidden = !controlsExpanded;
@@ -1136,6 +1332,7 @@ export function installTouchControls({
       if (deadlineTimer !== null) win.clearTimeout(deadlineTimer);
       observer?.disconnect();
       keyboard.destroy();
+      lassoCanvas.remove();
       canvas.removeEventListener('pointerdown', onCanvasPointerDown, pointerOpts);
       canvas.removeEventListener('pointermove', onCanvasPointerMove, pointerOpts);
       canvas.removeEventListener('pointerup', onCanvasPointerUp, pointerOpts);

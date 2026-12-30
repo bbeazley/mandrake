@@ -28,6 +28,7 @@ pub struct SelectionMachine {
     attack: Option<(Vec<u32>, u32)>,
     saved_selection: Vec<u32>,
     bounds: PixelRect,
+    lasso: Option<Vec<(i16, i16)>>,
     pub left_drag_bands: bool,
     pub alternate_unit_selection: bool,
     pub modern_mouse_controls: bool,
@@ -54,6 +55,7 @@ impl Default for SelectionMachine {
             attack: None,
             saved_selection: Vec::new(),
             bounds: PixelRect::new(0, 0, 0, 0),
+            lasso: None,
             left_drag_bands: false,
             alternate_unit_selection: false,
             modern_mouse_controls: false,
@@ -169,6 +171,12 @@ impl SelectionMachine {
             }
             _ => 0,
         }
+    }
+
+    /// A lasso (screen polygon) the band selects within in place of its rectangle, from the touch
+    /// overlay; `None` for the rectangle.
+    pub fn set_lasso(&mut self, lasso: Option<Vec<(i16, i16)>>) {
+        self.lasso = lasso;
     }
 
     pub fn band_bounds(&self) -> Option<PixelRect> {
@@ -366,7 +374,13 @@ impl SelectionMachine {
                     return Outcome::SelectOnly(m);
                 }
             }
-            State::Band => return Outcome::Released(was),
+            State::Band => {
+                // A lasso is closed at the release: select within the whole of it.
+                if self.lasso.is_some() {
+                    self.band_step(action, world, selection);
+                }
+                return Outcome::Released(was);
+            }
             State::Idle | State::Consumed => return Outcome::None,
         }
         if selection.is_empty() || self.look {

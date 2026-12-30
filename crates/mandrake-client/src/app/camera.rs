@@ -171,6 +171,9 @@ impl ClientApp {
             self.place_camera_at_observer();
             return;
         }
+        if !self.camera_control.user_camera_locked() {
+            self.step_touch_camera();
+        }
         let keys = if accepted {
             self.controls.keyboard_axes(&self.held_keys)
         } else {
@@ -336,6 +339,44 @@ impl ClientApp {
                 self.camera.pitch,
             );
         }
+    }
+
+    /// The page's two-finger drag (`touch_input`): the ground under the fingers stays under them.
+    fn step_touch_camera(&mut self) {
+        struct Host<'a> {
+            observer: &'a mut mandrake_view::camera::ObserverController,
+            camera: &'a mandrake_view::camera::Camera,
+            mesh: &'a mandrake_tag::MeshTag,
+            size: (u32, u32),
+            control: &'a camera_control::CameraControl,
+            visibility: Option<&'a crate::minimap::Visibility>,
+        }
+        impl crate::touch_input::TouchCameraHost for Host<'_> {
+            fn ground_at(&self, at: (f32, f32)) -> Option<[f32; 2]> {
+                let (o, d) = self.camera.screen_ray(at.0, at.1, self.size.0, self.size.1);
+                crate::picking::ray_terrain_intersection(o, d, self.mesh).map(|p| [p[0], p[2]])
+            }
+            fn position(&self) -> ([f32; 2], f32) {
+                ([self.observer.origin[0], self.observer.origin[2]], self.observer.yaw)
+            }
+            fn shift(&mut self, dx: f32, dz: f32, orbit: f32) {
+                camera_control::shift_user_observer(
+                    self.control,
+                    self.observer,
+                    (dx, dz, orbit),
+                    self.visibility,
+                );
+            }
+        }
+        let mut host = Host {
+            observer: &mut self.observer,
+            camera: &self.camera,
+            mesh: &self.mesh_tag,
+            size: (self.width, self.height),
+            control: &self.camera_control,
+            visibility: self.minimap.as_ref().map(|m| &m.vis),
+        };
+        crate::touch_input::step_camera(&mut host);
     }
 
     pub(crate) fn place_camera_at_observer(&mut self) {
