@@ -123,6 +123,9 @@ pub(crate) fn polygon_contains(poly: &[(i16, i16)], p: (f32, f32)) -> bool {
 }
 
 pub(crate) fn polygon_bounds(poly: &[(i16, i16)]) -> mandrake_view::selection::PixelRect {
+    if poly.is_empty() {
+        return mandrake_view::selection::PixelRect::new(0, 0, 0, 0);
+    }
     let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for &(x, y) in poly {
         l = l.min(i32::from(x));
@@ -419,6 +422,34 @@ pub fn set_follow(on: bool) {
 /// selected.
 pub fn following() -> bool {
     FOLLOWING.load(Ordering::Relaxed)
+}
+
+/// Clears all touch input state, for a new game or reconnect.
+pub fn reset() {
+    if let Ok(mut c) = CAMERA.lock() {
+        *c = CameraInput::default();
+    }
+    if let Ok(mut l) = LASSO.lock() {
+        *l = None;
+    }
+    GESTURE_DRAG.store(false, Ordering::Relaxed);
+    set_preview(None);
+    if let Ok(mut p) = PAN.lock() {
+        *p = [0.0; 2];
+    }
+    if let Ok(mut d) = DETACH.lock() {
+        d.clear();
+    }
+    if let Ok(mut t) = GAME.lock() {
+        *t = TouchCamera::new();
+    }
+    if let Ok(mut r) = FOLLOW_REQUEST.lock() {
+        *r = FollowRequest::default();
+    }
+    FOLLOWING.store(false, Ordering::Relaxed);
+    if let Ok(mut f) = FOLLOW.lock() {
+        *f = Follow::new();
+    }
 }
 
 /// One tick of following, after the camera's other movement: `selection` is what is selected
@@ -876,5 +907,51 @@ mod tests {
         assert!(!polygon_contains(&square, (15.0, 5.0)));
         let b = polygon_bounds(&square);
         assert_eq!((b.left, b.top, b.right, b.bottom), (0, 0, 10, 10));
+
+        assert!(!polygon_contains(&[], (0.0, 0.0)));
+        let empty = polygon_bounds(&[]);
+        assert_eq!(
+            (empty.left, empty.top, empty.right, empty.bottom),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn reset_clears_global_state() {
+        let mut host = Flat {
+            pos: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        camera_touch(0, 500.0, 500.0);
+        step_camera(&mut host);
+        camera_touch(0, 200.0, 500.0);
+        step_camera(&mut host);
+        set_lasso(&[0.0, 0.0, 10.0, 0.0, 10.0, 10.0]);
+        set_gesture_drag(true);
+        set_pan(0.5, -0.5);
+        set_detach_choices(vec!["Ally".to_string()]);
+        set_follow(true);
+        step_follow(&mut host, &[7], &mut |u| {
+            (!u.is_empty()).then_some([1.0, 2.0])
+        });
+
+        assert!(lasso().is_some());
+        assert!(gesture_drag());
+        assert_eq!(camera_preview()[0], 1.0);
+        assert_eq!(detach_choices(), vec!["Ally".to_string()]);
+        assert!(following());
+
+        reset();
+
+        assert_eq!(lasso(), None);
+        assert!(!gesture_drag());
+        assert_eq!(camera_preview(), [0.0, 0.0]);
+        assert!(detach_choices().is_empty());
+        assert!(!following());
+        assert_eq!(*CAMERA.lock().unwrap(), CameraInput::default());
+        assert_eq!(*PAN.lock().unwrap(), [0.0, 0.0]);
+        assert!(!GAME.lock().unwrap().busy());
+        assert_eq!(*FOLLOW_REQUEST.lock().unwrap(), FollowRequest::default());
+        assert!(FOLLOW.lock().unwrap().units.is_empty());
     }
 }

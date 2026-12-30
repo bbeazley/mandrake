@@ -844,7 +844,7 @@ impl selection_input::SelectionWorld for PickWorld<'_> {
         let rect = crate::touch_input::polygon_bounds(lasso);
         match &self.game {
             GamePicks::Myth2(g) => g.lasso_units(&self.scene, rect, lasso),
-            GamePicks::Tfl(g) => g.band_units(&self.scene, rect),
+            GamePicks::Tfl(g) => g.lasso_units(&self.scene, rect, lasso),
         }
     }
 
@@ -1278,5 +1278,123 @@ mod tests {
         );
         assert_eq!(world.gesture_point((10, 10)), Some(point));
         assert_eq!(world.pick_up_target((10, 10), &[1]), None);
+    }
+
+    #[test]
+    fn tfl_lasso_units_filters_by_polygon() {
+        use crate::world_view::{UnitPick, ViewUnit, WorldView};
+        use mandrake_common::FourCC;
+        use mandrake_tag::MonsterSequenceSlot;
+
+        let mut raw = vec![0u8; MeshTag::HEADER_SIZE + 32 * 32 * MeshTag::CELL_SIZE];
+        raw[8..10].copy_from_slice(&1u16.to_be_bytes());
+        raw[10..12].copy_from_slice(&1u16.to_be_bytes());
+        raw[16..20].copy_from_slice(&((32 * 32 * MeshTag::CELL_SIZE) as u32).to_be_bytes());
+        let mesh = MeshTag::from_bytes(&raw).expect("synthetic mesh");
+
+        let camera = Camera {
+            target: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.8,
+            distance: 20.0,
+            ..Camera::default()
+        };
+        let viewport = (1000, 1000);
+
+        let make_unit = |id: u32, wx: i32, wy: i32| ViewUnit {
+            id,
+            archetype: FourCC(*b"warr"),
+            team: 0,
+            selected: false,
+            position: [0.0; 3],
+            engine_facing: 0,
+            state_slot: MonsterSequenceSlot(0),
+            still: true,
+            health: 1.0,
+            max_health: 1.0,
+            object: None,
+            monster: None,
+            colour_row: None,
+            pick: Some(UnitPick {
+                monster: id,
+                world: [wx, wy, 0],
+                bounds: selection::ObjectBounds {
+                    half_width: 128,
+                    bottom: 0,
+                    top: 256,
+                },
+                vitality: None,
+                evaluation: 1,
+                definition: FourCC(*b"warr"),
+                dying: false,
+            }),
+        };
+
+        // Two units at opposite corners of the map center so they project to distinct screen points.
+        let center = 16 * 1024;
+        let world_view = WorldView {
+            units: vec![
+                make_unit(1, center + 3072, center - 3072),
+                make_unit(2, center - 3072, center + 3072),
+            ],
+            ..WorldView::default()
+        };
+        let tfl_view = crate::tfl_input::View {
+            camera: &camera,
+            size: viewport,
+            mesh: &mesh,
+            world: &world_view,
+            models: None,
+        };
+
+        let r1 = {
+            let hw = f32::from(mesh.cell_width) * crate::tfl_objects::TFL_CELL_SIZE * 0.5;
+            let hd = f32::from(mesh.cell_height) * crate::tfl_objects::TFL_CELL_SIZE * 0.5;
+            let project = |wx: i32, wy: i32| {
+                let x = hw - wx as f32 / crate::tfl_objects::WORLD_PER_RENDER_UNIT;
+                let z = wy as f32 / crate::tfl_objects::WORLD_PER_RENDER_UNIT - hd;
+                let proj = camera
+                    .frame_projection([x, 0.0, z], viewport.0, viewport.1)
+                    .unwrap();
+                selection::projected_frame_rect(
+                    selection::ObjectBounds {
+                        half_width: 128,
+                        bottom: 0,
+                        top: 256,
+                    },
+                    &proj,
+                )
+            };
+            (
+                project(center + 3072, center - 3072),
+                project(center - 3072, center + 3072),
+            )
+        };
+        let c1 = ((r1.0.left + r1.0.right) / 2, (r1.0.top + r1.0.bottom) / 2);
+        let c2 = ((r1.1.left + r1.1.right) / 2, (r1.1.top + r1.1.bottom) / 2);
+        assert_ne!(c1, c2);
+
+        // A triangle whose bounding box covers both units, but whose interior contains only unit 1.
+        let min_x = c1.0.min(c2.0) - 50;
+        let max_x = c1.0.max(c2.0) + 50;
+        let min_y = c1.1.min(c2.1) - 50;
+        let max_y = c1.1.max(c2.1) + 50;
+        let lasso = [
+            (min_x as i16, min_y as i16),
+            (max_x as i16, min_y as i16),
+            (min_x as i16, max_y as i16),
+        ];
+        assert!(crate::touch_input::polygon_contains(
+            &lasso,
+            (c1.0 as f32, c1.1 as f32)
+        ));
+        assert!(!crate::touch_input::polygon_contains(
+            &lasso,
+            (c2.0 as f32, c2.1 as f32)
+        ));
+
+        let bounds = crate::touch_input::polygon_bounds(&lasso);
+        assert_eq!(tfl_view.units_in(bounds, None), vec![1, 2]);
+        assert_eq!(tfl_view.units_in(bounds, Some(&lasso)), vec![1]);
     }
 }

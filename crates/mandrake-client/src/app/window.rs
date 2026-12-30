@@ -139,6 +139,7 @@ impl ClientApp {
          screen edges scroll, wheel zooms; Escape pauses, Ctrl+Q quits (see mandrake.default.toml's [controls])"
         );
 
+        crate::touch_input::reset();
         let mut app = ClientApp::new(
             mesh_tag,
             connectors,

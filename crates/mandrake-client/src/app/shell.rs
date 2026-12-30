@@ -553,6 +553,7 @@ pub(crate) fn binding_modifiers(state: ModifiersState) -> Modifiers {
 
 impl Shell {
     pub(crate) fn new(host: ShellHost, scene: Box<dyn GameScene>) -> Self {
+        crate::touch_input::reset();
         Self { host, scene }
     }
 

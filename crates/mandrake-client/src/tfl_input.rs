@@ -334,6 +334,31 @@ impl View<'_> {
         (!r.is_empty()).then_some(r)
     }
 
+    pub(crate) fn units_in(&self, band: PixelRect, lasso: Option<&[(i16, i16)]>) -> Vec<u32> {
+        self.picks()
+            .into_iter()
+            .filter(|p| {
+                u32::from(p.evaluation) & SELECTABLE != 0
+                    && self.unit_frame(p).is_some_and(|r| {
+                        r.left < band.right
+                            && r.right > band.left
+                            && r.top < band.bottom
+                            && r.bottom > band.top
+                            && lasso.is_none_or(|poly| {
+                                crate::touch_input::polygon_contains(
+                                    poly,
+                                    (
+                                        (r.left + r.right) as f32 * 0.5,
+                                        (r.top + r.bottom) as f32 * 0.5,
+                                    ),
+                                )
+                            })
+                    })
+            })
+            .map(|p| p.monster)
+            .collect()
+    }
+
     fn picks(&self) -> Vec<&crate::world_view::UnitPick> {
         let mut picks: Vec<_> = self
             .world
@@ -682,20 +707,16 @@ impl<'a> TflPicks<'a> {
     }
 
     pub(crate) fn band_units(&self, scene: &PickScene<'a>, band: PixelRect) -> Vec<u32> {
-        let view = self.view(scene);
-        view.picks()
-            .into_iter()
-            .filter(|p| {
-                u32::from(p.evaluation) & SELECTABLE != 0
-                    && view.unit_frame(p).is_some_and(|r| {
-                        r.left < band.right
-                            && r.right > band.left
-                            && r.top < band.bottom
-                            && r.bottom > band.top
-                    })
-            })
-            .map(|p| p.monster)
-            .collect()
+        self.view(scene).units_in(band, None)
+    }
+
+    pub(crate) fn lasso_units(
+        &self,
+        scene: &PickScene<'a>,
+        band: PixelRect,
+        lasso: &[(i16, i16)],
+    ) -> Vec<u32> {
+        self.view(scene).units_in(band, Some(lasso))
     }
 
     pub(crate) fn pick_up_target(
