@@ -279,6 +279,10 @@ impl TouchCamera {
             }
         }
         let Some(start) = start else { return };
+        if following() {
+            // The drag placed the units on the screen: turning would move them off the spot.
+            return;
+        }
         let (now, yaw) = host.position();
         if let Some(turn) = facing_turn(start, now, yaw) {
             self.orbit_left = turn;
@@ -360,9 +364,8 @@ pub fn set_follow(on: bool) {
             r.started = r.started.wrapping_add(1);
         }
     }
-    if !on {
-        FOLLOWING.store(false, Ordering::Relaxed);
-    }
+    // Shown at once, before a tick has taken the units (a paused game has none).
+    FOLLOWING.store(on, Ordering::Relaxed);
 }
 
 /// Is the camera following units? It stops by itself when they are all gone, or nothing was
