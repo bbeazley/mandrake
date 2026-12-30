@@ -141,7 +141,7 @@
   .touch-bottom-left { bottom: calc(12px + env(safe-area-inset-bottom)); left: calc(12px + env(safe-area-inset-left));
     flex-direction: column; align-items: stretch; }
   .touch-bottom-right { bottom: calc(12px + env(safe-area-inset-bottom)); right: calc(12px + env(safe-area-inset-right));
-    display: grid; grid-template-columns: repeat(3, minmax(52px, auto)); }
+    display: grid; grid-template-columns: repeat(4, minmax(52px, auto)); }
   .touch-seg { display: flex; border-radius: 6px; overflow: hidden; border: 1px solid var(--line);
     background: rgba(16, 15, 13, 0.78); }
   .touch-btn { min-width: 44px; min-height: 44px; padding: 0 11px; border-radius: 6px;
@@ -173,6 +173,18 @@
     flex-wrap: wrap; justify-content: flex-end; max-width: min(560px, 70vw); }
   .touch-formation { font-size: 12.5px; }
   .touch-chat { min-height: 40px; font-size: 12.5px; }
+  .touch-stick { position: relative; width: 112px; height: 112px; border-radius: 50%; align-self: center;
+    margin-bottom: 4px; background: rgba(20, 22, 26, 0.45); border: 1px solid var(--line);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45) inset; touch-action: none; }
+  .touch-stick.is-active { border-color: var(--accent-hi); }
+  .touch-stick-knob { position: absolute; left: 50%; top: 50%; width: 46px; height: 46px; margin: -23px 0 0 -23px;
+    border-radius: 50%; background: rgba(201, 162, 90, 0.35); border: 1px solid var(--accent-hi);
+    pointer-events: none; }
+  .touch-detach { top: 50%; left: 50%; transform: translate(-50%, -50%); flex-direction: column;
+    align-items: stretch; min-width: min(340px, 80vw); padding: 12px; border-radius: 8px;
+    background: rgba(12, 13, 16, 0.82); border: 1px solid var(--line); z-index: 4; }
+  .touch-detach-label { color: var(--muted); font-size: 13px; text-align: center; letter-spacing: 0.06em; }
+  .touch-detach-choice { min-height: 56px; font-size: 17px; }
   .touch-btn.touch-follow.is-active { background: rgba(90, 150, 210, 0.45); border-color: #9cc8f0; color: #e4f1ff;
     box-shadow: 0 0 10px rgba(110, 170, 240, 0.6); }
   .touch-btn.touch-preset.is-saved { background: rgba(110, 170, 90, 0.4); border-color: #9fd27f; color: #d8f5c8; }

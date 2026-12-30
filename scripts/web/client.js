@@ -22,7 +22,7 @@ const {
   report_context_json, last_recording_bytes, redact_report_text,
   compute_report_signature, detect_recording_game,
   touch_camera, set_touch_lasso, set_touch_gesture_drag, touch_camera_preview, set_formation,
-  set_touch_follow, touch_following,
+  set_touch_follow, touch_following, set_touch_pan, touch_detach_choices,
 } = await import(codeUrl('./pkg/mandrake_web.js'));
 const { M2WebAudio, unlockAudioContext, preferPlaybackAudioSession } = await import(
   codeUrl('./js/mandrake-web-audio.js')
@@ -958,6 +958,8 @@ const touchControls = installTouchControls({
     cameraPreview: touch_camera_preview,
     setFollow: set_touch_follow,
     following: touch_following,
+    setPan: set_touch_pan,
+    detachChoices: touch_detach_choices,
   },
 });
 const clientCaps = () => ({

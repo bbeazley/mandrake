@@ -2,6 +2,8 @@
 //! a two-finger camera drag that keeps the ground under the fingers and then orbits to face the
 //! way the camera travelled, and a lasso the band selection uses in place of its rectangle.
 //!
+//! A thumb stick ([`set_pan`]) pans the camera at a speed with how far it is pushed, and the page
+//! offers the teammates units can be detached to as big buttons ([`detach_choices`]).
 //! A quick drag carries on a little after the fingers lift (momentum), and [`set_follow`] keeps
 //! the camera on the units selected when it was turned on, where they are on the screen (a drag
 //! while following moves where that is).
@@ -152,6 +154,34 @@ const FLING_STOP: f32 = 0.02;
 const FOLLOW_EASE: f32 = 0.3;
 const FOLLOW_MAX_STEP: f32 = 2.0;
 const FOLLOW_CLOSE: f32 = 0.005;
+// The thumb stick pushed all the way pans this far a tick (world units); the speed goes with the
+// square of the push, so a small push is a fine adjustment.
+const STICK_SPEED: f32 = 0.9;
+
+static PAN: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+static DETACH: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The thumb stick: (x, y) from -1 to 1, right and down the screen; (0, 0) when it is let go.
+pub fn set_pan(x: f32, y: f32) {
+    if let Ok(mut p) = PAN.lock() {
+        *p = [x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)];
+    }
+}
+
+/// While the game asks which teammate to detach the selected units to, their names, in the order
+/// the number keys pick them (1 the first); a name is empty for one who cannot take them. Empty
+/// otherwise.
+pub fn detach_choices() -> Vec<String> {
+    DETACH.lock().map(|d| d.clone()).unwrap_or_default()
+}
+
+pub(crate) fn set_detach_choices(names: Vec<String>) {
+    if let Ok(mut d) = DETACH.lock()
+        && *d != names
+    {
+        *d = names;
+    }
+}
 
 /// What one tick of the touch camera does with the camera, given by the game.
 pub(crate) trait TouchCameraHost {
@@ -211,7 +241,22 @@ impl TouchCamera {
     fn step(&mut self, host: &mut dyn TouchCameraHost) {
         let input = CAMERA.lock().map(|c| *c).unwrap_or_default();
         self.step_with(input, host);
+        let stick = PAN.lock().map(|p| *p).unwrap_or_default();
+        self.step_stick(stick, host);
         set_preview(self.preview(host));
+    }
+
+    /// The thumb stick, unless the fingers hold the ground.
+    fn step_stick(&mut self, [x, y]: [f32; 2], host: &mut dyn TouchCameraHost) {
+        let push = x.hypot(y).min(1.0);
+        if push < 1e-3 || self.anchor.is_some() {
+            return;
+        }
+        self.fling = [0.0; 2];
+        let speed = STICK_SPEED * push;
+        let (_, yaw) = host.position();
+        let d = from_camera([x * speed, -y * speed], yaw);
+        pan(host, d[0], d[1]);
     }
 
     /// The orbit lifting the fingers now would make, while a drag is followed.
@@ -782,6 +827,34 @@ mod tests {
             !f.step_with(on, &[], &mut |u| focus(u, unit, true), false, &mut host),
             "gone for good"
         );
+    }
+
+    #[test]
+    fn the_stick_pans_the_way_it_is_pushed_faster_further() {
+        let mut host = Flat {
+            pos: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let mut t = TouchCamera::default();
+        // Up the screen is forward (-z when facing yaw 0).
+        t.step_stick([0.0, -1.0], &mut host);
+        assert!(
+            (host.pos[1] + STICK_SPEED).abs() < 1e-5 && host.pos[0].abs() < 1e-5,
+            "{:?}",
+            host.pos
+        );
+        host.pos = [0.0, 0.0];
+        t.step_stick([0.5, 0.0], &mut host);
+        assert!(
+            (host.pos[0] - STICK_SPEED * 0.25).abs() < 1e-5,
+            "{:?}",
+            host.pos
+        );
+        // Not while the fingers hold the ground.
+        t.step_with(at(1, 500.0, 500.0), &mut host);
+        let pos = host.pos;
+        t.step_stick([1.0, 0.0], &mut host);
+        assert_eq!(host.pos, pos);
     }
 
     #[test]
