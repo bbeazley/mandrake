@@ -322,6 +322,14 @@ impl Server {
                         }
                     }
                     HostEvent::Chat { from, ref chat } => {
+                        if crate::trades::asks_autotrade(&chat.text) {
+                            self.trades.asked.insert(from);
+                            host.chat_as_to(
+                                crate::owner::SERVER_NAME,
+                                mandrake_net::lobby::ChatTo::Player(u16::from(from)),
+                                crate::trades::ASKED_IN_LOBBY.as_bytes(),
+                            );
+                        }
                         let parsed = (!started && autohost_start.is_none())
                             .then(|| HostTextCommand::from_chat(chat))
                             .flatten();

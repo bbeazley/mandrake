@@ -58,6 +58,12 @@ pub enum Command {
     End,
     Lobby,
     Close,
+    /// Unit trades the server makes for team captains when a game starts: with `auto`, for every
+    /// team a person captains, planned as the server's bots plan theirs. Captains can also ask with
+    /// `/autotrade`, in the lobby or in planning time.
+    Trades {
+        auto: bool,
+    },
     /// A `.bot` command (`arg` is what follows it): a player's, which the controller allows, or
     /// without `player` the controller's own, such as `max` to fill the map's empty starts. With a
     /// controller, players' own `.bot` commands go to it as chat and do nothing by themselves.
@@ -699,6 +705,13 @@ mod tests {
                 arg: "max".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn trades_turns_automatic_trades_on_or_off() {
+        let c: Command = serde_json::from_str(r#"{"cmd":"trades","auto":true}"#).unwrap();
+        assert_eq!(c, Command::Trades { auto: true });
+        assert!(serde_json::from_str::<Command>(r#"{"cmd":"trades"}"#).is_err());
     }
 
     #[test]

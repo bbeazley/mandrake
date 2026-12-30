@@ -61,6 +61,10 @@ impl Server {
                         }
                     }
                 }
+                Command::Trades { auto } => {
+                    self.trades.auto = *auto;
+                    Ok(serde_json::Value::Null)
+                }
                 Command::Bots { player, arg } if !*started => {
                     match self.handle_lobby_bot_command(
                         host,
@@ -181,7 +185,11 @@ impl Server {
                 host.set_aliases(aliases);
             }
             Command::End | Command::Lobby => return Err("no game is running".to_owned()),
-            Command::Maps | Command::Start { .. } | Command::Close | Command::Bots { .. } => {
+            Command::Maps
+            | Command::Start { .. }
+            | Command::Close
+            | Command::Bots { .. }
+            | Command::Trades { .. } => {
                 return Err("not now".to_owned());
             }
         }
