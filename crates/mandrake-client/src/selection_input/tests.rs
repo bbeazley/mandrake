@@ -789,3 +789,32 @@ fn a_lasso_bands_from_an_order_drag_and_selects_inside_it_at_release() {
     assert_eq!(out, Outcome::Released(State::Band));
     assert_eq!(sel, [1]);
 }
+
+#[test]
+fn a_slow_finger_drag_from_the_ground_with_units_selected_is_a_gesture() {
+    for finger in [false, true] {
+        let mut b = ActionBuilder::default();
+        let mut m = SelectionMachine::default();
+        m.alternate_unit_selection = finger;
+        let mut w = World {
+            units: vec![(1, 120, 100)],
+            ..World::default()
+        };
+        let mut sel = vec![9];
+        m.update(&poll(&mut b, (100, 100), false), &mut w, &mut sel);
+        // Pressed and held still past the slow press, as a finger is.
+        for _ in 0..=SLOW_PRESS_TICKS + 2 {
+            m.update(&poll(&mut b, (100, 100), true), &mut w, &mut sel);
+        }
+        for x in (102..=160).step_by(2) {
+            m.update(&poll(&mut b, (x, 100), true), &mut w, &mut sel);
+        }
+        if finger {
+            assert_eq!(m.state(), State::Gesture);
+            assert_eq!(sel, [9], "a gesture keeps the selection");
+        } else {
+            assert_eq!(m.state(), State::Band, "Myth's mouse bands a slow drag");
+        }
+        m.update(&poll(&mut b, (160, 100), false), &mut w, &mut sel);
+    }
+}

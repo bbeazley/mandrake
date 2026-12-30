@@ -1,13 +1,16 @@
 // Touch, Apple Pencil and on-screen keyboard controls for phones and tablets.
 //
 // Fingers:  one finger selects (tap, or drag a band) as the left mouse button does (right with
-//           `Ord`); two fingers are the camera: drag them like a joystick to move that way (up is
-//           forward, sideways also turns the camera that way), or pinch to zoom; a three-finger
-//           tap clears the selection.
+//           `Ord`); with units selected a drag from the ground is a gesture (move there, facing the
+//           way it went) unless it closes into a lasso. Two fingers are the camera: with the
+//           game's touch camera they hold the ground, and on lifting it orbits to face the way it
+//           went (a camera and arrow show which way while they are down); without it, a joystick.
+//           Zoom is on buttons, never a pinch. A three-finger tap clears the selection.
 // Pencil:   the left mouse button, precisely, with hover moving the cursor. While it touches the
 //           screen and briefly after, finger touches are ignored, so a resting palm does nothing.
-// Buttons:  orbit, modifiers and unit commands, preset groups 1-5 (tap recalls, hold saves) and a
-//           keyboard button that brings up the system keyboard for chat and text fields.
+// Buttons:  orbit, zoom, a one-shot Ctrl (attack ground with the next click), unit commands and
+//           formations, preset groups 1-5 (tap recalls, double tap recalls and centres the camera,
+//           hold saves) and a keyboard button that brings up the system keyboard.
 //
 // Keys the overlay presses for the game carry no text (`key: 'Unidentified'`), so they work the
 // game's controls by their physical code but never type into a text field.
@@ -30,6 +33,7 @@ export const ACTION_KEYS = {
   orbitRight: control('KeyE'),
   special: control('KeyT'),
   attackGround: control('ControlLeft', 'Control', 1),
+  center: control('KeyH'),
   stop: control('Space'),
   guard: control('KeyG'),
   shift: control('ShiftLeft', 'Shift', 1),
@@ -39,6 +43,12 @@ export const ACTION_KEYS = {
 };
 
 export const PRESET_COUNT = 5;
+// Myth II's formations, on the number keys without the preset modifier: 1 is the first, 0 the
+// tenth.
+export const FORMATIONS = [
+  'Short Line', 'Long Line', 'Loose Line', 'Staggered Line', 'Box',
+  'Rabble', 'Shallow Encirclement', 'Deep Encirclement', 'Vanguard', 'Circle',
+];
 export const presetKey = (n) => control(`Digit${n % 10}`);
 
 // A finger is held back this long before it becomes a mouse press: long enough for a second
@@ -57,6 +67,10 @@ const PRESET_STEP_MS = 80;
 const PRESET_SAVE_MS = 600;
 // A tap on the scores button toggles them (Shift+F7); held longer, they show while it is held.
 const SCORES_TAP_MS = 250;
+// A second tap on a preset button this soon after the first also centres the camera on it.
+const PRESET_DOUBLE_MS = 400;
+// A held zoom button turns the wheel a notch this often.
+const ZOOM_REPEAT_MS = 110;
 // A drag is a lasso when it comes back near its start, around a shape of at least this size.
 const LASSO_MIN_SIZE_PX = 50;
 const LASSO_POINT_STEP_PX = 6;
@@ -293,20 +307,14 @@ export function createGestureController(options = {}) {
         const spread = m.dist - pinchAnchor;
 
         if (engineCamera) {
-          // The game keeps the ground under the fingers; a pinch zooms as well.
+          // The game keeps the ground under the fingers. A pinch does not zoom (the zoom buttons
+          // do, so it never happens by accident); it only keeps the drag from orbiting.
           if (lastMid) travel += Math.hypot(m.cx - lastMid.x, m.cy - lastMid.y);
           lastMid = { x: m.cx, y: m.cy };
           out.push({ type: 'camera', phase: 0, x: m.cx, y: m.cy });
-          if (gesture !== 'zoom' && Math.abs(spread) >= pinchDeadzone) {
-            gesture = 'zoom';
-            pinchAccum = spread > 0 ? spread - pinchDeadzone : spread + pinchDeadzone;
-            spreadTotal += Math.abs(spread);
-            pinchAnchor = m.dist;
-          } else if (gesture === 'zoom') {
-            pinchAccum += spread;
-            spreadTotal += Math.abs(spread);
-            pinchAnchor = m.dist;
-          }
+          // How far apart the fingers have gone from where they started, at most: a drag's own
+          // wobble (one finger moving before the other) comes back; a pinch does not.
+          spreadTotal = Math.max(spreadTotal, Math.abs(spread));
         } else if (gesture === null) {
           if (Math.abs(spread) >= pinchDeadzone && Math.abs(spread) >= Math.hypot(dx, dy)) {
             gesture = 'zoom';
@@ -681,6 +689,8 @@ export function installTouchControls({
 
   const engineCamera = typeof engine?.touchCamera === 'function';
   const engineLasso = typeof engine?.setLasso === 'function';
+  const engineGesture = typeof engine?.setGestureDrag === 'function';
+  const enginePreview = typeof engine?.cameraPreview === 'function';
   const gestures = createGestureController({
     mode: 'sel',
     turn: parseTwoFingerTurn(win.location?.search),
@@ -689,7 +699,8 @@ export function installTouchControls({
   const dpr = () => win.devicePixelRatio || 1;
   const heldKeys = new Map();
   let shiftLatched = false;
-  let atkLatched = false;
+  // Ctrl is down until the next click is let go: attack ground, once.
+  let ctrlArmed = false;
   let controlsExpanded = true;
   let deadlineTimer = null;
   const timers = new Set();
@@ -700,7 +711,7 @@ export function installTouchControls({
 
   const mods = () => ({
     shiftKey: shiftLatched || heldKeys.has(ACTION_KEYS.shift.code),
-    ctrlKey: atkLatched || heldKeys.has(ACTION_KEYS.attackGround.code),
+    ctrlKey: heldKeys.has(ACTION_KEYS.attackGround.code),
     altKey: heldKeys.has(ACTION_KEYS.presetModifier.code),
   });
 
@@ -720,7 +731,12 @@ export function installTouchControls({
     }));
   };
 
-  const dispatchPointer = (action) => {
+  // `finger`: the press is a finger's, whose drags from the ground are gestures (see the game's
+  // set_touch_gesture_drag); the Pencil's are Myth's mouse.
+  const dispatchPointer = (action, finger = false) => {
+    if (action.event === 'pointerdown' && engineGesture) {
+      try { engine.setGestureDrag(finger); } catch {}
+    }
     trackLasso(action);
     const m = mods();
     canvas.dispatchEvent(new PointerEvent(action.event, {
@@ -737,6 +753,14 @@ export function installTouchControls({
       ctrlKey: m.ctrlKey,
       altKey: m.altKey,
     }));
+    if (action.event === 'pointerup' && ctrlArmed) {
+      // The game reads Ctrl once a tick: keep it down a moment past the release.
+      ctrlArmed = false;
+      later(PRESET_STEP_MS, () => {
+        if (!ctrlArmed) releaseKeySpec(ACTION_KEYS.attackGround);
+      });
+      syncButtonStates();
+    }
   };
 
   const dispatchWheel = (deltaY) => {
@@ -748,7 +772,8 @@ export function installTouchControls({
       deltaY,
       deltaMode: 1,
       shiftKey: m.shiftKey,
-      ctrlKey: m.ctrlKey,
+      // Never Ctrl: a zoom while Ctrl waits for its click is still a zoom.
+      ctrlKey: false,
     }));
   };
 
@@ -769,7 +794,7 @@ export function installTouchControls({
   const runActions = (actions) => {
     for (const a of actions) {
       if (a.type === 'pointer') {
-        dispatchPointer(a);
+        dispatchPointer(a, true);
       } else if (a.type === 'key') {
         if (a.event === 'keydown') pressKeySpec(a);
         else if (a.event === 'keyup') releaseKeySpec(a);
@@ -783,6 +808,7 @@ export function installTouchControls({
         try {
           engine.touchCamera(a.phase, a.x * dpr(), a.y * dpr());
         } catch {}
+        showCameraPreview(a.phase === 0 ? { x: a.x, y: a.y } : null);
       }
     }
     scheduleDeadline();
@@ -898,6 +924,103 @@ export function installTouchControls({
     }
   }
 
+  // --- The camera preview: while two fingers hold the ground, a camera above them shows which
+  // way it will face when they lift (gold, turned; grey when it will stay facing as it is) ---
+  const previewCanvas = doc.createElement('canvas');
+  previewCanvas.className = 'touch-lasso touch-camera-preview';
+  doc.body.append(previewCanvas);
+  const previewCtx = enginePreview ? previewCanvas.getContext?.('2d') ?? null : null;
+  let previewAt = null; // the fingers' midpoint, CSS pixels
+  let previewFrame = null;
+
+  const drawCameraPreview = () => {
+    previewFrame = null;
+    if (!previewCtx) return;
+    const w = win.innerWidth;
+    const h = win.innerHeight;
+    if (previewCanvas.width !== Math.round(w * dpr()) || previewCanvas.height !== Math.round(h * dpr())) {
+      previewCanvas.width = Math.round(w * dpr());
+      previewCanvas.height = Math.round(h * dpr());
+    }
+    const c = previewCtx;
+    c.setTransform(dpr(), 0, 0, dpr(), 0, 0);
+    c.clearRect(0, 0, w, h);
+    if (!previewAt) return;
+    let on = 0;
+    let turn = 0;
+    try { [on, turn] = engine.cameraPreview(); } catch {}
+    if (on) drawCameraGlyph(c, previewAt.x, Math.max(60, previewAt.y - 110), turn);
+    previewFrame = win.requestAnimationFrame?.(drawCameraPreview) ?? null;
+  };
+
+  // A camera at (x, y) seen from above, facing up the screen (the way it faces now), and an arrow
+  // the way it will face: `turn` radians, left positive.
+  const drawCameraGlyph = (c, x, y, turn) => {
+    const turning = Math.abs(turn) > 1e-3;
+    const gold = 'rgba(232, 200, 120, 0.95)';
+    const grey = 'rgba(220, 220, 220, 0.7)';
+    c.save();
+    c.translate(x, y);
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+    c.shadowColor = 'rgba(0, 0, 0, 0.6)';
+    c.shadowBlur = 4;
+    // Now: a short tick up the screen.
+    c.strokeStyle = grey;
+    c.lineWidth = 2;
+    c.setLineDash([4, 4]);
+    c.beginPath();
+    c.moveTo(0, 0);
+    c.lineTo(0, -44);
+    c.stroke();
+    c.setLineDash([]);
+    if (turning) {
+      // The swing, from now to then.
+      c.beginPath();
+      c.arc(0, 0, 30, -Math.PI / 2, -Math.PI / 2 - turn, turn > 0);
+      c.stroke();
+    }
+    c.rotate(-turn);
+    const colour = turning ? gold : grey;
+    // The arrow.
+    c.strokeStyle = colour;
+    c.fillStyle = colour;
+    c.lineWidth = 3;
+    c.beginPath();
+    c.moveTo(0, -16);
+    c.lineTo(0, -58);
+    c.stroke();
+    c.beginPath();
+    c.moveTo(0, -68);
+    c.lineTo(-8, -54);
+    c.lineTo(8, -54);
+    c.closePath();
+    c.fill();
+    // The camera: a body and its lens toward the arrow.
+    c.fillStyle = 'rgba(20, 20, 20, 0.8)';
+    c.strokeStyle = colour;
+    c.lineWidth = 2;
+    c.beginPath();
+    c.rect(-11, -8, 22, 18);
+    c.fill();
+    c.stroke();
+    c.beginPath();
+    c.moveTo(-5, -8);
+    c.lineTo(-8, -16);
+    c.lineTo(8, -16);
+    c.lineTo(5, -8);
+    c.closePath();
+    c.fill();
+    c.stroke();
+    c.restore();
+  };
+
+  const showCameraPreview = (at) => {
+    if (!previewCtx) return;
+    previewAt = at;
+    if (previewFrame === null) drawCameraPreview();
+  };
+
   const isActive = () => Boolean(isGameActive() && !isModalOpen());
 
   const releaseAllOverlayKeys = () => {
@@ -907,7 +1030,7 @@ export function installTouchControls({
     for (const [, spec] of heldKeys) dispatchKey('keyup', spec);
     heldKeys.clear();
     shiftLatched = false;
-    atkLatched = false;
+    ctrlArmed = false;
     palms.clear();
     penDown = false;
     for (const b of presetButtons) b.classList.remove('is-active', 'is-saved');
@@ -943,7 +1066,10 @@ export function installTouchControls({
   const orbitLeftBtn = makeBtn('↶ Q', 'Orbit camera left', 'touch-orbit');
   const orbitRightBtn = makeBtn('E ↷', 'Orbit camera right', 'touch-orbit');
   const scoresBtn = makeBtn('F7', 'Scores: tap to toggle, hold to show', 'touch-scores');
-  topCluster.append(toggleBtn, keyboardBtn, orbitLeftBtn, orbitRightBtn, scoresBtn);
+  const zoomInBtn = makeBtn('＋', 'Zoom in', 'touch-zoom');
+  const zoomOutBtn = makeBtn('－', 'Zoom out', 'touch-zoom');
+  topCluster.append(toggleBtn, keyboardBtn, orbitLeftBtn, orbitRightBtn, zoomInBtn, zoomOutBtn,
+    scoresBtn);
 
   const bottomLeft = doc.createElement('div');
   bottomLeft.className = 'touch-cluster touch-bottom-left';
@@ -955,16 +1081,27 @@ export function installTouchControls({
   modeGroup.append(selBtn, ordBtn);
 
   const shiftBtn = makeBtn('Shift', 'Toggle Shift modifier', 'touch-mod');
-  bottomLeft.append(modeGroup, shiftBtn);
+  const ctrlBtn = makeBtn('Ctrl', 'Ctrl for the next click (attack ground)', 'touch-ctrl');
+  bottomLeft.append(ctrlBtn, modeGroup, shiftBtn);
 
   const bottomRight = doc.createElement('div');
   bottomRight.className = 'touch-cluster touch-bottom-right';
 
   const specBtn = makeBtn('Spec', 'Special ability (T)', 'touch-action');
-  const atkBtn = makeBtn('Atk', 'Toggle Attack Ground (Ctrl)', 'touch-action');
+  const formBtn = makeBtn('Form', 'Formations', 'touch-action');
   const stopBtn = makeBtn('Stop', 'Stop units (Space)', 'touch-action');
   const guardBtn = makeBtn('Guard', 'Guard units (G)', 'touch-action');
-  bottomRight.append(specBtn, atkBtn, stopBtn, guardBtn);
+  bottomRight.append(specBtn, formBtn, stopBtn, guardBtn);
+
+  // The formations, over the unit commands while Form is open.
+  const formCluster = doc.createElement('div');
+  formCluster.className = 'touch-cluster touch-formations';
+  formCluster.hidden = true;
+  const formButtons = FORMATIONS.map((name, i) => {
+    const b = makeBtn(name, `Formation ${name} (${(i + 1) % 10})`, 'touch-formation');
+    formCluster.append(b);
+    return b;
+  });
 
   const presetCluster = doc.createElement('div');
   presetCluster.className = 'touch-cluster touch-presets';
@@ -975,7 +1112,7 @@ export function installTouchControls({
     presetCluster.append(b);
   }
 
-  root.append(topCluster, bottomLeft, bottomRight, presetCluster);
+  root.append(topCluster, bottomLeft, bottomRight, formCluster, presetCluster);
   doc.body.append(root);
 
   const keyboard = installKeyboard({ canvas, doc, win, button: keyboardBtn });
@@ -1040,6 +1177,9 @@ export function installTouchControls({
   // A preset button plays the game's own sequence: the preset modifier (Alt), then the number.
   // Let go of the number soon and the game recalls the group; hold it and it saves the selection
   // as the group. Each step is held long enough for a game tick to see it.
+  // Each preset press, of any button: a press's late release of the modifier must not cut into
+  // the next press's sequence (a quick double tap).
+  let presetPresses = 0;
   const bindPresetButton = (btn, n) => {
     const digit = presetKey(n);
     let activeId = null;
@@ -1047,15 +1187,33 @@ export function installTouchControls({
     let digitDown = false;
     let releaseWanted = false;
     let savedTimer = null;
+    let downAt = 0;
+    let lastTapUp = -Infinity;
+    let centreWanted = false;
 
     const finish = () => {
       releaseKeySpec(digit);
       digitDown = false;
-      later(PRESET_STEP_MS / 2, () => releaseKeySpec(ACTION_KEYS.presetModifier));
+      const press = presetPresses;
+      later(PRESET_STEP_MS / 2, () => {
+        if (press === presetPresses) releaseKeySpec(ACTION_KEYS.presetModifier);
+      });
+      if (centreWanted) {
+        // The second tap of a double tap: the group is recalled again, then the camera goes to it.
+        centreWanted = false;
+        later(PRESET_STEP_MS * 1.5, () => tapKey(ACTION_KEYS.center));
+      }
     };
     const release = (e) => {
       if (activeId === null || (e?.pointerId !== undefined && e.pointerId !== activeId)) return;
       activeId = null;
+      const now = performance.now();
+      if (now - downAt < PRESET_SAVE_MS) {
+        centreWanted = now - lastTapUp < PRESET_DOUBLE_MS;
+        lastTapUp = centreWanted ? -Infinity : now;
+      } else {
+        lastTapUp = -Infinity;
+      }
       btn.classList.remove('is-active', 'is-saved');
       if (savedTimer !== null) {
         win.clearTimeout(savedTimer);
@@ -1078,6 +1236,8 @@ export function installTouchControls({
       try { btn.setPointerCapture?.(e.pointerId); } catch {}
       btn.classList.add('is-active');
       pressedAt = performance.now();
+      downAt = pressedAt;
+      presetPresses++;
       releaseWanted = false;
       pressKeySpec(ACTION_KEYS.presetModifier);
       later(PRESET_STEP_MS, () => {
@@ -1101,6 +1261,47 @@ export function installTouchControls({
     btn.addEventListener('lostpointercapture', release);
   };
   presetButtons.forEach((b, i) => bindPresetButton(b, i + 1));
+
+  // A key pressed for the game, held long enough for a tick to see it.
+  function tapKey(spec) {
+    pressKeySpec(spec);
+    later(PRESET_STEP_MS, () => releaseKeySpec(spec));
+  }
+
+  // Zoom: a notch of the wheel at once, and one more each repeat while held.
+  const bindZoomButton = (btn, deltaY) => {
+    let activeId = null;
+    let repeat = null;
+    const stop = (e) => {
+      if (activeId === null || (e?.pointerId !== undefined && e.pointerId !== activeId)) return;
+      activeId = null;
+      btn.classList.remove('is-active');
+      if (repeat !== null) win.clearInterval(repeat);
+      repeat = null;
+    };
+    btn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!isActive() || activeId !== null) return;
+      activeId = e.pointerId;
+      try { btn.setPointerCapture?.(e.pointerId); } catch {}
+      btn.classList.add('is-active');
+      dispatchWheel(deltaY);
+      repeat = win.setInterval(() => {
+        if (!isActive()) return stop();
+        dispatchWheel(deltaY);
+      }, ZOOM_REPEAT_MS);
+    });
+    btn.addEventListener('pointerup', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      stop(e);
+    });
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('lostpointercapture', stop);
+  };
+  bindZoomButton(zoomInBtn, -1);
+  bindZoomButton(zoomOutBtn, 1);
 
   // Scores: held, F7 shows them while it is down, as the key does; a tap toggles them on or off.
   {
@@ -1150,8 +1351,9 @@ export function installTouchControls({
 
     shiftBtn.classList.toggle('is-active', shiftLatched);
     shiftBtn.setAttribute('aria-pressed', String(shiftLatched));
-    atkBtn.classList.toggle('is-active', atkLatched);
-    atkBtn.setAttribute('aria-pressed', String(atkLatched));
+    ctrlBtn.classList.toggle('is-active', ctrlArmed);
+    ctrlBtn.setAttribute('aria-pressed', String(ctrlArmed));
+    formBtn.classList.toggle('is-active', !formCluster.hidden);
 
     toggleBtn.textContent = controlsExpanded ? 'Hide' : 'Touch';
     toggleBtn.setAttribute('aria-expanded', String(controlsExpanded));
@@ -1161,6 +1363,7 @@ export function installTouchControls({
     scoresBtn.hidden = !controlsExpanded;
     bottomLeft.hidden = !controlsExpanded;
     bottomRight.hidden = !controlsExpanded;
+    if (!controlsExpanded) formCluster.hidden = true;
     presetCluster.hidden = !controlsExpanded;
   };
 
@@ -1192,11 +1395,21 @@ export function installTouchControls({
     else releaseKeySpec(ACTION_KEYS.shift);
   });
 
-  bindTap(atkBtn, () => {
-    atkLatched = !atkLatched;
-    if (atkLatched) pressKeySpec(ACTION_KEYS.attackGround);
+  // Ctrl: held from the tap until the next click is let go (attack ground there); a second tap
+  // takes it back.
+  bindTap(ctrlBtn, () => {
+    ctrlArmed = !ctrlArmed;
+    if (ctrlArmed) pressKeySpec(ACTION_KEYS.attackGround);
     else releaseKeySpec(ACTION_KEYS.attackGround);
   });
+
+  bindTap(formBtn, () => {
+    formCluster.hidden = !formCluster.hidden;
+  });
+  formButtons.forEach((b, i) => bindTap(b, () => {
+    tapKey(presetKey(i + 1));
+    formCluster.hidden = true;
+  }));
 
   // --- Fingers and the Pencil on the canvas ---
 
@@ -1333,6 +1546,8 @@ export function installTouchControls({
       observer?.disconnect();
       keyboard.destroy();
       lassoCanvas.remove();
+      previewCanvas.remove();
+      if (previewFrame !== null) win.cancelAnimationFrame?.(previewFrame);
       canvas.removeEventListener('pointerdown', onCanvasPointerDown, pointerOpts);
       canvas.removeEventListener('pointermove', onCanvasPointerMove, pointerOpts);
       canvas.removeEventListener('pointerup', onCanvasPointerUp, pointerOpts);

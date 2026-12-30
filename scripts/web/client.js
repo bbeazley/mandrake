@@ -21,7 +21,7 @@ const {
   tfl_net_player_name, tfl_net_player_colors, set_tfl_net_player,
   report_context_json, last_recording_bytes, redact_report_text,
   compute_report_signature, detect_recording_game,
-  touch_camera, set_touch_lasso,
+  touch_camera, set_touch_lasso, set_touch_gesture_drag, touch_camera_preview, set_formation,
 } = await import(codeUrl('./pkg/mandrake_web.js'));
 const { M2WebAudio, unlockAudioContext, preferPlaybackAudioSession } = await import(
   codeUrl('./js/mandrake-web-audio.js')
@@ -950,7 +950,12 @@ const touchControls = installTouchControls({
   enabled: parseTouchEnabled(location.search, coarsePointer()),
   isGameActive: () => engineStarted && $('landing').hidden,
   isModalOpen: () => !$('report-modal').hidden,
-  engine: { touchCamera: touch_camera, setLasso: set_touch_lasso },
+  engine: {
+    touchCamera: touch_camera,
+    setLasso: set_touch_lasso,
+    setGestureDrag: set_touch_gesture_drag,
+    cameraPreview: touch_camera_preview,
+  },
 });
 const clientCaps = () => ({
   gpu: navigator.gpu ? '1' : '0',
@@ -1031,6 +1036,16 @@ function showNeeds(need) {
 
 try {
   await init({ module_or_path: codeUrl('./pkg/mandrake_web_bg.wasm') });
+  // A formation definition the site serves (a loose `form` tag, as Myth's local/formations folder
+  // holds), for the player's formations in place of the stock ones. None served, none used.
+  if (!tfl) {
+    try {
+      const r = await fetch(codeUrl('./formations/default'), { cache: 'no-cache' });
+      if (r.ok && set_formation(new Uint8Array(await r.arrayBuffer()))) {
+        console.info('Formations: using the definition the site serves');
+      }
+    } catch {}
+  }
   reporter.attachWasm({
     client_version,
     report_context_json,

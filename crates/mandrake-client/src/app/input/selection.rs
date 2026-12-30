@@ -159,7 +159,8 @@ impl ClientApp {
         let selection_mode = self.selection_mode();
         let machine = &mut self.selection_machine;
         machine.left_drag_bands = self.controls.options.left_click_doesnt_gesture;
-        machine.alternate_unit_selection = self.controls.options.alternate_unit_selection;
+        machine.alternate_unit_selection = self.controls.options.alternate_unit_selection
+            || crate::touch_input::gesture_drag();
         machine.context = selection_input::PressContext {
             game_type: (self.sim.engine.game_type),
             game_options_high: self.sim.game_options_high,

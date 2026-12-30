@@ -215,3 +215,24 @@ pub fn touch_camera(phase: u8, x: f32, y: f32) {
 pub fn set_touch_lasso(points: Vec<f32>) {
     mandrake_client::touch_input::set_lasso(&points);
 }
+
+/// Whether the press the touch overlay sends next is a finger's: its slow drags from the ground
+/// are then gestures, not bands.
+#[wasm_bindgen]
+pub fn set_touch_gesture_drag(finger: bool) {
+    mandrake_client::touch_input::set_gesture_drag(finger);
+}
+
+/// The two-finger drag's preview: [0, 0] with none; [1, turn] while one is followed, `turn`
+/// being the orbit (radians, left positive) lifting the fingers now would make.
+#[wasm_bindgen]
+pub fn touch_camera_preview() -> Vec<f32> {
+    mandrake_client::touch_input::camera_preview().to_vec()
+}
+
+/// A formation definition for the next game (a `form` tag's data, or a loose tag file); used
+/// unless an add-on is chosen. Returns whether it took.
+#[wasm_bindgen]
+pub fn set_formation(bytes: Vec<u8>) -> bool {
+    mandrake_client::page_formation::set_formation(&bytes)
+}

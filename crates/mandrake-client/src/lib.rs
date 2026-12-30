@@ -131,6 +131,7 @@ mod scenery;
 mod scores;
 mod screenshot;
 mod selection_input;
+pub mod page_formation;
 pub mod touch_input;
 mod selection_rules;
 pub mod settings;
