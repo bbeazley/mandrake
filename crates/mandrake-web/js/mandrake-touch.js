@@ -1481,7 +1481,10 @@ export function installTouchControls({
   };
 
   bindTap(toggleBtn, () => {
-    if (controlsExpanded) releaseAllOverlayKeys();
+    if (controlsExpanded) {
+      releaseAllOverlayKeys();
+      if (following) setFollowing(false);
+    }
     controlsExpanded = !controlsExpanded;
   });
 
@@ -1662,6 +1665,8 @@ export function installTouchControls({
     if (!active) {
       keyboard.hide();
       releaseAllOverlayKeys();
+      // A game over: the next game's units are not these.
+      if (following) setFollowing(false);
     } else {
       syncButtonStates();
     }
