@@ -114,6 +114,9 @@ impl Server {
                     let _ = net.poll(&mut sim, owner);
                 }
             }
+            for player in std::mem::take(&mut net.autotrades) {
+                net.autotrade(&sim, player);
+            }
             if let Some(kind) = net.force_end.take() {
                 net.owner_force_end(&mut sim, owner, kind, stop.why.is_some());
             }
@@ -480,6 +483,8 @@ struct Net {
     forced_end_tick: Option<u32>,
     force_end: Option<i16>,
     said: Vec<(u8, Vec<u8>)>,
+    /// Players who asked for an automatic trade, in any chat, whispers included.
+    autotrades: Vec<u8>,
 }
 
 impl Net {
@@ -492,6 +497,7 @@ impl Net {
             forced_end_tick: None,
             force_end: None,
             said: Vec::new(),
+            autotrades: Vec::new(),
         }
     }
 
@@ -508,6 +514,29 @@ impl Net {
                 .send_command(mandrake_rec::CommandType::Chat.to_u8(), payload);
         sent.then_some(serde_json::Value::Null)
             .ok_or_else(|| "the game isn't running".to_owned())
+    }
+
+    /// Makes a team's trade when its captain asks, sent as the captain.
+    fn autotrade(&mut self, sim: &Simulation, player: u8) {
+        match crate::trades::autotrade(sim, player) {
+            Ok((team, counts)) => {
+                info!(
+                    "game: player {player} asked for an automatic trade for team {team}: {counts:?}"
+                );
+                let now_ms = self.core.now_ms();
+                self.host().send_as(
+                    player,
+                    mandrake_rec::CommandType::UnitAdjustment.to_u8(),
+                    crate::trades::unit_adjustment_payload(&counts),
+                    now_ms,
+                );
+                let _ = self.say("Automatic trade made for a team.");
+            }
+            Err(why) => {
+                info!("game: player {player}'s automatic trade: {why}");
+                let _ = self.say(&why);
+            }
+        }
     }
 
     fn boot(&mut self, id: u8) -> Result<serde_json::Value, String> {
@@ -579,7 +608,15 @@ impl Net {
         let (forced_stamped, forced_tick) =
             (&mut self.forced_end_stamped, &mut self.forced_end_tick);
         let said = &mut self.said;
+        let autotrades = &mut self.autotrades;
         let (news, events) = self.core.poll_events(Some(&mut SimNet(sim)), |c| {
+            if c.kind == mandrake_rec::CommandType::Chat.to_u8()
+                && c.player != 0
+                && let [_, _, text @ ..] = c.payload.as_slice()
+                && crate::trades::asks_autotrade(text)
+            {
+                autotrades.push(c.player);
+            }
             if c.kind == mandrake_rec::CommandType::Chat.to_u8()
                 && c.player != 0
                 && let [0, 0, text @ ..] = c.payload.as_slice()
