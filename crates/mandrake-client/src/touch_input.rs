@@ -2,6 +2,10 @@
 //! a two-finger camera drag that keeps the ground under the fingers and then orbits to face the
 //! way the camera travelled, and a lasso the band selection uses in place of its rectangle.
 //!
+//! A quick drag carries on a little after the fingers lift (momentum), and [`set_follow`] keeps
+//! the camera on the units selected when it was turned on, where they are on the screen (a drag
+//! while following moves where that is).
+//!
 //! The page calls [`camera_touch`] and [`set_lasso`] (through `mandrake-web`); the game reads
 //! them once a tick. Screen points are the window's physical pixels, as winit's cursor is.
 
@@ -103,7 +107,10 @@ pub(crate) fn polygon_contains(poly: &[(i16, i16)], p: (f32, f32)) -> bool {
     let n = poly.len();
     for i in 0..n {
         let (ax, ay) = (f32::from(poly[i].0), f32::from(poly[i].1));
-        let (bx, by) = (f32::from(poly[(i + n - 1) % n].0), f32::from(poly[(i + n - 1) % n].1));
+        let (bx, by) = (
+            f32::from(poly[(i + n - 1) % n].0),
+            f32::from(poly[(i + n - 1) % n].1),
+        );
         if (ay > p.1) != (by > p.1) && p.0 < (bx - ax) * (p.1 - ay) / (by - ay) + ax {
             inside = !inside;
         }
@@ -133,6 +140,18 @@ const FACE_MAX_STEP: f32 = 0.14;
 const FACE_DONE: f32 = 0.004;
 // One shift moves at most this far, so the map's edges hold it (they are checked a cell ahead).
 const PAN_MAX_STEP: f32 = 0.5;
+// Momentum: the camera's speed over the last ticks of a drag, in world units a tick, carries on
+// when the fingers lift, slowing by FLING_FRICTION a tick. Slower than FLING_MIN is no fling.
+const FLING_SAMPLES: usize = 3;
+const FLING_MIN: f32 = 0.12;
+const FLING_MAX: f32 = 2.5;
+const FLING_FRICTION: f32 = 0.9;
+const FLING_STOP: f32 = 0.02;
+// Following eases toward where the units should be: this share of the way each tick, at most
+// FOLLOW_MAX_STEP.
+const FOLLOW_EASE: f32 = 0.3;
+const FOLLOW_MAX_STEP: f32 = 2.0;
+const FOLLOW_CLOSE: f32 = 0.005;
 
 /// What one tick of the touch camera does with the camera, given by the game.
 pub(crate) trait TouchCameraHost {
@@ -161,16 +180,32 @@ pub(crate) struct TouchCamera {
     anchor: Option<[f32; 2]>,
     start: Option<[f32; 2]>,
     orbit_left: f32,
+    /// How far the camera went in each of the last ticks of the drag, newest last.
+    recent: [[f32; 2]; FLING_SAMPLES],
+    /// The momentum after a drag, world units a tick.
+    fling: [f32; 2],
 }
 
 impl TouchCamera {
     const fn new() -> Self {
-        Self { drag: 0, anchor: None, start: None, orbit_left: 0.0 }
+        Self {
+            drag: 0,
+            anchor: None,
+            start: None,
+            orbit_left: 0.0,
+            recent: [[0.0; 2]; FLING_SAMPLES],
+            fling: [0.0; 2],
+        }
     }
 
-    #[cfg(test)]
+    /// Is the camera the fingers' (held, or still moving or turning after them)?
     fn busy(&self) -> bool {
-        self.anchor.is_some() || self.orbit_left != 0.0
+        self.anchor.is_some() || self.orbit_left != 0.0 || self.fling != [0.0; 2]
+    }
+
+    fn note_travel(&mut self, d: [f32; 2]) {
+        self.recent.rotate_left(1);
+        self.recent[FLING_SAMPLES - 1] = d;
     }
 
     fn step(&mut self, host: &mut dyn TouchCameraHost) {
@@ -197,13 +232,16 @@ impl TouchCamera {
         }
         let Some(at) = input.at else {
             self.anchor = None;
+            self.step_fling(host);
             self.step_orbit(host);
             return;
         };
         if input.drag != self.drag {
-            // A new drag: what the fingers touch is what they hold.
+            // A new drag: what the fingers touch is what they hold, and it catches the camera.
             self.drag = input.drag;
             self.orbit_left = 0.0;
+            self.fling = [0.0; 2];
+            self.recent = [[0.0; 2]; FLING_SAMPLES];
             self.anchor = host.ground_at(at);
             self.start = Some(host.position().0);
             return;
@@ -212,25 +250,56 @@ impl TouchCamera {
             self.anchor = host.ground_at(at);
             return;
         };
-        let Some(ground) = host.ground_at(at) else { return };
-        let (mut dx, mut dz) = (anchor[0] - ground[0], anchor[1] - ground[1]);
-        let steps = (dx.abs().max(dz.abs()) / PAN_MAX_STEP).ceil().max(1.0);
-        (dx, dz) = (dx / steps, dz / steps);
-        for _ in 0..steps as u32 {
-            host.shift(dx, dz, 0.0);
-        }
+        let Some(ground) = host.ground_at(at) else {
+            self.note_travel([0.0; 2]);
+            return;
+        };
+        let before = host.position().0;
+        pan(host, anchor[0] - ground[0], anchor[1] - ground[1]);
+        let after = host.position().0;
+        self.note_travel([after[0] - before[0], after[1] - before[1]]);
     }
 
     fn finish(&mut self, face: bool, host: &mut dyn TouchCameraHost) {
         let start = self.start.take();
         self.anchor = None;
+        let recent = core::mem::take(&mut self.recent);
         if !face {
             return;
+        }
+        if !following() {
+            let n = FLING_SAMPLES as f32;
+            let v = recent
+                .iter()
+                .fold([0.0, 0.0], |a, d| [a[0] + d[0] / n, a[1] + d[1] / n]);
+            let speed = v[0].hypot(v[1]);
+            if speed >= FLING_MIN {
+                let k = speed.min(FLING_MAX) / speed;
+                self.fling = [v[0] * k, v[1] * k];
+            }
         }
         let Some(start) = start else { return };
         let (now, yaw) = host.position();
         if let Some(turn) = facing_turn(start, now, yaw) {
             self.orbit_left = turn;
+        }
+    }
+
+    fn step_fling(&mut self, host: &mut dyn TouchCameraHost) {
+        if self.fling == [0.0; 2] {
+            return;
+        }
+        let [vx, vz] = self.fling;
+        let before = host.position().0;
+        pan(host, vx, vz);
+        let after = host.position().0;
+        let went = (after[0] - before[0]).hypot(after[1] - before[1]);
+        let speed = vx.hypot(vz) * FLING_FRICTION;
+        // Stopped by the map's edge, or slowed to nothing.
+        if went < vx.hypot(vz) * 0.5 || speed < FLING_STOP {
+            self.fling = [0.0; 2];
+        } else {
+            self.fling = [vx * FLING_FRICTION, vz * FLING_FRICTION];
         }
     }
 
@@ -244,7 +313,11 @@ impl TouchCamera {
         } else {
             (left * FACE_EASE).clamp(-FACE_MAX_STEP, FACE_MAX_STEP)
         };
-        let step = if step.abs() < FACE_DONE { FACE_DONE.copysign(left) } else { step };
+        let step = if step.abs() < FACE_DONE {
+            FACE_DONE.copysign(left)
+        } else {
+            step
+        };
         let step = if step.abs() > left.abs() { left } else { step };
         host.shift(0.0, 0.0, step);
         self.orbit_left = left - step;
@@ -252,6 +325,166 @@ impl TouchCamera {
             self.orbit_left = 0.0;
         }
     }
+}
+
+/// Moves the camera by (dx, dz) in steps the map's edges can hold.
+fn pan(host: &mut dyn TouchCameraHost, dx: f32, dz: f32) {
+    let steps = (dx.abs().max(dz.abs()) / PAN_MAX_STEP).ceil().max(1.0);
+    let (dx, dz) = (dx / steps, dz / steps);
+    for _ in 0..steps as u32 {
+        host.shift(dx, dz, 0.0);
+    }
+}
+
+// --- Following units ---
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FollowRequest {
+    on: bool,
+    /// Bumped by each turning on, so the units are taken again.
+    started: u32,
+}
+
+static FOLLOW_REQUEST: Mutex<FollowRequest> = Mutex::new(FollowRequest {
+    on: false,
+    started: 0,
+});
+static FOLLOWING: AtomicBool = AtomicBool::new(false);
+static FOLLOW: Mutex<Follow> = Mutex::new(Follow::new());
+
+/// Turns following on (the units selected now, where they are on the screen now) or off.
+pub fn set_follow(on: bool) {
+    if let Ok(mut r) = FOLLOW_REQUEST.lock() {
+        r.on = on;
+        if on {
+            r.started = r.started.wrapping_add(1);
+        }
+    }
+    if !on {
+        FOLLOWING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Is the camera following units? It stops by itself when they are all gone, or nothing was
+/// selected.
+pub fn following() -> bool {
+    FOLLOWING.load(Ordering::Relaxed)
+}
+
+/// One tick of following, after the camera's other movement: `selection` is what is selected
+/// (taken when following starts), `focus` where the followed units are on the ground (x, z),
+/// dropping any that are gone; `None` when none are left.
+pub(crate) fn step_follow(
+    host: &mut dyn TouchCameraHost,
+    selection: &[u32],
+    focus: &mut dyn FnMut(&mut Vec<u32>) -> Option<[f32; 2]>,
+) {
+    let request = FOLLOW_REQUEST.lock().map(|r| *r).unwrap_or_default();
+    let busy = GAME.lock().is_ok_and(|t| t.busy());
+    let Ok(mut f) = FOLLOW.lock() else { return };
+    let on = f.step_with(request, selection, focus, busy, host);
+    FOLLOWING.store(on, Ordering::Relaxed);
+    if request.on
+        && !on
+        && let Ok(mut r) = FOLLOW_REQUEST.lock()
+    {
+        if r.started == request.started {
+            r.on = false;
+        }
+    }
+}
+
+/// Units renamed by the game (`(old, new)`), as the selection follows them.
+pub(crate) fn follow_renamed(renamed: &[(u32, u32)]) {
+    if let Ok(mut f) = FOLLOW.lock() {
+        crate::unit_anim::follow_renamed(&mut f.units, renamed);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Follow {
+    started: u32,
+    units: Vec<u32>,
+    /// Where the camera is from the units, across and along the way it faces.
+    offset: Option<[f32; 2]>,
+    /// Where following left the camera last tick: anything else moved it since.
+    left: Option<([f32; 2], f32)>,
+}
+
+impl Follow {
+    const fn new() -> Self {
+        Self {
+            started: 0,
+            units: Vec::new(),
+            offset: None,
+            left: None,
+        }
+    }
+
+    fn stop(&mut self) -> bool {
+        self.units.clear();
+        self.offset = None;
+        self.left = None;
+        false
+    }
+
+    /// Whether it is still following.
+    fn step_with(
+        &mut self,
+        request: FollowRequest,
+        selection: &[u32],
+        focus: &mut dyn FnMut(&mut Vec<u32>) -> Option<[f32; 2]>,
+        camera_busy: bool,
+        host: &mut dyn TouchCameraHost,
+    ) -> bool {
+        if !request.on {
+            return self.stop();
+        }
+        if request.started != self.started {
+            self.started = request.started;
+            self.units = selection.to_vec();
+            self.offset = None;
+            self.left = None;
+        }
+        if self.units.is_empty() {
+            return self.stop();
+        }
+        let Some(unit) = focus(&mut self.units) else {
+            return self.stop();
+        };
+        let (pos, yaw) = host.position();
+        let moved = self.left.is_some_and(|(p, y)| {
+            (p[0] - pos[0]).abs() > 1e-4 || (p[1] - pos[1]).abs() > 1e-4 || (y - yaw).abs() > 1e-5
+        });
+        if self.offset.is_none() || moved || camera_busy {
+            // Where the player put the camera, the units stay.
+            self.offset = Some(to_camera([pos[0] - unit[0], pos[1] - unit[1]], yaw));
+            self.left = Some((pos, yaw));
+            return true;
+        }
+        let o = from_camera(self.offset.unwrap_or_default(), yaw);
+        let (dx, dz) = (unit[0] + o[0] - pos[0], unit[1] + o[1] - pos[1]);
+        let d = dx.hypot(dz);
+        if d > FOLLOW_CLOSE {
+            let step = (d * FOLLOW_EASE)
+                .max(FOLLOW_CLOSE.min(d))
+                .min(FOLLOW_MAX_STEP);
+            pan(host, dx / d * step, dz / d * step);
+        }
+        self.left = Some(host.position());
+        true
+    }
+}
+
+/// A ground offset as (across, along) the way a camera facing `yaw` looks.
+fn to_camera(v: [f32; 2], yaw: f32) -> [f32; 2] {
+    let (f, r) = ([-yaw.sin(), -yaw.cos()], [yaw.cos(), -yaw.sin()]);
+    [v[0] * r[0] + v[1] * r[1], v[0] * f[0] + v[1] * f[1]]
+}
+
+fn from_camera(o: [f32; 2], yaw: f32) -> [f32; 2] {
+    let (f, r) = ([-yaw.sin(), -yaw.cos()], [yaw.cos(), -yaw.sin()]);
+    [r[0] * o[0] + f[0] * o[1], r[1] * o[0] + f[1] * o[1]]
 }
 
 /// The orbit that turns a camera at `now` facing `yaw` to face the way it came from `start`,
@@ -263,7 +496,9 @@ fn facing_turn(start: [f32; 2], now: [f32; 2], yaw: f32) -> Option<f32> {
     }
     // The camera faces [-sin(yaw), -cos(yaw)].
     let turn = wrap_angle((-tx).atan2(-tz) - yaw);
-    (FACE_MIN_TURN..=FACE_MAX_TURN).contains(&turn.abs()).then_some(turn)
+    (FACE_MIN_TURN..=FACE_MAX_TURN)
+        .contains(&turn.abs())
+        .then_some(turn)
 }
 
 fn wrap_angle(a: f32) -> f32 {
@@ -305,12 +540,19 @@ mod tests {
     }
 
     fn at(drag: u32, x: f32, y: f32) -> CameraInput {
-        CameraInput { at: Some((x, y)), drag, ended: None }
+        CameraInput {
+            at: Some((x, y)),
+            drag,
+            ended: None,
+        }
     }
 
     #[test]
     fn the_ground_stays_under_the_fingers() {
-        let mut host = Flat { pos: [10.0, 10.0], yaw: 0.0 };
+        let mut host = Flat {
+            pos: [10.0, 10.0],
+            yaw: 0.0,
+        };
         let mut t = TouchCamera::default();
         t.step_with(at(1, 500.0, 500.0), &mut host);
         let held = host.ground_at((500.0, 500.0)).unwrap();
@@ -318,12 +560,19 @@ mod tests {
         let now = host.ground_at((300.0, 700.0)).unwrap();
         assert!((held[0] - now[0]).abs() < 1e-4 && (held[1] - now[1]).abs() < 1e-4);
         // Dragging the ground left and down moves the camera right and forward.
-        assert!((host.pos[0] - 12.0).abs() < 1e-4 && (host.pos[1] - 8.0).abs() < 1e-4, "{:?}", host.pos);
+        assert!(
+            (host.pos[0] - 12.0).abs() < 1e-4 && (host.pos[1] - 8.0).abs() < 1e-4,
+            "{:?}",
+            host.pos
+        );
     }
 
     #[test]
     fn lifting_orbits_to_face_the_way_it_went() {
-        let mut host = Flat { pos: [0.0, 0.0], yaw: 0.0 };
+        let mut host = Flat {
+            pos: [0.0, 0.0],
+            yaw: 0.0,
+        };
         let mut t = TouchCamera::default();
         t.step_with(at(1, 500.0, 500.0), &mut host);
         // Pull the ground left: the camera goes right (+x).
@@ -332,44 +581,215 @@ mod tests {
         // The preview shows the turn to the right (negative) before the lift.
         let turn = t.preview(&host).expect("a drag is followed");
         assert!((turn + core::f32::consts::FRAC_PI_2).abs() < 1e-3, "{turn}");
-        let end = CameraInput { at: None, drag: 1, ended: Some((1, true)) };
+        let end = CameraInput {
+            at: None,
+            drag: 1,
+            ended: Some((1, true)),
+        };
         for _ in 0..60 {
             t.step_with(end, &mut host);
         }
         assert!(!t.busy());
         assert_eq!(t.preview(&host), None);
         // Facing +x is yaw -pi/2.
-        assert!((wrap_angle(host.yaw) + core::f32::consts::FRAC_PI_2).abs() < 1e-3, "{}", host.yaw);
+        assert!(
+            (wrap_angle(host.yaw) + core::f32::consts::FRAC_PI_2).abs() < 1e-3,
+            "{}",
+            host.yaw
+        );
     }
 
     #[test]
     fn short_or_backward_drags_only_pan() {
-        let mut host = Flat { pos: [0.0, 0.0], yaw: 0.0 };
+        let mut host = Flat {
+            pos: [0.0, 0.0],
+            yaw: 0.0,
+        };
         let mut t = TouchCamera::default();
         t.step_with(at(1, 500.0, 500.0), &mut host);
         t.step_with(at(1, 500.0, 300.0), &mut host); // pull the ground up: the camera backs off
-        let end = CameraInput { at: None, drag: 1, ended: Some((1, true)) };
+        let end = CameraInput {
+            at: None,
+            drag: 1,
+            ended: Some((1, true)),
+        };
         t.step_with(end, &mut host);
-        assert!(!t.busy() && host.yaw == 0.0);
+        assert!(t.orbit_left == 0.0 && host.yaw == 0.0);
 
         t.step_with(at(2, 500.0, 500.0), &mut host);
         t.step_with(at(2, 450.0, 500.0), &mut host);
-        t.step_with(CameraInput { at: None, drag: 2, ended: Some((2, true)) }, &mut host);
-        assert!(!t.busy() && host.yaw == 0.0);
+        t.step_with(
+            CameraInput {
+                at: None,
+                drag: 2,
+                ended: Some((2, true)),
+            },
+            &mut host,
+        );
+        assert!(t.orbit_left == 0.0 && host.yaw == 0.0);
     }
 
     #[test]
     fn a_new_drag_stops_the_orbit() {
-        let mut host = Flat { pos: [0.0, 0.0], yaw: 0.0 };
+        let mut host = Flat {
+            pos: [0.0, 0.0],
+            yaw: 0.0,
+        };
         let mut t = TouchCamera::default();
         t.step_with(at(1, 500.0, 500.0), &mut host);
         t.step_with(at(1, 100.0, 500.0), &mut host);
-        t.step_with(CameraInput { at: None, drag: 1, ended: Some((1, true)) }, &mut host);
+        t.step_with(
+            CameraInput {
+                at: None,
+                drag: 1,
+                ended: Some((1, true)),
+            },
+            &mut host,
+        );
         assert!(t.busy());
-        t.step_with(CameraInput { at: Some((500.0, 500.0)), drag: 2, ended: Some((1, true)) }, &mut host);
+        t.step_with(
+            CameraInput {
+                at: Some((500.0, 500.0)),
+                drag: 2,
+                ended: Some((1, true)),
+            },
+            &mut host,
+        );
         let yaw = host.yaw;
         t.step_with(at(2, 500.0, 500.0), &mut host);
         assert_eq!(host.yaw, yaw);
+    }
+
+    fn end(drag: u32) -> CameraInput {
+        CameraInput {
+            at: None,
+            drag,
+            ended: Some((drag, true)),
+        }
+    }
+
+    #[test]
+    fn a_quick_drag_carries_on_and_slows() {
+        let mut host = Flat {
+            pos: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let mut t = TouchCamera::default();
+        t.step_with(at(1, 500.0, 500.0), &mut host);
+        for i in 1..=4 {
+            // A cell a tick, the camera going forward (-z).
+            t.step_with(at(1, 500.0, 500.0 + 100.0 * i as f32), &mut host);
+        }
+        let lifted = host.pos[1];
+        t.step_with(end(1), &mut host);
+        let first = lifted - host.pos[1];
+        assert!((first - 1.0).abs() < 1e-3, "{first}");
+        for _ in 0..200 {
+            t.step_with(end(1), &mut host);
+        }
+        let total = lifted - host.pos[1];
+        assert!(total > 5.0 && total < 10.0, "{total}");
+        assert_eq!(t.fling, [0.0; 2]);
+    }
+
+    #[test]
+    fn a_pause_before_lifting_or_a_new_drag_stops_the_momentum() {
+        let mut host = Flat {
+            pos: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let mut t = TouchCamera::default();
+        t.step_with(at(1, 500.0, 500.0), &mut host);
+        t.step_with(at(1, 500.0, 600.0), &mut host);
+        t.step_with(at(1, 500.0, 700.0), &mut host);
+        for _ in 0..FLING_SAMPLES {
+            t.step_with(at(1, 500.0, 700.0), &mut host);
+        }
+        t.step_with(end(1), &mut host);
+        assert_eq!(t.fling, [0.0; 2]);
+
+        t.step_with(at(2, 500.0, 500.0), &mut host);
+        t.step_with(at(2, 500.0, 700.0), &mut host);
+        t.step_with(end(2), &mut host);
+        assert_ne!(t.fling, [0.0; 2]);
+        let pos = host.pos;
+        t.step_with(
+            CameraInput {
+                at: Some((500.0, 500.0)),
+                drag: 3,
+                ended: Some((2, true)),
+            },
+            &mut host,
+        );
+        assert_eq!(t.fling, [0.0; 2]);
+        t.step_with(at(3, 500.0, 500.0), &mut host);
+        assert_eq!(host.pos, pos);
+    }
+
+    #[test]
+    fn following_keeps_the_units_where_they_were_on_the_screen() {
+        let mut host = Flat {
+            pos: [0.0, 0.0],
+            yaw: 0.0,
+        };
+        let mut f = Follow::new();
+        let on = FollowRequest {
+            on: true,
+            started: 1,
+        };
+        let mut unit = [2.0f32, -3.0f32];
+        let mut alive = true;
+        let focus = |units: &mut Vec<u32>, unit: [f32; 2], alive: bool| {
+            if !alive {
+                units.clear();
+            }
+            (!units.is_empty()).then_some(unit)
+        };
+        assert!(f.step_with(on, &[7], &mut |u| focus(u, unit, alive), false, &mut host));
+        // The unit walks; the camera goes after it and settles the same way from it.
+        unit = [5.0, -8.0];
+        for _ in 0..60 {
+            assert!(f.step_with(on, &[], &mut |u| focus(u, unit, alive), false, &mut host));
+        }
+        assert!(
+            (host.pos[0] - 3.0).abs() < 1e-2 && (host.pos[1] + 5.0).abs() < 1e-2,
+            "{:?}",
+            host.pos
+        );
+        // The player moves the camera: the unit is kept where it is now.
+        host.pos = [5.0, -6.0];
+        f.step_with(on, &[], &mut |u| focus(u, unit, alive), false, &mut host);
+        unit = [6.0, -8.0];
+        for _ in 0..60 {
+            f.step_with(on, &[], &mut |u| focus(u, unit, alive), false, &mut host);
+        }
+        assert!(
+            (host.pos[0] - 6.0).abs() < 1e-2 && (host.pos[1] + 6.0).abs() < 1e-2,
+            "{:?}",
+            host.pos
+        );
+        // While the fingers have the camera, following waits.
+        host.pos = [0.0, 0.0];
+        unit = [9.0, -9.0];
+        f.step_with(on, &[], &mut |u| focus(u, unit, alive), true, &mut host);
+        assert_eq!(host.pos, [0.0, 0.0]);
+        alive = false;
+        assert!(!f.step_with(on, &[], &mut |u| focus(u, unit, alive), false, &mut host));
+        assert!(
+            !f.step_with(on, &[], &mut |u| focus(u, unit, true), false, &mut host),
+            "gone for good"
+        );
+    }
+
+    #[test]
+    fn camera_offsets_round_trip() {
+        for yaw in [0.0f32, 0.7, -2.1, 3.0] {
+            let o = to_camera([1.5, -0.5], yaw);
+            let v = from_camera(o, yaw);
+            assert!((v[0] - 1.5).abs() < 1e-5 && (v[1] + 0.5).abs() < 1e-5);
+        }
+        // Facing -z, a point ahead is +along.
+        assert!((to_camera([0.0, -2.0], 0.0)[1] - 2.0).abs() < 1e-6);
     }
 
     #[test]

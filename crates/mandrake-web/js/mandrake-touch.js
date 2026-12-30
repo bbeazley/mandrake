@@ -8,9 +8,14 @@
 //           Zoom is on buttons, never a pinch. A three-finger tap clears the selection.
 // Pencil:   the left mouse button, precisely, with hover moving the cursor. While it touches the
 //           screen and briefly after, finger touches are ignored, so a resting palm does nothing.
-// Buttons:  orbit, zoom, a one-shot Ctrl (attack ground with the next click), unit commands and
-//           formations, preset groups 1-5 (tap recalls, double tap recalls and centres the camera,
-//           hold saves) and a keyboard button that brings up the system keyboard.
+// Buttons:  orbit, zoom, Ctrl (tap: attack ground with the next click; hold: Ctrl while held),
+//           unit commands (scatter among them) and formations, Follow (the camera keeps the units
+//           selected then where they are on the screen; a camera drag moves where), preset groups
+//           1-5 (tap recalls, double tap recalls and centres the camera, hold saves), a keyboard
+//           button that brings up the system keyboard, and Whisper and Yell, which start a chat
+//           message and bring it up.
+// A second finger tap soon after one, near it, is put where the first was, so the game sees a
+// double click (Myth's few pixels of slack are too few for a finger).
 //
 // Keys the overlay presses for the game carry no text (`key: 'Unidentified'`), so they work the
 // game's controls by their physical code but never type into a text field.
@@ -34,6 +39,8 @@ export const ACTION_KEYS = {
   special: control('KeyT'),
   attackGround: control('ControlLeft', 'Control', 1),
   center: control('KeyH'),
+  scatter: control('KeyB'),
+  chat: control('KeyY'),
   stop: control('Space'),
   guard: control('KeyG'),
   shift: control('ShiftLeft', 'Shift', 1),
@@ -59,6 +66,11 @@ const JOYSTICK_DEADZONE_PX = 22;
 const PINCH_DEADZONE_PX = 18;
 const PINCH_STEP_PX = 24;
 const TRIPLE_TAP_MS = 600;
+// A tap this soon after a tap's release, this near it, is the second click of a double click.
+// Myth takes a double click within 9 ticks (300 ms) of the first press, so the second press goes
+// to the game as the finger touches, not as it lifts.
+const DOUBLE_TAP_MS = 320;
+const DOUBLE_TAP_SLOP_PX = 28;
 const TRIPLE_SLOP_PX = 30;
 const PEN_PALM_MS = 450;
 // The game reads the preset modifier and the number once a tick (30 a second): each is held
@@ -71,6 +83,8 @@ const SCORES_TAP_MS = 250;
 const PRESET_DOUBLE_MS = 400;
 // A held zoom button turns the wheel a notch this often.
 const ZOOM_REPEAT_MS = 110;
+// Ctrl let go sooner than this was a tap (attack ground with the next click); later, a hold.
+const CTRL_TAP_MS = 300;
 // A drag is a lasso when it comes back near its start, around a shape of at least this size.
 const LASSO_MIN_SIZE_PX = 50;
 const LASSO_POINT_STEP_PX = 6;
@@ -112,7 +126,8 @@ export function createGestureController(options = {}) {
   let state = 'idle';
   const pointers = new Map();
 
-  let single = null; // { id, x0, y0, t0, button, buttons, last }
+  let single = null; // { id, x0, y0, t0, button, buttons, last, still }
+  let lastTap = null; // { x, y, t }: where the last tap was and when it lifted
   let multiIds = null;
   let origin = null;
   let pinchAnchor = 0;
@@ -249,6 +264,16 @@ export function createGestureController(options = {}) {
       pointers.set(id, { x, y, x0: x, y0: y });
       switch (state) {
         case 'idle':
+          if (lastTap && now - lastTap.t <= DOUBLE_TAP_MS
+              && Math.hypot(x - lastTap.x, y - lastTap.y) <= DOUBLE_TAP_SLOP_PX) {
+            // The second tap of a double: pressed now, where the first was, and held still there
+            // until the finger moves off.
+            single = { id, x0: lastTap.x, y0: lastTap.y, t0: now, still: true };
+            lastTap = null;
+            commitSingle(out);
+            break;
+          }
+          lastTap = null;
           single = { id, x0: x, y0: y, t0: now };
           state = 'pending';
           break;
@@ -289,6 +314,10 @@ export function createGestureController(options = {}) {
       }
 
       if (state === 'single' && id === single.id) {
+        if (single.still) {
+          if (Math.hypot(x - p.x0, y - p.y0) < tapSlop) return out;
+          single.still = false;
+        }
         single.last = { x, y };
         out.push(pointer('pointermove', x, y, -1, single.buttons));
         return out;
@@ -366,15 +395,19 @@ export function createGestureController(options = {}) {
 
       if (state === 'pending' && id === single.id) {
         // A tap: the whole click at once, where the finger first touched.
+        const at = { x: single.x0, y: single.y0, t: now };
         commitSingle(out);
         releaseSingle(out);
         pointers.delete(id);
         state = 'idle';
+        lastTap = at;
         return out;
       }
 
       if (state === 'single' && id === single.id) {
-        if (p.x !== single.last.x || p.y !== single.last.y) {
+        if (single.still) {
+          // A double tap's second: let go where it was pressed.
+        } else if (p.x !== single.last.x || p.y !== single.last.y) {
           out.push(pointer('pointermove', p.x, p.y, -1, single.buttons));
           single.last = { x: p.x, y: p.y };
         }
@@ -424,6 +457,7 @@ export function createGestureController(options = {}) {
       const out = [];
       if (state === 'single') releaseSingle(out);
       single = null;
+      lastTap = null;
       leaveMulti(out);
       pointers.clear();
       triple = null;
@@ -499,6 +533,13 @@ function installKeyboard({ canvas, doc, win, button }) {
   doc.body.append(ta);
 
   const forwarded = new Set();
+  // Opened for a chat message (Whisper, Yell): the keyboard goes once it is sent.
+  let closeOnEnter = false;
+  const entered = () => {
+    if (!closeOnEnter) return;
+    closeOnEnter = false;
+    win.setTimeout(hide, 0);
+  };
   // The last key sent from a keydown: a browser that also sends it as input is not obeyed twice.
   let lastKeyChar = null;
   let lastKeyAt = 0;
@@ -511,6 +552,7 @@ function installKeyboard({ canvas, doc, win, button }) {
   const tap = (key, code, shift = false) => {
     send('keydown', key, code, shift);
     send('keyup', key, code, shift);
+    if (key === 'Enter') entered();
   };
   const typeText = (text) => {
     for (const ch of text ?? '') {
@@ -555,6 +597,7 @@ function installKeyboard({ canvas, doc, win, button }) {
     if (!forwarded.delete(id)) return;
     e.preventDefault();
     send('keyup', k.key, e.code || k.code, e.shiftKey);
+    if (k.key === 'Enter') entered();
   };
   // What a soft keyboard types without naming keys: predictions, dictation, paste.
   const echoOf = (key) => {
@@ -607,6 +650,7 @@ function installKeyboard({ canvas, doc, win, button }) {
     if (e.target === canvas && e.relatedTarget === ta) e.stopImmediatePropagation();
   };
   const onTextBlur = (e) => {
+    closeOnEnter = false;
     button.classList.remove('is-active');
     button.setAttribute('aria-pressed', 'false');
     forwarded.clear();
@@ -640,29 +684,43 @@ function installKeyboard({ canvas, doc, win, button }) {
   }
 
   // touchend for iOS (the overlay's buttons cancel touchstart, so no click follows); pointerup
-  // for everything else. A Pencil tap sends both: the first to come wins.
-  let last = { source: null, at: 0 };
-  const toggle = (e, source) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const now = Date.now();
-    const twin = last.source !== null && last.source !== source && now - last.at < 500;
-    last = { source, at: now };
-    if (twin) return;
+  // for everything else. A Pencil tap sends both: the first to come wins. `onTap` runs in the
+  // tap's own handler, where iOS lets a focus raise the keyboard.
+  const bindTapButton = (btn, onTap) => {
+    let last = { source: null, at: 0 };
+    const fire = (e, source) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const now = Date.now();
+      const twin = last.source !== null && last.source !== source && now - last.at < 500;
+      last = { source, at: now };
+      if (!twin) onTap();
+    };
+    btn.addEventListener('touchend', (e) => fire(e, 'touch'), { passive: false });
+    btn.addEventListener('pointerup', (e) => {
+      if (e.pointerType !== 'touch') fire(e, 'pointer');
+    });
+    btn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+  };
+  bindTapButton(button, () => {
     if (shown()) hide();
     else show();
-  };
-  button.addEventListener('touchend', (e) => toggle(e, 'touch'), { passive: false });
-  button.addEventListener('pointerup', (e) => {
-    if (e.pointerType !== 'touch') toggle(e, 'pointer');
-  });
-  button.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
   });
 
   return {
     hide,
+    /// A button that starts a chat message (`start`, which presses the game's keys) and brings
+    /// up the keyboard for it, closing it again once the message is sent.
+    bindChatButton(btn, start) {
+      bindTapButton(btn, () => {
+        start();
+        show();
+        closeOnEnter = true;
+      });
+    },
     destroy() {
       win.removeEventListener('blur', onBlurCapture, true);
       ta.remove();
@@ -690,6 +748,7 @@ export function installTouchControls({
   const engineCamera = typeof engine?.touchCamera === 'function';
   const engineLasso = typeof engine?.setLasso === 'function';
   const engineGesture = typeof engine?.setGestureDrag === 'function';
+  const engineFollow = typeof engine?.setFollow === 'function' && typeof engine?.following === 'function';
   const enginePreview = typeof engine?.cameraPreview === 'function';
   const gestures = createGestureController({
     mode: 'sel',
@@ -701,6 +760,9 @@ export function installTouchControls({
   let shiftLatched = false;
   // Ctrl is down until the next click is let go: attack ground, once.
   let ctrlArmed = false;
+  // The Ctrl button is held down: Ctrl is, for every click until it is let go.
+  let ctrlHeld = false;
+  let following = false;
   let controlsExpanded = true;
   let deadlineTimer = null;
   const timers = new Set();
@@ -757,7 +819,7 @@ export function installTouchControls({
     // event has none unless it is given them: without this the game never sees a drag.
     if (action.event === 'pointermove') init.coalescedEvents = [new PointerEvent('pointermove', init)];
     canvas.dispatchEvent(new PointerEvent(action.event, init));
-    if (action.event === 'pointerup' && ctrlArmed) {
+    if (action.event === 'pointerup' && ctrlArmed && !ctrlHeld) {
       // The game reads Ctrl once a tick: keep it down a moment past the release.
       ctrlArmed = false;
       later(PRESET_STEP_MS, () => {
@@ -1035,6 +1097,7 @@ export function installTouchControls({
     heldKeys.clear();
     shiftLatched = false;
     ctrlArmed = false;
+    ctrlHeld = false;
     palms.clear();
     penDown = false;
     for (const b of presetButtons) b.classList.remove('is-active', 'is-saved');
@@ -1067,13 +1130,15 @@ export function installTouchControls({
 
   const toggleBtn = makeBtn('Hide', 'Hide touch controls', 'touch-toggle');
   const keyboardBtn = makeBtn('⌨', 'Show the keyboard', 'touch-keyboard');
+  const whisperBtn = makeBtn('Whisper', 'Whisper to your team (Y)', 'touch-chat');
+  const yellBtn = makeBtn('Yell', 'Yell to everyone (Shift+Y)', 'touch-chat');
   const orbitLeftBtn = makeBtn('↶ Q', 'Orbit camera left', 'touch-orbit');
   const orbitRightBtn = makeBtn('E ↷', 'Orbit camera right', 'touch-orbit');
   const scoresBtn = makeBtn('F7', 'Scores: tap to toggle, hold to show', 'touch-scores');
   const zoomInBtn = makeBtn('＋', 'Zoom in', 'touch-zoom');
   const zoomOutBtn = makeBtn('－', 'Zoom out', 'touch-zoom');
-  topCluster.append(toggleBtn, keyboardBtn, orbitLeftBtn, orbitRightBtn, zoomInBtn, zoomOutBtn,
-    scoresBtn);
+  topCluster.append(toggleBtn, keyboardBtn, whisperBtn, yellBtn, orbitLeftBtn, orbitRightBtn,
+    zoomInBtn, zoomOutBtn, scoresBtn);
 
   const bottomLeft = doc.createElement('div');
   bottomLeft.className = 'touch-cluster touch-bottom-left';
@@ -1085,7 +1150,7 @@ export function installTouchControls({
   modeGroup.append(selBtn, ordBtn);
 
   const shiftBtn = makeBtn('Shift', 'Toggle Shift modifier', 'touch-mod');
-  const ctrlBtn = makeBtn('Ctrl', 'Ctrl for the next click (attack ground)', 'touch-ctrl');
+  const ctrlBtn = makeBtn('Ctrl', 'Ctrl: tap for the next click (attack ground), hold for every click', 'touch-ctrl');
   bottomLeft.append(ctrlBtn, modeGroup, shiftBtn);
 
   const bottomRight = doc.createElement('div');
@@ -1093,9 +1158,12 @@ export function installTouchControls({
 
   const specBtn = makeBtn('Spec', 'Special ability (T)', 'touch-action');
   const formBtn = makeBtn('Form', 'Formations', 'touch-action');
+  const scatterBtn = makeBtn('Scatter', 'Scatter units (B)', 'touch-action');
   const stopBtn = makeBtn('Stop', 'Stop units (Space)', 'touch-action');
   const guardBtn = makeBtn('Guard', 'Guard units (G)', 'touch-action');
-  bottomRight.append(specBtn, formBtn, stopBtn, guardBtn);
+  const followBtn = makeBtn('Follow', 'Follow the selected units with the camera', 'touch-action touch-follow');
+  followBtn.hidden = !engineFollow;
+  bottomRight.append(specBtn, formBtn, scatterBtn, stopBtn, guardBtn, followBtn);
 
   // The formations, over the unit commands while Form is open.
   const formCluster = doc.createElement('div');
@@ -1177,6 +1245,20 @@ export function installTouchControls({
   bindHoldButton(specBtn, ACTION_KEYS.special);
   bindHoldButton(stopBtn, ACTION_KEYS.stop);
   bindHoldButton(guardBtn, ACTION_KEYS.guard);
+  bindHoldButton(scatterBtn, ACTION_KEYS.scatter);
+
+  // Whisper and Yell: the chat key (with Shift for a yell), then the keyboard to type on.
+  keyboard.bindChatButton(whisperBtn, () => {
+    if (isActive()) tapKey(ACTION_KEYS.chat);
+  });
+  keyboard.bindChatButton(yellBtn, () => {
+    if (!isActive()) return;
+    pressKeySpec(ACTION_KEYS.shift);
+    tapKey(ACTION_KEYS.chat);
+    later(PRESET_STEP_MS, () => {
+      if (!shiftLatched) releaseKeySpec(ACTION_KEYS.shift);
+    });
+  });
 
   // A preset button plays the game's own sequence: the preset modifier (Alt), then the number.
   // Let go of the number soon and the game recalls the group; hold it and it saves the selection
@@ -1364,8 +1446,10 @@ export function installTouchControls({
 
     shiftBtn.classList.toggle('is-active', shiftLatched);
     shiftBtn.setAttribute('aria-pressed', String(shiftLatched));
-    ctrlBtn.classList.toggle('is-active', ctrlArmed);
-    ctrlBtn.setAttribute('aria-pressed', String(ctrlArmed));
+    ctrlBtn.classList.toggle('is-active', ctrlArmed || ctrlHeld);
+    ctrlBtn.setAttribute('aria-pressed', String(ctrlArmed || ctrlHeld));
+    followBtn.classList.toggle('is-active', following);
+    followBtn.setAttribute('aria-pressed', String(following));
     formBtn.classList.toggle('is-active', !formCluster.hidden);
 
     toggleBtn.textContent = controlsExpanded ? 'Hide' : 'Touch';
@@ -1374,6 +1458,8 @@ export function installTouchControls({
     orbitLeftBtn.hidden = !controlsExpanded;
     orbitRightBtn.hidden = !controlsExpanded;
     scoresBtn.hidden = !controlsExpanded;
+    whisperBtn.hidden = !controlsExpanded;
+    yellBtn.hidden = !controlsExpanded;
     bottomLeft.hidden = !controlsExpanded;
     bottomRight.hidden = !controlsExpanded;
     if (!controlsExpanded) formCluster.hidden = true;
@@ -1408,13 +1494,78 @@ export function installTouchControls({
     else releaseKeySpec(ACTION_KEYS.shift);
   });
 
-  // Ctrl: held from the tap until the next click is let go (attack ground there); a second tap
-  // takes it back.
-  bindTap(ctrlBtn, () => {
-    ctrlArmed = !ctrlArmed;
-    if (ctrlArmed) pressKeySpec(ACTION_KEYS.attackGround);
-    else releaseKeySpec(ACTION_KEYS.attackGround);
-  });
+  // Ctrl: a tap holds it until the next click is let go (attack ground there), and a second tap
+  // takes it back; held, it is down while the button is, for as many clicks as are made.
+  {
+    let activeId = null;
+    let downAt = 0;
+    let wasArmed = false;
+    let clicks = 0;
+    const onClick = () => { clicks++; };
+    const release = (e) => {
+      if (activeId === null || (e?.pointerId !== undefined && e.pointerId !== activeId)) return;
+      activeId = null;
+      ctrlHeld = false;
+      const tap = performance.now() - downAt < CTRL_TAP_MS && clicks === 0;
+      canvas.removeEventListener('pointerup', onClick);
+      if (tap && !wasArmed) {
+        ctrlArmed = true;
+      } else {
+        ctrlArmed = false;
+        // A click made while it was held is read a tick later: Ctrl stays down that long.
+        later(PRESET_STEP_MS, () => {
+          if (!ctrlArmed && !ctrlHeld) releaseKeySpec(ACTION_KEYS.attackGround);
+        });
+      }
+      syncButtonStates();
+    };
+    ctrlBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!isActive() || activeId !== null) return;
+      activeId = e.pointerId;
+      try { ctrlBtn.setPointerCapture?.(e.pointerId); } catch {}
+      downAt = performance.now();
+      wasArmed = ctrlArmed;
+      ctrlArmed = false;
+      ctrlHeld = true;
+      clicks = 0;
+      // The game's own pointer events (the overlay's, sent to the canvas) count the clicks.
+      canvas.addEventListener('pointerup', onClick);
+      pressKeySpec(ACTION_KEYS.attackGround);
+      syncButtonStates();
+    });
+    ctrlBtn.addEventListener('pointerup', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      release(e);
+    });
+    ctrlBtn.addEventListener('pointercancel', release);
+    ctrlBtn.addEventListener('lostpointercapture', release);
+  }
+
+  // Follow: the camera keeps the units selected now where they are on the screen; the game stops
+  // it when they are gone, and the button follows the game.
+  let followPoll = null;
+  const setFollowing = (on) => {
+    following = on;
+    try { engine.setFollow(on); } catch {}
+    if (followPoll !== null) win.clearInterval(followPoll);
+    followPoll = null;
+    if (on) {
+      followPoll = win.setInterval(() => {
+        let still = false;
+        try { still = Boolean(engine.following()); } catch {}
+        if (!still) {
+          following = false;
+          win.clearInterval(followPoll);
+          followPoll = null;
+          syncButtonStates();
+        }
+      }, 300);
+    }
+  };
+  if (engineFollow) bindTap(followBtn, () => setFollowing(!following));
 
   bindTap(formBtn, () => {
     formCluster.hidden = !formCluster.hidden;
@@ -1556,6 +1707,7 @@ export function installTouchControls({
     destroy() {
       releaseAllOverlayKeys();
       if (deadlineTimer !== null) win.clearTimeout(deadlineTimer);
+      if (followPoll !== null) win.clearInterval(followPoll);
       observer?.disconnect();
       keyboard.destroy();
       lassoCanvas.remove();

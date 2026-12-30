@@ -781,7 +781,11 @@ fn a_lasso_bands_from_an_order_drag_and_selects_inside_it_at_release() {
     m.update(&poll(&mut b, (100, 100), false), &mut w, &mut sel);
     m.update(&poll(&mut b, (100, 100), true), &mut w, &mut sel);
     m.update(&poll(&mut b, (60, 100), true), &mut w, &mut sel);
-    assert_ne!(m.state(), State::Band, "a drag with units selected is an order's");
+    assert_ne!(
+        m.state(),
+        State::Band,
+        "a drag with units selected is an order's"
+    );
     m.set_lasso(Some(vec![(100, 100), (20, 20), (100, 20), (100, 99)]));
     m.update(&poll(&mut b, (100, 99), true), &mut w, &mut sel);
     assert_eq!(m.state(), State::Band);
