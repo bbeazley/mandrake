@@ -957,12 +957,21 @@ fn start_level_of(
         let explicit_pack_names = args.explicit_enhancement_pack_names();
         let explicit_addon_names =
             explicit_enhancement_pack_names(&explicit_pack_names, &args.plugin);
-        game.sim.local_formation_definition = load_local_formation_definition(
-            &args.archive,
-            &explicit_addon_names,
-            &args.formation_addon,
-            include_local,
-        );
+        // The page's (a web player's own) comes first, unless the player chose an add-on.
+        let page = matches!(args.formation_addon, mandrake_conf::AddonChoice::Auto)
+            .then(crate::page_formation::formation)
+            .flatten();
+        if page.is_some() {
+            info!("Using the formation definition the page gave");
+        }
+        game.sim.local_formation_definition = page.or_else(|| {
+            load_local_formation_definition(
+                &args.archive,
+                &explicit_addon_names,
+                &args.formation_addon,
+                include_local,
+            )
+        });
     }
     info!(
         "Initialized simulation: {} unit entities ({} map-load monsters, {} on the placeholder \

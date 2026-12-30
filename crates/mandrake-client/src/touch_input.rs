@@ -6,6 +6,7 @@
 //! them once a tick. Screen points are the window's physical pixels, as winit's cursor is.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The two-finger drag as the page reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -24,6 +25,36 @@ static CAMERA: Mutex<CameraInput> = Mutex::new(CameraInput {
     ended: None,
 });
 static LASSO: Mutex<Option<Vec<(i16, i16)>>> = Mutex::new(None);
+static GESTURE_DRAG: AtomicBool = AtomicBool::new(false);
+/// What lifting the fingers now would do: `None` with no drag, else the orbit it would make
+/// (0 for none).
+static PREVIEW: Mutex<Option<f32>> = Mutex::new(None);
+
+/// Whether the press the page is about to send is a finger's: a finger's drag from the ground
+/// with units selected is a gesture (move there, facing the way it went), however slowly it is
+/// drawn; Myth's mouse turns a slow drag into a band, which a finger can only draw as a lasso.
+pub fn set_gesture_drag(finger: bool) {
+    GESTURE_DRAG.store(finger, Ordering::Relaxed);
+}
+
+pub(crate) fn gesture_drag() -> bool {
+    GESTURE_DRAG.load(Ordering::Relaxed)
+}
+
+/// The two-finger drag's preview for the page to draw: [0, 0] with no drag; [1, turn] for a drag
+/// that, ended now, orbits by `turn` radians (left is positive; 0 for none).
+pub fn camera_preview() -> [f32; 2] {
+    match PREVIEW.lock().ok().and_then(|p| *p) {
+        Some(turn) => [1.0, turn],
+        None => [0.0, 0.0],
+    }
+}
+
+fn set_preview(p: Option<f32>) {
+    if let Ok(mut v) = PREVIEW.lock() {
+        *v = p;
+    }
+}
 
 /// phase 0: the fingers are at (x, y) (the first call starts a drag); 1: they lifted, face the
 /// way the camera went; 2: they lifted (or became another gesture), stay as it is.
@@ -145,6 +176,15 @@ impl TouchCamera {
     fn step(&mut self, host: &mut dyn TouchCameraHost) {
         let input = CAMERA.lock().map(|c| *c).unwrap_or_default();
         self.step_with(input, host);
+        set_preview(self.preview(host));
+    }
+
+    /// The orbit lifting the fingers now would make, while a drag is followed.
+    fn preview(&self, host: &dyn TouchCameraHost) -> Option<f32> {
+        let start = self.start?;
+        self.anchor?;
+        let (now, yaw) = host.position();
+        Some(facing_turn(start, now, yaw).unwrap_or(0.0))
     }
 
     fn step_with(&mut self, input: CameraInput, host: &mut dyn TouchCameraHost) {
@@ -189,14 +229,7 @@ impl TouchCamera {
         }
         let Some(start) = start else { return };
         let (now, yaw) = host.position();
-        let (tx, tz) = (now[0] - start[0], now[1] - start[1]);
-        if tx.hypot(tz) < FACE_MIN_TRAVEL {
-            return;
-        }
-        // The camera faces [-sin(yaw), -cos(yaw)].
-        let target = (-tx).atan2(-tz);
-        let turn = wrap_angle(target - yaw);
-        if (FACE_MIN_TURN..=FACE_MAX_TURN).contains(&turn.abs()) {
+        if let Some(turn) = facing_turn(start, now, yaw) {
             self.orbit_left = turn;
         }
     }
@@ -219,6 +252,18 @@ impl TouchCamera {
             self.orbit_left = 0.0;
         }
     }
+}
+
+/// The orbit that turns a camera at `now` facing `yaw` to face the way it came from `start`,
+/// if the drag earns one.
+fn facing_turn(start: [f32; 2], now: [f32; 2], yaw: f32) -> Option<f32> {
+    let (tx, tz) = (now[0] - start[0], now[1] - start[1]);
+    if tx.hypot(tz) < FACE_MIN_TRAVEL {
+        return None;
+    }
+    // The camera faces [-sin(yaw), -cos(yaw)].
+    let turn = wrap_angle((-tx).atan2(-tz) - yaw);
+    (FACE_MIN_TURN..=FACE_MAX_TURN).contains(&turn.abs()).then_some(turn)
 }
 
 fn wrap_angle(a: f32) -> f32 {
@@ -284,11 +329,15 @@ mod tests {
         // Pull the ground left: the camera goes right (+x).
         t.step_with(at(1, 200.0, 500.0), &mut host);
         assert!(host.pos[0] > 2.9);
+        // The preview shows the turn to the right (negative) before the lift.
+        let turn = t.preview(&host).expect("a drag is followed");
+        assert!((turn + core::f32::consts::FRAC_PI_2).abs() < 1e-3, "{turn}");
         let end = CameraInput { at: None, drag: 1, ended: Some((1, true)) };
         for _ in 0..60 {
             t.step_with(end, &mut host);
         }
         assert!(!t.busy());
+        assert_eq!(t.preview(&host), None);
         // Facing +x is yaw -pi/2.
         assert!((wrap_angle(host.yaw) + core::f32::consts::FRAC_PI_2).abs() < 1e-3, "{}", host.yaw);
     }
