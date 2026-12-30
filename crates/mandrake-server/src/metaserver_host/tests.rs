@@ -1085,6 +1085,9 @@ fn myth2_coop_score_from_sim_treats_non_victory_as_loss() {
             player: 0,
             parent: -1,
             kills: 5,
+            // 1/256 trade points, as the statistics keep them.
+            damage_dealt: 14063,
+            damage_taken: 8772,
             ..Default::default()
         }];
         sim
@@ -1094,6 +1097,9 @@ fn myth2_coop_score_from_sim_treats_non_victory_as_loss() {
     let win = game_score_from_sim(901, &build_sim(coop, 1), Some(&ngd), 999);
     assert_eq!(win.team_count, 1);
     assert_eq!(win.teams[0].place, 0);
+    // The packet carries whole trade points, like the original game's.
+    assert_eq!(win.players[0].damage_given, 55);
+    assert_eq!(win.players[0].damage_taken, 34);
 
     for end_code in [0, 2, 3] {
         let loss = game_score_from_sim(901, &build_sim(coop, end_code), Some(&ngd), 999);

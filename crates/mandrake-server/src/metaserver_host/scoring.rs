@@ -120,8 +120,9 @@ pub fn game_score_from_sim(
                     player: pr.player,
                     kills: pr.kills,
                     losses: pr.losses,
-                    damage_dealt: pr.damage_dealt,
-                    damage_taken: pr.damage_taken,
+                    // The statistics keep damage in 1/256 trade points; the original game reports whole ones.
+                    damage_dealt: mandrake_sim::statistics::format_damage(pr.damage_dealt),
+                    damage_taken: mandrake_sim::statistics::format_damage(pr.damage_taken),
                 })
                 .collect::<Vec<_>>(),
         ),
@@ -345,8 +346,9 @@ pub fn game_score_from_tfl_sim(
                 player: idx as i16,
                 kills: ranking.kills,
                 losses: ranking.losses,
-                damage_dealt: ranking.damage,
-                damage_taken,
+                // The statistics keep damage in 1/256 trade points; the original game reports whole ones.
+                damage_dealt: mandrake_sim::statistics::format_damage(ranking.damage),
+                damage_taken: mandrake_sim::statistics::format_damage(damage_taken),
             }
         })
         .collect();

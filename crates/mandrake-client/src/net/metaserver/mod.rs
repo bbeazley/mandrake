@@ -504,8 +504,9 @@ pub fn metaserver_game_score_from_sim(
                     player: pr.player,
                     kills: pr.kills,
                     losses: pr.losses,
-                    damage_dealt: pr.damage_dealt,
-                    damage_taken: pr.damage_taken,
+                    // The statistics keep damage in 1/256 trade points; the original game reports whole ones.
+                    damage_dealt: mandrake_sim::statistics::format_damage(pr.damage_dealt),
+                    damage_taken: mandrake_sim::statistics::format_damage(pr.damage_taken),
                 })
                 .collect::<Vec<_>>(),
         ),
