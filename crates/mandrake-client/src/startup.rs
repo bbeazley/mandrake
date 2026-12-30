@@ -390,6 +390,15 @@ fn should_include_local(
     args_include_local && (!has_replay_recording || is_restore) && !is_network
 }
 
+fn should_include_local_formations(
+    args_include_local: bool,
+    has_replay_recording: bool,
+    is_restore: bool,
+    is_network: bool,
+) -> bool {
+    args_include_local && (!has_replay_recording || is_restore || is_network)
+}
+
 fn load_local_formation_definition(
     archive_path: &Path,
     explicit_names: &[String],
@@ -964,12 +973,18 @@ fn start_level_of(
         if page.is_some() {
             info!("Using the formation definition the page gave");
         }
+        let allow_local_formations = should_include_local_formations(
+            args.include_local(),
+            replay_recording.is_some(),
+            restore.is_some(),
+            network.is_some(),
+        );
         game.sim.local_formation_definition = page.or_else(|| {
             load_local_formation_definition(
                 &args.archive,
                 &explicit_addon_names,
                 &args.formation_addon,
-                include_local,
+                allow_local_formations,
             )
         });
     }
@@ -1865,6 +1880,95 @@ mod tests {
         )
         .expect("broken local/formations tag must fall through to addon");
         assert_eq!(loaded.fields[0], 512);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn include_local_formations_allowed_in_live_multiplayer() {
+        assert!(should_include_local_formations(true, false, false, false));
+        assert!(should_include_local_formations(true, true, true, false));
+        assert!(should_include_local_formations(true, false, false, true));
+        assert!(should_include_local_formations(true, true, false, true));
+        assert!(should_include_local_formations(true, true, true, true));
+        assert!(!should_include_local_formations(true, true, false, false));
+        assert!(!should_include_local_formations(false, false, false, false));
+        assert!(!should_include_local_formations(false, true, false, true));
+        assert!(!should_include_local_formations(false, true, true, false));
+
+        let root =
+            std::env::temp_dir().join(format!("mandrake-m2-mp-local-form-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tags")).unwrap();
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        std::fs::create_dir_all(root.join("local/formations")).unwrap();
+        let archive_path = root.join("tags/small install");
+        crate::start_camera::tests::write_monolith_with_single_tag(
+            &archive_path,
+            0,
+            1,
+            "small install",
+            *b"text",
+            *b"none",
+            b"",
+        );
+
+        let payload: [u8; 40] = [
+            0x00, 0x24, 0x01, 0x33, 0x00, 0x08, 0x02, 0x66, 0x00, 0x08, 0x04, 0x00, 0x00, 0x1e,
+            0x06, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x80, 0x06, 0x00, 0x01, 0x9a, 0x40, 0x00,
+            0x80, 0x00, 0x03, 0x00, 0x01, 0xcd, 0x01, 0xcd, 0x01, 0x9a, 0x00, 0x00,
+        ];
+        let tag = mandrake_tag::header::SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: mandrake_tag::header::encode_c_string::<32>("internal formations"),
+            tag_type: FourCC::new(*b"form"),
+            tag_id: FourCC::new(*b"info"),
+            tag_data_offset: mandrake_tag::header::SBTagHeader::SIZE as i32,
+            tag_data_size: payload.len() as i32,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index: -1,
+            signature: mandrake_tag::header::SBTagHeader::SIGNATURE,
+        };
+        let mut loose_form =
+            Vec::with_capacity(mandrake_tag::header::SBTagHeader::SIZE + payload.len());
+        tag.write(&mut loose_form).unwrap();
+        loose_form.extend_from_slice(&payload);
+        std::fs::write(root.join("local/formations/custom"), &loose_form).unwrap();
+
+        let expected = mandrake_sim::formations::FormationDefinition::from_tag(&payload).unwrap();
+        let mp_loaded = load_local_formation_definition(
+            &archive_path,
+            &[],
+            &mandrake_conf::AddonChoice::Auto,
+            should_include_local_formations(true, true, false, true),
+        )
+        .expect("live multiplayer must load loose local/formations tag");
+        assert_eq!(mp_loaded, expected);
+
+        assert_eq!(
+            load_local_formation_definition(
+                &archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                should_include_local_formations(false, true, false, true),
+            ),
+            None,
+            "--no-local disables loose local/formations in live multiplayer"
+        );
+        assert_eq!(
+            load_local_formation_definition(
+                &archive_path,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                should_include_local_formations(true, true, false, true),
+            ),
+            None,
+            "--formation-addon stock disables loose local/formations in live multiplayer"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
