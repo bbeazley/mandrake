@@ -95,6 +95,7 @@ pub struct WaterShading {
     uniforms: WaterUniforms,
     wobble: MediaWobble,
     mesh_flags: u32,
+    infer_surface: bool,
 }
 
 impl Drop for WaterShading {
@@ -221,7 +222,7 @@ impl WaterShading {
                 &local_shared
             }
         };
-        let (w, h, info) = grid_info(mesh, surface.mesh_flags);
+        let (w, h, info) = grid_info_with(mesh, surface.mesh_flags, settings.infer_surface);
         let wet: Vec<(u32, u32)> = (0..w * h)
             .filter(|&i| info[i as usize][3] > 0.5)
             .map(|i| (i % w, i / w))
@@ -621,6 +622,7 @@ impl WaterShading {
             uniforms,
             wobble,
             mesh_flags: surface.mesh_flags,
+            infer_surface: settings.infer_surface,
         };
         water.write_floor(queue, (w, h), &info);
         water
@@ -1189,7 +1191,7 @@ impl WaterShading {
     }
 
     pub fn update_floor(&self, queue: &wgpu::Queue, mesh: &mandrake_tag::MeshTag) {
-        let (w, h, floor) = grid_info(mesh, self.mesh_flags);
+        let (w, h, floor) = grid_info_with(mesh, self.mesh_flags, self.infer_surface);
         self.write_floor(queue, (w, h), &floor);
     }
 
@@ -1198,7 +1200,7 @@ impl WaterShading {
         queue: &wgpu::Queue,
         mesh: &mandrake_tag::MeshTag,
     ) -> (u32, u32, Vec<[f32; 4]>) {
-        let (w, h, floor) = grid_info(mesh, self.mesh_flags);
+        let (w, h, floor) = grid_info_with(mesh, self.mesh_flags, self.infer_surface);
         self.write_floor(queue, (w, h), &floor);
         (w, h, floor)
     }

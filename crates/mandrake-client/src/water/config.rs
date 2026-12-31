@@ -24,6 +24,7 @@ pub(crate) fn apply_water_patch(patch: &WaterTablePatch, settings: &mut WaterSet
             WaterEntry::Bool(key, v) => match key {
                 "wet_sand" => settings.wet_sand = v,
                 "river_bed" => settings.river_bed = v,
+                "infer_surface" => settings.infer_surface = v,
                 "wind_ripples" => settings.wind_ripples = v,
                 "gusts" => settings.gusts = v,
                 "shelter" => settings.shelter = v,

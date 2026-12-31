@@ -832,6 +832,9 @@ pub(crate) fn headless_water_settings_with_presets(
             if let Some(shore_waves) = view.water_shore_waves {
                 settings.shore_waves = shore_waves;
             }
+            if let Some(infer) = view.water_infer_surface {
+                settings.infer_surface = infer;
+            }
             if view.water == Some(crate::args::Water::Low) {
                 settings.apply_low_quality();
             }

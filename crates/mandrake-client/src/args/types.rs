@@ -1099,6 +1099,16 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "on|off",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        help = "With --water enhanced or --water low: give water painted on a basin floor a flat \
+                surface at the surrounding shore height (on), or draw its painted level as it \
+                is (off); wins over [water] infer_surface"
+    )]
+    pub(crate) water_infer_surface: Option<bool>,
+
+    #[arg(
+        long,
         value_enum,
         help = "Draw a plugin's detail textures on the landscape (dmap and dtex tags, such as \
                 Magma's Detail Texture Megapack; stock maps have none): on or off. Independent \

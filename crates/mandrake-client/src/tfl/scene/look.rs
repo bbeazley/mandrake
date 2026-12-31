@@ -468,6 +468,9 @@ impl TflLook {
             if let Some(shore_waves) = view.water_shore_waves {
                 settings.shore_waves = shore_waves;
             }
+            if let Some(infer) = view.water_infer_surface {
+                settings.infer_surface = infer;
+            }
             water_explicit_light = settings.light_direction.is_some();
             crate::water_config::align_with_sun(
                 &mut settings,

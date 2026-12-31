@@ -414,6 +414,7 @@ reflections. The module is `mandrake_render::water` (`WaterShading`), and the se
 
   The wind waves, gusts, shore swash, caustics, channel flow advection, stochastic foam and glint
   points are generated, and are the second named exception to the art rule.
+  Some maps paint water on a basin floor, so the painted surface level is at or below the ground (Lost Bungie's Maps `hima`). `infer_surface` (`--water-infer-surface`) lifts each connected body of at least 32 such vertices to a high percentile of the dry vertices around it, so the lake fills the basin instead of reading as dry sand with units sunk in it.
 - **Lighting the water.** With `physical = true`, reflections combine three tiers over an
   atmospheric Rayleigh/Mie sky dome via 2-point Gauss-Hermite microfacet Fresnel integration over
   unresolved wave-slope variance: a dedicated half-resolution reflection trace (`water_refl_half.wgsl`,

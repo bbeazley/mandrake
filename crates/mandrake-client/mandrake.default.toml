@@ -1385,6 +1385,14 @@ flow_speed = 0.35
 # left as they are.
 river_bed = true
 
+# --- Surface inference (default on) ---
+# Some maps paint water onto a basin floor, giving the water a surface level at or below the
+# ground it covers; the original engine draws such water as a texture on the ground, so units
+# appear to wade. With this on, each connected body of such water gets a flat surface at a
+# high percentile of the dry shore heights around it (never below its own level), so the lake
+# fills the basin. Levels above that surface are kept. false draws the painted level as it is.
+infer_surface = true
+
 # --- Wet sand (default on) ---
 # Dry terrain just above the still water level, near the water, is darkened and gets a little of
 # the water's sheen, both fading out with height.

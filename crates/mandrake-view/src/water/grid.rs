@@ -14,6 +14,75 @@ pub fn grid_info_for(mesh: &mandrake_tag::MeshTag, mesh_flags: u32) -> Vec<[f32;
 }
 
 pub fn grid_info(mesh: &mandrake_tag::MeshTag, mesh_flags: u32) -> (u32, u32, Vec<[f32; 4]>) {
+    grid_info_with(mesh, mesh_flags, false)
+}
+
+const SURFACE_BORDER_PERCENTILE: usize = 85;
+const MIN_BASIN_VERTICES: usize = 32;
+
+fn infer_flat_basin_surfaces(
+    levels: &mut [Option<i16>],
+    physical: &[i16],
+    (w, h): (usize, usize),
+) -> Vec<bool> {
+    let mut seen = vec![false; w * h];
+    let mut lifted = vec![false; w * h];
+    let mut stack = Vec::new();
+    for start in 0..w * h {
+        if seen[start] || levels[start].is_none() {
+            continue;
+        }
+        let mut body = Vec::new();
+        let mut border = Vec::new();
+        let mut flat_count = 0usize;
+        seen[start] = true;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            body.push(i);
+            if levels[i].is_some_and(|m| m <= physical[i]) {
+                flat_count += 1;
+            }
+            let (c, r) = ((i % w) as i64, (i / w) as i64);
+            for dr in -1..=1i64 {
+                for dc in -1..=1i64 {
+                    let (x, y) = (c + dc, r + dr);
+                    if (dc, dr) == (0, 0) || x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                        continue;
+                    }
+                    let j = y as usize * w + x as usize;
+                    if levels[j].is_some() {
+                        if !seen[j] {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
+                    } else {
+                        border.push(physical[j]);
+                    }
+                }
+            }
+        }
+        if flat_count < MIN_BASIN_VERTICES || flat_count * 2 < body.len() || border.is_empty() {
+            continue;
+        }
+        border.sort_unstable();
+        let surface = border[(border.len() - 1) * SURFACE_BORDER_PERCENTILE / 100];
+        for i in body {
+            if let Some(m) = levels[i].as_mut()
+                && surface > *m
+            {
+                *m = surface;
+                lifted[i] = true;
+            }
+        }
+    }
+    lifted
+}
+
+pub fn grid_info_with(
+    mesh: &mandrake_tag::MeshTag,
+    mesh_flags: u32,
+    infer_surface: bool,
+) -> (u32, u32, Vec<[f32; 4]>) {
     let (cw, ch) = (i64::from(mesh.cell_width), i64::from(mesh.cell_height));
     if cw == 0 || ch == 0 {
         return (0, 0, Vec::new());
@@ -24,26 +93,45 @@ pub fn grid_info(mesh: &mandrake_tag::MeshTag, mesh_flags: u32) -> (u32, u32, Ve
             .copied()
             .unwrap_or_default()
     };
-    let media = |c: i64, r: i64| {
-        let v = cell(c, r);
-        crate::media::is_media_height_vertex(v.flags, v.model_index, mesh_flags)
-            .then_some(v.media_height)
+    let mut levels: Vec<Option<i16>> = Vec::with_capacity((w * h) as usize);
+    let mut physical_heights: Vec<i16> = Vec::with_capacity((w * h) as usize);
+    for r in 0..i64::from(h) {
+        for c in 0..i64::from(w) {
+            let v = cell(c, r);
+            physical_heights.push(v.physical_height);
+            levels.push(
+                crate::media::is_media_height_vertex(v.flags, v.model_index, mesh_flags)
+                    .then_some(v.media_height),
+            );
+        }
+    }
+    let lifted = if infer_surface {
+        infer_flat_basin_surfaces(&mut levels, &physical_heights, (w as usize, h as usize))
+    } else {
+        vec![false; (w * h) as usize]
     };
+    let at = |c: i64, r: i64| r as usize * w as usize + c as usize;
     let mut info = Vec::with_capacity((w * h) as usize);
     for r in 0..i64::from(h) {
         for c in 0..i64::from(w) {
-            let physical = f32::from(cell(c, r).physical_height) / crate::WORLD_UNITS_PER_CELL;
-            let (level, flag) = if let Some(h) = media(c, r) {
-                (Some(h), 1.0)
+            let idx = at(c, r);
+            let physical_i16 = physical_heights[idx];
+            let physical = f32::from(physical_i16) / crate::WORLD_UNITS_PER_CELL;
+            let (level, flag) = if let Some(m) = levels[idx] {
+                (Some(m), 1.0)
             } else {
                 let mut min_dist_sq = i64::MAX;
                 let mut max_level: Option<i16> = None;
                 for y in (r - 2).max(0)..=(r + 2).min(ch) {
                     let dy = y - r;
                     for x in (c - 2).max(0)..=(c + 2).min(cw) {
-                        if let Some(m) = media(x, y) {
+                        let j = at(x, y);
+                        if let Some(m) = levels[j] {
                             let dx = x - c;
                             min_dist_sq = min_dist_sq.min(dx * dx + dy * dy);
+                            // Cap lifted surface extrapolation at the dry vertex's ground height
+                            // so low banks outside a flat-painted basin do not read as submerged.
+                            let m = if lifted[j] { m.min(physical_i16) } else { m };
                             max_level = Some(max_level.map_or(m, |cur| cur.max(m)));
                         }
                     }
@@ -919,6 +1007,90 @@ mod tests {
         assert_eq!(at(4, 2)[1], 1.0);
         assert_eq!(at(4, 2)[3], 0.0);
         assert_eq!(at(5, 5), [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn infer_surface_fills_flat_painted_basin_and_inner_pocket_to_shore() {
+        let basin = |c: usize, r: usize| (3..=10).contains(&c) && (3..=10).contains(&r);
+        let pocket = |c: usize, r: usize| (6..=7).contains(&c) && (6..=7).contains(&r);
+        let mut mesh = super::super::synthetic_mesh(14, 14, |c, r| {
+            if pocket(c, r) {
+                -1024
+            } else if basin(c, r) {
+                -512
+            } else {
+                0
+            }
+        });
+        for r in 0..14usize {
+            for c in 0..14usize {
+                if basin(c, r) {
+                    let cell = &mut mesh.cells[r * 14 + c];
+                    cell.flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+                    cell.media_height = -512;
+                }
+            }
+        }
+        mesh.cells[4 * 14 + 4].media_height = 256;
+        mesh.cells[7 * 14 + 11].physical_height = -256;
+        let at = |info: &[[f32; 4]], c: usize, r: usize| info[r * 15 + c];
+
+        let (_, _, plain) = grid_info_with(&mesh, 0, false);
+        assert_eq!(at(&plain, 5, 5)[..2], [-1.0, -1.0]);
+        assert_eq!(at(&plain, 6, 6)[..2], [-2.0, -1.0]);
+
+        let (_, _, inferred) = grid_info_with(&mesh, 0, true);
+        assert_eq!(at(&inferred, 5, 5)[..2], [-1.0, 0.0]);
+        assert_eq!(at(&inferred, 10, 10)[..2], [-1.0, 0.0]);
+        assert_eq!(
+            at(&inferred, 6, 6)[..2],
+            [-2.0, 0.0],
+            "deeper inner pocket below inferred surface is lifted seamlessly"
+        );
+        assert_eq!(
+            at(&inferred, 4, 4)[..2],
+            [-1.0, 0.5],
+            "explicit level above inferred surface is kept"
+        );
+        assert_eq!(
+            at(&inferred, 2, 7)[1],
+            0.0,
+            "adjacent dry shore extrapolates the inferred surface"
+        );
+        assert_eq!(
+            at(&inferred, 11, 7)[..2],
+            [-0.5, -0.5],
+            "low dry bank outside lifted basin is not submerged"
+        );
+        assert_eq!(at(&inferred, 0, 0), at(&plain, 0, 0));
+        assert_eq!(inferred, grid_info_with(&mesh, 0, true).2);
+    }
+
+    #[test]
+    fn infer_surface_leaves_normal_lake_with_shallow_rim_unchanged() {
+        let lake = |c: usize, r: usize| (2..=11).contains(&c) && (2..=11).contains(&r);
+        let rim = |c: usize, r: usize| c == 2 || c == 11 || r == 2 || r == 11;
+        let mut mesh = super::super::synthetic_mesh(14, 14, |c, r| {
+            if !lake(c, r) {
+                512
+            } else if rim(c, r) {
+                0
+            } else {
+                -512
+            }
+        });
+        for r in 0..14usize {
+            for c in 0..14usize {
+                if lake(c, r) {
+                    let cell = &mut mesh.cells[r * 14 + c];
+                    cell.flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+                    cell.media_height = 0;
+                }
+            }
+        }
+        let (_, _, plain) = grid_info_with(&mesh, 0, false);
+        let (_, _, inferred) = grid_info_with(&mesh, 0, true);
+        assert_eq!(inferred, plain);
     }
 
     #[test]
