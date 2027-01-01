@@ -79,7 +79,8 @@ pub use mandrake_common::Stop;
 pub(crate) mod be {
     #[inline]
     pub fn u16_at(b: &[u8], o: usize) -> Option<u16> {
-        b.get(o..o + 2).map(|s| u16::from_be_bytes([s[0], s[1]]))
+        let end = o.checked_add(2)?;
+        b.get(o..end).map(|s| u16::from_be_bytes([s[0], s[1]]))
     }
 
     #[inline]
@@ -89,7 +90,8 @@ pub(crate) mod be {
 
     #[inline]
     pub fn u32_at(b: &[u8], o: usize) -> Option<u32> {
-        b.get(o..o + 4)
+        let end = o.checked_add(4)?;
+        b.get(o..end)
             .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
     }
 
@@ -101,13 +103,17 @@ pub(crate) mod be {
 
 pub fn film_difficulty(film: &[u8]) -> Result<i16, Stop> {
     be::u32_at(film, 0x30)
-        .and_then(|d| be::i16_at(film, d as usize + 0x34))
+        .and_then(|d| usize::try_from(d).ok())
+        .and_then(|d| d.checked_add(0x34))
+        .and_then(|o| be::i16_at(film, o))
         .ok_or_else(|| Stop::new(draw_site::FILM_HEADER_SHORT, "film header too short"))
 }
 
 pub fn film_game_options(film: &[u8]) -> Result<u32, Stop> {
     be::u32_at(film, 0x30)
-        .and_then(|d| be::u32_at(film, d as usize + 0x28))
+        .and_then(|d| usize::try_from(d).ok())
+        .and_then(|d| d.checked_add(0x28))
+        .and_then(|o| be::u32_at(film, o))
         .ok_or_else(|| Stop::new(draw_site::FILM_HEADER_SHORT, "film header too short"))
 }
 
@@ -600,5 +606,33 @@ impl TflSim {
         self.interface_commands = cp.interface_commands.clone();
         self.data.mesh.markers = cp.markers.clone();
         self.data.restore_defs(&cp.defs);
+    }
+}
+
+#[cfg(test)]
+mod header_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn be_helpers_reject_offset_overflow() {
+        let buf = [0u8; 8];
+        assert_eq!(be::u16_at(&buf, usize::MAX), None);
+        assert_eq!(be::u16_at(&buf, usize::MAX - 1), None);
+        assert_eq!(be::u32_at(&buf, usize::MAX), None);
+        assert_eq!(be::u32_at(&buf, usize::MAX - 3), None);
+    }
+
+    #[test]
+    fn film_header_helpers_reject_u32_max_offset() {
+        let mut film = vec![0u8; 0x80];
+        film[0x30..0x34].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(
+            film_difficulty(&film).unwrap_err().site,
+            draw_site::FILM_HEADER_SHORT
+        );
+        assert_eq!(
+            film_game_options(&film).unwrap_err().site,
+            draw_site::FILM_HEADER_SHORT
+        );
     }
 }

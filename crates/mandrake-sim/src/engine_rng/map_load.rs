@@ -548,15 +548,29 @@ pub fn create_connectors(
         return Ok(());
     }
     let count = be_i32(mesh_data, 0x11c);
-    let base = 1024 + be_i32(mesh_data, 0x120) as usize;
-    for c in 0..count.max(0) as usize {
-        let rec = base + 64 * c;
-        if rec + 64 > mesh_data.len() {
-            return Err(Unmodelled::new(
+    if count <= 0 {
+        return Ok(());
+    }
+    let base = usize::try_from(be_i32(mesh_data, 0x120))
+        .ok()
+        .and_then(|off| 1024usize.checked_add(off))
+        .ok_or_else(|| {
+            Unmodelled::new(
                 draw_site::CONNECTOR_OUTSIDE_MESH,
-                format!("connector {c} outside the mesh"),
-            ));
-        }
+                "connector table offset outside the mesh",
+            )
+        })?;
+    for c in 0..count as usize {
+        let rec = c
+            .checked_mul(64)
+            .and_then(|off| base.checked_add(off))
+            .filter(|&r| r.checked_add(64).is_some_and(|end| end <= mesh_data.len()))
+            .ok_or_else(|| {
+                Unmodelled::new(
+                    draw_site::CONNECTOR_OUTSIDE_MESH,
+                    format!("connector {c} outside the mesh"),
+                )
+            })?;
         let n = be_i16(mesh_data, rec + 0x3e).clamp(0, 31) as usize;
         let mut posts: Vec<Option<(usize, (i32, i32))>> = Vec::with_capacity(n);
         for k in 0..n {
@@ -2364,4 +2378,80 @@ fn push_world_model(
     model.geometry_tag = Some(geom_tag);
     world.models.push(model);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ConnTags;
+
+    impl TagSource for ConnTags {
+        fn tag(&self, group: [u8; 4], _id: FourCC) -> Option<Vec<u8>> {
+            (group == *b"conn").then(|| vec![0u8; 64])
+        }
+    }
+
+    fn empty_mesh_tag() -> MeshTag {
+        MeshTag {
+            mesh_id: FourCC::new(*b"test"),
+            landscape_tag: FourCC::new(*b"lnds"),
+            media_tag: FourCC::new(*b"medi"),
+            submesh_w: 0,
+            submesh_h: 0,
+            cell_width: 0,
+            cell_height: 0,
+            total_cells: 0,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: mandrake_tag::mesh::LandscapeShading::default(),
+            reverb: None,
+        }
+    }
+
+    fn mesh_header_with_connectors(count: i32, offset: i32) -> Vec<u8> {
+        let mut data = vec![0u8; 1024 + 64];
+        data[0x48..0x4c].copy_from_slice(b"conn");
+        data[0x11c..0x120].copy_from_slice(&count.to_be_bytes());
+        data[0x120..0x124].copy_from_slice(&offset.to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn create_connectors_rejects_negative_offset() {
+        let mut world = EngineWorld::default();
+        let mesh = empty_mesh_tag();
+        let data = mesh_header_with_connectors(1, -1);
+        let err = create_connectors(&mut world, &mesh, &data, &ConnTags).unwrap_err();
+        assert_eq!(err.site, draw_site::CONNECTOR_OUTSIDE_MESH);
+    }
+
+    #[test]
+    fn create_connectors_rejects_overflowing_count() {
+        let mut world = EngineWorld::default();
+        let mesh = empty_mesh_tag();
+        let data = mesh_header_with_connectors(i32::MAX, 0);
+        let err = create_connectors(&mut world, &mesh, &data, &ConnTags).unwrap_err();
+        assert_eq!(err.site, draw_site::CONNECTOR_OUTSIDE_MESH);
+    }
+
+    #[test]
+    fn create_connectors_ignores_negative_offset_when_count_is_zero() {
+        let mut world = EngineWorld::default();
+        let mesh = empty_mesh_tag();
+        let data = mesh_header_with_connectors(0, -1);
+        assert!(create_connectors(&mut world, &mesh, &data, &ConnTags).is_ok());
+    }
 }

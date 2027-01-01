@@ -23,13 +23,13 @@ pub struct Parameter {
 
 impl Parameter {
     pub fn i16_at(&self, i: usize) -> i16 {
-        self.data
-            .get(2 * i..2 * i + 2)
+        i.checked_mul(2)
+            .and_then(|o| o.checked_add(2).and_then(|e| self.data.get(o..e)))
             .map_or(0, |b| i16::from_be_bytes([b[0], b[1]]))
     }
     pub fn i32_at(&self, i: usize) -> i32 {
-        self.data
-            .get(4 * i..4 * i + 4)
+        i.checked_mul(4)
+            .and_then(|o| o.checked_add(4).and_then(|e| self.data.get(o..e)))
             .map_or(0, |b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
     pub fn shorts(&self) -> Vec<i16> {
@@ -83,37 +83,59 @@ impl MapAction {
 }
 
 fn be16(d: &[u8], o: usize) -> Option<i16> {
-    Some(i16::from_be_bytes(d.get(o..o + 2)?.try_into().ok()?))
+    let end = o.checked_add(2)?;
+    Some(i16::from_be_bytes(d.get(o..end)?.try_into().ok()?))
 }
 fn be32(d: &[u8], o: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(d.get(o..o + 4)?.try_into().ok()?))
+    let end = o.checked_add(4)?;
+    Some(u32::from_be_bytes(d.get(o..end)?.try_into().ok()?))
 }
 
 pub fn parse(mesh: &[u8]) -> Result<Vec<MapAction>, Stop> {
     let bad = |m: String| Stop::new(draw_site::MAP_ACTIONS_PARSE, format!("map actions: {m}"));
     let short = || bad("truncated".into());
-    let count = be32(mesh, 0x80).ok_or_else(short)? as usize;
-    let offset = be32(mesh, 0x84).ok_or_else(short)? as usize;
-    let size = be32(mesh, 0x88).ok_or_else(short)? as usize;
+    let count = be32(mesh, 0x80)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(short)?;
+    if count > crate::group_actions::MAX_MAP_ACTIONS {
+        return Err(bad(format!(
+            "count {count} exceeds maximum {}",
+            crate::group_actions::MAX_MAP_ACTIONS
+        )));
+    }
+    let offset = be32(mesh, 0x84)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(short)?;
+    let size = be32(mesh, 0x88)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(short)?;
     if count == 0 {
         return Ok(Vec::new());
     }
-    let block = mesh
-        .get(1024 + offset..1024 + offset + size)
-        .ok_or_else(short)?;
-    let buffer = block.get(count * 0x40..).ok_or_else(short)?;
+    let start = 1024usize.checked_add(offset).ok_or_else(short)?;
+    let end = start.checked_add(size).ok_or_else(short)?;
+    let block = mesh.get(start..end).ok_or_else(short)?;
+    let table_bytes = count.checked_mul(0x40).ok_or_else(short)?;
+    let buffer = block.get(table_bytes..).ok_or_else(short)?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let r = &block[i * 0x40..(i + 1) * 0x40];
         let pcount = be16(r, 0x14).ok_or_else(short)?;
-        let mut o = be32(r, 0x18).ok_or_else(short)? as usize;
+        let mut o = be32(r, 0x18)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(short)?;
         let mut parameters = Vec::new();
         for _ in 0..pcount.max(0) {
             let kind = be16(buffer, o).ok_or_else(short)?;
-            let n = be16(buffer, o + 2).ok_or_else(short)?;
+            let n = o
+                .checked_add(2)
+                .and_then(|off| be16(buffer, off))
+                .ok_or_else(short)?;
+            let name_start = o.checked_add(4).ok_or_else(short)?;
+            let name_end = o.checked_add(8).ok_or_else(short)?;
             let name = FourCC(
                 buffer
-                    .get(o + 4..o + 8)
+                    .get(name_start..name_end)
                     .ok_or_else(short)?
                     .try_into()
                     .unwrap(),
@@ -121,15 +143,21 @@ pub fn parse(mesh: &[u8]) -> Result<Vec<MapAction>, Stop> {
             let w = *PARAMETER_WIDTHS
                 .get(kind.max(0) as usize)
                 .ok_or_else(|| bad(format!("action {i}: parameter type {kind}")))?;
-            let bytes = w * n.max(0) as usize;
-            let data = buffer.get(o + 8..o + 8 + bytes).ok_or_else(short)?.to_vec();
+            let bytes = w.checked_mul(n.max(0) as usize).ok_or_else(short)?;
+            let data_end = name_end.checked_add(bytes).ok_or_else(short)?;
+            let data = buffer.get(name_end..data_end).ok_or_else(short)?.to_vec();
             parameters.push(Parameter {
                 kind,
                 count: n,
                 name,
                 data,
             });
-            o += 8 + bytes.div_ceil(4) * 4;
+            let padded = bytes
+                .div_ceil(4)
+                .checked_mul(4)
+                .and_then(|p| p.checked_add(8))
+                .ok_or_else(short)?;
+            o = o.checked_add(padded).ok_or_else(short)?;
         }
         out.push(MapAction {
             identifier: be16(r, 0).ok_or_else(short)?,
@@ -963,5 +991,34 @@ mod tests {
             ]
             .concat()
         );
+    }
+
+    #[test]
+    fn parse_rejects_count_above_max_map_actions() {
+        let over = (crate::group_actions::MAX_MAP_ACTIONS + 1) as u32;
+        let mut mesh = vec![0u8; 1024 + (over as usize) * 0x40];
+        mesh[0x80..0x84].copy_from_slice(&over.to_be_bytes());
+        mesh[0x84..0x88].copy_from_slice(&0u32.to_be_bytes());
+        mesh[0x88..0x8c].copy_from_slice(&(over * 0x40).to_be_bytes());
+        let err = parse(&mesh).unwrap_err();
+        assert_eq!(err.site, draw_site::MAP_ACTIONS_PARSE);
+    }
+
+    #[test]
+    fn parse_rejects_overflowing_header_and_parameter_offsets() {
+        let mut mesh = vec![0u8; 1024 + 0x80];
+        mesh[0x80..0x84].copy_from_slice(&1u32.to_be_bytes());
+        mesh[0x84..0x88].copy_from_slice(&u32::MAX.to_be_bytes());
+        mesh[0x88..0x8c].copy_from_slice(&0x40u32.to_be_bytes());
+        assert_eq!(parse(&mesh).unwrap_err().site, draw_site::MAP_ACTIONS_PARSE);
+
+        mesh[0x84..0x88].copy_from_slice(&0u32.to_be_bytes());
+        mesh[0x88..0x8c].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(parse(&mesh).unwrap_err().site, draw_site::MAP_ACTIONS_PARSE);
+
+        mesh[0x88..0x8c].copy_from_slice(&0x50u32.to_be_bytes());
+        mesh[1024 + 0x14..1024 + 0x16].copy_from_slice(&1i16.to_be_bytes());
+        mesh[1024 + 0x18..1024 + 0x1c].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(parse(&mesh).unwrap_err().site, draw_site::MAP_ACTIONS_PARSE);
     }
 }

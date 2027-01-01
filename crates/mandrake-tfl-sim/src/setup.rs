@@ -54,13 +54,25 @@ pub fn film_monster_initializers(film: &[u8]) -> Result<Vec<MonsterInitializer>,
             "film: monster initializers truncated",
         )
     };
-    let d = crate::be::u32_at(film, 0x30).ok_or_else(short)? as usize;
-    let offset = crate::be::u32_at(film, d + 0x14).ok_or_else(short)? as usize;
-    let size = crate::be::u32_at(film, d + 0x18).ok_or_else(short)? as usize;
+    let d = crate::be::u32_at(film, 0x30)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(short)?;
+    let offset = d
+        .checked_add(0x14)
+        .and_then(|o| crate::be::u32_at(film, o))
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(short)?;
+    let size = d
+        .checked_add(0x18)
+        .and_then(|o| crate::be::u32_at(film, o))
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(short)?;
     if crate::film_game_options(film)? & CARRY_VETERANS == 0 || size == 0 {
         return Ok(Vec::new());
     }
-    let block = film.get(d + offset..d + offset + size).ok_or_else(short)?;
+    let start = d.checked_add(offset).ok_or_else(short)?;
+    let end = start.checked_add(size).ok_or_else(short)?;
+    let block = film.get(start..end).ok_or_else(short)?;
     Ok(block
         .as_chunks::<{ MonsterInitializer::SIZE }>()
         .0
@@ -440,13 +452,16 @@ impl TflSim {
                 ));
             };
             let def = (p.tag_id.0 != [0xff; 4] && p.tag_id.0 != [0; 4]).then_some(p.tag_id);
-            let at = 1024 + offset + 64 * k;
-            let raw = b.get(at..at + 64).ok_or_else(|| {
-                Stop::new(
-                    draw_site::MARKER_OFF_MESH,
-                    format!("marker {k} off the mesh"),
-                )
-            })?;
+            let raw = 1024usize
+                .checked_add(offset)
+                .and_then(|base| k.checked_mul(64).and_then(|off| base.checked_add(off)))
+                .and_then(|at| at.checked_add(64).and_then(|end| b.get(at..end)))
+                .ok_or_else(|| {
+                    Stop::new(
+                        draw_site::MARKER_OFF_MESH,
+                        format!("marker {k} off the mesh"),
+                    )
+                })?;
             self.new_projectile_marker(m, def, raw)?;
         }
         Ok(())
@@ -960,17 +975,22 @@ impl TflSim {
 }
 
 fn marker_motion(b: &[u8], count: usize) -> Vec<[i16; 4]> {
-    let be32 = |o: usize| {
-        b.get(o..o + 4)
-            .map_or(0, |v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as usize)
-    };
-    let offset = be32(0x38);
+    let offset = crate::be::u32_at(b, 0x38)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let base = 1024usize.checked_add(offset);
     (0..count)
         .map(|k| {
-            let at = 1024 + offset + 64 * k + 0x18;
+            let Some(at) = base
+                .and_then(|base| k.checked_mul(64).and_then(|off| base.checked_add(off)))
+                .and_then(|rec| rec.checked_add(0x18))
+            else {
+                return [0; 4];
+            };
             let w = |i: usize| {
-                b.get(at + 2 * i..at + 2 * i + 2)
-                    .map_or(0, |v| i16::from_be_bytes([v[0], v[1]]))
+                at.checked_add(2 * i)
+                    .and_then(|o| crate::be::i16_at(b, o))
+                    .unwrap_or(0)
             };
             [w(0), w(1), w(2), w(3)]
         })
@@ -1026,5 +1046,32 @@ mod tests {
         );
         assert_eq!(take(&mut list, VETERANS, Some(2)), Some(0));
         assert!(!list[4].used, "no player has net id 9");
+    }
+
+    #[test]
+    fn film_monster_initializers_rejects_overflowing_offsets() {
+        let mut film = vec![0u8; 0x100];
+        film[0x30..0x34].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(
+            film_monster_initializers(&film).unwrap_err().site,
+            draw_site::MONSTER_INITIALIZERS_SHORT
+        );
+
+        let mut film = vec![0u8; 0x100];
+        film[0x30..0x34].copy_from_slice(&0x40u32.to_be_bytes());
+        film[0x40 + 0x28..0x40 + 0x2c].copy_from_slice(&CARRY_VETERANS.to_be_bytes());
+        film[0x40 + 0x14..0x40 + 0x18].copy_from_slice(&u32::MAX.to_be_bytes());
+        film[0x40 + 0x18..0x40 + 0x1c].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(
+            film_monster_initializers(&film).unwrap_err().site,
+            draw_site::MONSTER_INITIALIZERS_SHORT
+        );
+    }
+
+    #[test]
+    fn marker_motion_handles_u32_max_offset() {
+        let mut mesh = vec![0u8; 0x40];
+        mesh[0x38..0x3c].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(marker_motion(&mesh, 2), vec![[0; 4], [0; 4]]);
     }
 }
