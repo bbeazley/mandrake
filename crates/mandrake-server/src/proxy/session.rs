@@ -2,8 +2,12 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 use anyhow::{anyhow, ensure};
 use mandrake_net::wire::{self as net_wire, Body, Message, Splitter, TO_HOST};
@@ -39,7 +43,7 @@ impl Pipe {
     }
 
     fn push(&self, chunk: Vec<u8>) -> Result<bool, ()> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = lock_recover(&self.state);
         if s.finished || s.aborted {
             return Ok(false);
         }
@@ -56,12 +60,12 @@ impl Pipe {
     }
 
     fn finish(&self) {
-        self.state.lock().unwrap().finished = true;
+        lock_recover(&self.state).finished = true;
         self.wake.notify_all();
     }
 
     fn abort(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = lock_recover(&self.state);
         s.aborted = true;
         s.chunks.clear();
         s.bytes = 0;
@@ -69,7 +73,7 @@ impl Pipe {
     }
 
     fn pop(&self) -> Option<Vec<u8>> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = lock_recover(&self.state);
         loop {
             if s.aborted {
                 return None;
@@ -81,7 +85,7 @@ impl Pipe {
             if s.finished {
                 return None;
             }
-            s = self.wake.wait(s).unwrap();
+            s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -109,8 +113,8 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn note(&self, why: impl Into<String>) {
-        let mut w = self.why.lock().unwrap();
+    pub(crate) fn note(&self, why: impl Into<String>) {
+        let mut w = lock_recover(&self.why);
         if w.is_none() {
             *w = Some(why.into());
         }
@@ -168,7 +172,7 @@ impl Session {
     fn frame(&self, opcode: u8, payload: &[u8]) -> Vec<u8> {
         let mask = match self.side {
             Side::Server(_) => None,
-            Side::Client => Some(self.mask.lock().unwrap().next()),
+            Side::Client => Some(lock_recover(&self.mask).next()),
         };
         ws::encode(opcode, payload, mask)
     }
@@ -274,7 +278,7 @@ impl Session {
                 }
                 Err(e) => {
                     warn!("proxy: the browser's stream: {e:?}; its pings are its own");
-                    self.pongs.lock().unwrap().from = None;
+                    lock_recover(&self.pongs).from = None;
                     let held = std::mem::take(&mut f.held);
                     *follow = None;
                     let rest = if passing { p } else { held };
@@ -285,7 +289,7 @@ impl Session {
         if passing {
             if f.splitter.pending() == 0 && f.learned.is_some() {
                 f.whole = true;
-                let mut pongs = self.pongs.lock().unwrap();
+                let mut pongs = lock_recover(&self.pongs);
                 pongs.from = f.learned;
                 return self.to_tcp.push(p).map(drop);
             }
@@ -303,7 +307,7 @@ impl Session {
         else {
             return false;
         };
-        let mut p = self.pongs.lock().unwrap();
+        let mut p = lock_recover(&self.pongs);
         let answered = p.answered.iter().position(|t| *t == sdl_ticks);
         if let Some(i) = answered {
             p.answered.remove(i);
@@ -327,7 +331,7 @@ impl Session {
         else {
             return;
         };
-        let mut p = self.pongs.lock().unwrap();
+        let mut p = lock_recover(&self.pongs);
         let Some(from) = p.from else {
             return;
         };
@@ -369,7 +373,7 @@ impl Session {
                                 Ok(Some(net_wire::Frame::Greeting(_))) => {}
                                 Ok(None) => break,
                                 Err(_) => {
-                                    self.pongs.lock().unwrap().from = None;
+                                    lock_recover(&self.pongs).from = None;
                                     follow = None;
                                     break;
                                 }
@@ -524,7 +528,7 @@ pub fn tunnel(listener: TcpListener, url: &str, once: bool) -> anyhow::Result<()
                         "tunnel #{n}: closed, {} bytes up, {} down: {}",
                         stats.tcp_to_ws.load(Ordering::Relaxed),
                         stats.ws_to_tcp.load(Ordering::Relaxed),
-                        stats.why.lock().unwrap().as_deref().unwrap_or("?")
+                        lock_recover(&stats.why).as_deref().unwrap_or("?")
                     );
                 }
                 Err(e) => warn!("tunnel #{n}: ws://{authority}{path}: {e:#}"),
@@ -549,6 +553,7 @@ pub fn tunnel(listener: TcpListener, url: &str, once: bool) -> anyhow::Result<()
 pub fn connect_ws(authority: &str, path: &str) -> anyhow::Result<(TcpStream, Vec<u8>)> {
     let mut s = connect_target(authority, CONNECT_TIMEOUT)?;
     s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut key = [0u8; 16];
     let mut m = Masks::new();
     for c in key.chunks_mut(4) {

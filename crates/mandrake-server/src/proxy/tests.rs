@@ -2096,3 +2096,65 @@ fn healthz_takes_precedence_over_site_web_root() {
     assert!(text.contains("\"status\":\"ok\",\"sessions\":5"), "{text}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn serve_sets_handshake_write_timeout_for_plain_and_error_responses() {
+    let cfg = Arc::new(config("127.0.0.1:3453"));
+    let limits = Arc::new(Limits::default());
+    for (raw_req, expected_prefix) in [
+        (
+            "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n",
+        ),
+        (
+            "NOT_A_VALID_REQUEST\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\n",
+        ),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let server_copy = server.try_clone().unwrap();
+        assert_eq!(server_copy.write_timeout().unwrap(), None);
+
+        let cfg_clone = Arc::clone(&cfg);
+        let limits_clone = Arc::clone(&limits);
+        let handle = std::thread::spawn(move || serve(&cfg_clone, server, &limits_clone, 1));
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(raw_req.as_bytes()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            server_copy.write_timeout().unwrap(),
+            Some(HANDSHAKE_TIMEOUT)
+        );
+        drop(server_copy);
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with(expected_prefix), "{resp}");
+    }
+}
+
+#[test]
+fn stats_note_recovers_from_poisoned_mutex() {
+    let stats = Arc::new(Stats::default());
+    let stats_bg = Arc::clone(&stats);
+    let _ = std::thread::spawn(move || {
+        let _guard = stats_bg.why.lock().unwrap();
+        panic!("poison stats mutex");
+    })
+    .join();
+    assert!(stats.why.is_poisoned());
+    stats.note("recovered");
+    assert_eq!(
+        stats
+            .why
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref(),
+        Some("recovered")
+    );
+}

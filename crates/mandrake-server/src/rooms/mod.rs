@@ -12,12 +12,12 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::RoomsConfig;
 use crate::game::{RoomPluginRef, RoomSignal};
@@ -30,6 +30,7 @@ pub fn validate_room_code(raw: &str) -> Result<String, RoomError> {
 
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const REAPER_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const MAX_RATE_LIMIT_IPS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomError {
@@ -182,12 +183,18 @@ struct RoomSlot {
     handle: Option<JoinHandle<()>>,
 }
 
+struct IpRateWindow {
+    last_seq: u64,
+    timestamps: VecDeque<Instant>,
+}
+
 struct RoomState {
     rooms: HashMap<String, RoomSlot>,
     creating: HashSet<String>,
     stopping: HashSet<String>,
     free_ports: BTreeSet<u16>,
-    rate_limits: HashMap<IpAddr, VecDeque<Instant>>,
+    rate_limit_seq: u64,
+    rate_limits: HashMap<IpAddr, IpRateWindow>,
     shutting_down: bool,
 }
 
@@ -265,6 +272,7 @@ impl RoomManager {
                 creating: HashSet::new(),
                 stopping: HashSet::new(),
                 free_ports,
+                rate_limit_seq: 0,
                 rate_limits: HashMap::new(),
                 shutting_down: false,
             }),
@@ -291,8 +299,25 @@ impl RoomManager {
                 }
             })
             .context("spawn room reaper")?;
-        *mgr.reaper.lock().unwrap() = Some(handle);
+        *mgr.reaper.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(())
+    }
+
+    fn lock_state(&self) -> Result<MutexGuard<'_, RoomState>, RoomError> {
+        self.state.lock().map_err(|_| {
+            warn!("rooms: manager state mutex poisoned");
+            RoomError::WorkerFailed("room manager state unavailable".to_owned())
+        })
+    }
+
+    fn wait_state<'a>(
+        &self,
+        state: MutexGuard<'a, RoomState>,
+    ) -> Result<MutexGuard<'a, RoomState>, RoomError> {
+        self.cv.wait(state).map_err(|_| {
+            warn!("rooms: manager state mutex poisoned while waiting");
+            RoomError::WorkerFailed("room manager state unavailable".to_owned())
+        })
     }
 
     pub fn config(&self) -> &RoomsConfig {
@@ -312,7 +337,10 @@ impl RoomManager {
             return None;
         }
         let is_active_in_any_room = {
-            let state = self.state.lock().unwrap();
+            let Ok(state) = self.state.lock() else {
+                warn!("rooms: manager state mutex poisoned during plugin lookup");
+                return None;
+            };
             state.rooms.values().any(|slot| {
                 !slot.signal.exited.load(Ordering::Acquire)
                     && slot
@@ -350,7 +378,7 @@ impl RoomManager {
     ) -> Result<Option<RoomResolution>, RoomError> {
         let room = validate_room_code(raw_code)?;
         self.reap_idle_rooms_at(now);
-        let state = self.state.lock().unwrap();
+        let state = self.lock_state()?;
         if state.shutting_down || self.shutdown.load(Ordering::Acquire) {
             return Err(RoomError::Stopped);
         }
@@ -389,13 +417,13 @@ impl RoomManager {
         self.reap_idle_rooms_at(now);
 
         let port = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.lock_state()?;
             loop {
                 if state.shutting_down || self.shutdown.load(Ordering::Acquire) {
                     return Err(RoomError::Stopped);
                 }
                 if state.stopping.contains(&room) || state.creating.contains(&room) {
-                    state = self.cv.wait(state).unwrap();
+                    state = self.wait_state(state)?;
                     continue;
                 }
                 if state
@@ -412,7 +440,13 @@ impl RoomManager {
                         if let Some(handle) = old_handle {
                             let _ = handle.join();
                         }
-                        state = self.state.lock().unwrap();
+                        state = match self.lock_state() {
+                            Ok(guard) => guard,
+                            Err(err) => {
+                                self.cv.notify_all();
+                                return Err(err);
+                            }
+                        };
                         state.stopping.remove(&room);
                         state.free_ports.insert(old_port);
                         self.cv.notify_all();
@@ -433,26 +467,28 @@ impl RoomManager {
 
                 let limit = self.config.create_rate_limit_per_ip as usize;
                 let window_start = now.checked_sub(RATE_LIMIT_WINDOW);
-                let history = state.rate_limits.entry(client_ip).or_default();
-                while let Some(&front) = history.front() {
-                    let expired = match window_start {
-                        Some(cutoff) => front <= cutoff,
-                        None => false,
-                    };
-                    if expired {
-                        history.pop_front();
-                    } else {
-                        break;
+                if let Some(window) = state.rate_limits.get_mut(&client_ip) {
+                    prune_expired_timestamps(&mut window.timestamps, window_start);
+                    if window.timestamps.len() >= limit {
+                        let retry_after = window.timestamps.front().map_or(
+                            RATE_LIMIT_WINDOW.as_secs().max(1),
+                            |&oldest| {
+                                RATE_LIMIT_WINDOW
+                                    .saturating_sub(now.saturating_duration_since(oldest))
+                                    .as_secs()
+                                    .max(1)
+                            },
+                        );
+                        return Err(RoomError::RateLimited {
+                            retry_after_secs: retry_after,
+                        });
                     }
-                }
-                if history.len() >= limit {
-                    let oldest = *history.front().unwrap();
-                    let retry_after = RATE_LIMIT_WINDOW
-                        .saturating_sub(now.saturating_duration_since(oldest))
-                        .as_secs()
-                        .max(1);
+                    if window.timestamps.is_empty() {
+                        state.rate_limits.remove(&client_ip);
+                    }
+                } else if limit == 0 {
                     return Err(RoomError::RateLimited {
-                        retry_after_secs: retry_after,
+                        retry_after_secs: RATE_LIMIT_WINDOW.as_secs().max(1),
                     });
                 }
 
@@ -466,11 +502,7 @@ impl RoomManager {
                         max_rooms: self.config.max_rooms,
                     });
                 };
-                state
-                    .rate_limits
-                    .entry(client_ip)
-                    .or_default()
-                    .push_back(now);
+                record_rate_limit(&mut state, client_ip, now, window_start);
                 state.creating.insert(room.clone());
                 break port;
             }
@@ -487,15 +519,24 @@ impl RoomManager {
                 let effective_port = if bound_port != 0 { bound_port } else { port };
                 let players = signal.active_players.load(Ordering::Acquire);
                 let max_players = signal.max_players.load(Ordering::Acquire).max(1);
-                let mut state = self.state.lock().unwrap();
+                let mut state = match self.lock_state() {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        signal.stop.store(true, Ordering::Release);
+                        let _ = handle.join();
+                        self.cv.notify_all();
+                        return Err(err);
+                    }
+                };
                 state.creating.remove(&room);
                 if state.shutting_down || self.shutdown.load(Ordering::Acquire) {
                     signal.stop.store(true, Ordering::Release);
                     rollback_rate_limit(&mut state, client_ip, now);
                     drop(state);
                     let _ = handle.join();
-                    let mut state = self.state.lock().unwrap();
-                    state.free_ports.insert(port);
+                    if let Ok(mut state) = self.lock_state() {
+                        state.free_ports.insert(port);
+                    }
                     self.cv.notify_all();
                     return Err(RoomError::Stopped);
                 }
@@ -522,10 +563,11 @@ impl RoomManager {
                 })
             }
             Err(err) => {
-                let mut state = self.state.lock().unwrap();
-                state.creating.remove(&room);
-                rollback_rate_limit(&mut state, client_ip, now);
-                state.free_ports.insert(port);
+                if let Ok(mut state) = self.lock_state() {
+                    state.creating.remove(&room);
+                    rollback_rate_limit(&mut state, client_ip, now);
+                    state.free_ports.insert(port);
+                }
                 self.cv.notify_all();
                 Err(RoomError::WorkerFailed(format!("{err:#}")))
             }
@@ -537,7 +579,14 @@ impl RoomManager {
     }
 
     pub fn list_rooms_at(&self, now: Instant) -> RoomListSnapshot {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            warn!("rooms: manager state mutex poisoned during room listing");
+            return RoomListSnapshot {
+                active_rooms: 0,
+                max_rooms: self.config.max_rooms,
+                rooms: Vec::new(),
+            };
+        };
         let mut rooms = Vec::with_capacity(state.rooms.len());
         for (room, slot) in state.rooms.iter_mut() {
             if slot.signal.exited.load(Ordering::Acquire) {
@@ -571,15 +620,14 @@ impl RoomManager {
         let idle_timeout = Duration::from_secs(self.config.idle_timeout_secs);
         let empty_reap = Duration::from_secs(self.config.empty_reap_secs);
         let to_stop: Vec<(String, u16, Option<JoinHandle<()>>)> = {
-            let mut state = self.state.lock().unwrap();
+            let Ok(mut state) = self.state.lock() else {
+                warn!("rooms: manager state mutex poisoned during reap");
+                return 0;
+            };
             let window_start = now.checked_sub(RATE_LIMIT_WINDOW);
-            state.rate_limits.retain(|_, q| {
-                if let Some(cutoff) = window_start {
-                    while q.front().is_some_and(|&t| t <= cutoff) {
-                        q.pop_front();
-                    }
-                }
-                !q.is_empty()
+            state.rate_limits.retain(|_, w| {
+                prune_expired_timestamps(&mut w.timestamps, window_start);
+                !w.timestamps.is_empty()
             });
 
             let mut expired = Vec::new();
@@ -623,9 +671,10 @@ impl RoomManager {
             if let Some(handle) = handle {
                 let _ = handle.join();
             }
-            let mut state = self.state.lock().unwrap();
-            state.stopping.remove(&name);
-            state.free_ports.insert(port);
+            if let Ok(mut state) = self.state.lock() {
+                state.stopping.remove(&name);
+                state.free_ports.insert(port);
+            }
             self.cv.notify_all();
             info!(room = %name, port, "rooms: reaped room");
         }
@@ -638,7 +687,7 @@ impl RoomManager {
         }
         let mut to_stop = Vec::new();
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutting_down = true;
             let drained: Vec<_> = state.rooms.drain().collect();
             for (name, mut slot) in drained {
@@ -652,12 +701,12 @@ impl RoomManager {
             if let Some(handle) = handle {
                 let _ = handle.join();
             }
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.stopping.remove(&name);
             state.free_ports.insert(port);
             self.cv.notify_all();
         }
-        if let Some(handle) = self.reaper.lock().unwrap().take() {
+        if let Some(handle) = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
     }
@@ -669,12 +718,51 @@ impl Drop for RoomManager {
     }
 }
 
-fn rollback_rate_limit(state: &mut RoomState, client_ip: IpAddr, stamp: Instant) {
-    let remove_entry = if let Some(q) = state.rate_limits.get_mut(&client_ip) {
-        if let Some(pos) = q.iter().rposition(|&t| t == stamp) {
-            q.remove(pos);
+fn prune_expired_timestamps(timestamps: &mut VecDeque<Instant>, window_start: Option<Instant>) {
+    if let Some(cutoff) = window_start {
+        while timestamps.front().is_some_and(|&t| t <= cutoff) {
+            timestamps.pop_front();
         }
-        q.is_empty()
+    }
+}
+
+fn record_rate_limit(
+    state: &mut RoomState,
+    client_ip: IpAddr,
+    now: Instant,
+    window_start: Option<Instant>,
+) {
+    state.rate_limit_seq = state.rate_limit_seq.wrapping_add(1);
+    let seq = state.rate_limit_seq;
+    if !state.rate_limits.contains_key(&client_ip) && state.rate_limits.len() >= MAX_RATE_LIMIT_IPS
+    {
+        state.rate_limits.retain(|_, w| {
+            prune_expired_timestamps(&mut w.timestamps, window_start);
+            !w.timestamps.is_empty()
+        });
+        if state.rate_limits.len() >= MAX_RATE_LIMIT_IPS
+            && let Some((&oldest_ip, _)) = state.rate_limits.iter().min_by_key(|(_, w)| w.last_seq)
+        {
+            state.rate_limits.remove(&oldest_ip);
+        }
+    }
+    let entry = state
+        .rate_limits
+        .entry(client_ip)
+        .or_insert_with(|| IpRateWindow {
+            last_seq: seq,
+            timestamps: VecDeque::new(),
+        });
+    entry.last_seq = seq;
+    entry.timestamps.push_back(now);
+}
+
+fn rollback_rate_limit(state: &mut RoomState, client_ip: IpAddr, stamp: Instant) {
+    let remove_entry = if let Some(w) = state.rate_limits.get_mut(&client_ip) {
+        if let Some(pos) = w.timestamps.iter().rposition(|&t| t == stamp) {
+            w.timestamps.remove(pos);
+        }
+        w.timestamps.is_empty()
     } else {
         false
     };

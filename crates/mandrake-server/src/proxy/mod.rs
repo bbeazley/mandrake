@@ -427,6 +427,7 @@ pub(crate) fn user_agent_log_suffix(req: &Request) -> String {
 fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
     let peer = s.peer_addr().ok();
     let _ = s.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = s.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let (head, early) = match read_head_within(&mut s, HANDSHAKE_TIMEOUT) {
         Ok(h) => h,
         Err(e) => return info!("proxy #{id} {peer:?}: no request: {e:#}"),
@@ -647,7 +648,12 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
         stats.tcp_to_ws.load(Ordering::Relaxed),
         stats.pongs_answered.load(Ordering::Relaxed),
         stats.pongs_dropped.load(Ordering::Relaxed),
-        stats.why.lock().unwrap().as_deref().unwrap_or("?")
+        stats
+            .why
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .unwrap_or("?")
     );
 }
 

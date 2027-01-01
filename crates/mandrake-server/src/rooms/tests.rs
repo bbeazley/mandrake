@@ -519,3 +519,96 @@ fn server_room_backend_propagates_room_code_and_public_host_to_invite_info() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn rate_limits_stay_bounded_and_skip_empty_entries_when_full() {
+    let (p0, _) = free_port_pair();
+    let cfg = test_config(1, p0, p0);
+    let mgr = RoomManager::new_without_background_reaper(cfg, FakeTcpBackend::new()).unwrap();
+    let t0 = Instant::now();
+    let ip0 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+
+    mgr.get_or_create_room_at("occupied", ip0, t0).unwrap();
+    for i in 2..=50u32 {
+        let ip = IpAddr::V4(Ipv4Addr::from(0xc633_6400 | i));
+        assert!(matches!(
+            mgr.get_or_create_room_at(&format!("room{i}"), ip, t0),
+            Err(RoomError::Full { max_rooms: 1 })
+        ));
+    }
+    {
+        let state = mgr.state.lock().unwrap();
+        assert_eq!(
+            state.rate_limits.len(),
+            1,
+            "rejected RoomError::Full calls must not insert empty rate_limits entries"
+        );
+    }
+
+    let window_start = t0.checked_sub(RATE_LIMIT_WINDOW);
+    {
+        let mut state = mgr.state.lock().unwrap();
+        for i in 0..(MAX_RATE_LIMIT_IPS + 256) as u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | i));
+            record_rate_limit(&mut state, ip, t0, window_start);
+        }
+        assert_eq!(state.rate_limits.len(), MAX_RATE_LIMIT_IPS);
+        assert!(
+            !state
+                .rate_limits
+                .contains_key(&IpAddr::V4(Ipv4Addr::from(0x0a00_0000))),
+            "oldest LRU IP should be evicted when at capacity"
+        );
+        assert!(
+            state.rate_limits.contains_key(&IpAddr::V4(Ipv4Addr::from(
+                0x0a00_0000 | (MAX_RATE_LIMIT_IPS as u32 + 255)
+            ))),
+            "newest IP should remain tracked"
+        );
+
+        let t_later = t0 + RATE_LIMIT_WINDOW + Duration::from_secs(1);
+        let fresh_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 250));
+        record_rate_limit(
+            &mut state,
+            fresh_ip,
+            t_later,
+            t_later.checked_sub(RATE_LIMIT_WINDOW),
+        );
+        assert_eq!(
+            state.rate_limits.len(),
+            1,
+            "expired entries should be pruned inline when at capacity"
+        );
+        assert!(state.rate_limits.contains_key(&fresh_ip));
+    }
+    mgr.shutdown();
+}
+
+#[test]
+fn poisoned_room_manager_state_returns_error_instead_of_panicking() {
+    let (p0, p1) = free_port_pair();
+    let cfg = test_config(2, p0, p1);
+    let mgr = RoomManager::new_without_background_reaper(cfg, FakeTcpBackend::new()).unwrap();
+    let mgr_bg = Arc::clone(&mgr);
+    let _ = std::thread::spawn(move || {
+        let _guard = mgr_bg.state.lock().unwrap();
+        panic!("poison room manager state");
+    })
+    .join();
+    assert!(mgr.state.is_poisoned());
+
+    let t0 = Instant::now();
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
+    assert!(matches!(
+        mgr.get_room_at("alpha", t0),
+        Err(RoomError::WorkerFailed(_))
+    ));
+    assert!(matches!(
+        mgr.get_or_create_room_at("alpha", ip, t0),
+        Err(RoomError::WorkerFailed(_))
+    ));
+    assert_eq!(mgr.list_rooms_at(t0).active_rooms, 0);
+    assert_eq!(mgr.reap_idle_rooms_at(t0), 0);
+    assert_eq!(mgr.active_third_party_plugin(0x1234_5678), None);
+    mgr.shutdown();
+}

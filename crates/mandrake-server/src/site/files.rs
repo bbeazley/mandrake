@@ -405,7 +405,7 @@ fn offered_standard_plugin(config: &SiteConfig, checksum: u32) -> Option<PathBuf
     let dir = config.downloads_dir.as_ref()?;
     let offered = config.offered_plugins.as_deref();
     let hit = {
-        let cache = plugin_cache().lock().unwrap();
+        let cache = plugin_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.get(dir).map(|entry| {
             let found = entry
                 .find(offered, checksum)
@@ -427,7 +427,7 @@ fn offered_standard_plugin(config: &SiteConfig, checksum: u32) -> Option<PathBuf
             return None;
         }
     }
-    let mut cache = plugin_cache().lock().unwrap();
+    let mut cache = plugin_cache().lock().unwrap_or_else(|e| e.into_inner());
     let scanned = DirCache::scan(dir, cache.get(dir));
     match scanned {
         Some(entry) => {
@@ -876,7 +876,7 @@ fn offered_m3_plugin(config: &SiteConfig, checksum: u32) -> Option<PathBuf> {
     }
     let offered = config.offered_plugins.as_deref();
     let snapshot = {
-        let cache = m3_plugin_cache().lock().unwrap();
+        let cache = m3_plugin_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.get(&key).map(|entry| {
             let found = entry.find(offered, checksum).cloned();
             (
@@ -899,7 +899,7 @@ fn offered_m3_plugin(config: &SiteConfig, checksum: u32) -> Option<PathBuf> {
         return None;
     }
     let prev_scan_gen = snapshot.as_ref().map(|(_, _, _, scan_gen)| *scan_gen);
-    let mut cache = m3_plugin_cache().lock().unwrap();
+    let mut cache = m3_plugin_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = cache.get(&key)
         && Some(entry.scan_gen) != prev_scan_gen
     {
@@ -918,4 +918,41 @@ fn offered_m3_plugin(config: &SiteConfig, checksum: u32) -> Option<PathBuf> {
     let found = entry.find(offered, checksum).map(|c| c.path.clone());
     cache.insert(key, entry);
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_caches_recover_from_poisoned_mutex() {
+        let base =
+            std::env::temp_dir().join(format!("m2-site-poison-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let _ = std::thread::spawn(|| {
+            let _guard = plugin_cache().lock().unwrap();
+            panic!("poison standard plugin cache");
+        })
+        .join();
+        let _ = std::thread::spawn(|| {
+            let _guard = m3_plugin_cache().lock().unwrap();
+            panic!("poison m3 plugin cache");
+        })
+        .join();
+
+        let cfg = SiteConfig {
+            downloads_dir: Some(base.clone()),
+            allow_downloads: Some(true),
+            experimental_m3_maps: true,
+            m3_maps_dir: Some(base.clone()),
+            ..SiteConfig::default()
+        };
+        assert_eq!(offered_plugin(&cfg, 0x1234_5678), None);
+
+        plugin_cache().clear_poison();
+        m3_plugin_cache().clear_poison();
+        let _ = fs::remove_dir_all(&base);
+    }
 }
