@@ -284,9 +284,11 @@ installation), `sequence_anim` (per-object sprite frame playback, the per-tick r
 and client share), `model_hit` (integer model transforms and the segment-vs-model test used by both
 the line of fire and the renderer), `hud` (layout rules of the status bar, control bar and minimap),
 `tag_files` and `tagset` (section 4), `mesh_links` (what the menus need from tag files), `pix0r1`
-(an image codec), `tfl` (TFL `.gor` archives and tags; see [tfl.md](tfl.md)), and `m3` (Myth III
-`dng2` archives, runtime `plugins`, loose `local/` tags, tag/plugin `writer`, and `skmd`/`skan`/
-`txst`/`spri`/`grsp`/`jpeg`/`glli`/`loli`/`meef` tags; see [myth3.md](myth3.md)). (The original
+(an image codec), `tfl` (TFL `.gor` archives, tags, and `tfl::tag_files` discovery/checksum
+helpers, re-exported from `tag_files`; see [tfl.md](tfl.md)), and `m3` (Myth III `dng2` archives,
+case-insensitive runtime `plugins` and `local/` discovery, tag/plugin `writer` with shared
+`direct_m3_dependencies`, and `skmd`/`skan`/`txst`/`spri`/`grsp`/`jpeg`/`glli`/`loli`/`meef`
+tags; see [myth3.md](myth3.md)). (The original
 sound manager lives in `mandrake_audio::sound_manager`; see [audio.md](audio.md).)
 
 Unless stated, offsets below are from the start of the payload.
@@ -632,6 +634,13 @@ Other lists:
 returns the payload from the last file that has it; `get_beside(group, id, beside)` prefers the
 file that also holds `beside` (a metaserver collection next to its string list).
 `TagArchive::with_overrides` is the equivalent as one merged archive.
+
+TFL `.gor` tag-file, external-plugin, and checksum discovery lives in `mandrake_tag::tfl::tag_files`
+(re-exported from `mandrake_tag::tag_files` and `mandrake_tag::tfl`), while shared loose-tag and
+OS metadata filtering helpers (`collect_loose_tag_files`, `is_os_metadata_file`) stay in
+`mandrake_tag::tag_files`. Myth III archive, patch, plugin, and `local/` discovery lives in
+`mandrake_tag::m3::plugins` and resolves `tags/`, `plugins/`, `local/`, and base `.tag` filenames
+case-insensitively via `mandrake_common::fs_ci`.
 
 ### 4.2 Downloaded plugins & verified installs
 

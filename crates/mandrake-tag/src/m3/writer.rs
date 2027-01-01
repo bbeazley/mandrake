@@ -206,6 +206,21 @@ fn push_fourcc_at(out: &mut Vec<(FourCC, FourCC)>, data: &[u8], offset: usize, g
     push_opt(out, group, optional_fourcc(data, offset));
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct M3DependencyOptions {
+    pub skip_zero_density_grsp: bool,
+    pub include_mesh_unit_palettes: bool,
+}
+
+impl M3DependencyOptions {
+    pub const fn all() -> Self {
+        Self {
+            skip_zero_density_grsp: false,
+            include_mesh_unit_palettes: true,
+        }
+    }
+}
+
 fn push_first_present(
     archive: &TagArchive,
     out: &mut Vec<(FourCC, FourCC)>,
@@ -222,13 +237,26 @@ fn push_first_present(
             return;
         }
     }
+    if let Some(&fallback) = candidates.first() {
+        out.push((FourCC(*fallback), id));
+    }
 }
 
-fn direct_m3_dependencies(
+pub fn direct_m3_dependencies(
     archive: &TagArchive,
     group: FourCC,
     id: FourCC,
     data: &[u8],
+) -> Vec<(FourCC, FourCC)> {
+    direct_m3_dependencies_with_options(archive, group, id, data, M3DependencyOptions::all())
+}
+
+pub fn direct_m3_dependencies_with_options(
+    archive: &TagArchive,
+    group: FourCC,
+    id: FourCC,
+    data: &[u8],
+    options: M3DependencyOptions,
 ) -> Vec<(FourCC, FourCC)> {
     let mut deps = Vec::new();
     match &group.0 {
@@ -265,7 +293,9 @@ fn direct_m3_dependencies(
                 for palette in &mesh.mesh.palettes {
                     let target_group = match palette.marker_type {
                         MarkerPaletteEntry::TYPE_SCENERY => Some(b"scen"),
-                        MarkerPaletteEntry::TYPE_UNIT => Some(b"unit"),
+                        MarkerPaletteEntry::TYPE_UNIT if options.include_mesh_unit_palettes => {
+                            Some(b"unit")
+                        }
                         MarkerPaletteEntry::TYPE_SOUND => Some(b"amso"),
                         M3_MARKER_TYPE_PROJECTILE => Some(b"proj"),
                         M3_MARKER_TYPE_LOCAL_PROJ_GROUP => Some(b"lpgr"),
@@ -314,6 +344,9 @@ fn direct_m3_dependencies(
         b"grsp" => {
             if let Ok(grsp) = GrspTag::from_bytes(data) {
                 for slot in &grsp.slots {
+                    if options.skip_zero_density_grsp && slot.density == 0 {
+                        continue;
+                    }
                     push_first_present(
                         archive,
                         &mut deps,

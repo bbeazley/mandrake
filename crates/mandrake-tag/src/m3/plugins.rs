@@ -110,12 +110,14 @@ pub fn m3_entry_tags(paths: &[PathBuf]) -> Vec<SBEntryTag> {
 }
 
 pub(crate) fn find_patch_archive(game_dir: &Path) -> Option<PathBuf> {
-    let exact = game_dir.join("plugins").join(M3_PATCH_ARCHIVE);
-    if is_dng2_archive(&exact) {
-        return Some(exact);
-    }
     let vfs = mandrake_common::game_vfs();
-    let plugins_dir = game_dir.join("plugins");
+    let plugins_dir = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "plugins");
+    if let Some(patch) =
+        mandrake_common::vfs_find_ci_child_file(vfs, &plugins_dir, M3_PATCH_ARCHIVE)
+        && is_dng2_archive(&patch)
+    {
+        return Some(patch);
+    }
     let mut candidates: Vec<PathBuf> = vfs
         .list_dir(&plugins_dir.to_string_lossy())
         .into_iter()
@@ -133,7 +135,7 @@ pub(crate) fn find_patch_archive(game_dir: &Path) -> Option<PathBuf> {
 
 fn discover_type1_plugins(game_dir: &Path, include_ballistic: bool) -> Vec<M3PluginInfo> {
     let vfs = mandrake_common::game_vfs();
-    let plugins_dir = game_dir.join("plugins");
+    let plugins_dir = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "plugins");
     let mut out = Vec::new();
     for entry in vfs.list_dir(&plugins_dir.to_string_lossy()) {
         if !vfs.is_file(&entry) {
@@ -199,10 +201,11 @@ pub fn m3_ballistic_plugin(game_dir: &Path) -> Option<M3PluginInfo> {
 }
 
 pub fn m3_tag_files(game_dir: &Path) -> Vec<PathBuf> {
-    let tags = game_dir.join("tags");
+    let vfs = mandrake_common::game_vfs();
+    let tags = mandrake_common::vfs_resolve_ci_dir_or_join(vfs, game_dir, "tags");
     let mut paths: Vec<PathBuf> = M3_BASE_ARCHIVES
         .iter()
-        .map(|name| tags.join(name))
+        .filter_map(|name| mandrake_common::vfs_find_ci_child_file(vfs, &tags, name))
         .filter(|p| is_dng2_archive(p))
         .collect();
 
@@ -318,20 +321,7 @@ pub fn read_loose_m3_tag(bytes: &[u8]) -> Result<(SBTagHeader, Vec<u8>), M2Error
 }
 
 pub(crate) fn resolve_local_dir(game_dir: &Path) -> Option<PathBuf> {
-    let vfs = mandrake_common::game_vfs();
-    let is_dir = |p: &Path| {
-        let s = p.to_string_lossy();
-        vfs.exists(&s) && !vfs.is_file(&s)
-    };
-    let lower = game_dir.join("local");
-    if is_dir(&lower) {
-        return Some(lower);
-    }
-    let capitalized = game_dir.join("Local");
-    if is_dir(&capitalized) {
-        return Some(capitalized);
-    }
-    None
+    mandrake_common::vfs_find_ci_child_dir(mandrake_common::game_vfs(), game_dir, "local")
 }
 
 pub fn m3_local_archive(game_dir: &Path) -> Result<TagArchive, M2Error> {
@@ -645,5 +635,79 @@ mod tests {
         let local = m3_local_archive(&tmp.0).expect("stray files should be skipped cleanly");
         assert_eq!(local.tag_count(), 1);
         assert_eq!(read_tag(&local, b"text", b"ok01"), b"payload");
+    }
+
+    #[test]
+    fn uppercase_tags_plugins_and_local_dirs_resolve_case_insensitively() {
+        let root =
+            std::env::temp_dir().join(format!("mandrake_m3_plugins_upper_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("TAGS")).unwrap();
+        fs::create_dir_all(root.join("PLUGINS")).unwrap();
+        fs::create_dir_all(root.join("LOCAL/TEXT")).unwrap();
+
+        write_archive(
+            &root.join("TAGS/SMALL_LOCALIZED.TAG"),
+            3,
+            "small_localized",
+            &[],
+            &[make_tag(b"text", b"t001", "shared", b"base_loc")],
+        );
+        write_archive(
+            &root.join("TAGS/SMALL.TAG"),
+            3,
+            "small",
+            &[],
+            &[
+                make_tag(b"text", b"t001", "shared", b"base_small"),
+                make_tag(b"text", b"only", "only_base", b"from_base"),
+            ],
+        );
+        write_archive(
+            &root.join("PLUGINS/FFPATCH.TAG"),
+            TYPE_PATCH,
+            "ffPatch",
+            &[],
+            &[make_tag(b"text", b"t001", "shared", b"from_patch")],
+        );
+        write_archive(
+            &root.join("PLUGINS/MyMod.TAG"),
+            TYPE_PLUGIN,
+            "MyMod",
+            &[make_entry(b"m001", "mymod", "My Mod")],
+            &[make_tag(b"text", b"t001", "shared", b"from_mod")],
+        );
+        fs::write(
+            root.join("LOCAL/TEXT/override"),
+            make_loose_bytes(b"text", b"t001", "shared", 0x40, b"from_local"),
+        )
+        .unwrap();
+
+        let base = m3_tag_files(&root);
+        let base_names: Vec<String> = base
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            base_names,
+            vec!["SMALL_LOCALIZED.TAG", "SMALL.TAG", "FFPATCH.TAG"]
+        );
+
+        let installed = m3_installed_plugins(&root);
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].file_name, "MyMod.TAG");
+
+        let with_mod = m3_tag_files_with_plugins(&root, &["mymod"]);
+        assert!(with_mod.complete());
+        assert_eq!(with_mod.paths.len(), 4);
+
+        let archive = open_m3_tags_with_plugins(&root, &["mymod"], false).unwrap();
+        assert_eq!(read_tag(&archive, b"text", b"t001"), b"from_mod");
+        assert_eq!(read_tag(&archive, b"text", b"only"), b"from_base");
+
+        let with_local = open_m3_tags_with_plugins(&root, &["mymod"], true).unwrap();
+        assert_eq!(read_tag(&with_local, b"text", b"t001"), b"from_local");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

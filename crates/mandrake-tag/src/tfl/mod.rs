@@ -7,16 +7,8 @@ pub mod mesh;
 pub mod model;
 pub mod monster;
 pub mod shading;
+pub mod tag_files;
 
-pub use crate::tag_files::{
-    TflExternalPlugin, find_tfl_external_plugin_by_checksum,
-    find_tfl_external_plugin_by_checksum_in_vfs, find_tfl_external_plugin_by_name,
-    find_tfl_external_plugin_by_name_in_vfs, open_tfl_tags, open_tfl_tags_with_plugin,
-    open_tfl_tags_with_plugin_in_vfs, tfl_data_checksums, tfl_data_checksums_in_vfs,
-    tfl_external_plugins, tfl_external_plugins_in_vfs, tfl_private_checksum,
-    tfl_private_checksum_in_vfs, tfl_tag_files, tfl_tag_files_with_plugin,
-    tfl_tag_files_with_plugin_in_vfs,
-};
 pub use defs::{
     TFL_REFERENCE_FIELDS, TFL_TAG_DEFINITIONS, TflDefinition, TflObjectDefinition,
     TflTagDefinition, tfl_tag_definition,
@@ -41,3 +33,13 @@ pub use model::{
 };
 pub use monster::{TFL_MONSTER_DEFINITION_SIZE, TflMonsterDefinition};
 pub use shading::{TFL_SHADING_LEVELS, landscape_shading_table, tfl_team_colors};
+pub use tag_files::{
+    DEFAULT_TFL_DATA_WORDS, TFL_NO_PLUGIN_CHECKSUM, TflExternalPlugin,
+    find_tfl_external_plugin_by_checksum, find_tfl_external_plugin_by_checksum_in_vfs,
+    find_tfl_external_plugin_by_name, find_tfl_external_plugin_by_name_in_vfs, find_tfl_plugin,
+    open_tfl_tags, open_tfl_tags_with_plugin, open_tfl_tags_with_plugin_in_vfs,
+    resolve_plugin_for_checksum, tfl_data_checksums, tfl_data_checksums_in_vfs,
+    tfl_external_plugins, tfl_external_plugins_in_vfs, tfl_private_checksum,
+    tfl_private_checksum_in_vfs, tfl_tag_files, tfl_tag_files_with_plugin,
+    tfl_tag_files_with_plugin_in_vfs,
+};

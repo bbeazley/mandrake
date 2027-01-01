@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mandrake_common::FourCC;
-use mandrake_tag::m3::{
-    GrspTag, M3AmsoTag, M3MediTag, M3MeshHeader, M3MeshTag, M3SceneryTag, SkmdTag, SpriTag,
-};
+use mandrake_tag::m3::M3MeshHeader;
+use mandrake_tag::m3::writer::{M3DependencyOptions, direct_m3_dependencies_with_options};
 use mandrake_tag::{MarkerPaletteEntry, MeshTag, ObjectDefinition, TagArchive, UnitTag};
 
 use crate::balance::{BALANCE_SCHEMA_V, M3BalanceOverlay, MapBalanceOverride, PaletteBalanceRule};
@@ -433,19 +432,6 @@ pub fn collect_solid_m3_scenery_cells(
 
 type TagPair = (FourCC, FourCC);
 
-fn push_ref(
-    queue: &mut Vec<(FourCC, FourCC, TagPair)>,
-    parent: TagPair,
-    group: &[u8; 4],
-    id: Option<FourCC>,
-) {
-    if let Some(id) = id
-        && !is_unset_fourcc(id)
-    {
-        queue.push((FourCC(*group), id, parent));
-    }
-}
-
 fn read_tag(archive: &TagArchive, group: FourCC, id: FourCC) -> Option<Vec<u8>> {
     let entry = archive.find_tag_by_id(group, id)?;
     archive.get_tag_data(entry).ok()
@@ -529,103 +515,29 @@ pub fn validate_self_contained_pack_tags(
             continue;
         };
 
-        let mut children: Vec<(FourCC, FourCC, (FourCC, FourCC))> = Vec::new();
         let cur = (group, id);
+        let deps = direct_m3_dependencies_with_options(
+            effective_archive,
+            group,
+            id,
+            &raw,
+            M3DependencyOptions {
+                skip_zero_density_grsp: true,
+                include_mesh_unit_palettes: false,
+            },
+        );
 
-        match &group.0 {
-            b"mesh" => {
-                if let Ok(m3_mesh) = M3MeshTag::from_bytes(&raw) {
-                    let h = &m3_mesh.header;
-                    push_ref(&mut children, cur, b"txst", h.terrain_txst);
-                    push_ref(&mut children, cur, b"txst", h.detail_txst);
-                    push_ref(&mut children, cur, b"glli", h.global_lighting_tag);
-                    push_ref(&mut children, cur, b"stli", h.string_list_tag);
-                    push_ref(&mut children, cur, b".256", h.overhead_map_tag);
-                    push_ref(&mut children, cur, b".256", h.map_art_tag);
-                    push_ref(&mut children, cur, b".256", h.level_picture_256);
-                    push_ref(&mut children, cur, b"wind", h.wind_tag);
-                    push_ref(&mut children, cur, b"medi", h.media_tag);
-                    push_ref(&mut children, cur, b"amso", h.ambient_sound_tag);
-                    push_ref(&mut children, cur, b"grsp", h.ground_sprites_tag);
-
-                    for pal in &m3_mesh.mesh.palettes {
-                        if is_unset_fourcc(pal.tag_id) {
-                            continue;
-                        }
-                        match pal.marker_type {
-                            MarkerPaletteEntry::TYPE_SCENERY => {
-                                let is_m2_shared = m2_archive.is_some_and(|a| {
-                                    a.find_tag_by_id(FourCC(*b"scen"), pal.tag_id).is_some()
-                                });
-                                if !is_m2_shared {
-                                    push_ref(&mut children, cur, b"scen", Some(pal.tag_id));
-                                }
-                            }
-                            MarkerPaletteEntry::TYPE_SOUND => {
-                                let is_m2_shared = m2_archive.is_some_and(|a| {
-                                    a.find_tag_by_id(FourCC(*b"amso"), pal.tag_id).is_some()
-                                });
-                                if !is_m2_shared {
-                                    push_ref(&mut children, cur, b"amso", Some(pal.tag_id));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+        for (dep_group, dep_id) in deps {
+            if is_unset_fourcc(dep_id) {
+                continue;
             }
-            b"medi" => {
-                if let Ok(medi) = M3MediTag::from_bytes(&raw) {
-                    push_ref(&mut children, cur, b"txst", medi.texture_stack);
-                }
+            if group == FourCC(*b"mesh")
+                && (dep_group == FourCC(*b"scen") || dep_group == FourCC(*b"amso"))
+                && m2_archive.is_some_and(|a| a.find_tag_by_id(dep_group, dep_id).is_some())
+            {
+                continue;
             }
-            b"amso" => {
-                if let Ok(amso) = M3AmsoTag::from_bytes(&raw) {
-                    for soun in amso.sound_tags.into_iter().flatten() {
-                        push_ref(&mut children, cur, b"soun", Some(soun));
-                    }
-                }
-            }
-            b"scen" => {
-                if let Ok(scen) = M3SceneryTag::from_bytes(&raw) {
-                    push_ref(&mut children, cur, b"obje", scen.object_tag);
-                    push_ref(&mut children, cur, b"skmd", scen.intact_skmd);
-                    push_ref(&mut children, cur, b"skmd", scen.destroyed_skmd);
-                }
-            }
-            b"skmd" => {
-                if let Ok(skmd) = SkmdTag::from_bytes(&raw) {
-                    push_ref(&mut children, cur, b"skan", skmd.skan_tag);
-                    for part in &skmd.parts {
-                        push_ref(&mut children, cur, b"txst", part.texture_stack);
-                        for bone in &part.bones {
-                            push_ref(&mut children, cur, b"loli", bone.loli_tag);
-                            push_ref(&mut children, cur, b"skmd", bone.skmd_tag);
-                        }
-                    }
-                }
-            }
-            b"grsp" => {
-                if let Ok(grsp) = GrspTag::from_bytes(&raw) {
-                    for slot in &grsp.slots {
-                        if slot.density > 0 {
-                            push_ref(&mut children, cur, b"spri", slot.sprite_or_model_tag);
-                        }
-                    }
-                }
-            }
-            b"spri" => {
-                if let Ok(spri) = SpriTag::from_bytes(&raw) {
-                    for layer in &spri.layers {
-                        push_ref(&mut children, cur, b"txst", layer.texture_stack);
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        for (cg, cid, p) in children {
-            queue.push((cg, cid, Some(p)));
+            queue.push((dep_group, dep_id, Some(cur)));
         }
     }
 
@@ -859,5 +771,158 @@ mod tests {
         assert_eq!(imb.max_team, 0);
         assert_eq!(imb.min_team, 1);
         assert_eq!(imb.difference, 30);
+    }
+
+    #[test]
+    fn validate_self_contained_pack_catches_extended_m3_refs_and_preserves_filters() {
+        use mandrake_tag::m3::{M3_MARKER_TYPE_LOCAL_PROJ_GROUP, M3_MARKER_TYPE_PROJECTILE};
+        use mandrake_tag::{MonolithTag, SBTagHeader, encode_c_string};
+
+        let make_tag = |group: &[u8; 4], id: &[u8; 4], data: Vec<u8>| MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string("test"),
+                tag_type: FourCC(*group),
+                tag_id: FourCC(*id),
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data,
+        };
+
+        // Build a minimal 32x32 M3 mesh with header refs, marker palettes, and one map action.
+        let cell_bytes = 32 * 32 * 12;
+        let palette_entries: &[(i16, [u8; 4])] = &[
+            (MarkerPaletteEntry::TYPE_SCENERY, *b"m2sc"),
+            (MarkerPaletteEntry::TYPE_SOUND, *b"m2am"),
+            (MarkerPaletteEntry::TYPE_UNIT, *b"m3un"),
+            (M3_MARKER_TYPE_PROJECTILE, *b"pr01"),
+            (M3_MARKER_TYPE_LOCAL_PROJ_GROUP, *b"lp01"),
+        ];
+        let palette_offset = cell_bytes;
+        let palette_bytes = palette_entries.len() * 32;
+
+        // One 64-byte map action record + two 12-byte parameters (kind 9=prgr, kind 11=soun).
+        let actions_offset = palette_offset + palette_bytes;
+        let mut action_section = vec![0u8; 64 + 24];
+        action_section[0x14..0x16].copy_from_slice(&2i16.to_be_bytes()); // param_count
+        action_section[0x16..0x18].copy_from_slice(&24i16.to_be_bytes()); // param_size
+        action_section[0x18..0x1c].copy_from_slice(&0u32.to_be_bytes()); // param_offset
+        // Param 0: kind 9 (prgr), count 1, name "prgr", value "pg01"
+        action_section[64..66].copy_from_slice(&9i16.to_be_bytes());
+        action_section[66..68].copy_from_slice(&1i16.to_be_bytes());
+        action_section[68..72].copy_from_slice(b"prgr");
+        action_section[72..76].copy_from_slice(b"pg01");
+        // Param 1: kind 11 (soun), count 1, name "soun", value "sn01"
+        action_section[76..78].copy_from_slice(&11i16.to_be_bytes());
+        action_section[78..80].copy_from_slice(&1i16.to_be_bytes());
+        action_section[80..84].copy_from_slice(b"soun");
+        action_section[84..88].copy_from_slice(b"sn01");
+
+        let mut mesh_data = vec![0u8; 1024 + actions_offset + action_section.len()];
+        mesh_data[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+        mesh_data[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+        mesh_data[0x0c..0x10].copy_from_slice(&0u32.to_be_bytes());
+        mesh_data[0x10..0x14].copy_from_slice(&(cell_bytes as u32).to_be_bytes());
+        mesh_data[0x24..0x28].copy_from_slice(&(palette_entries.len() as u32).to_be_bytes());
+        mesh_data[0x28..0x2c].copy_from_slice(&(palette_offset as u32).to_be_bytes());
+        mesh_data[0x48..0x4c].copy_from_slice(b"cn01"); // conn
+        mesh_data[0x50..0x54].copy_from_slice(b"pt01"); // part (weather_tag)
+        mesh_data[0x80..0x84].copy_from_slice(&1u32.to_be_bytes()); // map action count
+        mesh_data[0x84..0x88].copy_from_slice(&(actions_offset as u32).to_be_bytes());
+        mesh_data[0x88..0x8c].copy_from_slice(&(action_section.len() as u32).to_be_bytes());
+        mesh_data[0xb0..0xb4].copy_from_slice(b"tx01"); // text (journal_text_tag)
+        mesh_data[0x1ec..0x1f0].copy_from_slice(b"ht01"); // stli (hints_stli)
+        mesh_data[0x20c..0x210].copy_from_slice(b"gr01"); // grsp
+        mesh_data[0x228..0x22c].copy_from_slice(b"jp01"); // jpeg (victory_jpeg)
+
+        for (i, &(mtype, tag_id)) in palette_entries.iter().enumerate() {
+            let base = 1024 + palette_offset + i * 32;
+            mesh_data[base..base + 2].copy_from_slice(&mtype.to_be_bytes());
+            mesh_data[base + 4..base + 8].copy_from_slice(&tag_id);
+        }
+        mesh_data[1024 + actions_offset..].copy_from_slice(&action_section);
+
+        // Ground sprites tag: slot 0 has density 0 (ignored), slot 1 has density 5 (caught).
+        let mut grsp_data = vec![0u8; 400];
+        grsp_data[0..4].copy_from_slice(b"zero");
+        grsp_data[16..18].copy_from_slice(&0u16.to_be_bytes());
+        grsp_data[100..104].copy_from_slice(b"live");
+        grsp_data[116..118].copy_from_slice(&5u16.to_be_bytes());
+
+        let mesh_key = (FourCC(*b"mesh"), FourCC(*b"m001"));
+        let grsp_key = (FourCC(*b"grsp"), FourCC(*b"gr01"));
+        let pack_tags = vec![mesh_key, grsp_key];
+        let mut pack_bytes = HashMap::new();
+        pack_bytes.insert(mesh_key, mesh_data.clone());
+        pack_bytes.insert(grsp_key, grsp_data.clone());
+
+        let effective = TagArchive::from_monolith_tags(
+            "pack",
+            vec![
+                make_tag(b"mesh", b"m001", mesh_data),
+                make_tag(b"grsp", b"gr01", grsp_data),
+            ],
+        )
+        .unwrap();
+        let m2_archive = TagArchive::from_monolith_tags(
+            "m2",
+            vec![
+                make_tag(b"scen", b"m2sc", vec![0u8; 128]),
+                make_tag(b"amso", b"m2am", vec![0u8; 64]),
+            ],
+        )
+        .unwrap();
+
+        let violations = validate_self_contained_pack_tags(
+            &pack_tags,
+            &pack_bytes,
+            &effective,
+            Some(&m2_archive),
+            |_, _| None,
+        );
+        let missing: HashSet<(FourCC, FourCC)> = violations
+            .iter()
+            .filter(|v| v.kind == BaseAssetViolationKind::MissingDependency)
+            .map(|v| (v.group, v.id))
+            .collect();
+
+        for expected in [
+            (FourCC(*b"conn"), FourCC(*b"cn01")),
+            (FourCC(*b"part"), FourCC(*b"pt01")),
+            (FourCC(*b"text"), FourCC(*b"tx01")),
+            (FourCC(*b"stli"), FourCC(*b"ht01")),
+            (FourCC(*b"jpeg"), FourCC(*b"jp01")),
+            (FourCC(*b"proj"), FourCC(*b"pr01")),
+            (FourCC(*b"lpgr"), FourCC(*b"lp01")),
+            (FourCC(*b"prgr"), FourCC(*b"pg01")),
+            (FourCC(*b"soun"), FourCC(*b"sn01")),
+            (FourCC(*b"spri"), FourCC(*b"live")),
+        ] {
+            assert!(
+                missing.contains(&expected),
+                "expected missing dependency {expected:?}, got {missing:?}"
+            );
+        }
+
+        // M2-shared scen/amso, mesh unit palettes, and zero-density grsp slots must be filtered out.
+        for filtered in [
+            (FourCC(*b"scen"), FourCC(*b"m2sc")),
+            (FourCC(*b"amso"), FourCC(*b"m2am")),
+            (FourCC(*b"unit"), FourCC(*b"m3un")),
+            (FourCC(*b"spri"), FourCC(*b"zero")),
+        ] {
+            assert!(
+                !missing.contains(&filtered),
+                "unexpected false-positive missing dependency {filtered:?}"
+            );
+        }
     }
 }

@@ -1163,22 +1163,14 @@ fn scan_tfl_enhancements_in_dir(
     }
 }
 
+use crate::tag_files::is_os_metadata_file;
+
 fn resolve_ci_dir(
     vfs: &dyn mandrake_common::VirtualFileSystem,
     parent: &Path,
     name: &str,
 ) -> Option<PathBuf> {
     mandrake_common::vfs_find_ci_child_dir(vfs, parent, name)
-}
-
-fn is_os_metadata_file(path: &str) -> bool {
-    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name == ".DS_Store"
-        || name.starts_with("._")
-        || name.eq_ignore_ascii_case("Thumbs.db")
-        || name.eq_ignore_ascii_case("desktop.ini")
 }
 
 pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCatalog {
