@@ -1495,7 +1495,7 @@ impl M3Data {
                 let proj_ammo = optional_fourcc(0x1ec);
                 let ammo_icon_tag = optional_fourcc(0x228);
                 let prgr_entrance = optional_fourcc(0x204);
-                let prgr_exit = optional_fourcc(0x208);
+                let prgr_exit = optional_fourcc(0x210);
                 let has_name_list = be_fourcc_opt(&mb, 0x3e0).is_some();
                 if let Some(obj_id) = vis.object_tag {
                     self.load_object(archive, obj_id);
@@ -1743,5 +1743,101 @@ mod tests {
             ..wrapping_i32_packets
         };
         assert_eq!(sound_header_duration_ticks(&zero_rate), 0);
+    }
+
+    #[test]
+    fn load_unit_reads_prgr_exit_at_0x210_not_lpgr_at_0x208() {
+        use mandrake_tag::archive_writer::MonolithTag;
+        use mandrake_tag::header::{SBTagHeader, encode_c_string};
+        use mandrake_tag::projectile::PROJECTILE_GROUP_DEFINITION_SIZE;
+
+        let make_tag = |tag_type: [u8; 4], tag_id: FourCC, data: Vec<u8>| MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string("synthetic"),
+                tag_type: FourCC::new(tag_type),
+                tag_id,
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data,
+        };
+
+        let mesh_id = FourCC::new(*b"test");
+        let unit_id = FourCC::new(*b"unit");
+        let mons_id = FourCC::new(*b"mons");
+        let lpgr_id = FourCC::new(*b"lpgr");
+        let exit_prgr_id = FourCC::new(*b"exit");
+
+        let mut raw_mesh = vec![0u8; M3MeshTag::HEADER_SIZE + 32 * 32 * 32];
+        raw_mesh[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+        raw_mesh[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+        raw_mesh[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+        raw_mesh[0x1c..0x20].copy_from_slice(&((32 * 32 * 32) as u32).to_be_bytes());
+
+        let mut raw_unit = vec![0u8; M3UnitTag::SIZE];
+        raw_unit[0..4].copy_from_slice(&mons_id.0);
+
+        let mut raw_mons = vec![0u8; M3MonsterVisuals::SIZE];
+        raw_mons[0x208..0x20c].copy_from_slice(&lpgr_id.0);
+        raw_mons[0x210..0x214].copy_from_slice(&exit_prgr_id.0);
+
+        let raw_prgr = vec![0u8; PROJECTILE_GROUP_DEFINITION_SIZE];
+
+        let archive = TagArchive::from_monolith_tags(
+            "synthetic",
+            vec![
+                make_tag(*b"mesh", mesh_id, raw_mesh),
+                make_tag(*b"unit", unit_id, raw_unit),
+                make_tag(*b"mons", mons_id, raw_mons),
+                make_tag(*b"prgr", lpgr_id, raw_prgr.clone()),
+                make_tag(*b"prgr", exit_prgr_id, raw_prgr),
+            ],
+        )
+        .expect("synthetic archive");
+
+        let film = M3Recording {
+            header: mandrake_rec::m3::M3RecordingHeader {
+                name: String::new(),
+                tag_type: mandrake_rec::m3::M3RecordingHeader::TAG_TYPE,
+                tag_id: mesh_id,
+                version: 3,
+                sub_version: 0,
+                commands_offset: mandrake_rec::m3::M3RecordingHeader::FIXED_HEADER_SIZE as u32,
+                end_tick: 100,
+                mode: 2,
+                game_type: 0,
+                game_options_flags: 0,
+                time_limit: 0,
+                mesh_tag_id: mesh_id,
+                difficulty: 2,
+                max_players: 16,
+                team_size: -1,
+                initial_seed: 1,
+                planning_time: 0,
+                local_player: 0,
+                timestamp: String::new(),
+                active_plugins: Vec::new(),
+                players: default_solo_players(),
+                thumbnail: None,
+                monster_initializers: Vec::new(),
+            },
+            tick_commands: Vec::new(),
+        };
+
+        let mut data = M3Data::load_from_archive(&archive, film).expect("load synthetic m3 data");
+        data.load_unit(&archive, unit_id, &mut HashSet::new());
+
+        let mons = data.monster_defs.get(&mons_id).expect("monster loaded");
+        assert_eq!(mons.prgr_exit, Some(exit_prgr_id));
+        assert!(data.prgr_defs.contains_key(&exit_prgr_id));
+        assert!(!data.prgr_defs.contains_key(&lpgr_id));
     }
 }

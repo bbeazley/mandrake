@@ -195,6 +195,32 @@ Each 1/30 s tick runs these stages in fixed order:
 `Draw { site, state }` to `M3Rng::log` when recording is enabled (`new_recording*` /
 `set_recording(true)`), allowing draw-by-draw verification and FNV-1a draw-stream hashing.
 
+### Floating point rules
+
+`mandrake-m3-sim` uses integer and fixed-point arithmetic by default, with baked 1024-step
+trigonometry tables from `mandrake_math::engine` and a pure fixed-point Q60 cosine in
+`ParticleClockState::current_density` (zero `libm` transcendentals on simulation state). Where the
+original 1.3.1 engine used IEEE-754 floating-point operations that are bit-exact across targets
+(`+`, `-`, `*`, `/`, `sqrt`, exact power-of-two scaling, and Rust `as` truncation), the sim matches
+them directly:
+
+- **Skeletal projectile launch transforms (`combat/attacks.rs`):** `f32` quaternion-to-matrix bone
+  evaluation (`eval_skeletal_bone_local`) and cross-animation blend interpolation, truncated to
+  integer world units.
+- **Animation blend decay (`monsters/animation.rs`, `projectiles/update.rs`):** `f32` per-tick
+  blend-weight step (`(-1.0f32 / 30.0f32) / blend_duration`).
+- **Formation arc and circle radii (`formations.rs`):** `f32` multiply/divide with the fixed
+  bit-pattern `TWO_PI = f32::from_bits(0x40c9_0fdb)`.
+- **Long-leg path clipping (`pathfinding.rs`):** `f64::sqrt` only when squared leg distance exceeds
+  `i32::MAX`.
+- **Presentation-only floats (`snapshot.rs`, `map_actions/queries.rs`):** fade colours, mana/frame
+  fractions, and local-light attachment offsets are output-only and never feed back into simulation
+  state.
+
+Do not introduce `libm` transcendentals (`sin`, `cos`, `tan`, `atan`, `powf`, `exp`, `log`) on
+simulation state. Any new floating-point operation reaching sim state must be plain IEEE-754
+arithmetic or integer/fixed-point math.
+
 ### Module map (`crates/mandrake-m3-sim/src/`)
 
 | Module | What it holds |

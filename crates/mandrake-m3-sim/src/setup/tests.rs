@@ -486,6 +486,24 @@ fn particle_clock_current_density_transition_pin_and_weather_dud_multiplier() {
     assert!((0x8ffe..=0x9000).contains(&rising_end.current_density()));
     assert_eq!(h, 16_392_447_602_432_487_688);
 
+    for (dur, clock) in [
+        (i16::MAX, 0),
+        (i16::MAX, i32::from(i16::MAX)),
+        (i16::MAX, i32::MIN),
+        (i16::MAX, i32::MAX),
+        (1, -5),
+    ] {
+        let extreme = ParticleClockState {
+            phase: 0,
+            clock,
+            transitioning: true,
+            transition_duration: dur,
+            start_density: 0x1000,
+            target_density: 0x9000,
+        };
+        assert!((0x1000..=0x9000).contains(&extreme.current_density()));
+    }
+
     let mut data = synthetic_m3_data(2, 0, Vec::new());
     data.particle_clock_def = Some(crate::data::ParticleClockDef {
         flags: 0,

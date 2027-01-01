@@ -242,6 +242,34 @@ pub struct ParticleClockState {
     pub target_density: u16,
 }
 
+fn cos_pi_ratio_q60(elapsed: i64, dur: i16) -> i128 {
+    const Q: u32 = 60;
+    const ONE: i128 = 1i128 << Q;
+    // pi * 2^60 rounded to nearest integer.
+    const PI_Q60: i128 = 3_622_009_729_038_561_421;
+
+    let d = i128::from(dur);
+    let period = 2 * d;
+    let mut rem = i128::from(elapsed).rem_euclid(period);
+    if rem > d {
+        rem = period - rem;
+    }
+    let negate = 2 * rem > d;
+    if negate {
+        rem = d - rem;
+    }
+    let x = (PI_Q60 * rem) / d;
+    let x2 = (x * x) >> Q;
+
+    let mut sum = ONE;
+    let mut term = ONE;
+    for k in 1..=12i128 {
+        term = -((term * x2) >> Q) / ((2 * k - 1) * (2 * k));
+        sum += term;
+    }
+    if negate { -sum } else { sum }
+}
+
 impl ParticleClockState {
     pub fn init(def: crate::data::ParticleClockDef, rng: &mut M3Rng) -> Self {
         let p0 = def.phases[0];
@@ -266,16 +294,16 @@ impl ParticleClockState {
         if !self.transitioning || self.transition_duration <= 0 {
             return self.target_density;
         }
-        let dur = f64::from(self.transition_duration);
-        let elapsed = f64::from(i32::from(self.transition_duration) - self.clock);
-        let angle = std::f64::consts::PI * elapsed / dur;
+        const ONE_Q60: i128 = 1i128 << 60;
+        let elapsed = i64::from(self.transition_duration) - i64::from(self.clock);
+        let cos_q60 = cos_pi_ratio_q60(elapsed, self.transition_duration);
         let u1 = u32::from(self.start_density);
         let u2 = u32::from(self.target_density);
         if u1 < u2 {
-            let frac = ((((1.0 - angle.cos()) * 65535.0) as i32) >> 1).clamp(0, 0xffff) as u32;
+            let frac = ((((ONE_Q60 - cos_q60) * 65535) >> 60) >> 1).clamp(0, 0xffff) as u32;
             (u1 + (((u2 - u1) * frac) >> 16)) as u16
         } else {
-            let frac = ((((angle.cos() + 1.0) * 65535.0) as i32) >> 1).clamp(0, 0xffff) as u32;
+            let frac = ((((cos_q60 + ONE_Q60) * 65535) >> 60) >> 1).clamp(0, 0xffff) as u32;
             (u2 + (((u1 - u2) * frac) >> 16)) as u16
         }
     }
