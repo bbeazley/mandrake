@@ -195,41 +195,41 @@ impl EngineWorld {
         let threshold = i32::from(def.object_threshold);
         let resists_healing = def.flags & 0x2_0000 != 0;
         let f = damage.flags;
-        let ecx = f & 0x10 != 0 && m[5] != 0;
-        let esi = f & 0x8000 != 0 && m[8] != 0;
-        let edi = f & 0x20 != 0;
-        let out = |lethal: bool, dealt: i32, r10: bool, r11: bool| DamageResult {
+        let paralyzes = f & 0x10 != 0 && m[5] != 0;
+        let confuses = f & 0x8000 != 0 && m[8] != 0;
+        let forces_flinch = f & 0x20 != 0;
+        let out = |lethal: bool, dealt: i32, converts: bool, blocked: bool| DamageResult {
             lethal,
-            flags: u32::from(ecx)
-                | (u32::from(r11) << 1)
-                | (u32::from(esi) << 2)
-                | (u32::from(edi) << 3)
-                | (u32::from(r10) << 4),
+            flags: u32::from(paralyzes)
+                | (u32::from(blocked) << 1)
+                | (u32::from(confuses) << 2)
+                | (u32::from(forces_flinch) << 3)
+                | (u32::from(converts) << 4),
             dealt,
         };
         let t = damage.damage_type as u16;
         let scaled = |w: i16| (i32::from(w) * amount) >> 8;
-        let mut r10 = true;
-        let mut r11 = false;
+        let mut converts = true;
+        let mut blocked = false;
         let d = match t {
             0 => Some(scaled(m[2])),
             1 | 9 => Some(scaled(m[4])),
             8 => Some(scaled(m[3])),
             10 => Some(scaled(m[7])),
             11 => {
-                r10 = m[8] != 0;
+                converts = m[8] != 0;
                 None
             }
             _ => {
-                r11 = rng.draw(draw_site::DAMAGE_MONSTER_OBJECT_CHANCE) < chance;
+                blocked = rng.draw(draw_site::DAMAGE_MONSTER_OBJECT_CHANCE) < chance;
                 if amount == 0 {
-                    r10 = false;
+                    converts = false;
                     None
                 } else {
                     let d = scaled(m[usize::from((f >> 3) & 1)]);
                     if d == 0 {
-                        r10 = false;
-                        r11 = true;
+                        converts = false;
+                        blocked = true;
                         None
                     } else {
                         Some(d)
@@ -238,12 +238,16 @@ impl EngineWorld {
             }
         };
         let d = match d {
-            None if threshold >= 0 => return Ok(out(false, 0, r10, true)),
+            None if threshold >= 0 => return Ok(out(false, 0, converts, true)),
             None => 0,
             Some(d) => {
                 if d > threshold || d < 0 {
-                    let heal = if d > threshold { r10 && d < 0 } else { r10 };
-                    r10 = false;
+                    let heal = if d > threshold {
+                        converts && d < 0
+                    } else {
+                        converts
+                    };
+                    converts = false;
                     if heal && resists_healing {
                         return Ok(out(false, 0, false, true));
                     }
@@ -253,8 +257,8 @@ impl EngineWorld {
                 d
             }
         };
-        if r11 {
-            return Ok(out(false, 0, r10, true));
+        if blocked {
+            return Ok(out(false, 0, converts, true));
         }
         let o = &mut self.monsters[i].object;
         let hp = i32::from(o.vitality as i16);
@@ -270,7 +274,7 @@ impl EngineWorld {
             o.max_vitality = max;
         }
         let new = hp - d;
-        let (lethal, mut ebp) = if 0xffff - d <= 0x1fffe {
+        let (lethal, mut vitality) = if 0xffff - d <= 0x1fffe {
             if new < 0 {
                 (true, 0)
             } else {
@@ -280,13 +284,13 @@ impl EngineWorld {
         } else {
             (false, 0x7fff)
         };
-        o.vitality = ebp;
+        o.vitality = vitality;
         let max = o.max_vitality as i16 as i32;
-        if max < ebp {
-            ebp = max;
-            o.vitality = ebp;
+        if max < vitality {
+            vitality = max;
+            o.vitality = vitality;
         }
-        Ok(out(lethal, d, r10, false))
+        Ok(out(lethal, d, converts, false))
     }
 }
 

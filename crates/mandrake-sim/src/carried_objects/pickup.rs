@@ -533,7 +533,7 @@ impl EngineWorld {
         let gameplay = self.formation_globals.gameplay_version;
         let held = self
             .recharge_target(m, projectile)?
-            .expect("could_pick_up's sub_50f2f0 found it");
+            .expect("could_pick_up verified a recharge target");
         let target = self
             .projectiles
             .iter()
@@ -543,7 +543,7 @@ impl EngineWorld {
         let (max, base, delta) = {
             let (_, a) = self
                 .artifact_of(target_definition)?
-                .expect("sub_50f2f0's artifact");
+                .expect("recharge target has an artifact definition");
             (
                 i32::from(a.max_charges()),
                 i32::from(be_i16(a.0, 0x0a)),

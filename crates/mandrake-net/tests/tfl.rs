@@ -428,7 +428,7 @@ fn a_tfl_game_heartbeats_after_more_than_3_ticks() {
 }
 
 #[test]
-fn the_player_byte_maps_as_0x451570() {
+fn player_byte_maps_to_expected_slot() {
     let order = [3, 1, -1];
     assert_eq!(tfl::player_index(&order, 3), 0);
     assert_eq!(tfl::player_index(&order, 1), 1);

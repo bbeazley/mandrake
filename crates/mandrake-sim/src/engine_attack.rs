@@ -905,7 +905,7 @@ impl<'r> WorldHooks<'_, 'r> {
         let Some(mut atk) = self.world.attack_definition(i, a)? else {
             return Err(Unmodelled::new(
                 draw_site::ATTACK_WITHOUT_ATTACKS,
-                format!("monster {id}: sub_51c420 without attacks"),
+                format!("monster {id}: attack_inner without attacks"),
             ));
         };
         let def = AttackMonsterDef::of(
@@ -913,7 +913,7 @@ impl<'r> WorldHooks<'_, 'r> {
         );
         let c = self.world.combat(i);
         let m = &self.world.monsters[i];
-        let mut ebp = (m.flags & 8 != 0 && c.target == i as i16) || atk.flags & 0x40 != 0;
+        let mut self_targeted = (m.flags & 8 != 0 && c.target == i as i16) || atk.flags & 0x40 != 0;
         if m.flags_8 & 4 != 0 {
             let m = &mut self.world.monsters[i];
             m.object.flags &= 0xcfdf_ffff;
@@ -932,9 +932,9 @@ impl<'r> WorldHooks<'_, 'r> {
             .attack_projectile(&atk)?
             .map(|(p, _)| AttackProjectile::of(p));
         let mut result;
-        if proj.is_none() || ebp {
+        if proj.is_none() || self_targeted {
             self.world.monsters[i].flags &= !0x8000;
-            ebp = true;
+            self_targeted = true;
             result = true;
         } else if mode != 0 || m.flags & 0x18 != 0 {
             result = false;
@@ -964,7 +964,7 @@ impl<'r> WorldHooks<'_, 'r> {
         let kp: [i32; 3];
         let flags = self.world.monsters[i].flags;
         let next;
-        if mode == 2 || ebp || flags & 0x18 == 0 {
+        if mode == 2 || self_targeted || flags & 0x18 == 0 {
             facing = mv.desired_facing;
             self.world.monsters[i].flags |= 0x1000;
             let s = if mode == 0 {
@@ -1044,7 +1044,7 @@ impl<'r> WorldHooks<'_, 'r> {
                     y += i32::from(v[1]) * lead;
                 }
             }
-            let p = proj.expect("a projectile without ebp");
+            let p = proj.expect("ranged attack requires a projectile");
             if p.flags & 0x100_0000 != 0 && flags & 8 != 0 {
                 if mode == 1 {
                     if flags & 0x8000 != 0 && c.aim.0 != 0 && c.aim.1 != 0 {
@@ -1156,7 +1156,7 @@ impl<'r> WorldHooks<'_, 'r> {
                 Ok(false)
             }
             Next::Chosen => {
-                if ebp {
+                if self_targeted {
                     facing = mv.facing;
                 } else if let Some(p) = proj.filter(|p| p.flags & 0x2000 == 0)
                     && !self.ranged_line_of_fire(mv, &atk, p, kp, q, elevation)?
@@ -1170,8 +1170,8 @@ impl<'r> WorldHooks<'_, 'r> {
                 c.flight_time = flight_time;
                 c.elevation = elevation;
                 mv.set_mode(MoveMode::Aiming, ModeState::Value(a as i8), self)?;
-                let r12 = self.recover_unless_deleted(mv, &atk, def)?;
-                self.attack_tail(mv, &atk, result, r12, false)
+                let recovered = self.recover_unless_deleted(mv, &atk, def)?;
+                self.attack_tail(mv, &atk, result, recovered, false)
             }
             Next::ReleaseStored | Next::Release => {
                 if matches!(next, Next::ReleaseStored) {
@@ -1179,16 +1179,23 @@ impl<'r> WorldHooks<'_, 'r> {
                     facing = mv.desired_facing;
                     result = true;
                 }
-                let launched =
-                    self.release(mv, mode, &atk, def, proj, ebp, (q, kp, facing, elevation))?;
+                let launched = self.release(
+                    mv,
+                    mode,
+                    &atk,
+                    def,
+                    proj,
+                    self_targeted,
+                    (q, kp, facing, elevation),
+                )?;
                 let m = &mut self.world.monsters[i];
                 if m.flags_8 & 0x4_0000 != 0 && launched {
                     m.flags &= !0x19;
                     m.flags_8 &= !0x4_0000;
                     m.flags |= 0x1022;
                 }
-                let r12 = self.recover_unless_deleted(mv, &atk, def)?;
-                self.attack_tail(mv, &atk, result, r12, launched)
+                let recovered = self.recover_unless_deleted(mv, &atk, def)?;
+                self.attack_tail(mv, &atk, result, recovered, launched)
             }
         }
     }
@@ -1618,10 +1625,10 @@ impl<'r> WorldHooks<'_, 'r> {
         atk: &crate::attack_ai::AttackDefinition,
         def: AttackMonsterDef,
         proj: Option<AttackProjectile>,
-        ebp: bool,
+        self_targeted: bool,
         (q, kp, facing, elevation): ([i32; 3], [i32; 3], u16, u16),
     ) -> Result<bool, Unmodelled> {
-        let not_ebp = !ebp;
+        let not_self_targeted = !self_targeted;
         let i = self.monster;
         let id = self.world.monsters[i].identifier;
         self.world.combat_mut(i).aim = (0, 0);
@@ -1646,10 +1653,10 @@ impl<'r> WorldHooks<'_, 'r> {
         let mut target: i16 = -1;
         if mode != 2 && flags & 0x8000 == 0 {
             let t = if flags & 0x18 == 8 { c.target } else { -1 };
-            target = if ebp { i as i16 } else { t };
+            target = if self_targeted { i as i16 } else { t };
             if let Some(p) = proj
                 && p.flags & 0x2000 != 0
-                && not_ebp
+                && not_self_targeted
                 && flags & 0x10 == 0
                 && c.target != -1
                 && self.world.monsters[c.target as usize].identifier != 0
@@ -1920,7 +1927,7 @@ impl<'r> WorldHooks<'_, 'r> {
         if !self.finish(mv)? {
             return Err(Unmodelled::new(
                 draw_site::FINISH_ACTION_NO_MODEL,
-                "sub_5178b0 without the engine model",
+                "finish_action without the engine model",
             ));
         }
         Ok(())
@@ -2062,7 +2069,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hit_reaction_and_the_block_end_in_sub_511b30() {
+    fn hit_reaction_and_block_end_in_finish_action() {
         use crate::engine_move::MoveMode;
         let start = |mode: MoveMode, anim_flags: u8, anim_state: u8| {
             let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));

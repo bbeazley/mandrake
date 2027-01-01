@@ -929,20 +929,20 @@ impl WorldHooks<'_, '_> {
         let i = self.monster;
         let own = crate::attack_ai::Own::of(mv);
         let w = &mut *self.world;
-        let r8 = w.target_distance(i, &own)?;
+        let target_dist = w.target_distance(i, &own)?;
         w.monsters[i].flags_8 &= !0x4_0000;
-        let r14 = w.walk_for_attack(i, mv)?;
+        let walk_result = w.walk_for_attack(i, mv)?;
         let m = &w.monsters[i];
         let id = m.identifier;
         let own_target = w.combat(i).target == i as i16;
         let mut point;
-        let mut edx = false;
+        let mut facing_away = false;
         if m.flags & 0x10 != 0 {
             point = w.combat(i).location;
             crate::attack_ai::log_location_attack(|| crate::attack_ai::LocationAttackRun::Leg {
                 monster: i,
                 point,
-                r14,
+                walk_result,
             });
         } else {
             let t = usize::try_from(w.combat(i).target).map_err(|_| {
@@ -977,11 +977,11 @@ impl WorldHooks<'_, '_> {
                             )
                         })?
                 };
-                edx = angular_difference(mv.desired_facing, tf) > 0x3fff;
+                facing_away = angular_difference(mv.desired_facing, tf) > 0x3fff;
             }
         }
         if matches!(w.monsters[i].anim_state, 0x12 | 0x13) {
-            w.distance_gait(i, r8);
+            w.distance_gait(i, target_dist);
         }
         let m = &w.monsters[i];
         let def = &w.monster_definitions[m.definition];
@@ -991,7 +991,7 @@ impl WorldHooks<'_, '_> {
         let (w70, w78) = (i32::from(def.engage_distance), i32::from(def.vision));
         let mut flags = m.flags;
         let mut mode = 4u8;
-        if r14 < 0 && flags & 0x8000_0000 == 0 {
+        if walk_result < 0 && flags & 0x8000_0000 == 0 {
             point = self.world.generate_point_of_retreat(i, Some(point))?.1;
             flags |= 0x10_0000;
         } else {
@@ -1002,18 +1002,19 @@ impl WorldHooks<'_, '_> {
                 }
             }
             let mut melee_test = true;
-            if r14 >= 0 {
-                if r14 == 0 && class == 1 && !(flags & 0x1_0000 != 0 && !edx) {
+            if walk_result >= 0 {
+                if walk_result == 0 && class == 1 && !(flags & 0x1_0000 != 0 && !facing_away) {
                     mode = 6;
                 }
                 if flags & 4 == 0 && class == 1 {
-                    if r8 > w70 || b199 & 0x40 == 0 {
+                    if target_dist > w70 || b199 & 0x40 == 0 {
                         mode = 6;
                     }
                     melee_test = false;
                 }
             }
-            if melee_test && class == 0 && b198 & 0x40 != 0 && r8 >= w78 && flags & 4 == 0 {
+            if melee_test && class == 0 && b198 & 0x40 != 0 && target_dist >= w78 && flags & 4 == 0
+            {
                 mode = 6;
             }
             if flags & 0x8_0000 != 0 {

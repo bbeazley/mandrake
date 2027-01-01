@@ -186,10 +186,7 @@ impl ControlProc for ColorPicker {
         let mut cache = self.wheel_cache.borrow_mut();
         let pixels = match cache.as_ref() {
             Some((cached_value, pixels)) if *cached_value == value => pixels,
-            _ => {
-                *cache = Some((value, rasterize_wheel(self.wheel, value)));
-                &cache.as_ref().unwrap().1
-            }
+            _ => &cache.insert((value, rasterize_wheel(self.wheel, value))).1,
         };
         if let Some(m3) = &self.m3 {
             let swatch_px = pixel([self.color[0], self.color[1], self.color[2]]);
@@ -294,7 +291,7 @@ mod tests {
     use super::*;
     use mandrake_common::FourCC;
 
-    fn pre_myth_951_isqrt(v: u32) -> i32 {
+    fn float_reference_isqrt(v: u32) -> i32 {
         let v = u64::from(v);
         let mut r = (v as f64).sqrt() as u64;
         while r * r > v {
@@ -317,7 +314,7 @@ mod tests {
                 .flat_map(|v| [v.wrapping_sub(1), v, v + 1])
             {
                 if let Ok(v) = u32::try_from(v) {
-                    assert_eq!(isqrt(v) as i32, pre_myth_951_isqrt(v), "isqrt({v})");
+                    assert_eq!(isqrt(v) as i32, float_reference_isqrt(v), "isqrt({v})");
                 }
             }
         }
@@ -332,7 +329,7 @@ mod tests {
                 s.spawn(move || {
                     for v in (t..=u64::from(u32::MAX)).step_by(threads as usize) {
                         let v = v as u32;
-                        assert_eq!(isqrt(v) as i32, pre_myth_951_isqrt(v), "isqrt({v})");
+                        assert_eq!(isqrt(v) as i32, float_reference_isqrt(v), "isqrt({v})");
                     }
                 });
             }

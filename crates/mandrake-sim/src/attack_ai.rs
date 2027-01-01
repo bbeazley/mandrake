@@ -530,7 +530,7 @@ impl crate::engine_rng::EngineWorld {
             if load {
                 return Err(Unmodelled::new(
                     draw_site::SHARE_TARGETS_LOAD_PATH,
-                    "sub_5087d0: the load path (every target distance wrapped)",
+                    "share_targets: the load path (every target distance wrapped)",
                 ));
             }
         }
@@ -553,7 +553,7 @@ impl crate::engine_rng::EngineWorld {
                 let Some((k, _)) = best else {
                     return Err(Unmodelled::new(
                         draw_site::SHARE_TARGETS_NO_FREE_ATTACKER,
-                        "sub_5087d0: a pass without a free attacker",
+                        "share_targets: a pass without a free attacker",
                     ));
                 };
                 self.target_monster(attackers[k], flags, targets[j] as i16)?;
@@ -735,7 +735,7 @@ pub enum LocationAttackRun {
     Leg {
         monster: usize,
         point: (i32, i32),
-        r14: i32,
+        walk_result: i32,
     },
     Attack {
         monster: usize,
@@ -1448,7 +1448,7 @@ impl crate::engine_rng::EngineWorld {
             let t = tgt.ok_or_else(|| {
                 Unmodelled::new(
                     draw_site::FIND_TARGET_MODE_2_NONE,
-                    format!("sub_515180 mode 2 of {} without a target", m.identifier),
+                    format!("find_target mode 2 of {} without a target", m.identifier),
                 )
             })?;
             self.position_of(i, own, t)
@@ -1857,37 +1857,41 @@ impl crate::engine_rng::EngineWorld {
         selection: &[usize],
         target: usize,
         flags: u16,
-        ecx: bool,
-        r8: bool,
+        spread_enemies: bool,
+        force_target: bool,
     ) -> (u16, Vec<usize>) {
         let mut f = flags;
-        let mut r9 = f & 0x80 == 0 && selection.len() > 2;
+        let mut should_spread = f & 0x80 == 0 && selection.len() > 2;
         if f & 1 != 0 {
             f |= 0x20;
         }
-        if !ecx {
+        if !spread_enemies {
             for &a in selection {
                 let d = &self.monster_definitions[self.monsters[a].definition];
                 if d.ai.class == 1 {
-                    r9 = false;
+                    should_spread = false;
                     if f & 0x80 != 0 {
                         f |= 1;
                     }
                 }
             }
         }
-        if !r9 {
+        if !should_spread {
             return (f, vec![target]);
         }
         let tdef = &self.monster_definitions[self.monsters[target].definition];
         let bit19 = (tdef.flags >> 19) & 1;
-        let (player, owner_mode) = if r8 { (self.local_player, 1) } else { (-1, 3) };
-        let spread = if ecx {
+        let (player, owner_mode) = if force_target {
+            (self.local_player, 1)
+        } else {
+            (-1, 3)
+        };
+        let spread = if spread_enemies {
             TargetSpread {
                 player,
                 owner_mode,
                 team: self.monsters[selection[0]].team,
-                team_mode: if r8 { 3 } else { 2 },
+                team_mode: if force_target { 3 } else { 2 },
                 collection: None,
                 collection_mode: 3,
                 bit19,
@@ -1897,7 +1901,7 @@ impl crate::engine_rng::EngineWorld {
                 player,
                 owner_mode,
                 team: self.monsters[target].team,
-                team_mode: if r8 { 3 } else { 0 },
+                team_mode: if force_target { 3 } else { 0 },
                 collection: Some(definition_collection(tdef)),
                 collection_mode: 0,
                 bit19,
@@ -1943,7 +1947,7 @@ impl crate::engine_rng::EngineWorld {
                 1 if same => return false,
                 _ => {}
             }
-            let ebx = (d.flags >> 19) & 1 == s.bit19;
+            let same_bit19 = (d.flags >> 19) & 1 == s.bit19;
             if m.flags_8 & 0x1000 != 0 && orig.flags_8 & 0x1000 == 0 {
                 return false;
             }
@@ -1953,7 +1957,7 @@ impl crate::engine_rng::EngineWorld {
             {
                 return false;
             }
-            ebx
+            same_bit19
         };
         let mut list = vec![target];
         let mut i = 0;

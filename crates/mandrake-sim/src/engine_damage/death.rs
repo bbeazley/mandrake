@@ -84,7 +84,7 @@ pub(super) fn drop_ammunition(
             let Some(shape) = w.projectile_mut(record).and_then(|p| p.shape.as_mut()) else {
                 return Err(Unmodelled::new(
                     draw_site::DROP_AMMUNITION_NO_OBJECT,
-                    format!("sub_50e840: record {record} has no object"),
+                    format!("drop_ammunition: record {record} has no object"),
                 ));
             };
             shape.charges = 1;
@@ -400,7 +400,9 @@ impl crate::Simulation {
         let Some(projectile) = w.held_projectile(carried) else {
             return Err(Unmodelled::new(
                 draw_site::HELD_OBJECT_NOT_AT_REST,
-                format!("sub_50e950: {victim} holds object {carried}, not a projectile at rest"),
+                format!(
+                    "held_object_drops: {victim} holds object {carried}, not a projectile at rest"
+                ),
             ));
         };
         let mons_flags = mons_flags(&w.monster_definitions[m.definition].ai.raw);
@@ -640,7 +642,7 @@ impl WorldHooks<'_, '_> {
         let Some(projectile) = w.held_projectile(carried) else {
             return Err(Unmodelled::new(
                 draw_site::HELD_OBJECT_NOT_AT_REST,
-                format!("sub_50e950: {id} holds object {carried}, not a projectile at rest"),
+                format!("held_object_drops: {id} holds object {carried}, not a projectile at rest"),
             ));
         };
         let mons_flags = mons_flags(&w.monster_definitions[w.monsters[v].definition].ai.raw);

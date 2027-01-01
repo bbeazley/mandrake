@@ -97,7 +97,12 @@ impl GameState {
         }
     }
 
-    pub fn end_game(&mut self, edi: i32, tick: i32, options: &mut u32) -> Result<(), Unmodelled> {
+    pub fn end_game(
+        &mut self,
+        immediate: i32,
+        tick: i32,
+        options: &mut u32,
+    ) -> Result<(), Unmodelled> {
         if self.flags & FLAG_END_SUSPENDED != 0 {
             self.flags |= FLAG_END_REQUESTED;
             if self.state < 4 {
@@ -114,7 +119,7 @@ impl GameState {
         self.end_tick = tick;
         if self.state < 5 {
             self.state = 5;
-            self.timer = if edi == 0 { 300 } else { 1 };
+            self.timer = if immediate == 0 { 300 } else { 1 };
             self.game_sound_requests.push(GAME_SOUND_GAME_OVER);
         }
         r
