@@ -703,7 +703,7 @@ fn overlay_shaders_preserve_single_srgb_across_unorm_and_srgb_targets() {
             state: 0,
             segments: 4,
         };
-        let mut rng = mandrake_m3_render::LocalRng::new(7);
+        let mut rng = mandrake_view::m3::LocalRng::new(7);
         ligh.update(
             &device,
             &queue,

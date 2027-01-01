@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::tree_sway::SkmdSwayMesh;
 use mandrake_m3_render::{M3GpuStaticPart, M3ModelRenderer};
 pub(super) use mandrake_m3_render::{TxstBindGroupCache, upload_skmd_part_pose};
 use mandrake_m3_sim::{M3MonsterSnapshot, M3ProjectileSnapshot};
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::{SkanTag, SkmdTag};
+use mandrake_view::m3::tree_sway::SkmdSwayMesh;
 use mandrake_view::m3::{
     PreparedSkmdPart, RagdollRig, SkanPoseBlend, resolve_skan_state_anim,
     skan_animation_frame_count,

@@ -1,13 +1,6 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::lpgr::{LPGR_FLAG_HAS_DURATION, LPGR_FLAG_HAS_LIFESPAN};
-use mandrake_m3_render::{
-    LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LocalRng, LpgrDef, LpgrGroup,
-    M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, PhysDef, SpriDef,
-};
-#[cfg(test)]
-use mandrake_m3_render::{LPGR_FLAG_DIES_BELOW_SURFACE, LPGR_FLAG_DIES_WHEN_EMPTY};
 use mandrake_m3_sim::M3SimSnapshot;
 use mandrake_render::{
     BillboardRenderer, RenderPipelineConfig, TextureAtlas, create_atlas_from_images_with_offsets,
@@ -15,6 +8,13 @@ use mandrake_render::{
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::{LoliTag, TxstTag};
 use mandrake_view::billboard::BillboardInstance;
+use mandrake_view::m3::lpgr::{LPGR_FLAG_HAS_DURATION, LPGR_FLAG_HAS_LIFESPAN};
+use mandrake_view::m3::{
+    LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LocalRng, LpgrDef, LpgrGroup,
+    M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, PhysDef, SpriDef,
+};
+#[cfg(test)]
+use mandrake_view::m3::{LPGR_FLAG_DIES_BELOW_SURFACE, LPGR_FLAG_DIES_WHEN_EMPTY};
 
 use super::enhanced_fire::{EnhancedFireSink, GroundFireMotionState, collect_lpgr_enhanced_fire};
 use super::map::tag_data;

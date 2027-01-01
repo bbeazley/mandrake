@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::tree_sway::TreeSwayInstance;
 use mandrake_m3_render::{M3ModelUniforms, M3ShadowMapUniforms};
 use mandrake_m3_sim::{M3ProjectileSnapshot, M3ScenerySnapshot};
 use mandrake_render::PointLight;
+use mandrake_view::m3::tree_sway::TreeSwayInstance;
 use mandrake_view::m3::{M3GlobalLight, m3_bone_matrix_yup, m3_mat4_mul};
 
 use super::super::effects::{DynamicBoneEffect, DynamicEffectOwner, LpgrChainInfo};

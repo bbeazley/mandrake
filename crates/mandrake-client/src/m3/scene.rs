@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::tree_sway::{ExplosionWaveInput, ExplosionWaveSlice, ExplosionWaveTracker};
 use mandrake_m3_render::{
     FireSparkInstance, FireVolumeInstance, GroundFireCardInstance, M3DetailRenderer,
     M3DynamicVertexBuffer, M3EnhancedFireRenderer, M3GroundMarkerRenderer, M3InstanceBuffer,
@@ -18,6 +17,7 @@ use mandrake_tag::TagArchive;
 use mandrake_tag::m3::TxstTag;
 use mandrake_tag::media::MediaDefinition;
 use mandrake_tag::mesh::MeshFog;
+use mandrake_view::m3::tree_sway::{ExplosionWaveInput, ExplosionWaveSlice, ExplosionWaveTracker};
 use mandrake_view::m3::{
     M3LocalLightParams, M3WaterParams, build_m3_detail_map, build_m3_landscape_rgba,
     build_m3_terrain_lightmap_rgba, extract_m3_water_textures, skan_animation_frame_count,

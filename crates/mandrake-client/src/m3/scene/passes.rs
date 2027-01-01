@@ -302,7 +302,7 @@ impl M3GpuScene {
                 self.next_detached_seed = self.next_detached_seed.wrapping_add(1);
                 let target_bounds =
                     ev.target_bounds
-                        .map(|tb| mandrake_m3_render::LpgrTargetBounds {
+                        .map(|tb| mandrake_view::m3::LpgrTargetBounds {
                             origin_fixed: tb.origin,
                             radius: tb.radius,
                             min_z: tb.min_z,

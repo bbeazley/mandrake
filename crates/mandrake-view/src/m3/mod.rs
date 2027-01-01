@@ -1,19 +1,25 @@
 mod grsp;
 mod lighting;
+pub mod lpgr;
 mod math;
 mod ragdoll;
 mod skinning;
 mod terrain;
+pub mod tree_sway;
 mod water;
 
 pub use grsp::*;
 pub use lighting::*;
+pub use lpgr::*;
 pub use math::{
     m3_bone_matrix_yup, m3_mat4_mul, m3_model_matrix, m3_model_matrix_angles, m3_model_matrix_ypr,
 };
 pub use ragdoll::*;
 pub use skinning::*;
 pub use terrain::*;
+pub use tree_sway::{
+    ExplosionWaveInput, ExplosionWaveSlice, ExplosionWaveTracker, SkmdSwayMesh, TreeSwayInstance,
+};
 pub use water::*;
 
 const MAX_M3_LANDSCAPE_BYTES: usize = 256 * 1024 * 1024;

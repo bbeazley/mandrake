@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
+use crate::model::ModelVertex;
 use mandrake_tag::m3::SkmdPart;
-use mandrake_view::model::ModelVertex;
 
 pub type Mat4Cols = [[f32; 4]; 4];
 

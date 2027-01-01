@@ -2,7 +2,6 @@ pub mod detail;
 pub mod enhanced_fire;
 pub mod ground_marker;
 pub mod lightning;
-pub mod lpgr;
 pub mod model;
 pub mod point_shadow;
 pub mod selection;
@@ -10,7 +9,6 @@ pub mod shadow_map;
 pub mod skmd_assets;
 pub mod terrain_stain;
 pub mod textures;
-pub mod tree_sway;
 pub(crate) mod util;
 pub mod water;
 
@@ -38,12 +36,6 @@ pub use ground_marker::{
 pub use lightning::{
     M3LightningBoltDraw, M3LightningDef, M3LightningRenderer, M3LightningTextureSlot,
     M3LightningVertex, build_lightning_vertices, build_lightning_vertices_into,
-};
-pub use lpgr::{
-    LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LPGR_FLAG_DIES_BELOW_SURFACE, LPGR_FLAG_DIES_WHEN_EMPTY,
-    LPGR_FLAG_RADIAL_ROTATION, LPGR_FLAG_USE_OWNER_COLOR, LocalRng, LpgrDef, LpgrGroup,
-    LpgrGroupState, LpgrParticle, LpgrTargetBounds, M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, PhysDef,
-    SpriAnimDef, SpriDef, SpriLayerDef,
 };
 pub use model::{
     M3DynamicVertexBuffer, M3GpuStaticPart, M3InstanceBuffer, M3InstancedBatch, M3LightUniforms,

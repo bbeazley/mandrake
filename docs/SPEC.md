@@ -251,8 +251,9 @@ excluding virtual bots (`metaserver`). See [server.md](server.md) and [client.md
 (`camera`, `ObserverController`), the CPU-shaded landscape texels (`landscape`), sprite quads, view
 selection and the original draw order (`billboard`), selection frames and bars (`selection`), view
 regions, water behaviour (`media`), model surface rules, the `InterfacePicture` data that
-dialogs produce, and Myth III's GPU-free skeletal skinning, lighting, terrain, water, and ground
-sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth3.md](myth3.md).
+dialogs produce, and Myth III's GPU-free skeletal skinning, lighting, terrain, water, ground
+sprite scatter, local projectile group particle simulation (`lpgr`), and wind-driven tree sway
+(`tree_sway`) (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth3.md](myth3.md).
 
 **mandrake-render**: the wgpu renderer.
 - Renderers: `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `OverlayRenderer`, `FireShading`
@@ -286,7 +287,7 @@ built on `mandrake-common`, `mandrake-render`, `mandrake-tag`, and `mandrake-vie
 - `M3WaterRenderer` (multi-layer scrolling/wobbling water),
 - `M3EnhancedFireRenderer` (`--fire enhanced` HDR ground fire, volumetric flames/explosions, sparks, and bloom),
 - `M3LightningRenderer`, `M3SelectionRenderer`, `M3GroundMarkerRenderer`, `M3TerrainStainSurface`,
-  `skmd_assets`, `textures`, `lpgr`, and `tree_sway`.
+  `skmd_assets`, and `textures`.
 
 See [myth3.md](myth3.md).
 

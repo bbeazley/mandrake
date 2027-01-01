@@ -1,11 +1,9 @@
-use mandrake_m3_render::{
-    M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, decode_txst_m3_spri_rgba_at, tag_data,
-};
+use mandrake_m3_render::{decode_txst_m3_spri_rgba_at, tag_data};
 use mandrake_render::{BillboardRenderer, TextureAtlas, create_atlas_from_images_with_offsets};
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::{GrspTag, M3MeshTag, SpriTag};
 use mandrake_view::billboard::BillboardInstance;
-use mandrake_view::m3::scatter_grsp_slot;
+use mandrake_view::m3::{M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, scatter_grsp_slot};
 
 use super::MAX_EDITOR_GRSP_INSTANCES;
 

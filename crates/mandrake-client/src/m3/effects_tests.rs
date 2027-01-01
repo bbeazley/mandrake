@@ -363,16 +363,16 @@ fn grsp_weather_rain_and_static_lpgr_propagate_multi_layer_and_multi_shard_dispa
     assert!(grsp_shards.contains(&0) && grsp_shards.contains(&1));
 
     let rain_spri = CachedSpri {
-        def: mandrake_m3_render::SpriDef {
+        def: mandrake_view::m3::SpriDef {
             layers: vec![
-                mandrake_m3_render::SpriLayerDef {
+                mandrake_view::m3::SpriLayerDef {
                     base_size: [0.1, 0.2],
                     anchor: [0.5, 0.5],
                     texture_stack: None,
                     stack_index: 0,
                     texture_index: 0,
                 },
-                mandrake_m3_render::SpriLayerDef {
+                mandrake_view::m3::SpriLayerDef {
                     base_size: [0.1, 0.2],
                     anchor: [0.5, 0.5],
                     texture_stack: None,
@@ -380,7 +380,7 @@ fn grsp_weather_rain_and_static_lpgr_propagate_multi_layer_and_multi_shard_dispa
                     texture_index: 1,
                 },
             ],
-            anims: vec![mandrake_m3_render::SpriAnimDef {
+            anims: vec![mandrake_view::m3::SpriAnimDef {
                 weight: 1,
                 loop_count: 0,
                 flags: 0,

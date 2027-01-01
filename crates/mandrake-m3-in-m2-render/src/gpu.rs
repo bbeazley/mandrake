@@ -4,7 +4,6 @@ use std::sync::Mutex;
 
 use mandrake_common::{FourCC, LocalRandom};
 use mandrake_m3_in_m2::M3InM2Map;
-use mandrake_m3_render::tree_sway::{SkmdSwayMesh, TreeSwayInstance};
 use mandrake_m3_render::{
     M3DetailRenderer, M3GpuStaticPart, M3InstanceBuffer, M3InstancedBatch, M3ModelRenderer,
     M3ModelUniforms, M3WaterRenderer, TxstBindGroupCache, load_m3_mesh_envmap_rgba,
@@ -23,6 +22,7 @@ use mandrake_view::billboard::{
 };
 use mandrake_view::camera::Camera;
 use mandrake_view::landscape::{OverlayMode, PixelRect, ShadeOverlay};
+use mandrake_view::m3::tree_sway::{SkmdSwayMesh, TreeSwayInstance};
 use mandrake_view::m3::{
     M3WaterParams, PreparedSkmdPart, SkanPoseBlend, build_m3_detail_map, extract_m3_water_textures,
     m3_model_matrix, resolve_skan_state_anim,

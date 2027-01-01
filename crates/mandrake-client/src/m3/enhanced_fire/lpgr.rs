@@ -2,10 +2,11 @@ use std::f32::consts::{PI, TAU};
 
 use mandrake_common::FourCC;
 use mandrake_m3_render::{
-    EnhancedFireKind, FireSparkInstance, FireVolumeInstance, GroundFireCardInstance, LpgrGroup,
-    LpgrGroupState, SpriDef, VOLUME_KIND_EXPLOSION, VOLUME_KIND_FIREBALL, VOLUME_KIND_FLAME,
-    VOLUME_KIND_MAGIC_BLAST, VOLUME_KIND_SMOKE, classify_fire_sprite,
+    EnhancedFireKind, FireSparkInstance, FireVolumeInstance, GroundFireCardInstance,
+    VOLUME_KIND_EXPLOSION, VOLUME_KIND_FIREBALL, VOLUME_KIND_FLAME, VOLUME_KIND_MAGIC_BLAST,
+    VOLUME_KIND_SMOKE, classify_fire_sprite,
 };
+use mandrake_view::m3::{LpgrGroup, LpgrGroupState, SpriDef};
 
 use crate::fire_fx::{add3, hash_f32, len3, normalize3, scale3, smoothstep_f32};
 

@@ -1,6 +1,6 @@
 use mandrake_m3_render::M3ModelUniforms;
-use mandrake_m3_render::tree_sway::{ExplosionWaveInput, TreeSwayInstance};
 use mandrake_m3_sim::M3SimSnapshot;
+use mandrake_view::m3::tree_sway::{ExplosionWaveInput, TreeSwayInstance};
 use mandrake_view::m3::{
     SkanPoseBlend, m3_model_matrix_angles, m3_model_matrix_ypr, skan_animation_frame_count,
 };

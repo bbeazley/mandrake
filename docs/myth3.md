@@ -255,6 +255,8 @@ arithmetic or integer/fixed-point math.
 | `terrain` | `build_m3_landscape_rgba`, `build_m3_terrain_lightmap_rgba`, `build_m3_detail_map` (`M3DetailMapData`, `M3DetailLayer`, up to `MAX_M3_DETAIL_LAYERS` = 16), `m3_detail_uv_transform`, `apply_m3_team_colors`, `decode_m3_shadow_blob` |
 | `water` | `M3WaterParams`, `M3WaterLayerParams`, `M3WaterTexture`, `extract_m3_water_textures` |
 | `grsp` | `GrspPlacement`, `scatter_grsp_slot` (deterministic ground-sprite placement) |
+| `lpgr/` | Client-side local projectile group particle simulation (`mod.rs`, `decode.rs`, `sim.rs`, `emit.rs`: `LpgrGroup`, `LpgrParticle`, `LpgrDef`, `PhysDef`, `SpriDef`, `LocalRng` over `mandrake_common::world::LocalRandom`) |
+| `tree_sway` | Wind-driven sway transforms and explosion wave propagation for tree scenery (`SkmdSwayMesh`, `TreeSwayInstance`, `ExplosionWaveTracker`) |
 | `ragdoll/` | Opt-in client-side 6-DOF ragdoll physics split across `mod.rs`, `corpse_grid.rs`, `instance.rs`, `math.rs`, `props.rs`, `rig.rs`, `solver.rs` |
 | `math` | `m3_mat4_mul`, `m3_bone_matrix_yup`, `m3_model_matrix`, `m3_model_matrix_ypr` |
 
@@ -277,8 +279,6 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
 | `M3GroundMarkerRenderer`, `M3GroundMarkerDraw` | `m3_ground_marker.wgsl` | Ground move/attack order markers |
 | `M3TerrainStainSurface` | — | Dynamic CPU-updated blood/scorch terrain stain overlay |
 | `skmd_assets`, `textures` | — | Shared `skmd` GPU asset loading and `txst`/`spri` texture uploads (used by client and Ballistic) |
-| `lpgr` | — | Client-side local projectile group particle simulation (`LpgrGroup`, `LpgrParticle`, `LocalRng`) |
-| `tree_sway` | — | Wind-driven sway transforms for tree scenery |
 
 ## Session, dialogs, HUD, audio, and client integration
 

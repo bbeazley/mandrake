@@ -1,9 +1,9 @@
 use std::f32::consts::TAU;
 
 use mandrake_m3_render::{
-    FireSparkInstance, FireVolumeInstance, LpgrGroup, VOLUME_KIND_FLAME_CROWN,
-    VOLUME_KIND_MAGIC_BLAST,
+    FireSparkInstance, FireVolumeInstance, VOLUME_KIND_FLAME_CROWN, VOLUME_KIND_MAGIC_BLAST,
 };
+use mandrake_view::m3::LpgrGroup;
 
 use crate::fire_fx::{hash_f32, smoothstep_f32};
 

@@ -888,7 +888,7 @@ impl BallisticMeshScene {
 
 #[cfg(test)]
 mod tests {
-    use mandrake_m3_render::M3_BILLBOARD_FLAG_PREMULT_ADDITIVE;
+    use mandrake_view::m3::M3_BILLBOARD_FLAG_PREMULT_ADDITIVE;
 
     use super::grsp::{build_grsp_instance, group_atlas_shard_runs};
     use super::*;

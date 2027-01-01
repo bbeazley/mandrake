@@ -2,7 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use mandrake_render::pipeline::RenderPipelineConfig;
 use mandrake_render::{FOG_WGSL, SCENE_UNIFORMS_WGSL, scene_constants};
 
-use crate::lpgr::LocalRng;
+use mandrake_view::m3::lpgr::LocalRng;
+
 use crate::util::{DynamicVertexBuffer, upload_rgba_texture_array};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

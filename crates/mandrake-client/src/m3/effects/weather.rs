@@ -1,8 +1,8 @@
-use mandrake_m3_render::{
-    LocalRng, LpgrDef, LpgrGroup, LpgrGroupState, M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, SpriDef,
-};
 use mandrake_render::{BillboardRenderer, TextureAtlas, create_atlas_from_images_with_offsets};
 use mandrake_view::billboard::BillboardInstance;
+use mandrake_view::m3::{
+    LocalRng, LpgrDef, LpgrGroup, LpgrGroupState, M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, SpriDef,
+};
 
 use super::super::map::{M3Map, tag_data};
 use super::*;

@@ -7,9 +7,8 @@ mod warlock;
 
 use std::f32::consts::TAU;
 
-use mandrake_m3_render::{
-    FireSparkInstance, FireVolumeInstance, GroundFireCardInstance, LpgrParticle,
-};
+use mandrake_m3_render::{FireSparkInstance, FireVolumeInstance, GroundFireCardInstance};
+use mandrake_view::m3::LpgrParticle;
 
 use crate::fire_fx::hash_f32;
 

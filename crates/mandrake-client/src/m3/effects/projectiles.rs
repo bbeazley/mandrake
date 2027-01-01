@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::{FireVolumeInstance, M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, SpriDef};
+use mandrake_m3_render::FireVolumeInstance;
 use mandrake_m3_sim::M3SimSnapshot;
 use mandrake_render::billboard::grow_atlas_append;
 use mandrake_render::{BillboardRenderer, TextureAtlas};
 use mandrake_tag::TagArchive;
 use mandrake_view::billboard::BillboardInstance;
+use mandrake_view::m3::{M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, SpriDef};
 
 use super::super::enhanced_fire::{
     ContrailScratch, DocoContrailPoint, DocoProjectileTip, EnhancedFireSink,

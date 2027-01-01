@@ -1,11 +1,12 @@
 use mandrake_common::FourCC;
 #[cfg(test)]
 pub(super) use mandrake_m3_render::apply_m3_team_colors_modulate;
-use mandrake_m3_render::{M3GroundMarkerRenderer, M3SelectionRenderer, SpriDef};
+use mandrake_m3_render::{M3GroundMarkerRenderer, M3SelectionRenderer};
 pub(super) use mandrake_m3_render::{decode_txst_m3_spri_rgba_at, decode_txst_sprite_rgba_at};
 use mandrake_render::RenderPipelineConfig;
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::TxstTag;
+use mandrake_view::m3::SpriDef;
 
 use super::map::tag_data;
 

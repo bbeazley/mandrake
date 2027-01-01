@@ -1,15 +1,13 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::lpgr::LPGR_FLAG_HAS_FADE_OUT;
-use mandrake_m3_render::{
-    FireSparkInstance, FireVolumeInstance, GroundFireCardInstance, LPGR_FLAG_DIES_WHEN_EMPTY,
-    LpgrGroup, LpgrGroupState, LpgrTargetBounds,
-};
+use mandrake_m3_render::{FireSparkInstance, FireVolumeInstance, GroundFireCardInstance};
 use mandrake_render::billboard::grow_atlas_append;
 use mandrake_render::{BillboardRenderer, TextureAtlas};
 use mandrake_tag::TagArchive;
 use mandrake_view::billboard::BillboardInstance;
+use mandrake_view::m3::lpgr::LPGR_FLAG_HAS_FADE_OUT;
+use mandrake_view::m3::{LPGR_FLAG_DIES_WHEN_EMPTY, LpgrGroup, LpgrGroupState, LpgrTargetBounds};
 
 use super::super::enhanced_fire::{
     AirborneFireBrand, EnhancedFireSink, FireballMotion, GroundFireMotionState,
