@@ -1487,6 +1487,18 @@ mod tests {
             !shade_body.contains("textureSample("),
             "shade_model must not call textureSample inside non-uniform or post-discard control flow"
         );
+        assert!(
+            body.contains("fn safe_normal("),
+            "m3_model.wgsl must define a safe_normal guard for near-zero normals"
+        );
+        assert!(
+            !body.contains("normalize(in.normal)"),
+            "m3_model.wgsl must not call unguarded normalize(in.normal) in fragment shading"
+        );
+        assert!(
+            shade_body.contains("safe_normal(in.normal)"),
+            "shade_model must normalize in.normal via safe_normal"
+        );
     }
 
     #[test]

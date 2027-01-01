@@ -59,6 +59,42 @@ struct VertexOutput {
     @location(6) @interpolate(flat) tint: vec4<f32>,
 };
 
+fn safe_normal(n: vec3<f32>) -> vec3<f32> {
+    let n_len = length(n);
+    return select(vec3<f32>(0.0, 1.0, 0.0), n / max(n_len, 1.0e-5), n_len > 1.0e-5);
+}
+
+fn eval_point_light(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    light_idx: u32,
+    light: PointLight,
+) -> vec3<f32> {
+    let lp = light.pos;
+    if (lp.w <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let to_light = lp.xyz - world_pos;
+    let dist_sq = dot(to_light, to_light);
+    let rad_sq = lp.w * lp.w;
+    if (dist_sq >= rad_sq) {
+        return vec3<f32>(0.0);
+    }
+    let dist = sqrt(dist_sq);
+    let lc = light.color;
+    let atten = 1.0 - (dist_sq / rad_sq);
+    let ndl = max(dot(n, to_light / max(dist, 0.001)), 0.0);
+    if (ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let weight = lc.w * atten;
+    var shadow = 1.0;
+    if (weight * ndl > 0.004) {
+        shadow = point_light_shadow_visibility(world_pos, light_idx, n * 0.08);
+    }
+    return lc.rgb * (weight * ndl * shadow);
+}
+
 @vertex
 fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
     let model_matrix = mat4x4<f32>(
@@ -71,12 +107,7 @@ fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
     let world_pos4 = model_matrix * vec4<f32>(in.position, 1.0);
     out.clip_position = scene.view_proj * world_pos4;
     out.world_pos = world_pos4.xyz;
-    let n_raw = (model_matrix * vec4<f32>(in.normal, 0.0)).xyz;
-    let n_len = length(n_raw);
-    var n = vec3<f32>(0.0, 1.0, 0.0);
-    if (n_len > 1.0e-5) {
-        n = n_raw / n_len;
-    }
+    let n = safe_normal((model_matrix * vec4<f32>(in.normal, 0.0)).xyz);
     out.normal = n;
 
     // The original engine evaluates directional and hemisphere lighting per vertex and
@@ -121,54 +152,16 @@ fn shade_model(
 
     let m3_count = min(m3_local_lights.count.x, 60u);
     if (m3_count > 0u) {
-        let n = normalize(in.normal);
+        let n = safe_normal(in.normal);
         for (var i = 0u; i < m3_count; i++) {
-            let lp = m3_local_lights.lights[i].pos;
-            if (lp.w > 0.001) {
-                let to_light = lp.xyz - in.world_pos;
-                let dist_sq = dot(to_light, to_light);
-                let rad_sq = lp.w * lp.w;
-                if (dist_sq < rad_sq) {
-                    let dist = sqrt(dist_sq);
-                    let lc = m3_local_lights.lights[i].color;
-                    let atten = 1.0 - (dist_sq / rad_sq);
-                    let ndl = max(dot(n, to_light / max(dist, 0.001)), 0.0);
-                    if (ndl > 0.0) {
-                        let weight = lc.w * atten;
-                        var shadow = 1.0;
-                        if (weight * ndl > 0.004) {
-                            shadow = point_light_shadow_visibility(in.world_pos, i, n * 0.08);
-                        }
-                        light_srgb += lc.rgb * (weight * ndl * shadow);
-                    }
-                }
-            }
+            light_srgb += eval_point_light(in.world_pos, n, i, m3_local_lights.lights[i]);
         }
     } else {
         let count = min(scene.light_params.x, 16u);
         if (count > 0u) {
-            let n = normalize(in.normal);
+            let n = safe_normal(in.normal);
             for (var i = 0u; i < count; i++) {
-                let lp = scene.lights[i].pos;
-                if (lp.w > 0.001) {
-                    let to_light = lp.xyz - in.world_pos;
-                    let dist_sq = dot(to_light, to_light);
-                    let rad_sq = lp.w * lp.w;
-                    if (dist_sq < rad_sq) {
-                        let dist = sqrt(dist_sq);
-                        let lc = scene.lights[i].color;
-                        let atten = 1.0 - (dist_sq / rad_sq);
-                        let ndl = max(dot(n, to_light / max(dist, 0.001)), 0.0);
-                        if (ndl > 0.0) {
-                            let weight = lc.w * atten;
-                            var shadow = 1.0;
-                            if (weight * ndl > 0.004) {
-                                shadow = point_light_shadow_visibility(in.world_pos, i, n * 0.08);
-                            }
-                            light_srgb += lc.rgb * (weight * ndl * shadow);
-                        }
-                    }
-                }
+                light_srgb += eval_point_light(in.world_pos, n, i, scene.lights[i]);
             }
         }
     }
