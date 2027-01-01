@@ -24,7 +24,7 @@ use mandrake_view::billboard::{
 use mandrake_view::camera::Camera;
 use mandrake_view::landscape::{OverlayMode, PixelRect, ShadeOverlay};
 use mandrake_view::m3::{
-    M3WaterParams, PreparedSkmdPart, build_m3_detail_map, extract_m3_water_textures,
+    M3WaterParams, PreparedSkmdPart, SkanPoseBlend, build_m3_detail_map, extract_m3_water_textures,
     m3_model_matrix, resolve_skan_state_anim,
 };
 use mandrake_view::media::{MediaSurface, MediaWobble};
@@ -70,7 +70,7 @@ pub enum M3LandscapeEdit<'a> {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShadowSignature {
     x: i32,
     y: i32,
@@ -79,16 +79,25 @@ struct ShadowSignature {
     row_bytes: i16,
     intensity: u16,
     mode: u8,
-    pixels_hash: u64,
+    pixels_ptr: usize,
+    pixels_len: usize,
+    pixels_sample: [u8; 4],
 }
 
 impl ShadowSignature {
     fn of(ov: &ShadeOverlay<'_>) -> Self {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in ov.pixels {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        let pixels = ov.pixels;
+        let len = pixels.len();
+        let pixels_sample = if len == 0 {
+            [0; 4]
+        } else {
+            [
+                pixels[0],
+                pixels[len / 3],
+                pixels[(len * 2) / 3],
+                pixels[len - 1],
+            ]
+        };
         Self {
             x: ov.x,
             y: ov.y,
@@ -101,7 +110,9 @@ impl ShadowSignature {
                 OverlayMode::Lighten => 1,
                 OverlayMode::Min => 2,
             },
-            pixels_hash: h,
+            pixels_ptr: pixels.as_ptr() as usize,
+            pixels_len: len,
+            pixels_sample,
         }
     }
 }
@@ -127,6 +138,43 @@ fn stain_mirror(random: &mut LocalRandom) -> (bool, bool) {
     (x, y)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AnimSkinState {
+    anim_frame_count: usize,
+    has_anim_vb: bool,
+    last_skinned_tick: Option<u32>,
+}
+
+impl AnimSkinState {
+    fn take_frame_for_tick(&mut self, sim_tick: u32) -> Option<usize> {
+        if !self.has_anim_vb
+            || self.anim_frame_count <= 1
+            || self.last_skinned_tick == Some(sim_tick)
+        {
+            return None;
+        }
+        self.last_skinned_tick = Some(sim_tick);
+        Some((sim_tick as usize) % self.anim_frame_count)
+    }
+}
+
+fn scenery_within_cull_radius(
+    world_pos: [f32; 3],
+    is_small_prop: bool,
+    cam_target: [f32; 3],
+    cull_radius_sq: f32,
+    small_prop_radius_sq: f32,
+) -> bool {
+    let dx = world_pos[0] - cam_target[0];
+    let dz = world_pos[2] - cam_target[2];
+    let limit_sq = if is_small_prop {
+        small_prop_radius_sq
+    } else {
+        cull_radius_sq
+    };
+    dx * dx + dz * dz <= limit_sq
+}
+
 struct CachedSceneryPart {
     prepared: PreparedSkmdPart,
     sway_mesh: Option<SkmdSwayMesh>,
@@ -135,13 +183,13 @@ struct CachedSceneryPart {
     weight: u32,
     local_vertical_height: f32,
     anim_vb: Option<wgpu::Buffer>,
+    anim_skin: AnimSkinState,
 }
 
 struct CachedScenerySkmd {
     parts: Vec<CachedSceneryPart>,
     skan: Option<SkanTag>,
     default_anim: usize,
-    anim_frame_count: usize,
 }
 
 impl CachedScenerySkmd {
@@ -366,6 +414,127 @@ struct ShadowBounds {
     sx1: i32,
     sy1: i32,
     strength: f32,
+}
+
+fn merge_dirty_rects(rects: &[PixelRect], out: &mut Vec<PixelRect>) {
+    out.clear();
+    for &rect in rects {
+        if rect.width == 0 || rect.height == 0 {
+            continue;
+        }
+        let mut cur = rect;
+        let mut i = 0;
+        while i < out.len() {
+            let m = out[i];
+            let rx1 = cur.x.saturating_add(cur.width);
+            let ry1 = cur.y.saturating_add(cur.height);
+            let mx1 = m.x.saturating_add(m.width);
+            let my1 = m.y.saturating_add(m.height);
+            if cur.x <= mx1.saturating_add(2)
+                && rx1.saturating_add(2) >= m.x
+                && cur.y <= my1.saturating_add(2)
+                && ry1.saturating_add(2) >= m.y
+            {
+                let nx0 = m.x.min(cur.x);
+                let ny0 = m.y.min(cur.y);
+                let nx1 = mx1.max(rx1);
+                let ny1 = my1.max(ry1);
+                cur = PixelRect {
+                    x: nx0,
+                    y: ny0,
+                    width: nx1.saturating_sub(nx0),
+                    height: ny1.saturating_sub(ny0),
+                };
+                out.swap_remove(i);
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        out.push(cur);
+    }
+}
+
+fn blend_shadow_overlay_onto_patch(
+    patch: &mut [u8],
+    rect: PixelRect,
+    padded_row: usize,
+    ov: &ShadeOverlay<'_>,
+    sb: &ShadowBounds,
+    inv_scale_x: f32,
+    inv_scale_y: f32,
+) {
+    if ov.width <= 0 || ov.height <= 0 || ov.row_bytes <= 0 {
+        return;
+    }
+    let Ok(row_bytes) = usize::try_from(ov.row_bytes) else {
+        return;
+    };
+    let rx0 = rect.x as i32;
+    let ry0 = rect.y as i32;
+    let rx1 = rect.x.saturating_add(rect.width).min(i32::MAX as u32) as i32;
+    let ry1 = rect.y.saturating_add(rect.height).min(i32::MAX as u32) as i32;
+    let ix0 = rx0.max(sb.sx0);
+    let iy0 = ry0.max(sb.sy0);
+    let ix1 = rx1.min(sb.sx1);
+    let iy1 = ry1.min(sb.sy1);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return;
+    }
+    for py in iy0..iy1 {
+        let row = (py as f32 * inv_scale_y).floor() as i32 - sb.m2_y0;
+        if row < 0 || row >= i32::from(ov.height) {
+            continue;
+        }
+        let dst_row = (py - ry0) as usize * padded_row;
+        let Some(src_row) = (row as usize).checked_mul(row_bytes) else {
+            continue;
+        };
+        for px in ix0..ix1 {
+            let col = (px as f32 * inv_scale_x).floor() as i32 - sb.m2_x0;
+            if col < 0 || col >= i32::from(ov.width) {
+                continue;
+            }
+            let src = src_row
+                .checked_add(col as usize)
+                .and_then(|i| ov.pixels.get(i).copied())
+                .unwrap_or(match ov.mode {
+                    OverlayMode::Min => 255,
+                    _ => 0,
+                });
+            let p_idx = dst_row + (px - rx0) as usize * 4;
+            match ov.mode {
+                OverlayMode::Min => {
+                    if src >= 254 {
+                        continue;
+                    }
+                    let keep = (f32::from(src) * (1.0 / 255.0)).clamp(0.30, 1.0);
+                    patch[p_idx] = (f32::from(patch[p_idx]) * keep) as u8;
+                    patch[p_idx + 1] = (f32::from(patch[p_idx + 1]) * keep) as u8;
+                    patch[p_idx + 2] = (f32::from(patch[p_idx + 2]) * keep) as u8;
+                }
+                OverlayMode::Darken => {
+                    if src == 0 {
+                        continue;
+                    }
+                    let m = (f32::from(src) * (1.0 / 255.0)) * sb.strength;
+                    let keep = (1.0 - m * 0.72).clamp(0.28, 1.0);
+                    patch[p_idx] = (f32::from(patch[p_idx]) * keep) as u8;
+                    patch[p_idx + 1] = (f32::from(patch[p_idx + 1]) * keep) as u8;
+                    patch[p_idx + 2] = (f32::from(patch[p_idx + 2]) * keep) as u8;
+                }
+                OverlayMode::Lighten => {
+                    if src == 0 {
+                        continue;
+                    }
+                    let add = f32::from(src) * sb.strength;
+                    patch[p_idx] = (f32::from(patch[p_idx]) + add).min(255.0) as u8;
+                    patch[p_idx + 1] = (f32::from(patch[p_idx + 1]) + add).min(255.0) as u8;
+                    patch[p_idx + 2] = (f32::from(patch[p_idx + 2]) + add).min(255.0) as u8;
+                }
+            }
+        }
+    }
 }
 
 struct LandscapeCpuState {
@@ -640,6 +809,11 @@ fn load_scenery_skmd(
             let cap = prepared.vertex_count() * std::mem::size_of::<ModelVertex>();
             renderer.create_dynamic_vertex_buffer(device, cap)
         });
+        let anim_skin = AnimSkinState {
+            anim_frame_count,
+            has_anim_vb: anim_vb.is_some(),
+            last_skinned_tick: None,
+        };
         parts.push(CachedSceneryPart {
             prepared,
             sway_mesh,
@@ -648,6 +822,7 @@ fn load_scenery_skmd(
             weight: part.permutation_weight(),
             local_vertical_height,
             anim_vb,
+            anim_skin,
         });
     }
     if parts.is_empty() {
@@ -657,7 +832,6 @@ fn load_scenery_skmd(
         parts,
         skan,
         default_anim,
-        anim_frame_count,
     })
 }
 
@@ -697,6 +871,7 @@ pub struct M3InM2Gpu {
     clear_color: wgpu::Color,
     last_anim_tick: Option<u32>,
     sway_bones_scratch: Vec<[[f32; 4]; 4]>,
+    anim_skan_world_scratch: Vec<[[f32; 4]; 4]>,
     sway_verts_scratch: Vec<ModelVertex>,
     sway_qv_scratch: Vec<[f32; 4]>,
 }
@@ -972,6 +1147,7 @@ impl M3InM2Gpu {
             clear_color,
             last_anim_tick: None,
             sway_bones_scratch: Vec::new(),
+            anim_skan_world_scratch: Vec::new(),
             sway_verts_scratch: Vec::new(),
             sway_qv_scratch: Vec::new(),
         }
@@ -1057,7 +1233,7 @@ impl M3InM2Gpu {
         self.new_shadow_rects_scratch.clear();
         for idx in 0..shadow_count {
             let ov = resolve_shadow(idx);
-            if ov.width <= 0 || ov.height <= 0 {
+            if ov.width <= 0 || ov.height <= 0 || ov.row_bytes <= 0 {
                 continue;
             }
             if ov.mode != OverlayMode::Min && ov.intensity == 0 {
@@ -1102,31 +1278,7 @@ impl M3InM2Gpu {
             &mut self.new_shadow_rects_scratch,
         );
 
-        self.merged_rects_scratch.clear();
-        for &r in &self.dirty_rects_scratch {
-            let rx1 = r.x + r.width;
-            let ry1 = r.y + r.height;
-            let mut combined = false;
-            for m in &mut self.merged_rects_scratch {
-                let mx1 = m.x + m.width;
-                let my1 = m.y + m.height;
-                if r.x <= mx1 + 2 && rx1 + 2 >= m.x && r.y <= my1 + 2 && ry1 + 2 >= m.y {
-                    let nx0 = m.x.min(r.x);
-                    let ny0 = m.y.min(r.y);
-                    let nx1 = mx1.max(rx1);
-                    let ny1 = my1.max(ry1);
-                    m.x = nx0;
-                    m.y = ny0;
-                    m.width = nx1 - nx0;
-                    m.height = ny1 - ny0;
-                    combined = true;
-                    break;
-                }
-            }
-            if !combined {
-                self.merged_rects_scratch.push(r);
-            }
-        }
+        merge_dirty_rects(&self.dirty_rects_scratch, &mut self.merged_rects_scratch);
 
         if self.merged_rects_scratch.is_empty() {
             return;
@@ -1155,74 +1307,17 @@ impl M3InM2Gpu {
                     .copy_from_slice(&rgba[src_start..src_start + row_bytes_raw]);
             }
 
-            let rx0 = rect.x as i32;
-            let ry0 = rect.y as i32;
-            let rx1 = (rect.x + rect.width) as i32;
-            let ry1 = (rect.y + rect.height) as i32;
-
             for sb in &self.active_shadows_scratch {
-                let ix0 = rx0.max(sb.sx0);
-                let iy0 = ry0.max(sb.sy0);
-                let ix1 = rx1.min(sb.sx1);
-                let iy1 = ry1.min(sb.sy1);
-                if ix1 <= ix0 || iy1 <= iy0 {
-                    continue;
-                }
                 let ov = resolve_shadow(sb.idx);
-                let row_bytes = ov.row_bytes as usize;
-                for py in iy0..iy1 {
-                    let row = (py as f32 * inv_scale_y).floor() as i32 - sb.m2_y0;
-                    if row < 0 || row >= i32::from(ov.height) {
-                        continue;
-                    }
-                    let dst_row = (py - ry0) as usize * padded_row;
-                    let src_row = row as usize * row_bytes;
-                    for px in ix0..ix1 {
-                        let col = (px as f32 * inv_scale_x).floor() as i32 - sb.m2_x0;
-                        if col < 0 || col >= i32::from(ov.width) {
-                            continue;
-                        }
-                        let src = ov.pixels.get(src_row + col as usize).copied().unwrap_or(
-                            match ov.mode {
-                                OverlayMode::Min => 255,
-                                _ => 0,
-                            },
-                        );
-                        let p_idx = dst_row + (px - rx0) as usize * 4;
-                        match ov.mode {
-                            OverlayMode::Min => {
-                                if src >= 254 {
-                                    continue;
-                                }
-                                let keep = (f32::from(src) * (1.0 / 255.0)).clamp(0.30, 1.0);
-                                patch[p_idx] = (f32::from(patch[p_idx]) * keep) as u8;
-                                patch[p_idx + 1] = (f32::from(patch[p_idx + 1]) * keep) as u8;
-                                patch[p_idx + 2] = (f32::from(patch[p_idx + 2]) * keep) as u8;
-                            }
-                            OverlayMode::Darken => {
-                                if src == 0 {
-                                    continue;
-                                }
-                                let m = (f32::from(src) * (1.0 / 255.0)) * sb.strength;
-                                let keep = (1.0 - m * 0.72).clamp(0.28, 1.0);
-                                patch[p_idx] = (f32::from(patch[p_idx]) * keep) as u8;
-                                patch[p_idx + 1] = (f32::from(patch[p_idx + 1]) * keep) as u8;
-                                patch[p_idx + 2] = (f32::from(patch[p_idx + 2]) * keep) as u8;
-                            }
-                            OverlayMode::Lighten => {
-                                if src == 0 {
-                                    continue;
-                                }
-                                let add = f32::from(src) * sb.strength;
-                                patch[p_idx] = (f32::from(patch[p_idx]) + add).min(255.0) as u8;
-                                patch[p_idx + 1] =
-                                    (f32::from(patch[p_idx + 1]) + add).min(255.0) as u8;
-                                patch[p_idx + 2] =
-                                    (f32::from(patch[p_idx + 2]) + add).min(255.0) as u8;
-                            }
-                        }
-                    }
-                }
+                blend_shadow_overlay_onto_patch(
+                    patch,
+                    *rect,
+                    padded_row,
+                    &ov,
+                    sb,
+                    inv_scale_x,
+                    inv_scale_y,
+                );
             }
             self.copies_scratch
                 .push((*rect, buf_offset, padded_row as u32));
@@ -1286,35 +1381,17 @@ impl M3InM2Gpu {
         let step_anim = self.last_anim_tick != Some(sim_tick);
         if step_anim {
             self.last_anim_tick = Some(sim_tick);
-            for skmd in &self.skmd_cache {
-                if skmd.anim_frame_count > 1 {
-                    let frame = (sim_tick as usize) % skmd.anim_frame_count;
-                    for part in &skmd.parts {
-                        if let Some(anim_vb) = part.anim_vb.as_ref() {
-                            let (verts, _) = part.prepared.skin_frame_with_bones(
-                                skmd.skan.as_ref(),
-                                skmd.default_anim,
-                                frame,
-                            );
-                            self.m3_model_renderer
-                                .update_dynamic_vertices(queue, anim_vb, &verts);
-                        }
-                    }
-                }
-            }
         }
 
         self.visible_scenery.clear();
         for (idx, p) in self.placed_scenery.iter_mut().enumerate() {
-            let dx = p.world_pos[0] - cam_target[0];
-            let dz = p.world_pos[2] - cam_target[2];
-            let dist_sq = dx * dx + dz * dz;
-            let limit_sq = if p.is_small_prop {
-                small_prop_radius_sq
-            } else {
-                cull_radius_sq
-            };
-            if dist_sq > limit_sq {
+            if !scenery_within_cull_radius(
+                p.world_pos,
+                p.is_small_prop,
+                cam_target,
+                cull_radius_sq,
+                small_prop_radius_sq,
+            ) {
                 continue;
             }
             if step_anim
@@ -1369,6 +1446,29 @@ impl M3InM2Gpu {
         }
         self.sorted_keys_scratch
             .sort_by_key(|&(s, p)| (self.skmd_cache[s].parts[p].gpu.alpha_tested, s, p));
+
+        for &(skmd_idx, part_idx) in &self.sorted_keys_scratch {
+            let skmd = &mut self.skmd_cache[skmd_idx];
+            let part = &mut skmd.parts[part_idx];
+            if let Some(frame) = part.anim_skin.take_frame_for_tick(sim_tick)
+                && let Some(anim_vb) = part.anim_vb.as_ref()
+            {
+                part.prepared.skin_pose_into(
+                    skmd.skan.as_ref(),
+                    None,
+                    SkanPoseBlend::integer(skmd.default_anim, frame, false),
+                    &mut self.sway_verts_scratch,
+                    &mut self.sway_bones_scratch,
+                    &mut self.anim_skan_world_scratch,
+                    &mut self.sway_qv_scratch,
+                );
+                self.m3_model_renderer.update_dynamic_vertices(
+                    queue,
+                    anim_vb,
+                    &self.sway_verts_scratch,
+                );
+            }
+        }
 
         for &(skmd_idx, part_idx) in &self.sorted_keys_scratch {
             let indices = &self.static_groups_scratch[&(skmd_idx, part_idx)];
@@ -2179,5 +2279,338 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
             .validate(&active_mod)
             .unwrap_or_else(|e| panic!("post-active-override validation failed: {e:?}"));
+    }
+
+    #[test]
+    fn shadow_signature_detects_metadata_buffer_and_sample_changes() {
+        let buf_a = vec![10u8, 20, 30, 40, 50, 60];
+        let buf_b = vec![10u8, 20, 30, 40, 50, 60];
+        let mut buf_mut = vec![10u8, 20, 30, 40, 50, 60];
+        fn mk(pixels: &[u8], x: i32, intensity: u16, mode: OverlayMode) -> ShadeOverlay<'_> {
+            ShadeOverlay {
+                x,
+                y: 128,
+                pixels,
+                width: 3,
+                height: 2,
+                row_bytes: 3,
+                intensity,
+                mode,
+            }
+        }
+
+        let base = ShadowSignature::of(&mk(&buf_a, 64, 32768, OverlayMode::Darken));
+        assert_eq!(
+            base,
+            ShadowSignature::of(&mk(&buf_a, 64, 32768, OverlayMode::Darken))
+        );
+        assert_ne!(
+            base,
+            ShadowSignature::of(&mk(&buf_a, 128, 32768, OverlayMode::Darken))
+        );
+        assert_ne!(
+            base,
+            ShadowSignature::of(&mk(&buf_a, 64, 16384, OverlayMode::Darken))
+        );
+        assert_ne!(
+            base,
+            ShadowSignature::of(&mk(&buf_a, 64, 32768, OverlayMode::Lighten))
+        );
+        assert_ne!(
+            base,
+            ShadowSignature::of(&mk(&buf_b, 64, 32768, OverlayMode::Darken))
+        );
+        assert_ne!(
+            base,
+            ShadowSignature::of(&mk(&buf_a[..4], 64, 32768, OverlayMode::Darken))
+        );
+
+        let before_mut = ShadowSignature::of(&mk(&buf_mut, 64, 32768, OverlayMode::Darken));
+        buf_mut[0] = 99;
+        let after_mut = ShadowSignature::of(&mk(&buf_mut, 64, 32768, OverlayMode::Darken));
+        assert_ne!(before_mut, after_mut);
+    }
+
+    #[test]
+    fn blend_shadow_overlay_guards_negative_and_zero_row_bytes_and_preserves_curves() {
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let padded_row = 16usize;
+        let initial_patch: Vec<u8> = [200u8, 150, 100, 255]
+            .into_iter()
+            .cycle()
+            .take(padded_row * rect.height as usize)
+            .collect();
+        let sb = ShadowBounds {
+            idx: 0,
+            m2_x0: 0,
+            m2_y0: 0,
+            sx0: 0,
+            sy0: 0,
+            sx1: 4,
+            sy1: 4,
+            strength: 1.0,
+        };
+        let pixels = [128u8; 16];
+
+        for bad_row_bytes in [i16::MIN, -16, -1, 0] {
+            let mut patch = initial_patch.clone();
+            let ov = ShadeOverlay {
+                x: 0,
+                y: 0,
+                pixels: &pixels,
+                width: 4,
+                height: 4,
+                row_bytes: bad_row_bytes,
+                intensity: 65535,
+                mode: OverlayMode::Darken,
+            };
+            blend_shadow_overlay_onto_patch(&mut patch, rect, padded_row, &ov, &sb, 1.0, 1.0);
+            assert_eq!(
+                patch, initial_patch,
+                "row_bytes={bad_row_bytes} must not panic or modify patch"
+            );
+        }
+
+        // Verify local Min/Darken/Lighten RGBA curves remain intact.
+        let mut min_patch = initial_patch.clone();
+        let min_ov = ShadeOverlay {
+            x: 0,
+            y: 0,
+            pixels: &[0u8; 16],
+            width: 4,
+            height: 4,
+            row_bytes: 4,
+            intensity: 65535,
+            mode: OverlayMode::Min,
+        };
+        blend_shadow_overlay_onto_patch(&mut min_patch, rect, padded_row, &min_ov, &sb, 1.0, 1.0);
+        assert_eq!(&min_patch[0..4], &[60, 45, 30, 255]);
+
+        let mut darken_patch = initial_patch.clone();
+        let darken_ov = ShadeOverlay {
+            x: 0,
+            y: 0,
+            pixels: &[255u8; 16],
+            width: 4,
+            height: 4,
+            row_bytes: 4,
+            intensity: 65535,
+            mode: OverlayMode::Darken,
+        };
+        blend_shadow_overlay_onto_patch(
+            &mut darken_patch,
+            rect,
+            padded_row,
+            &darken_ov,
+            &sb,
+            1.0,
+            1.0,
+        );
+        assert_eq!(&darken_patch[0..4], &[56, 42, 28, 255]);
+
+        let mut lighten_patch = initial_patch.clone();
+        let lighten_ov = ShadeOverlay {
+            x: 0,
+            y: 0,
+            pixels: &[100u8; 16],
+            width: 4,
+            height: 4,
+            row_bytes: 4,
+            intensity: 65535,
+            mode: OverlayMode::Lighten,
+        };
+        blend_shadow_overlay_onto_patch(
+            &mut lighten_patch,
+            rect,
+            padded_row,
+            &lighten_ov,
+            &sb,
+            1.0,
+            1.0,
+        );
+        assert_eq!(&lighten_patch[0..4], &[255, 250, 200, 255]);
+    }
+
+    #[test]
+    fn merge_dirty_rects_handles_overflow_edges_and_transitive_bridges() {
+        let mut out = Vec::new();
+
+        // Transitive merge: A and B are disjoint until C bridges both.
+        let bridged = [
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            PixelRect {
+                x: 20,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            PixelRect {
+                x: 10,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+        ];
+        merge_dirty_rects(&bridged, &mut out);
+        assert_eq!(
+            out,
+            vec![PixelRect {
+                x: 0,
+                y: 0,
+                width: 30,
+                height: 10,
+            }]
+        );
+
+        // 2-pixel gap merges; 3-pixel gap stays separate.
+        let gap2 = [
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            PixelRect {
+                x: 12,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+        ];
+        merge_dirty_rects(&gap2, &mut out);
+        assert_eq!(
+            out,
+            vec![PixelRect {
+                x: 0,
+                y: 0,
+                width: 22,
+                height: 10,
+            }]
+        );
+
+        let gap3 = [
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            PixelRect {
+                x: 13,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+        ];
+        merge_dirty_rects(&gap3, &mut out);
+        assert_eq!(out.len(), 2);
+
+        // Near u32::MAX must not overflow when computing rx1 + 2 / mx1 + 2 / ry1 + 2 / my1 + 2.
+        let edges = [
+            PixelRect {
+                x: u32::MAX - 1,
+                y: u32::MAX - 1,
+                width: 1,
+                height: 1,
+            },
+            PixelRect {
+                x: u32::MAX - 3,
+                y: u32::MAX - 3,
+                width: 2,
+                height: 2,
+            },
+            PixelRect {
+                x: u32::MAX,
+                y: u32::MAX,
+                width: 4,
+                height: 4,
+            },
+            PixelRect {
+                x: 5,
+                y: 5,
+                width: 0,
+                height: 10,
+            },
+        ];
+        merge_dirty_rects(&edges, &mut out);
+        assert_eq!(
+            out,
+            vec![PixelRect {
+                x: u32::MAX - 3,
+                y: u32::MAX - 3,
+                width: 3,
+                height: 3,
+            }]
+        );
+    }
+
+    #[test]
+    fn culled_animated_skmd_parts_skip_skinning_until_visible() {
+        let cull_radius_sq = 40.0 * 40.0;
+        let small_prop_radius_sq = 20.0 * 20.0;
+        let visible_pos = [10.0, 0.0, 0.0];
+        let culled_pos = [100.0, 0.0, 0.0];
+
+        let mut parts = [
+            AnimSkinState {
+                anim_frame_count: 8,
+                has_anim_vb: true,
+                last_skinned_tick: None,
+            },
+            AnimSkinState {
+                anim_frame_count: 8,
+                has_anim_vb: true,
+                last_skinned_tick: None,
+            },
+        ];
+        let placements = [(0usize, visible_pos, false), (1usize, culled_pos, false)];
+
+        let run_step = |cam_target: [f32; 3],
+                        sim_tick: u32,
+                        parts: &mut [AnimSkinState]|
+         -> Vec<(usize, usize)> {
+            let mut skinned = Vec::new();
+            for &(part_idx, pos, is_small) in &placements {
+                if !scenery_within_cull_radius(
+                    pos,
+                    is_small,
+                    cam_target,
+                    cull_radius_sq,
+                    small_prop_radius_sq,
+                ) {
+                    continue;
+                }
+                if let Some(frame) = parts[part_idx].take_frame_for_tick(sim_tick) {
+                    skinned.push((part_idx, frame));
+                }
+            }
+            skinned
+        };
+
+        // Tick 1 at origin: only part 0 is visible; culled part 1 is not skinned.
+        assert_eq!(run_step([0.0, 0.0, 0.0], 1, &mut parts), vec![(0, 1)]);
+        assert_eq!(parts[0].last_skinned_tick, Some(1));
+        assert_eq!(parts[1].last_skinned_tick, None);
+
+        // Same tick, same camera: already skinned for tick 1 -> no redundant work.
+        assert!(run_step([0.0, 0.0, 0.0], 1, &mut parts).is_empty());
+
+        // Tick 2 at origin: part 0 advances; culled part 1 still skipped.
+        assert_eq!(run_step([0.0, 0.0, 0.0], 2, &mut parts), vec![(0, 2)]);
+        assert_eq!(parts[1].last_skinned_tick, None);
+
+        // Camera pans to culled_pos on the same tick 2: part 1 skins immediately.
+        assert_eq!(run_step([100.0, 0.0, 0.0], 2, &mut parts), vec![(1, 2)]);
+        assert_eq!(parts[1].last_skinned_tick, Some(2));
     }
 }
