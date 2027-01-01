@@ -1,16 +1,15 @@
-use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use mandrake_common::plugin_registry::{
     is_protected_stock_archive_name, sanitize_peer_plugin_filename,
 };
-use mandrake_common::report::Sha256;
+use mandrake_common::sha256::{FileSha256Cache, Sha256};
 
 use super::wire::{
     CHUNK_SIZE, DeadlineTcpReader, M2PT_BODY_POLL_TIMEOUT, M2PT_HEADER_TIMEOUT,
@@ -506,31 +505,25 @@ pub fn spawn_m2pt_worker(stream: TcpStream, state: Arc<PeerPluginHostState>) {
         .spawn(move || handle_incoming_m2pt(stream, &state));
 }
 
-type CacheKey = (PathBuf, u64);
-type CachedHashEntry = (Option<SystemTime>, [u8; 32]);
-
-#[derive(Default)]
-struct HashCacheInner {
-    map: HashMap<CacheKey, CachedHashEntry>,
-    order: VecDeque<CacheKey>,
+pub struct HostPluginHashCache {
+    cache: FileSha256Cache,
 }
 
-#[derive(Default)]
-pub struct HostPluginHashCache {
-    inner: Mutex<HashCacheInner>,
+impl Default for HostPluginHashCache {
+    fn default() -> Self {
+        Self {
+            cache: FileSha256Cache::new(M2PT_MAX_HASH_CACHE_ENTRIES),
+        }
+    }
 }
 
 impl HostPluginHashCache {
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map
-            .len()
+        self.cache.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.cache.is_empty()
     }
 
     pub fn load_shared_plugin(
@@ -565,16 +558,7 @@ impl HostPluginHashCache {
             });
         }
         let modified = meta.modified().ok();
-        let cache_key = (path.clone(), size_bytes);
-        if let Some((cached_mod, sha256)) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map
-            .get(&cache_key)
-            .cloned()
-            && cached_mod == modified
-        {
+        if let Some(sha256) = self.cache.get(&path, size_bytes, modified) {
             return Ok(HostSharedPlugin {
                 name: clean_name,
                 checksum,
@@ -583,23 +567,8 @@ impl HostPluginHashCache {
                 sha256,
             });
         }
-        let built = HostSharedPlugin::from_path(clean_name, checksum, path, max_bytes)?;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let std::collections::hash_map::Entry::Occupied(mut slot) =
-            inner.map.entry(cache_key.clone())
-        {
-            slot.insert((modified, built.sha256));
-        } else {
-            while inner.map.len() >= M2PT_MAX_HASH_CACHE_ENTRIES {
-                let Some(oldest) = inner.order.pop_front() else {
-                    inner.map.clear();
-                    break;
-                };
-                inner.map.remove(&oldest);
-            }
-            inner.order.push_back(cache_key.clone());
-            inner.map.insert(cache_key, (modified, built.sha256));
-        }
+        let built = HostSharedPlugin::from_path(clean_name, checksum, path.clone(), max_bytes)?;
+        self.cache.insert(path, size_bytes, modified, built.sha256);
         Ok(built)
     }
 }

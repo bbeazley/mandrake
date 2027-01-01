@@ -70,7 +70,8 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `detail::LandscapeDetail`, `detail::DetailTextures` | `detail.rs` | A plugin's detail textures (`dmap`/`dtex`), plus `allocate_empty` and `upload_layer` for per-layer GPU array streaming |
 | `upload_budget` | `upload_budget.rs` | Priority-bucketed GPU upload scheduler (`UploadPriority`, `UploadBudgetConfig`, `BudgetedUploadQueue`, `StreamingStats`, `DrainReport`, `drain_within_budget`, `drain_all`; defaults `4.0 MiB` / `32` uploads / `0.75 ms` per frame) |
 | `water::WaterShading`, `water::SharedWaterPipelines` | `water/` | Enhanced and low-tier water (below); `SharedWaterPipelines` caches compiled water pipelines across map loads |
-| `rife46` | `rife46.rs` | GPU compute pipeline for TFL locomotion sprite interpolation (RIFE v4.6) |
+| `half` | `half.rs` | IEEE 754 binary16 conversion helpers (`f32_to_f16`, `f16_to_f32`) shared across render passes |
+| `rife46` | `rife46/` (`mod.rs`, `weights.rs`, `gpu.rs`) | GPU compute pipeline for TFL locomotion sprite interpolation (RIFE v4.6) |
 
 `SceneUniforms` holds:
 

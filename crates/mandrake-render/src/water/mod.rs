@@ -1762,7 +1762,7 @@ pub(super) fn build_sub_band_lut(
         let r = i as f32 / (SUB_BAND_LUT_LEN - 1) as f32;
         let k_p = fetch_peak_for_r(r, wind_u, developed);
         let v = sub_band_variance(k_p, lowest, k_hi, saturation);
-        crate::rife46::f32_to_f16(v)
+        crate::half::f32_to_f16(v)
     })
 }
 
@@ -1814,7 +1814,7 @@ pub(super) fn upsample_smooth_floor(w: u32, h: u32, floor: &[[f32; 4]]) -> Vec<u
         if phase == 0 {
             let src_row = &horiz[r as usize * sw..(r as usize + 1) * sw];
             for (dst, &v) in out_row.iter_mut().zip(src_row.iter()) {
-                *dst = crate::rife46::f32_to_f16(v);
+                *dst = crate::half::f32_to_f16(v);
             }
         } else {
             let wt = CATMULL_WEIGHTS[phase];
@@ -1827,7 +1827,7 @@ pub(super) fn upsample_smooth_floor(w: u32, h: u32, floor: &[[f32; 4]]) -> Vec<u
                     + wt[1] * horiz[r1 + sx]
                     + wt[2] * horiz[r2 + sx]
                     + wt[3] * horiz[r3 + sx];
-                out_row[sx] = crate::rife46::f32_to_f16(v);
+                out_row[sx] = crate::half::f32_to_f16(v);
             }
         }
     }
@@ -1871,9 +1871,9 @@ pub(super) fn build_smooth_floor_texels(
             };
             dst_row[sx] = [
                 cat_row[sx],
-                crate::rife46::f32_to_f16(bilerp(0)),
-                crate::rife46::f32_to_f16(bilerp(1)),
-                crate::rife46::f32_to_f16(bilerp(2)),
+                crate::half::f32_to_f16(bilerp(0)),
+                crate::half::f32_to_f16(bilerp(1)),
+                crate::half::f32_to_f16(bilerp(2)),
             ];
         }
     }
@@ -1979,9 +1979,9 @@ pub(super) fn build_floor_fast(w: u32, h: u32, floor: &[[f32; 4]]) -> Vec<[u16; 
                 FLOOR_FAST_NEG_INF
             };
             [
-                crate::rife46::f32_to_f16(info[0]),
-                crate::rife46::f32_to_f16(wet_level),
-                crate::rife46::f32_to_f16(max_dry),
+                crate::half::f32_to_f16(info[0]),
+                crate::half::f32_to_f16(wet_level),
+                crate::half::f32_to_f16(max_dry),
                 0,
             ]
         })

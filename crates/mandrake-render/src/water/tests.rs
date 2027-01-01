@@ -1604,7 +1604,7 @@ fn floor_fast_sliding_window_max_matches_42_cell_chebyshev_reference() {
                         ref_max = ref_max.max(dy);
                     }
                 }
-                let want_b = f16_to_f32_test(crate::rife46::f32_to_f16(ref_max));
+                let want_b = f16_to_f32_test(crate::half::f32_to_f16(ref_max));
                 assert_eq!(
                     got_b.to_bits(),
                     want_b.to_bits(),

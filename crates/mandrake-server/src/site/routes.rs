@@ -1,8 +1,9 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::SystemTime;
+
+use mandrake_common::sha256::{FileSha256Cache, hex_encode};
 
 use super::files::{
     file, game_list, head, head_with, is_served_m3_map_file, is_valid_tfl_plugin, not_found,
@@ -36,51 +37,19 @@ fn byte_range(range: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> 
     Ok(Some((start, end - start)))
 }
 
-type Sha256CacheEntry = (Option<SystemTime>, String);
-type Sha256CacheMap = HashMap<(PathBuf, u64), Sha256CacheEntry>;
+const PLUGIN_SHA256_CACHE_CAPACITY: usize = 512;
 
-fn sha256_cache() -> &'static Mutex<Sha256CacheMap> {
-    static CACHE: OnceLock<Mutex<Sha256CacheMap>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn sha256_cache() -> &'static FileSha256Cache {
+    static CACHE: OnceLock<FileSha256Cache> = OnceLock::new();
+    CACHE.get_or_init(|| FileSha256Cache::new(PLUGIN_SHA256_CACHE_CAPACITY))
 }
 
 fn cached_plugin_sha256(path: &Path, modified: Option<SystemTime>, size: u64) -> Option<String> {
-    let key = (path.to_path_buf(), size);
-    if let Some((cached_mod, digest)) = sha256_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-        && cached_mod == modified
-    {
-        return Some(digest);
-    }
-    use std::io::Read;
-    let mut f = fs::File::open(path).ok()?;
-    let mut hasher = mandrake_common::report::Sha256::new();
-    let mut buf = [0u8; 32 * 1024];
-    let mut read_total = 0u64;
-    loop {
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        read_total = read_total.saturating_add(n as u64);
-        if read_total > size {
-            return None;
-        }
-        hasher.update(&buf[..n]);
-    }
-    if read_total != size {
-        return None;
-    }
-    let hex = mandrake_common::report::hex_encode(&hasher.finalize());
-    let mut guard = sha256_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() > 512 {
-        guard.clear();
-    }
-    guard.insert(key, (modified, hex.clone()));
-    Some(hex)
+    sha256_cache()
+        .get_or_hash(path, size, modified)
+        .ok()
+        .flatten()
+        .map(|digest| hex_encode(&digest))
 }
 
 pub fn plugin_download_reply(path: PathBuf, range: Option<&str>, max_bytes: u64) -> Reply {

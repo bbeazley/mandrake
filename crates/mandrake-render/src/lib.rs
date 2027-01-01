@@ -6,6 +6,7 @@ pub mod fire;
 pub mod frame_canvas;
 pub mod gpu_buf;
 pub mod gtao;
+pub mod half;
 pub mod interface_frame;
 pub mod interface_present;
 pub mod interface_scale;

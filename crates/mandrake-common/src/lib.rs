@@ -24,6 +24,7 @@ pub mod mac_roman;
 pub mod plugin_fetch_io;
 pub mod plugin_registry;
 pub mod report;
+pub mod sha256;
 pub mod stop;
 pub mod user_dirs;
 pub mod world;
