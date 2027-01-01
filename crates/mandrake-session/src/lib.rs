@@ -44,10 +44,10 @@ pub use report::{
 };
 pub use saves::{SaveFile, SaveFolder};
 pub use screen::{
-    Briefing, Cutscene, DeleteFilm, DeleteSave, Difficulty, FilmDetails, Films, Hints,
-    INTRO_CUTSCENE, LevelEntry, Loading, MainMenu, MenuTrack, Narration, NewGame, Overlay, Paused,
-    Postgame, PostgameExits, RenameFilm, Restoring, SaveDetails, SaveFilm, SaveGame, SavedGames,
-    Screen,
+    Briefing, Cutscene, DeleteFilm, DeleteSave, Difficulty, FilmDetails, Films, ForcedGameplay,
+    Hints, INTRO_CUTSCENE, LevelEntry, Loading, MainMenu, MenuTrack, Narration, NewGame, Overlay,
+    Paused, Postgame, PostgameExits, RenameFilm, Restoring, SaveDetails, SaveFilm, SaveGame,
+    SavedGames, Screen, SoloGameplayOption,
 };
 pub use session::Session;
 pub use text::Text;

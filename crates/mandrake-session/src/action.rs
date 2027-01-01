@@ -10,6 +10,7 @@ use crate::text::Text;
 
 use crate::progress::Progress;
 use crate::report::PostgameReport;
+use crate::screen::SoloGameplayOption;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Action {
@@ -27,6 +28,7 @@ pub enum Action {
     },
     ChooseLevel(FourCC),
     ChooseDifficulty(i16),
+    SetGameplayOption(SoloGameplayOption),
     StartLevel,
     Cancel,
     BriefingDone,
@@ -142,6 +144,9 @@ impl std::fmt::Debug for Action {
                 .finish(),
             Self::ChooseLevel(mesh) => f.debug_tuple("ChooseLevel").field(mesh).finish(),
             Self::ChooseDifficulty(diff) => f.debug_tuple("ChooseDifficulty").field(diff).finish(),
+            Self::SetGameplayOption(option) => {
+                f.debug_tuple("SetGameplayOption").field(option).finish()
+            }
             Self::StartLevel => f.write_str("StartLevel"),
             Self::Cancel => f.write_str("Cancel"),
             Self::BriefingDone => f.write_str("BriefingDone"),
@@ -323,6 +328,7 @@ pub struct GameStart {
     pub plugins: Vec<String>,
     pub veterans: Vec<MonsterInitializer>,
     pub reset_rankings: bool,
+    pub gameplay: SoloGameplayOption,
     pub film: Option<PathBuf>,
     pub restore: bool,
     pub net: Option<NetGameStart>,

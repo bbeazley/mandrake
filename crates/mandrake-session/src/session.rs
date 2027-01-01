@@ -13,7 +13,7 @@ use crate::saves::{self, SaveFile, SaveFolder};
 use crate::screen::{
     Briefing, Cutscene, DeleteFilm, DeleteSave, FilmDetails, Films, ForcedGameplay, Hints,
     INTRO_CUTSCENE, Loading, MainMenu, Narration, NewGame, Overlay, Paused, Postgame, RenameFilm,
-    Restoring, SaveDetails, SaveFilm, SaveGame, SavedGames, Screen,
+    Restoring, SaveDetails, SaveFilm, SaveGame, SavedGames, Screen, SoloGameplayOption,
 };
 #[path = "m3_flow.rs"]
 mod m3_flow;
@@ -92,6 +92,8 @@ struct GameSetup {
     film: Option<PathBuf>,
     restore: bool,
     start: LevelStart,
+    gameplay: SoloGameplayOption,
+    selected_gameplay: SoloGameplayOption,
     net: Option<crate::net::NetGameStart>,
 }
 
@@ -105,8 +107,31 @@ impl Default for GameSetup {
             film: None,
             restore: false,
             start: LevelStart::default(),
+            gameplay: SoloGameplayOption::Default,
+            selected_gameplay: SoloGameplayOption::Default,
             net: None,
         }
+    }
+}
+
+fn forced_gameplay_of_entry(flags: u32) -> Option<ForcedGameplay> {
+    if flags & rules::ENTRY_FORCES_ANTI_CLUMP != 0 {
+        Some(ForcedGameplay::AntiClump)
+    } else if flags & rules::ENTRY_FORCES_TFL != 0 {
+        Some(ForcedGameplay::Tfl)
+    } else {
+        None
+    }
+}
+
+fn resolve_gameplay(
+    forced: Option<ForcedGameplay>,
+    selected: SoloGameplayOption,
+) -> SoloGameplayOption {
+    match forced {
+        Some(ForcedGameplay::AntiClump) => SoloGameplayOption::AntiClump,
+        Some(ForcedGameplay::Tfl) => SoloGameplayOption::Tfl,
+        None => selected,
     }
 }
 
@@ -569,6 +594,14 @@ impl Session {
                 State::NewGame(new_game) | State::Playing(Some(OpenOverlay::NewGame(new_game))),
                 Action::ChooseDifficulty(difficulty),
             ) => solo_flow::choose_difficulty(new_game, difficulty, "session"),
+            (
+                State::NewGame(new_game) | State::Playing(Some(OpenOverlay::NewGame(new_game))),
+                Action::SetGameplayOption(option),
+            ) => {
+                if new_game.gameplay_options && new_game.forced_gameplay.is_none() {
+                    new_game.selected_gameplay = option;
+                }
+            }
             (State::NewGame(_), Action::StartLevel) => self.start_new_game(),
             (State::Playing(Some(OpenOverlay::NewGame(new_game))), Action::StartLevel)
                 if new_game.level.is_some() =>
@@ -1273,7 +1306,7 @@ impl Session {
             film: Some(film.path.clone()),
             restore: false,
             start: LevelStart::ChangeMap,
-            net: None,
+            ..GameSetup::default()
         };
         self.load_level();
     }
@@ -1400,7 +1433,7 @@ impl Session {
             film: Some(save.path.clone()),
             restore: true,
             start: LevelStart::ChangeMap,
-            net: None,
+            ..GameSetup::default()
         };
         if self.progress.difficulty != save.game.difficulty {
             self.progress.difficulty = save.game.difficulty;
@@ -1542,6 +1575,7 @@ impl Session {
             campaign,
             difficulties: self.catalog.difficulties.clone(),
             difficulty: self.progress.difficulty,
+            gameplay_options: true,
             ..NewGame::default()
         };
         self.fill_level_list(
@@ -1610,15 +1644,7 @@ impl Session {
         new_game.preview = level.and_then(|l| l.preview);
         new_game.splash = level.and_then(|l| l.splash);
         new_game.art_plugins = campaign.map(|c| c.plugins.clone()).unwrap_or_default();
-        new_game.forced_gameplay = entry.and_then(|e| {
-            if e.flags & rules::ENTRY_FORCES_ANTI_CLUMP != 0 {
-                Some(ForcedGameplay::AntiClump)
-            } else if e.flags & rules::ENTRY_FORCES_TFL != 0 {
-                Some(ForcedGameplay::Tfl)
-            } else {
-                None
-            }
-        });
+        new_game.forced_gameplay = entry.and_then(|e| forced_gameplay_of_entry(e.flags));
         new_game.tfl_conflict = campaign
             .filter(|c| c.checksum != -1)
             .map(|c| c.name.clone());
@@ -1633,6 +1659,7 @@ impl Session {
             unreachable!("only called on New Game");
         };
         new_game.campaign = index;
+        new_game.selected_gameplay = SoloGameplayOption::Default;
         let current = new_game.level.or(self.progress.last_level);
         self.fill_level_list(&mut new_game, current, all_levels, include_secret);
         if let Some(shown) = self.new_game_mut() {
@@ -1694,6 +1721,8 @@ impl Session {
             return;
         };
         let campaign = self.catalog.campaigns.get(new_game.campaign);
+        let selected_gameplay = new_game.selected_gameplay;
+        let gameplay = new_game.effective_gameplay();
         self.game = GameSetup {
             mesh: Some(mesh),
             plugin_checksum: campaign.map_or(-1, |c| c.checksum),
@@ -1702,6 +1731,8 @@ impl Session {
             film: None,
             restore: false,
             start: LevelStart::NewGame,
+            gameplay,
+            selected_gameplay,
             net: None,
         };
         self.remember_new_game_choices();
@@ -1718,9 +1749,20 @@ impl Session {
         self.game.film = None;
         self.game.restore = false;
         self.game.start = LevelStart::ChangeMap;
+        self.game.gameplay = SoloGameplayOption::Default;
+        self.game.selected_gameplay = SoloGameplayOption::Default;
         self.veterans.clear();
         self.reset_rankings = true;
         self.enter_level();
+    }
+
+    fn forced_gameplay_for(&self, plugin_checksum: i32, mesh: FourCC) -> Option<ForcedGameplay> {
+        self.catalog
+            .campaigns
+            .iter()
+            .filter(|c| c.checksum == plugin_checksum)
+            .find_map(|c| c.entries.iter().find(|e| e.mesh == mesh))
+            .and_then(|e| forced_gameplay_of_entry(e.flags))
     }
 
     fn change_level(&mut self, mesh: Option<FourCC>) {
@@ -1728,8 +1770,10 @@ impl Session {
             self.state = State::MainMenu;
             return;
         };
+        let forced = self.forced_gameplay_for(self.game.plugin_checksum, mesh);
         self.game.mesh = Some(mesh);
         self.game.start = LevelStart::ChangeMap;
+        self.game.gameplay = resolve_gameplay(forced, self.game.selected_gameplay);
         self.enter_level();
     }
 
@@ -1821,6 +1865,7 @@ impl Session {
             plugins: self.game.plugins.clone(),
             veterans: self.veterans.clone(),
             reset_rankings: self.reset_rankings,
+            gameplay: self.game.gameplay,
             film: self.game.film.clone(),
             restore: self.game.restore,
             net: self.game.net.clone(),

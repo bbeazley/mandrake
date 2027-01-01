@@ -1,5 +1,5 @@
 use mandrake_common::FourCC;
-use mandrake_session::screen::ForcedGameplay;
+use mandrake_session::screen::{ForcedGameplay, SoloGameplayOption};
 use mandrake_session::{Action, NewGame, Screen};
 
 use super::{OpenScreen, ScreenFrame, main_menu};
@@ -117,7 +117,7 @@ struct Shown {
     campaign: Option<usize>,
     difficulty: Option<i16>,
     art: Option<(Vec<String>, Option<FourCC>, Option<FourCC>)>,
-    enables: Option<(bool, bool, Option<ForcedGameplay>)>,
+    enables: Option<(bool, bool, Option<ForcedGameplay>, SoloGameplayOption)>,
 }
 
 impl Shown {
@@ -181,7 +181,12 @@ impl Shown {
             set_art(dialog, PREVIEW, data, PREVIEW_ART, res, tick);
             self.art = Some((data.art_plugins.clone(), data.preview, data.splash));
         }
-        let enables = (data.tagsets, data.gameplay_options, data.forced_gameplay);
+        let enables = (
+            data.tagsets,
+            data.gameplay_options,
+            data.forced_gameplay,
+            data.selected_gameplay,
+        );
         if self.enables != Some(enables) {
             set_enables(dialog, data);
             self.enables = Some(enables);
@@ -212,17 +217,13 @@ fn set_enables(dialog: &mut Dialog, data: &NewGame) {
     let free = data.gameplay_options && data.forced_gameplay.is_none();
     dialog.set_enabled(ANTI_CLUMP, free);
     dialog.set_enabled(TFL, free);
-    match data.forced_gameplay {
-        Some(ForcedGameplay::AntiClump) => {
-            set_check(dialog, ANTI_CLUMP, true);
-            set_check(dialog, TFL, false);
-        }
-        Some(ForcedGameplay::Tfl) => {
-            set_check(dialog, ANTI_CLUMP, false);
-            set_check(dialog, TFL, true);
-        }
-        None => {}
-    }
+    let effective = data.effective_gameplay();
+    set_check(
+        dialog,
+        ANTI_CLUMP,
+        effective == SoloGameplayOption::AntiClump,
+    );
+    set_check(dialog, TFL, effective == SoloGameplayOption::Tfl);
 }
 
 fn set_check(dialog: &mut Dialog, id: i16, on: bool) {
@@ -322,6 +323,7 @@ impl Open {
             return;
         }
         let tfl_on = data.gameplay_options
+            && data.forced_gameplay.is_none()
             && frame
                 .stack
                 .find_mut(NEW_GAME)
@@ -363,11 +365,15 @@ impl Open {
         }
         frame.stack.pop();
         self.warning_open = false;
-        if item == WARNING_ANTI_CLUMP
-            && let Some(dialog) = frame.stack.find_mut(NEW_GAME)
-        {
-            set_check(dialog, TFL, false);
-            set_check(dialog, ANTI_CLUMP, true);
+        if item == WARNING_ANTI_CLUMP {
+            if let Some(dialog) = frame.stack.find_mut(NEW_GAME) {
+                set_check(dialog, TFL, false);
+                set_check(dialog, ANTI_CLUMP, true);
+            }
+            frame
+                .out
+                .actions
+                .push(Action::SetGameplayOption(SoloGameplayOption::AntiClump));
         }
         if item != WARNING_CANCEL {
             frame.out.actions.push(Action::StartLevel);
@@ -437,8 +443,32 @@ impl OpenScreen for Open {
                         frame.out.actions.push(Action::ChooseDifficulty(row as i16));
                     }
                 }
-                ANTI_CLUMP => set_check(dialog, TFL, false),
-                TFL => set_check(dialog, ANTI_CLUMP, false),
+                ANTI_CLUMP => {
+                    let on = data.effective_gameplay() != SoloGameplayOption::AntiClump;
+                    set_check(dialog, ANTI_CLUMP, on);
+                    if on {
+                        set_check(dialog, TFL, false);
+                    }
+                    let option = if on {
+                        SoloGameplayOption::AntiClump
+                    } else {
+                        SoloGameplayOption::Default
+                    };
+                    frame.out.actions.push(Action::SetGameplayOption(option));
+                }
+                TFL => {
+                    let on = data.effective_gameplay() != SoloGameplayOption::Tfl;
+                    set_check(dialog, TFL, on);
+                    if on {
+                        set_check(dialog, ANTI_CLUMP, false);
+                    }
+                    let option = if on {
+                        SoloGameplayOption::Tfl
+                    } else {
+                        SoloGameplayOption::Default
+                    };
+                    frame.out.actions.push(Action::SetGameplayOption(option));
+                }
                 CAMPAIGN_CAPTION => self.sort_campaigns(dialog, data),
                 _ => {}
             }

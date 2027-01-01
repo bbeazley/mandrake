@@ -1399,3 +1399,192 @@ fn briefing_preload_game_matches_emitted_load_and_is_none_outside_briefing() {
     assert_eq!(next_preloaded, next_emitted);
     assert_eq!(s.briefing_preload_game(), None);
 }
+
+#[test]
+fn solo_new_game_enables_gameplay_options_and_carries_user_selection() {
+    use mandrake_session::SoloGameplayOption;
+
+    let mut s = at_new_game(Progress {
+        show_hints: false,
+        ..Progress::default()
+    });
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert!(ng.gameplay_options);
+    assert_eq!(ng.forced_gameplay, None);
+    assert_eq!(ng.selected_gameplay, SoloGameplayOption::Default);
+    assert_eq!(ng.effective_gameplay(), SoloGameplayOption::Default);
+
+    s.act(Action::SetGameplayOption(SoloGameplayOption::Tfl));
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.selected_gameplay, SoloGameplayOption::Tfl);
+    assert_eq!(ng.effective_gameplay(), SoloGameplayOption::Tfl);
+
+    s.act(Action::SetGameplayOption(SoloGameplayOption::AntiClump));
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.selected_gameplay, SoloGameplayOption::AntiClump);
+
+    s.act(Action::StartLevel);
+    s.take_requests();
+    s.act(Action::BriefingDone);
+    let start = load_of(&s.take_requests());
+    assert_eq!(start.mesh, WILLOW);
+    assert_eq!(start.gameplay, SoloGameplayOption::AntiClump);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    s.act(Action::OpenPause);
+    s.take_requests();
+    s.act(Action::RestartLevel);
+    let restarted = load_of(&s.take_requests());
+    assert_eq!(restarted.start, LevelStart::Restart);
+    assert_eq!(restarted.gameplay, SoloGameplayOption::AntiClump);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    map_over(&mut s, WIN, Vec::new());
+    s.take_requests();
+    s.act(Action::NextLevel);
+    s.take_requests();
+    s.act(Action::BriefingDone);
+    let next = load_of(&s.take_requests());
+    assert_eq!(next.mesh, SALVATION);
+    assert_eq!(next.gameplay, SoloGameplayOption::AntiClump);
+}
+
+#[test]
+fn solo_new_game_forced_gameplay_overrides_selection_and_updates_across_levels() {
+    use mandrake_session::rules::{ENTRY_FORCES_ANTI_CLUMP, ENTRY_FORCES_TFL};
+    use mandrake_session::{ForcedGameplay, SoloGameplayOption};
+
+    let mut cat = catalog();
+    for entry in &mut cat.campaigns[0].entries {
+        if entry.mesh == WILLOW {
+            entry.flags |= ENTRY_FORCES_TFL;
+        } else if entry.mesh == SALVATION {
+            entry.flags |= ENTRY_FORCES_ANTI_CLUMP;
+        }
+    }
+
+    let mut s = Session::new(
+        cat,
+        Progress {
+            show_hints: false,
+            ..Progress::default()
+        },
+    );
+    s.act(Action::NewGame {
+        all_levels: true,
+        include_secret: false,
+    });
+    s.take_requests();
+    s.act(Action::ChooseLevel(WILLOW));
+
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.level, Some(WILLOW));
+    assert_eq!(ng.forced_gameplay, Some(ForcedGameplay::Tfl));
+    assert_eq!(ng.effective_gameplay(), SoloGameplayOption::Tfl);
+
+    s.act(Action::SetGameplayOption(SoloGameplayOption::AntiClump));
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.selected_gameplay, SoloGameplayOption::Default);
+    assert_eq!(ng.effective_gameplay(), SoloGameplayOption::Tfl);
+
+    s.act(Action::ChooseLevel(BROKEN_PATH));
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.forced_gameplay, None);
+    assert_eq!(ng.effective_gameplay(), SoloGameplayOption::Default);
+
+    s.act(Action::SetGameplayOption(SoloGameplayOption::Tfl));
+    s.act(Action::ChooseLevel(WILLOW));
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.forced_gameplay, Some(ForcedGameplay::Tfl));
+    assert_eq!(ng.selected_gameplay, SoloGameplayOption::Tfl);
+
+    s.act(Action::StartLevel);
+    s.take_requests();
+    s.act(Action::BriefingDone);
+    let first = load_of(&s.take_requests());
+    assert_eq!(first.mesh, WILLOW);
+    assert_eq!(first.gameplay, SoloGameplayOption::Tfl);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    map_over(&mut s, WIN, Vec::new());
+    s.take_requests();
+    s.act(Action::NextLevel);
+    s.take_requests();
+    s.act(Action::BriefingDone);
+    let second = load_of(&s.take_requests());
+    assert_eq!(second.mesh, SALVATION);
+    assert_eq!(second.gameplay, SoloGameplayOption::AntiClump);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    map_over(&mut s, WIN, Vec::new());
+    s.take_requests();
+    s.act(Action::NextLevel);
+    s.take_requests();
+    s.act(Action::BriefingDone);
+    let third = load_of(&s.take_requests());
+    assert_eq!(third.mesh, BROKEN_PATH);
+    assert_eq!(third.gameplay, SoloGameplayOption::Tfl);
+}
+
+#[test]
+fn solo_new_game_campaign_switch_resets_selected_gameplay_and_tutorial_clears_it() {
+    use mandrake_session::SoloGameplayOption;
+
+    let mut s = at_new_game(Progress {
+        show_hints: false,
+        ..Progress::default()
+    });
+    s.act(Action::SetGameplayOption(SoloGameplayOption::Tfl));
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.selected_gameplay, SoloGameplayOption::Tfl);
+
+    s.act(Action::ChooseCampaign {
+        index: 1,
+        all_levels: false,
+        include_secret: false,
+    });
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.selected_gameplay, SoloGameplayOption::Default);
+
+    s.act(Action::SetGameplayOption(SoloGameplayOption::AntiClump));
+    s.act(Action::StartLevel);
+    if matches!(s.screen(), Screen::Briefing(_)) {
+        s.take_requests();
+        s.act(Action::BriefingDone);
+    }
+    let plugin_start = load_of(&s.take_requests());
+    assert_eq!(plugin_start.gameplay, SoloGameplayOption::AntiClump);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    s.act(Action::OpenPause);
+    s.take_requests();
+    s.act(Action::QuitToMenu);
+    s.take_requests();
+    s.act(Action::Tutorial);
+    let tutorial_start = load_of(&s.take_requests());
+    assert_eq!(tutorial_start.mesh, TUTORIAL);
+    assert_eq!(tutorial_start.gameplay, SoloGameplayOption::Default);
+}

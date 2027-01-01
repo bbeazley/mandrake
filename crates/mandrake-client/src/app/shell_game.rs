@@ -468,14 +468,24 @@ fn level_args(base: &Args, game: &GameStart) -> Args {
                     }
                 }
             }
-            args.game_options = Some(mandrake_sim::players::solo_game_options(
+            let mut options = mandrake_sim::players::solo_game_options(
                 match game.start {
                     LevelStart::NewGame => SoloStart::NewGame,
                     LevelStart::ChangeMap => SoloStart::Map { restart: false },
                     LevelStart::Restart => SoloStart::Map { restart: true },
                 },
                 game.mesh.0,
-            ));
+            );
+            match game.gameplay {
+                mandrake_session::SoloGameplayOption::Default => {}
+                mandrake_session::SoloGameplayOption::Tfl => {
+                    options |= mandrake_common::game_options::TFL;
+                }
+                mandrake_session::SoloGameplayOption::AntiClump => {
+                    options |= mandrake_common::game_options::ANTI_CLUMP;
+                }
+            }
+            args.game_options = Some(options);
         }
     }
     args
@@ -1758,5 +1768,73 @@ mod tests {
             r.done += 1;
         }
         assert_eq!(seen, ["le3e", "cr01", "le3e"]);
+    }
+
+    #[test]
+    fn level_args_applies_solo_gameplay_options_without_altering_defaults() {
+        use mandrake_common::{FourCC, game_options};
+        use mandrake_session::SoloGameplayOption;
+        use mandrake_sim::players::solo_game_options;
+
+        let base = Args::try_parse_from(["mandrake"]).unwrap();
+        let make_start = |start: LevelStart, gameplay: SoloGameplayOption| GameStart {
+            start,
+            mesh: FourCC(*b"le3e"),
+            difficulty: 2,
+            plugins: Vec::new(),
+            veterans: Vec::new(),
+            reset_rankings: false,
+            gameplay,
+            film: None,
+            restore: false,
+            net: None,
+        };
+
+        let expected_default = solo_game_options(SoloStart::NewGame, *b"le3e");
+        assert_eq!(
+            level_args(
+                &base,
+                &make_start(LevelStart::NewGame, SoloGameplayOption::Default)
+            )
+            .game_options,
+            Some(expected_default)
+        );
+        assert_eq!(
+            expected_default & (game_options::TFL | game_options::ANTI_CLUMP),
+            0
+        );
+
+        let tfl_opts = level_args(
+            &base,
+            &make_start(LevelStart::NewGame, SoloGameplayOption::Tfl),
+        )
+        .game_options
+        .unwrap();
+        assert_eq!(tfl_opts, expected_default | game_options::TFL);
+        assert_eq!(tfl_opts & game_options::ANTI_CLUMP, 0);
+
+        let anti_clump_opts = level_args(
+            &base,
+            &make_start(LevelStart::ChangeMap, SoloGameplayOption::AntiClump),
+        )
+        .game_options
+        .unwrap();
+        assert_eq!(
+            anti_clump_opts,
+            solo_game_options(SoloStart::Map { restart: false }, *b"le3e")
+                | game_options::ANTI_CLUMP
+        );
+        assert_eq!(anti_clump_opts & game_options::TFL, 0);
+
+        let restart_tfl_opts = level_args(
+            &base,
+            &make_start(LevelStart::Restart, SoloGameplayOption::Tfl),
+        )
+        .game_options
+        .unwrap();
+        assert_eq!(
+            restart_tfl_opts,
+            solo_game_options(SoloStart::Map { restart: true }, *b"le3e") | game_options::TFL
+        );
     }
 }

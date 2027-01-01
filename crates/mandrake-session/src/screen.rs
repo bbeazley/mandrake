@@ -76,12 +76,34 @@ pub struct NewGame {
     pub tagsets: bool,
     pub gameplay_options: bool,
     pub forced_gameplay: Option<ForcedGameplay>,
+    pub selected_gameplay: SoloGameplayOption,
     pub tfl_conflict: Option<Text>,
     pub no_menu: bool,
 }
 
+impl NewGame {
+    pub fn effective_gameplay(&self) -> SoloGameplayOption {
+        if !self.gameplay_options {
+            return SoloGameplayOption::Default;
+        }
+        match self.forced_gameplay {
+            Some(ForcedGameplay::AntiClump) => SoloGameplayOption::AntiClump,
+            Some(ForcedGameplay::Tfl) => SoloGameplayOption::Tfl,
+            None => self.selected_gameplay,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForcedGameplay {
+    AntiClump,
+    Tfl,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SoloGameplayOption {
+    #[default]
+    Default,
     AntiClump,
     Tfl,
 }

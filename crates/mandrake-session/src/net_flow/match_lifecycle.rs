@@ -127,6 +127,7 @@ impl Session {
             restore: false,
             start: LevelStart::NewGame,
             net: Some(start.clone()),
+            ..GameSetup::default()
         };
         let load = GameStart {
             start: LevelStart::NewGame,
@@ -135,6 +136,7 @@ impl Session {
             plugins: self.game.plugins.clone(),
             veterans: Vec::new(),
             reset_rankings: false,
+            gameplay: crate::screen::SoloGameplayOption::Default,
             film: None,
             restore: false,
             net: Some(start),

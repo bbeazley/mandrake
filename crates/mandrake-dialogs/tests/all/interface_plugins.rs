@@ -1219,3 +1219,231 @@ fn net_notice_draws_modal_over_main_menu_and_dismisses_or_auto_acks_when_tagless
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn new_game_gameplay_checkboxes_and_tfl_warning_emit_actions() {
+    use mandrake_session::{ForcedGameplay, SoloGameplayOption};
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-dialogs-new-game-gameplay-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let archive_path = dir.join("synthetic-interface");
+    write_synthetic_monolith(
+        &archive_path,
+        &[
+            (
+                FourCC(*b"bina"),
+                new_game::NEW_GAME,
+                encode_bina(
+                    640,
+                    480,
+                    &[
+                        (FourCC(*b"butt"), new_game::OK, [400, 480, 440, 600], "OK"),
+                        (
+                            FourCC(*b"chek"),
+                            new_game::ANTI_CLUMP,
+                            [320, 40, 350, 220],
+                            "Anti-Clump",
+                        ),
+                        (
+                            FourCC(*b"chek"),
+                            new_game::TFL,
+                            [360, 40, 390, 220],
+                            "TFL Gameplay",
+                        ),
+                        (
+                            FourCC(*b"list"),
+                            new_game::CAMPAIGNS,
+                            [40, 20, 120, 200],
+                            "Campaigns",
+                        ),
+                    ],
+                ),
+            ),
+            (
+                FourCC(*b"bina"),
+                new_game::TFL_WARNING,
+                encode_bina(
+                    400,
+                    200,
+                    &[
+                        (FourCC(*b"stat"), 1, [16, 16, 100, 384], "Warning"),
+                        (FourCC(*b"butt"), 2, [120, 20, 160, 130], "Full TFL"),
+                        (FourCC(*b"butt"), 3, [120, 145, 160, 255], "Anti-Clump"),
+                        (FourCC(*b"butt"), 4, [120, 270, 160, 380], "Cancel"),
+                    ],
+                ),
+            ),
+        ],
+    );
+    let files = EngineTagFiles {
+        paths: vec![archive_path],
+        missing_patches: Vec::new(),
+        missing_plugins: Vec::new(),
+    };
+    let mut fe = EngineDialogs::new(TagLookup::open(&files));
+    let mut now_ms = 0u64;
+
+    let step = |fe: &mut EngineDialogs,
+                ng: &NewGame,
+                now_ms: &mut u64,
+                events: &[UiEvent]|
+     -> Vec<Action> {
+        let mut actions = fe
+            .frame(
+                &Screen::NewGame(ng),
+                &FrameInput {
+                    now_ms: *now_ms,
+                    size: (640, 480),
+                    events,
+                    sound_busy: false,
+                    shift_held: false,
+                    ctrl_held: false,
+                },
+            )
+            .actions;
+        for _ in 0..5 {
+            *now_ms += 34;
+            actions.extend(
+                fe.frame(
+                    &Screen::NewGame(ng),
+                    &FrameInput {
+                        now_ms: *now_ms,
+                        size: (640, 480),
+                        events: &[],
+                        sound_busy: false,
+                        shift_held: false,
+                        ctrl_held: false,
+                    },
+                )
+                .actions,
+            );
+        }
+        actions
+    };
+    let click_control = |fe: &mut EngineDialogs,
+                         ng: &NewGame,
+                         now_ms: &mut u64,
+                         dialog_id: FourCC,
+                         control_id: i16|
+     -> Vec<Action> {
+        let dialog = fe.stack().find(dialog_id).expect("dialog open");
+        let bounds = dialog.bounds();
+        let rect = dialog.control(control_id).expect("control").item.rect;
+        let x = bounds.left + (rect.left + rect.right) / 2;
+        let y = bounds.top + (rect.top + rect.bottom) / 2;
+        step(
+            fe,
+            ng,
+            now_ms,
+            &[
+                UiEvent::PointerMoved { x, y },
+                UiEvent::Button {
+                    left: true,
+                    pressed: true,
+                },
+                UiEvent::Button {
+                    left: true,
+                    pressed: false,
+                },
+            ],
+        )
+    };
+    let checkbox_state = |fe: &EngineDialogs, id: i16| -> (bool, bool) {
+        let dialog = fe.stack().find(new_game::NEW_GAME).expect("new game open");
+        let ctrl = dialog.control(id).expect("checkbox");
+        let Behaviour::Button(btn) = &ctrl.behaviour else {
+            panic!("expected Button");
+        };
+        (ctrl.item.enabled(), btn.state() != 0)
+    };
+
+    let mut ng = NewGame {
+        campaigns: vec![Text(b"Myth II: Soulblighter".to_vec())],
+        can_start: true,
+        gameplay_options: true,
+        no_menu: true,
+        ..NewGame::default()
+    };
+    step(&mut fe, &ng, &mut now_ms, &[]);
+    assert_eq!(checkbox_state(&fe, new_game::ANTI_CLUMP), (true, false));
+    assert_eq!(checkbox_state(&fe, new_game::TFL), (true, false));
+
+    let actions = click_control(&mut fe, &ng, &mut now_ms, new_game::NEW_GAME, new_game::TFL);
+    assert_eq!(
+        actions,
+        vec![Action::SetGameplayOption(SoloGameplayOption::Tfl)]
+    );
+    ng.selected_gameplay = SoloGameplayOption::Tfl;
+    step(&mut fe, &ng, &mut now_ms, &[]);
+    assert_eq!(checkbox_state(&fe, new_game::ANTI_CLUMP), (true, false));
+    assert_eq!(checkbox_state(&fe, new_game::TFL), (true, true));
+
+    let actions = click_control(
+        &mut fe,
+        &ng,
+        &mut now_ms,
+        new_game::NEW_GAME,
+        new_game::ANTI_CLUMP,
+    );
+    assert_eq!(
+        actions,
+        vec![Action::SetGameplayOption(SoloGameplayOption::AntiClump)]
+    );
+    ng.selected_gameplay = SoloGameplayOption::AntiClump;
+    step(&mut fe, &ng, &mut now_ms, &[]);
+    assert_eq!(checkbox_state(&fe, new_game::ANTI_CLUMP), (true, true));
+    assert_eq!(checkbox_state(&fe, new_game::TFL), (true, false));
+
+    let actions = click_control(
+        &mut fe,
+        &ng,
+        &mut now_ms,
+        new_game::NEW_GAME,
+        new_game::ANTI_CLUMP,
+    );
+    assert_eq!(
+        actions,
+        vec![Action::SetGameplayOption(SoloGameplayOption::Default)]
+    );
+    ng.selected_gameplay = SoloGameplayOption::Default;
+    step(&mut fe, &ng, &mut now_ms, &[]);
+    assert_eq!(checkbox_state(&fe, new_game::ANTI_CLUMP), (true, false));
+    assert_eq!(checkbox_state(&fe, new_game::TFL), (true, false));
+
+    ng.forced_gameplay = Some(ForcedGameplay::Tfl);
+    step(&mut fe, &ng, &mut now_ms, &[]);
+    assert_eq!(checkbox_state(&fe, new_game::ANTI_CLUMP), (false, false));
+    assert_eq!(checkbox_state(&fe, new_game::TFL), (false, true));
+
+    ng.forced_gameplay = None;
+    step(&mut fe, &ng, &mut now_ms, &[]);
+    assert_eq!(checkbox_state(&fe, new_game::ANTI_CLUMP), (true, false));
+    assert_eq!(checkbox_state(&fe, new_game::TFL), (true, false));
+
+    ng.tfl_conflict = Some(Text(b"Third Party Plugin".to_vec()));
+    ng.selected_gameplay = SoloGameplayOption::Tfl;
+    step(&mut fe, &ng, &mut now_ms, &[]);
+    let actions = click_control(&mut fe, &ng, &mut now_ms, new_game::NEW_GAME, new_game::OK);
+    assert!(
+        actions.is_empty(),
+        "OK with TFL conflict opens vtfl warning"
+    );
+    assert!(fe.stack().find(new_game::TFL_WARNING).is_some());
+
+    let actions = click_control(&mut fe, &ng, &mut now_ms, new_game::TFL_WARNING, 3);
+    assert_eq!(
+        actions,
+        vec![
+            Action::SetGameplayOption(SoloGameplayOption::AntiClump),
+            Action::StartLevel,
+        ]
+    );
+    assert_eq!(checkbox_state(&fe, new_game::ANTI_CLUMP), (true, true));
+    assert_eq!(checkbox_state(&fe, new_game::TFL), (true, false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

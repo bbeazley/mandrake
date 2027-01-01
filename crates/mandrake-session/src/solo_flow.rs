@@ -514,6 +514,7 @@ impl Session {
             plugins: Vec::new(),
             veterans: save.veterans.clone(),
             reset_rankings: false,
+            gameplay: crate::screen::SoloGameplayOption::Default,
             film: Some(save.path.clone()),
             restore: true,
             net: None,
