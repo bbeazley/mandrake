@@ -6,10 +6,14 @@ use super::{OpenScreen, ScreenFrame, main_menu};
 use crate::controls::button::button_flags;
 use crate::controls::list::{EntryLook, List, list_flags};
 use crate::core::{Dialog, DialogStack, dialog_flags};
-use crate::resources::Resources;
+use crate::resources::{BAIE, Resources};
 
 pub const NEW_GAME: FourCC = FourCC(*b"!new");
 pub const TFL_WARNING: FourCC = FourCC(*b"vtfl");
+pub const CHOOSE_PLUGINS: FourCC = FourCC(*b"chpl");
+
+const CHOOSE_PLUGINS_BG: FourCC = FourCC(*b"insp");
+const PLUGIN_PREVIEW_ART: FourCC = FourCC(*b"##p#");
 
 pub const OK: i16 = 1;
 pub const CANCEL: i16 = 2;
@@ -25,6 +29,18 @@ pub const CAMPAIGN_CAPTION: i16 = 15;
 pub const CAMPAIGNS: i16 = 16;
 pub const PREVIEW: i16 = 17;
 pub const FILTER: i16 = 18;
+
+pub const CHPL_OK: i16 = 1;
+pub const CHPL_CANCEL: i16 = 2;
+pub const CHPL_INACTIVE: i16 = 4;
+pub const CHPL_ACTIVE: i16 = 5;
+pub const CHPL_PREVIEW: i16 = 7;
+pub const CHPL_ACTIVATE: i16 = 8;
+pub const CHPL_DEACTIVATE: i16 = 9;
+pub const CHPL_STATUS: i16 = 10;
+
+const BAIE_RIGHT_ARROW: i32 = 17;
+const BAIE_LEFT_ARROW: i32 = 18;
 
 const WARNING_TEXT: i16 = 1;
 const WARNING_FULL_TFL: i16 = 2;
@@ -102,6 +118,7 @@ pub fn open_over_game(
         filter: NO_FILTER.to_vec(),
         campaigns_by_name: false,
         warning_open: false,
+        chpl: None,
     };
     screen.sync_campaigns(&mut dialog, data);
     screen.shown.update(&mut dialog, data, res, 0);
@@ -116,6 +133,7 @@ struct Shown {
     level: Option<FourCC>,
     campaign: Option<usize>,
     difficulty: Option<i16>,
+    active_tagsets: Vec<String>,
     art: Option<(Vec<String>, Option<FourCC>, Option<FourCC>)>,
     enables: Option<(bool, bool, Option<ForcedGameplay>, SoloGameplayOption)>,
 }
@@ -172,6 +190,16 @@ impl Shown {
                 text.set_text(item, description);
             }
             self.difficulty = Some(data.difficulty);
+        }
+        if self.active_tagsets != data.active_tagsets {
+            if let Some(list) = list_of(dialog, ACTIVE_TAGSETS) {
+                list.clear();
+                for (index, name) in data.active_tagsets.iter().enumerate() {
+                    let encoded = mandrake_common::mac_roman::encode(name);
+                    list.add_row(&encoded, index as i32, true);
+                }
+            }
+            self.active_tagsets.clone_from(&data.active_tagsets);
         }
         let art_changed = self.art.as_ref().is_none_or(|(plugins, preview, splash)| {
             *plugins != data.art_plugins || *preview != data.preview || *splash != data.splash
@@ -239,11 +267,17 @@ fn checked(dialog: &mut Dialog, id: i16) -> bool {
         .is_some_and(|(_, button)| button.state() != 0)
 }
 
+struct ChoosePluginsState {
+    inactive: Vec<String>,
+    active: Vec<String>,
+}
+
 struct Open {
     shown: Shown,
     filter: Vec<u8>,
     campaigns_by_name: bool,
     warning_open: bool,
+    chpl: Option<ChoosePluginsState>,
 }
 
 impl Open {
@@ -379,6 +413,234 @@ impl Open {
             frame.out.actions.push(Action::StartLevel);
         }
     }
+
+    fn open_chpl(&mut self, frame: &mut ScreenFrame<'_>, data: &NewGame) {
+        if !data.tagsets {
+            return;
+        }
+        let Some(def) = frame.res.dialog(CHOOSE_PLUGINS) else {
+            return;
+        };
+        let bg = frame.res.art(CHOOSE_PLUGINS_BG);
+        let mut dialog = Dialog::new(&def, CHOOSE_PLUGINS, dialog_flags::MODAL, frame.res);
+        dialog.set_background(bg, 0);
+        if let Some(list) = list_of(&mut dialog, CHPL_INACTIVE) {
+            list.set_double_click_item(CHPL_ACTIVATE);
+            list.set_flag(list_flags::FOCUS_RING, false);
+            list.set_flag(list_flags::FRAME, true);
+        }
+        if let Some(list) = list_of(&mut dialog, CHPL_ACTIVE) {
+            list.set_double_click_item(CHPL_DEACTIVATE);
+            list.set_flag(list_flags::FOCUS_RING, false);
+            list.set_flag(list_flags::FRAME, true);
+        }
+        let baie = frame.res.art(BAIE);
+        if let Some((item, button)) = dialog
+            .control_mut(CHPL_ACTIVATE)
+            .and_then(|c| c.button_mut())
+        {
+            button.set_shape(item, baie.clone(), BAIE_RIGHT_ARROW);
+        }
+        if let Some((item, button)) = dialog
+            .control_mut(CHPL_DEACTIVATE)
+            .and_then(|c| c.button_mut())
+        {
+            button.set_shape(item, baie, BAIE_LEFT_ARROW);
+        }
+        if let Some((item, text)) = dialog
+            .control_mut(CHPL_STATUS)
+            .and_then(|c| c.static_text_mut())
+        {
+            text.set_text(item, b"");
+        }
+        dialog.set_default_item(CHPL_OK);
+        dialog.set_cancel_item(CHPL_CANCEL);
+        dialog.set_focus(CHPL_INACTIVE);
+
+        let active: Vec<String> = data
+            .active_tagsets
+            .iter()
+            .filter(|name| {
+                data.available_tagsets
+                    .iter()
+                    .any(|avail| avail.eq_ignore_ascii_case(name))
+            })
+            .cloned()
+            .collect();
+        let mut inactive: Vec<String> = data
+            .available_tagsets
+            .iter()
+            .filter(|avail| !active.iter().any(|act| act.eq_ignore_ascii_case(avail)))
+            .cloned()
+            .collect();
+        inactive.sort_by_key(|name| name.to_ascii_lowercase());
+        let state = ChoosePluginsState { inactive, active };
+        populate_chpl_lists(&mut dialog, &state, None, None);
+        sync_chpl_controls(&mut dialog, &state, None, frame.res, frame.now_tick);
+        frame.stack.push(dialog);
+        self.chpl = Some(state);
+    }
+
+    fn chpl_hit(&mut self, item: i16, frame: &mut ScreenFrame<'_>) {
+        match item {
+            CHPL_OK => {
+                frame.stack.pop();
+                if let Some(state) = self.chpl.take() {
+                    frame
+                        .out
+                        .actions
+                        .push(Action::SetActiveTagsets(state.active));
+                }
+            }
+            CHPL_CANCEL => {
+                frame.stack.pop();
+                self.chpl = None;
+            }
+            CHPL_INACTIVE => {
+                let Some(state) = self.chpl.as_ref() else {
+                    return;
+                };
+                if let Some(dialog) = frame.stack.find_mut(CHOOSE_PLUGINS) {
+                    let preview = list_of(dialog, CHPL_INACTIVE)
+                        .and_then(|l| l.selected_value())
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| state.inactive.get(i))
+                        .map(String::as_str);
+                    sync_chpl_controls(dialog, state, preview, frame.res, frame.now_tick);
+                }
+            }
+            CHPL_ACTIVE => {
+                let Some(state) = self.chpl.as_ref() else {
+                    return;
+                };
+                if let Some(dialog) = frame.stack.find_mut(CHOOSE_PLUGINS) {
+                    let preview = list_of(dialog, CHPL_ACTIVE)
+                        .and_then(|l| l.selected_value())
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| state.active.get(i))
+                        .map(String::as_str);
+                    sync_chpl_controls(dialog, state, preview, frame.res, frame.now_tick);
+                }
+            }
+            CHPL_ACTIVATE => {
+                let Some(state) = self.chpl.as_mut() else {
+                    return;
+                };
+                let Some(dialog) = frame.stack.find_mut(CHOOSE_PLUGINS) else {
+                    return;
+                };
+                let Some(index) = list_of(dialog, CHPL_INACTIVE)
+                    .and_then(|l| l.selected_value())
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|&i| i < state.inactive.len())
+                else {
+                    return;
+                };
+                let moved = state.inactive.remove(index);
+                state.active.push(moved);
+                let next_inactive =
+                    (!state.inactive.is_empty()).then(|| index.min(state.inactive.len() - 1));
+                let next_active = Some(state.active.len() - 1);
+                populate_chpl_lists(dialog, state, next_inactive, next_active);
+                let preview = state.active.last().map(String::as_str);
+                sync_chpl_controls(dialog, state, preview, frame.res, frame.now_tick);
+            }
+            CHPL_DEACTIVATE => {
+                let Some(state) = self.chpl.as_mut() else {
+                    return;
+                };
+                let Some(dialog) = frame.stack.find_mut(CHOOSE_PLUGINS) else {
+                    return;
+                };
+                let Some(index) = list_of(dialog, CHPL_ACTIVE)
+                    .and_then(|l| l.selected_value())
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|&i| i < state.active.len())
+                else {
+                    return;
+                };
+                let moved = state.active.remove(index);
+                state.inactive.push(moved.clone());
+                state.inactive.sort_by_key(|name| name.to_ascii_lowercase());
+                let next_inactive = state
+                    .inactive
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(&moved));
+                let next_active =
+                    (!state.active.is_empty()).then(|| index.min(state.active.len() - 1));
+                populate_chpl_lists(dialog, state, next_inactive, next_active);
+                let preview = next_inactive
+                    .and_then(|i| state.inactive.get(i))
+                    .map(String::as_str);
+                sync_chpl_controls(dialog, state, preview, frame.res, frame.now_tick);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn populate_chpl_lists(
+    dialog: &mut Dialog,
+    state: &ChoosePluginsState,
+    select_inactive: Option<usize>,
+    select_active: Option<usize>,
+) {
+    if let Some(list) = list_of(dialog, CHPL_INACTIVE) {
+        list.clear();
+        for (index, name) in state.inactive.iter().enumerate() {
+            let encoded = mandrake_common::mac_roman::encode(name);
+            list.add_row(&encoded, index as i32, true);
+        }
+        match select_inactive {
+            Some(row) if row < state.inactive.len() => {
+                list.select_value(row as i32);
+                list.show_selected();
+            }
+            _ => list.clear_selection(),
+        }
+    }
+    if let Some(list) = list_of(dialog, CHPL_ACTIVE) {
+        list.clear();
+        for (index, name) in state.active.iter().enumerate() {
+            let encoded = mandrake_common::mac_roman::encode(name);
+            list.add_row(&encoded, index as i32, true);
+        }
+        match select_active {
+            Some(row) if row < state.active.len() => {
+                list.select_value(row as i32);
+                list.show_selected();
+            }
+            _ => list.clear_selection(),
+        }
+    }
+}
+
+fn sync_chpl_controls(
+    dialog: &mut Dialog,
+    _state: &ChoosePluginsState,
+    preview_plugin: Option<&str>,
+    res: &mut Resources,
+    tick: u64,
+) {
+    let can_activate = list_of(dialog, CHPL_INACTIVE)
+        .and_then(|l| l.selected_value())
+        .is_some();
+    let can_deactivate = list_of(dialog, CHPL_ACTIVE)
+        .and_then(|l| l.selected_value())
+        .is_some();
+    dialog.set_enabled(CHPL_ACTIVATE, can_activate);
+    dialog.set_enabled(CHPL_DEACTIVATE, can_deactivate);
+    let art =
+        preview_plugin.and_then(|name| res.art_of_plugins(&[name.to_owned()], PLUGIN_PREVIEW_ART));
+    let visible = art.is_some();
+    if let Some((item, bitmap)) = dialog
+        .control_mut(CHPL_PREVIEW)
+        .and_then(|c| c.bitmap_mut())
+    {
+        bitmap.set_drawing_flags(item, 0, tick);
+        bitmap.set_art(item, art, 0, 0);
+    }
+    dialog.set_visible(CHPL_PREVIEW, visible);
 }
 
 fn holds_any_case(name: &[u8], text: &[u8]) -> bool {
@@ -402,7 +664,11 @@ impl OpenScreen for Open {
                 self.warning_hit(hit.item, frame);
                 continue;
             }
-            if hit.dialog != NEW_GAME || self.warning_open {
+            if hit.dialog == CHOOSE_PLUGINS {
+                self.chpl_hit(hit.item, frame);
+                continue;
+            }
+            if hit.dialog != NEW_GAME || self.warning_open || self.chpl.is_some() {
                 continue;
             }
             match hit.item {
@@ -412,6 +678,10 @@ impl OpenScreen for Open {
                 }
                 CANCEL => {
                     frame.out.actions.push(Action::Cancel);
+                    continue;
+                }
+                TAGSETS => {
+                    self.open_chpl(frame, data);
                     continue;
                 }
                 _ => {}

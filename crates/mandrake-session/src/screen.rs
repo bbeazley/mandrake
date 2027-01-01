@@ -74,6 +74,8 @@ pub struct NewGame {
     pub art_plugins: Vec<String>,
     pub can_start: bool,
     pub tagsets: bool,
+    pub available_tagsets: Vec<String>,
+    pub active_tagsets: Vec<String>,
     pub gameplay_options: bool,
     pub forced_gameplay: Option<ForcedGameplay>,
     pub selected_gameplay: SoloGameplayOption,

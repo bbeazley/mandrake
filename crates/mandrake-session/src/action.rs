@@ -29,6 +29,7 @@ pub enum Action {
     ChooseLevel(FourCC),
     ChooseDifficulty(i16),
     SetGameplayOption(SoloGameplayOption),
+    SetActiveTagsets(Vec<String>),
     StartLevel,
     Cancel,
     BriefingDone,
@@ -146,6 +147,9 @@ impl std::fmt::Debug for Action {
             Self::ChooseDifficulty(diff) => f.debug_tuple("ChooseDifficulty").field(diff).finish(),
             Self::SetGameplayOption(option) => {
                 f.debug_tuple("SetGameplayOption").field(option).finish()
+            }
+            Self::SetActiveTagsets(tagsets) => {
+                f.debug_tuple("SetActiveTagsets").field(tagsets).finish()
             }
             Self::StartLevel => f.write_str("StartLevel"),
             Self::Cancel => f.write_str("Cancel"),

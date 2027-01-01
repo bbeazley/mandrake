@@ -1588,3 +1588,213 @@ fn solo_new_game_campaign_switch_resets_selected_gameplay_and_tutorial_clears_it
     assert_eq!(tutorial_start.mesh, TUTORIAL);
     assert_eq!(tutorial_start.gameplay, SoloGameplayOption::Default);
 }
+
+#[test]
+fn catalog_from_tags_discovers_and_sorts_tagsets() {
+    use mandrake_tag::TagArchive;
+    use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
+    use mandrake_tag::mesh_links::{CampaignTags, MESH_HEADER_SIZE};
+
+    fn mesh_header(flags: u32) -> Vec<u8> {
+        let mut h = vec![0xff; MESH_HEADER_SIZE];
+        h[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+        h[0x224..0x228].copy_from_slice(&0u32.to_be_bytes());
+        h
+    }
+
+    fn monolith(
+        file_type: i16,
+        version: u16,
+        name: &str,
+        checksum: i32,
+        entries: &[(&[u8; 4], &str, &str)],
+        tags: &[(&[u8; 4], &[u8; 4], Vec<u8>)],
+    ) -> TagArchive {
+        let header = SBMonoHeader {
+            r#type: file_type,
+            version,
+            name: encode_c_string(name),
+            description: encode_c_string(""),
+            entry_tag_count: entries.len() as u16,
+            tag_list_count: tags.len() as u16,
+            checksum: checksum.to_be_bytes(),
+            flags: 1,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let mut out = Vec::new();
+        header.write(&mut out).unwrap();
+        for (mesh, file_name, shown) in entries {
+            let mut display_name = [0u8; 32];
+            let shown_bytes = shown.as_bytes();
+            let copy_len = shown_bytes.len().min(32);
+            display_name[..copy_len].copy_from_slice(&shown_bytes[..copy_len]);
+            SBEntryTag {
+                tag_id: FourCC(**mesh),
+                reserved1: [0; 12],
+                internal_name: encode_c_string(file_name),
+                display_name,
+                description: [0; 32],
+            }
+            .write(&mut out)
+            .unwrap();
+        }
+        let mut offset =
+            SBMonoHeader::SIZE + entries.len() * SBEntryTag::SIZE + tags.len() * SBTagHeader::SIZE;
+        for (group, id, data) in tags {
+            SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: file_type as i8,
+                name: encode_c_string("tag"),
+                tag_type: FourCC(**group),
+                tag_id: FourCC(**id),
+                tag_data_offset: offset as i32,
+                tag_data_size: data.len() as i32,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            }
+            .write(&mut out)
+            .unwrap();
+            offset += data.len();
+        }
+        for (_, _, data) in tags {
+            out.extend_from_slice(data);
+        }
+        TagArchive::from_bytes(out).unwrap()
+    }
+
+    let mapset = monolith(
+        1,
+        u16::MAX,
+        "Solo Pack",
+        10,
+        &[(b"m001", "01 map", "Map One")],
+        &[(b"mesh", b"m001", mesh_header(0x0111_0000))],
+    );
+    let z_tagset = monolith(1, 1, "zeta Tagset", 11, &[], &[]);
+    let a_tagset = monolith(1, u16::MAX, "Alpha Tagset", 12, &[], &[]);
+    let unity = monolith(1, 0, "Patch 1.8.5 Unity", 13, &[], &[]);
+    let tags = CampaignTags::from_files(
+        Vec::new(),
+        vec![
+            ("Solo Pack".to_owned(), mapset),
+            ("zeta Tagset".to_owned(), z_tagset),
+            ("Alpha Tagset".to_owned(), a_tagset),
+            ("Patch 1.8.5 Unity".to_owned(), unity),
+        ],
+    );
+    let catalog = Catalog::from_tags(&tags);
+    assert_eq!(catalog.tagsets, ["Alpha Tagset", "zeta Tagset"]);
+}
+
+#[test]
+fn solo_new_game_active_tagsets_merge_persist_and_clear_on_tutorial() {
+    let mut cat = catalog();
+    cat.tagsets = vec![
+        "A plugin".to_owned(),
+        "Alpha Tagset".to_owned(),
+        "Beta Tagset".to_owned(),
+    ];
+    let mut s = Session::new(
+        cat,
+        Progress {
+            show_hints: false,
+            ..Progress::default()
+        },
+    );
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
+    s.take_requests();
+
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert!(ng.tagsets);
+    assert_eq!(
+        ng.available_tagsets,
+        ["A plugin", "Alpha Tagset", "Beta Tagset"]
+    );
+    assert!(ng.active_tagsets.is_empty());
+    assert!(ng.tfl_conflict.is_none());
+
+    s.act(Action::SetActiveTagsets(vec![
+        "beta tagset".to_owned(),
+        "Unknown Tagset".to_owned(),
+        "BETA TAGSET".to_owned(),
+        "Alpha Tagset".to_owned(),
+    ]));
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.active_tagsets, ["Beta Tagset", "Alpha Tagset"]);
+    assert_eq!(ng.art_plugins, ["Beta Tagset", "Alpha Tagset"]);
+    assert_eq!(
+        ng.tfl_conflict.as_ref().map(|t| t.0.as_slice()),
+        Some(b"Beta Tagset".as_slice())
+    );
+
+    s.act(Action::ChooseCampaign {
+        index: 1,
+        all_levels: false,
+        include_secret: false,
+    });
+    s.act(Action::SetActiveTagsets(vec![
+        "a plugin".to_owned(),
+        "Alpha Tagset".to_owned(),
+    ]));
+    let Screen::NewGame(ng) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(ng.art_plugins, ["A plugin", "Alpha Tagset"]);
+
+    s.act(Action::ChooseCampaign {
+        index: 0,
+        all_levels: false,
+        include_secret: false,
+    });
+    s.act(Action::StartLevel);
+    assert_eq!(
+        s.briefing_preload_game().map(|g| g.plugins),
+        Some(vec!["A plugin".to_owned(), "Alpha Tagset".to_owned()])
+    );
+    s.take_requests();
+    s.act(Action::BriefingDone);
+    let first = load_of(&s.take_requests());
+    assert_eq!(first.plugins, ["A plugin", "Alpha Tagset"]);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    s.act(Action::OpenPause);
+    s.take_requests();
+    s.act(Action::RestartLevel);
+    let restarted = load_of(&s.take_requests());
+    assert_eq!(restarted.plugins, ["A plugin", "Alpha Tagset"]);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    map_over(&mut s, WIN, Vec::new());
+    s.take_requests();
+    s.act(Action::NextLevel);
+    s.take_requests();
+    s.act(Action::BriefingDone);
+    let next = load_of(&s.take_requests());
+    assert_eq!(next.plugins, ["A plugin", "Alpha Tagset"]);
+
+    s.game_event(GameEvent::Loaded);
+    s.take_requests();
+    s.act(Action::OpenPause);
+    s.take_requests();
+    s.act(Action::QuitToMenu);
+    s.take_requests();
+    s.act(Action::Tutorial);
+    let tutorial = load_of(&s.take_requests());
+    assert!(tutorial.plugins.is_empty());
+}

@@ -42,6 +42,7 @@ pub struct Session {
     main_menu: MainMenu,
     state: State,
     game: GameSetup,
+    active_tagsets: Vec<String>,
     veterans: Vec<MonsterInitializer>,
     veterans_backup: Vec<MonsterInitializer>,
     reset_rankings: bool,
@@ -122,6 +123,19 @@ fn forced_gameplay_of_entry(flags: u32) -> Option<ForcedGameplay> {
     } else {
         None
     }
+}
+
+fn combine_plugins(campaign_plugins: &[String], active_tagsets: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(campaign_plugins.len() + active_tagsets.len());
+    for plugin in campaign_plugins.iter().chain(active_tagsets.iter()) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(plugin))
+        {
+            out.push(plugin.clone());
+        }
+    }
+    out
 }
 
 fn resolve_gameplay(
@@ -214,6 +228,7 @@ impl Session {
             main_menu,
             state: State::MainMenu,
             game,
+            active_tagsets: Vec::new(),
             veterans: Vec::new(),
             veterans_backup: Vec::new(),
             reset_rankings: false,
@@ -297,6 +312,7 @@ impl Session {
             None
         };
         self.catalog = catalog;
+        self.active_tagsets = self.sanitized_tagsets(&self.active_tagsets);
         self.main_menu.music = self.catalog.menu_music.clone();
         self.refreshed_installed_plugins = installed.clone();
         self.net_plugins_refreshed(installed);
@@ -602,6 +618,10 @@ impl Session {
                     new_game.selected_gameplay = option;
                 }
             }
+            (
+                State::NewGame(_) | State::Playing(Some(OpenOverlay::NewGame(_))),
+                Action::SetActiveTagsets(tagsets),
+            ) => self.set_active_tagsets(tagsets),
             (State::NewGame(_), Action::StartLevel) => self.start_new_game(),
             (State::Playing(Some(OpenOverlay::NewGame(new_game))), Action::StartLevel)
                 if new_game.level.is_some() =>
@@ -1575,6 +1595,9 @@ impl Session {
             campaign,
             difficulties: self.catalog.difficulties.clone(),
             difficulty: self.progress.difficulty,
+            tagsets: !self.catalog.tagsets.is_empty(),
+            available_tagsets: self.catalog.tagsets.clone(),
+            active_tagsets: self.sanitized_tagsets(&self.active_tagsets),
             gameplay_options: true,
             ..NewGame::default()
         };
@@ -1643,11 +1666,53 @@ impl Session {
         new_game.description = level.map(|l| l.description.clone()).unwrap_or_default();
         new_game.preview = level.and_then(|l| l.preview);
         new_game.splash = level.and_then(|l| l.splash);
-        new_game.art_plugins = campaign.map(|c| c.plugins.clone()).unwrap_or_default();
+        let campaign_plugins = campaign.map(|c| c.plugins.as_slice()).unwrap_or(&[]);
+        new_game.art_plugins = combine_plugins(campaign_plugins, &new_game.active_tagsets);
         new_game.forced_gameplay = entry.and_then(|e| forced_gameplay_of_entry(e.flags));
         new_game.tfl_conflict = campaign
             .filter(|c| c.checksum != -1)
-            .map(|c| c.name.clone());
+            .map(|c| c.name.clone())
+            .or_else(|| {
+                new_game
+                    .active_tagsets
+                    .first()
+                    .map(|name| crate::text::Text(mandrake_common::mac_roman::encode(name)))
+            });
+    }
+
+    fn sanitized_tagsets(&self, tagsets: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for name in tagsets {
+            let Some(canonical) = self
+                .catalog
+                .tagsets
+                .iter()
+                .find(|t| t.eq_ignore_ascii_case(name))
+            else {
+                continue;
+            };
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(canonical))
+            {
+                out.push(canonical.clone());
+            }
+        }
+        out
+    }
+
+    fn set_active_tagsets(&mut self, tagsets: Vec<String>) {
+        let valid = self.sanitized_tagsets(&tagsets);
+        self.active_tagsets.clone_from(&valid);
+        let Some(mut new_game) = self.new_game_mut().map(std::mem::take) else {
+            return;
+        };
+        new_game.active_tagsets = valid;
+        let mesh = new_game.level;
+        self.set_chosen_level(&mut new_game, mesh);
+        if let Some(shown) = self.new_game_mut() {
+            *shown = new_game;
+        }
     }
 
     fn choose_campaign(&mut self, index: usize, all_levels: bool, include_secret: bool) {
@@ -1721,13 +1786,15 @@ impl Session {
             return;
         };
         let campaign = self.catalog.campaigns.get(new_game.campaign);
+        let campaign_plugins = campaign.map(|c| c.plugins.as_slice()).unwrap_or(&[]);
+        let plugins = combine_plugins(campaign_plugins, &new_game.active_tagsets);
         let selected_gameplay = new_game.selected_gameplay;
         let gameplay = new_game.effective_gameplay();
         self.game = GameSetup {
             mesh: Some(mesh),
             plugin_checksum: campaign.map_or(-1, |c| c.checksum),
             difficulty: new_game.difficulty,
-            plugins: campaign.map(|c| c.plugins.clone()).unwrap_or_default(),
+            plugins,
             film: None,
             restore: false,
             start: LevelStart::NewGame,

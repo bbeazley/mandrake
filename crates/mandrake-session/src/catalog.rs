@@ -22,6 +22,7 @@ pub struct Catalog {
     pub net_mapsets: Vec<Campaign>,
     pub net_max_teams: Vec<MaxTeams>,
     pub listed_plugins: Vec<i32>,
+    pub tagsets: Vec<String>,
     pub m3_virtual_plugins: Vec<crate::net::Plugin>,
 }
 
@@ -88,6 +89,13 @@ impl Catalog {
             .filter(|p| p.entries.iter().any(|e| e.flags & ENTRY_LISTED != 0))
             .map(|p| p.checksum)
             .collect();
+        let mut tagsets: Vec<String> = tags
+            .plugins
+            .iter()
+            .filter(|p| p.is_tagset())
+            .map(|p| p.name.clone())
+            .collect();
+        tagsets.sort_by_key(|name| name.to_ascii_lowercase());
         let mut ingt = string_list(&base, Some(INGT));
         let general_hints = if ingt.len() > 2 {
             ingt.split_off(2)
@@ -99,6 +107,7 @@ impl Catalog {
             net_mapsets,
             net_max_teams,
             listed_plugins,
+            tagsets,
             m3_virtual_plugins: Vec::new(),
             campaigns,
             levels,

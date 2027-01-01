@@ -358,6 +358,13 @@ impl PluginTags {
             .into_iter()
             .collect()
     }
+
+    pub fn is_tagset(&self) -> bool {
+        self.file.entry_tags().is_empty()
+            && !crate::tagset::TFL_PLUGINS
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&self.name))
+    }
 }
 
 pub struct TagSearch<'a> {
@@ -687,6 +694,42 @@ mod tests {
         assert_eq!(tags.plugin_names(0), ["Tagset", "Levels"]);
         assert_eq!(tags.plugin_names(2), ["Web"]);
         assert_eq!(tags.plugins[0].checksum, 7);
+        assert!(!tags.plugins[0].is_tagset());
+        assert!(tags.plugins[1].is_tagset());
+        assert!(!tags.plugins[2].is_tagset());
+    }
+
+    #[test]
+    fn tagset_detection_excludes_tfl_unity_and_mapsets_and_allows_any_version() {
+        let level = |id: &'static [u8; 4]| (b"mesh", id, mesh_header(0x11_0000, 0));
+        let mapset = archive(monolith(
+            1,
+            u16::MAX,
+            "Mapset",
+            "",
+            1,
+            &[(b"lvl1", "01 one", "One")],
+            &[level(b"lvl1")],
+        ));
+        let tagset_v1 = archive(monolith(1, 1, "TagSet - Crazy Fire", "", 2, &[], &[]));
+        let tagset_ffff = archive(monolith(1, u16::MAX, "Alpha Tagset", "", 3, &[], &[]));
+        let unity = archive(monolith(1, 0, "Patch 1.8.5 Unity", "", 4, &[], &[]));
+        let tags = CampaignTags::from_files(
+            Vec::new(),
+            vec![
+                ("Mapset".to_owned(), mapset),
+                ("TagSet - Crazy Fire".to_owned(), tagset_v1),
+                ("Alpha Tagset".to_owned(), tagset_ffff),
+                ("Patch 1.8.5 Unity".to_owned(), unity),
+            ],
+        );
+        let tagsets: Vec<&str> = tags
+            .plugins
+            .iter()
+            .filter(|p| p.is_tagset())
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(tagsets, ["TagSet - Crazy Fire", "Alpha Tagset"]);
     }
 
     #[test]

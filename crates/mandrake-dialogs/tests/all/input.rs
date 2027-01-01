@@ -596,3 +596,175 @@ fn stack_clear_and_visibility() {
     assert!(stack.is_empty());
     assert!(press(&mut stack, key(UiKey::Escape, false)).is_empty());
 }
+
+#[test]
+fn new_game_chpl_activates_deactivates_and_cancels_tagsets() {
+    use mandrake_dialogs::screens::new_game::{
+        ACTIVE_TAGSETS, CANCEL, CHOOSE_PLUGINS, CHPL_ACTIVATE, CHPL_ACTIVE, CHPL_CANCEL,
+        CHPL_DEACTIVATE, CHPL_INACTIVE, CHPL_OK, CHPL_PREVIEW, CHPL_STATUS, DIFFICULTIES, LEVELS,
+        NEW_GAME, OK, TAGSETS,
+    };
+    use mandrake_session::NewGame;
+
+    let new_game_bina = bina(&[
+        (b"butt", OK as u16, Rect::new(420, 520, 450, 600)),
+        (b"butt", CANCEL as u16, Rect::new(420, 430, 450, 510)),
+        (b"butt", TAGSETS as u16, Rect::new(360, 40, 390, 140)),
+        (b"lstp", LEVELS as u16, Rect::new(40, 40, 200, 240)),
+        (b"lstp", DIFFICULTIES as u16, Rect::new(220, 40, 340, 240)),
+        (
+            b"lstp",
+            ACTIVE_TAGSETS as u16,
+            Rect::new(220, 280, 340, 500),
+        ),
+    ]);
+    let chpl_bina = bina(&[
+        (b"butt", CHPL_OK as u16, Rect::new(300, 360, 330, 440)),
+        (b"butt", CHPL_CANCEL as u16, Rect::new(300, 260, 330, 340)),
+        (b"lstp", CHPL_INACTIVE as u16, Rect::new(40, 20, 180, 200)),
+        (b"lstp", CHPL_ACTIVE as u16, Rect::new(40, 260, 180, 440)),
+        (b"bitm", CHPL_PREVIEW as u16, Rect::new(190, 20, 280, 440)),
+        (b"butt", CHPL_ACTIVATE as u16, Rect::new(70, 210, 100, 250)),
+        (
+            b"butt",
+            CHPL_DEACTIVATE as u16,
+            Rect::new(110, 210, 140, 250),
+        ),
+        (b"stat", CHPL_STATUS as u16, Rect::new(282, 20, 298, 440)),
+    ]);
+    let font = {
+        let mut data = Vec::new();
+        for c in *b" Aa0*" {
+            for v in [i16::from(c), 8, 4, 4, 0, 4, 0, 0] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            data.extend(std::iter::repeat_n(0u8, 16));
+        }
+        let mut header = vec![0u8; 64];
+        header[4..6].copy_from_slice(&12i16.to_be_bytes());
+        header[6..8].copy_from_slice(&2i16.to_be_bytes());
+        header[8..10].copy_from_slice(&0i16.to_be_bytes());
+        header[0x0c..0x10].copy_from_slice(&5i32.to_be_bytes());
+        header[0x10..0x14].copy_from_slice(&64u32.to_be_bytes());
+        header[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        header.extend_from_slice(&data);
+        header
+    };
+    let mut inte = vec![0u8; 0x1c];
+    inte[4..8].copy_from_slice(b"fnt0");
+    let res = Resources::from_source(move |group, tag| {
+        if group == FourCC(*b"inte") {
+            return Some(inte.clone());
+        }
+        if group == FourCC(*b"font") {
+            return Some(font.clone());
+        }
+        if group != FourCC(*b"bina") {
+            return None;
+        }
+        if tag == NEW_GAME {
+            Some(new_game_bina.clone())
+        } else if tag == CHOOSE_PLUGINS {
+            Some(chpl_bina.clone())
+        } else {
+            None
+        }
+    });
+    let mut front_end = EngineDialogs::with_resources(res);
+    let mut ng = NewGame {
+        no_menu: true,
+        tagsets: true,
+        available_tagsets: vec!["Alpha Tagset".to_owned(), "Beta Tagset".to_owned()],
+        active_tagsets: Vec::new(),
+        ..NewGame::default()
+    };
+    let mut now_ms = 0u64;
+    let step = |fe: &mut EngineDialogs, ng: &NewGame, now_ms: &mut u64, events: &[UiEvent]| {
+        let mut actions = fe
+            .frame(
+                &Screen::NewGame(ng),
+                &FrameInput {
+                    now_ms: *now_ms,
+                    size: (640, 480),
+                    events,
+                    sound_busy: false,
+                    shift_held: false,
+                    ctrl_held: false,
+                },
+            )
+            .actions;
+        for _ in 0..5 {
+            *now_ms += 34;
+            actions.extend(
+                fe.frame(
+                    &Screen::NewGame(ng),
+                    &FrameInput {
+                        now_ms: *now_ms,
+                        size: (640, 480),
+                        events: &[],
+                        sound_busy: false,
+                        shift_held: false,
+                        ctrl_held: false,
+                    },
+                )
+                .actions,
+            );
+        }
+        actions
+    };
+    let click = |fe: &mut EngineDialogs, ng: &NewGame, now_ms: &mut u64, at: (i32, i32)| {
+        step(fe, ng, now_ms, &[to(at), DOWN, UP])
+    };
+
+    step(&mut front_end, &ng, &mut now_ms, &[]);
+    assert!(front_end.stack().find(NEW_GAME).is_some());
+    assert!(front_end.stack().find(CHOOSE_PLUGINS).is_none());
+
+    // Click TAGSETS to open modal chpl dialog.
+    assert!(click(&mut front_end, &ng, &mut now_ms, (90, 375)).is_empty());
+    assert!(front_end.stack().find(CHOOSE_PLUGINS).is_some());
+
+    // Clicking New Game's Cancel while chpl is open does not emit Cancel.
+    assert!(click(&mut front_end, &ng, &mut now_ms, (470, 435)).is_empty());
+    assert!(front_end.stack().find(CHOOSE_PLUGINS).is_some());
+
+    // Select first inactive tagset ("Alpha Tagset"), click Activate, then click OK.
+    assert!(click(&mut front_end, &ng, &mut now_ms, (60, 48)).is_empty());
+    assert!(click(&mut front_end, &ng, &mut now_ms, (230, 85)).is_empty());
+    let actions = click(&mut front_end, &ng, &mut now_ms, (400, 315));
+    assert_eq!(
+        actions,
+        [Action::SetActiveTagsets(vec!["Alpha Tagset".to_owned()])]
+    );
+    assert!(front_end.stack().find(CHOOSE_PLUGINS).is_none());
+
+    // Apply session update and confirm ACTIVE_TAGSETS list in !new is populated.
+    ng.active_tagsets = vec!["Alpha Tagset".to_owned()];
+    step(&mut front_end, &ng, &mut now_ms, &[]);
+    let active_list = front_end
+        .stack()
+        .find(NEW_GAME)
+        .unwrap()
+        .control(ACTIVE_TAGSETS)
+        .unwrap()
+        .list()
+        .unwrap();
+    assert_eq!(active_list.row_count(), 1);
+    assert_eq!(active_list.row_text(0), Some(b"Alpha Tagset".as_slice()));
+
+    // Re-open chpl, deactivate "Alpha Tagset", then click Cancel -> discards change.
+    assert!(click(&mut front_end, &ng, &mut now_ms, (90, 375)).is_empty());
+    assert!(front_end.stack().find(CHOOSE_PLUGINS).is_some());
+    assert!(click(&mut front_end, &ng, &mut now_ms, (300, 48)).is_empty());
+    assert!(click(&mut front_end, &ng, &mut now_ms, (230, 125)).is_empty());
+    assert!(click(&mut front_end, &ng, &mut now_ms, (300, 315)).is_empty());
+    assert!(front_end.stack().find(CHOOSE_PLUGINS).is_none());
+
+    // Re-open chpl, deactivate "Alpha Tagset", then click OK -> emits empty tagsets.
+    assert!(click(&mut front_end, &ng, &mut now_ms, (90, 375)).is_empty());
+    assert!(front_end.stack().find(CHOOSE_PLUGINS).is_some());
+    assert!(click(&mut front_end, &ng, &mut now_ms, (300, 48)).is_empty());
+    assert!(click(&mut front_end, &ng, &mut now_ms, (230, 125)).is_empty());
+    let actions = click(&mut front_end, &ng, &mut now_ms, (400, 315));
+    assert_eq!(actions, [Action::SetActiveTagsets(Vec::new())]);
+}
