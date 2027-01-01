@@ -17,25 +17,32 @@ pub fn grid_info(mesh: &mandrake_tag::MeshTag, mesh_flags: u32) -> (u32, u32, Ve
     grid_info_with(mesh, mesh_flags, false)
 }
 
-const SURFACE_BORDER_PERCENTILE: usize = 85;
 const MIN_BASIN_VERTICES: usize = 32;
+const MAX_BANK_RISE: i16 = 384;
+const LAPLACE_ITERS: usize = 200;
+const LAPLACE_OMEGA: f32 = 1.75;
 
 fn infer_flat_basin_surfaces(
     levels: &mut [Option<i16>],
     physical: &[i16],
     (w, h): (usize, usize),
 ) -> Vec<bool> {
-    let mut seen = vec![false; w * h];
-    let mut lifted = vec![false; w * h];
+    let n = w * h;
+    let mut comp_id = vec![0u32; n];
+    let mut lifted = vec![false; n];
+    let mut surface_h: Vec<f32> = Vec::new();
     let mut stack = Vec::new();
-    for start in 0..w * h {
-        if seen[start] || levels[start].is_none() {
+    let mut body = Vec::new();
+    let mut stamp = 0u32;
+
+    for start in 0..n {
+        if comp_id[start] != 0 || levels[start].is_none() {
             continue;
         }
-        let mut body = Vec::new();
-        let mut border = Vec::new();
+        stamp += 1;
+        body.clear();
         let mut flat_count = 0usize;
-        seen[start] = true;
+        comp_id[start] = stamp;
         stack.push(start);
         while let Some(i) = stack.pop() {
             body.push(i);
@@ -50,27 +57,94 @@ fn infer_flat_basin_surfaces(
                         continue;
                     }
                     let j = y as usize * w + x as usize;
-                    if levels[j].is_some() {
-                        if !seen[j] {
-                            seen[j] = true;
-                            stack.push(j);
-                        }
-                    } else {
-                        border.push(physical[j]);
+                    if levels[j].is_some() && comp_id[j] == 0 {
+                        comp_id[j] = stamp;
+                        stack.push(j);
                     }
                 }
             }
         }
-        if flat_count < MIN_BASIN_VERTICES || flat_count * 2 < body.len() || border.is_empty() {
+        if flat_count < MIN_BASIN_VERTICES || flat_count * 2 < body.len() {
             continue;
         }
-        border.sort_unstable();
-        let surface = border[(border.len() - 1) * SURFACE_BORDER_PERCENTILE / 100];
-        for i in body {
-            if let Some(m) = levels[i].as_mut()
-                && surface > *m
+        body.sort_unstable();
+        if surface_h.is_empty() {
+            surface_h.resize(n, 0.0);
+        }
+        let mut has_border = false;
+        for &i in &body {
+            surface_h[i] = f32::from(physical[i]);
+            let (c, r) = (i % w, i / w);
+            for j in [
+                (c > 0).then(|| i - 1),
+                (c + 1 < w).then(|| i + 1),
+                (r > 0).then(|| i - w),
+                (r + 1 < h).then(|| i + w),
+            ]
+            .into_iter()
+            .flatten()
             {
-                *m = surface;
+                if levels[j].is_some() {
+                    continue;
+                }
+                has_border = true;
+                let (bc, br) = (j % w, j / w);
+                let mut adj_min = i16::MAX;
+                for k in [
+                    (bc > 0).then(|| j - 1),
+                    (bc + 1 < w).then(|| j + 1),
+                    (br > 0).then(|| j - w),
+                    (br + 1 < h).then(|| j + w),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if comp_id[k] == stamp {
+                        adj_min = adj_min.min(physical[k]);
+                    }
+                }
+                let boundary = physical[j].min(adj_min.saturating_add(MAX_BANK_RISE));
+                surface_h[j] = f32::from(boundary);
+            }
+        }
+        if !has_border {
+            continue;
+        }
+        for _ in 0..LAPLACE_ITERS {
+            for &i in &body {
+                let (c, r) = (i % w, i / w);
+                let mut sum = 0.0f32;
+                let mut count = 0.0f32;
+                if c > 0 {
+                    sum += surface_h[i - 1];
+                    count += 1.0;
+                }
+                if c + 1 < w {
+                    sum += surface_h[i + 1];
+                    count += 1.0;
+                }
+                if r > 0 {
+                    sum += surface_h[i - w];
+                    count += 1.0;
+                }
+                if r + 1 < h {
+                    sum += surface_h[i + w];
+                    count += 1.0;
+                }
+                if count > 0.0 {
+                    let avg = sum / count;
+                    surface_h[i] += LAPLACE_OMEGA * (avg - surface_h[i]);
+                }
+            }
+        }
+        for &i in &body {
+            let solved = surface_h[i]
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            if let Some(m) = levels[i].as_mut()
+                && solved > *m
+            {
+                *m = solved;
                 lifted[i] = true;
             }
         }
@@ -1017,7 +1091,7 @@ mod tests {
             if pocket(c, r) {
                 -1024
             } else if basin(c, r) {
-                -512
+                -256
             } else {
                 0
             }
@@ -1027,43 +1101,117 @@ mod tests {
                 if basin(c, r) {
                     let cell = &mut mesh.cells[r * 14 + c];
                     cell.flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
-                    cell.media_height = -512;
+                    cell.media_height = -256;
                 }
             }
         }
         mesh.cells[4 * 14 + 4].media_height = 256;
-        mesh.cells[7 * 14 + 11].physical_height = -256;
+        mesh.cells[7 * 14 + 11].physical_height = -128;
         let at = |info: &[[f32; 4]], c: usize, r: usize| info[r * 15 + c];
 
         let (_, _, plain) = grid_info_with(&mesh, 0, false);
-        assert_eq!(at(&plain, 5, 5)[..2], [-1.0, -1.0]);
-        assert_eq!(at(&plain, 6, 6)[..2], [-2.0, -1.0]);
+        assert_eq!(at(&plain, 5, 5)[..2], [-0.5, -0.5]);
+        assert_eq!(at(&plain, 6, 6)[..2], [-2.0, -0.5]);
 
         let (_, _, inferred) = grid_info_with(&mesh, 0, true);
-        assert_eq!(at(&inferred, 5, 5)[..2], [-1.0, 0.0]);
-        assert_eq!(at(&inferred, 10, 10)[..2], [-1.0, 0.0]);
-        assert_eq!(
-            at(&inferred, 6, 6)[..2],
-            [-2.0, 0.0],
-            "deeper inner pocket below inferred surface is lifted seamlessly"
+        assert_eq!(at(&inferred, 5, 5)[0], -0.5);
+        assert!(
+            at(&inferred, 5, 5)[1] > -0.05 && at(&inferred, 5, 5)[1] <= 0.0,
+            "basin interior should lift smoothly to shore height: {:?}",
+            at(&inferred, 5, 5)
+        );
+        assert!(
+            at(&inferred, 10, 10)[1] > -0.05 && at(&inferred, 10, 10)[1] <= 0.0,
+            "basin corner should lift smoothly to shore height: {:?}",
+            at(&inferred, 10, 10)
+        );
+        assert_eq!(at(&inferred, 6, 6)[0], -2.0);
+        assert!(
+            at(&inferred, 6, 6)[1] > -0.05 && at(&inferred, 6, 6)[1] <= 0.0,
+            "deeper inner pocket below inferred surface is lifted seamlessly: {:?}",
+            at(&inferred, 6, 6)
         );
         assert_eq!(
             at(&inferred, 4, 4)[..2],
-            [-1.0, 0.5],
+            [-0.5, 0.5],
             "explicit level above inferred surface is kept"
         );
-        assert_eq!(
-            at(&inferred, 2, 7)[1],
-            0.0,
-            "adjacent dry shore extrapolates the inferred surface"
+        assert!(
+            at(&inferred, 2, 7)[1] > -0.05 && at(&inferred, 2, 7)[1] <= 0.0,
+            "adjacent dry shore extrapolates the inferred surface: {:?}",
+            at(&inferred, 2, 7)
         );
         assert_eq!(
             at(&inferred, 11, 7)[..2],
-            [-0.5, -0.5],
+            [-0.25, -0.25],
             "low dry bank outside lifted basin is not submerged"
         );
         assert_eq!(at(&inferred, 0, 0), at(&plain, 0, 0));
         assert_eq!(inferred, grid_info_with(&mesh, 0, true).2);
+    }
+
+    #[test]
+    fn infer_surface_slopes_downhill_river_and_clamps_steep_cliff() {
+        let (cw, ch) = (24u16, 14u16);
+        let bed = |c: usize| 2000i16 - (c as i16) * 80;
+        let mut mesh = super::super::synthetic_mesh(cw, ch, |c, r| {
+            let b = bed(c);
+            if r < 5 {
+                b + 128
+            } else if r <= 8 {
+                b
+            } else {
+                b + 1500
+            }
+        });
+        for r in 5..=8usize {
+            for c in 0..usize::from(cw) {
+                let cell = &mut mesh.cells[r * usize::from(cw) + c];
+                cell.flags = crate::media::CELL_FLAG_MEDIA_VERTEX;
+                cell.media_height = bed(c);
+            }
+        }
+        let (w, _, inferred) = grid_info_with(&mesh, 0, true);
+        let wu = w as usize;
+        let at = |c: usize, r: usize| inferred[r * wu + c];
+
+        let upstream = at(4, 6)[1];
+        let midstream = at(12, 6)[1];
+        let downstream = at(20, 6)[1];
+        assert!(
+            upstream > midstream + 0.8 && midstream > downstream + 0.8,
+            "inferred river surface must slope downhill: up={upstream}, mid={midstream}, down={downstream}"
+        );
+
+        let max_rise_cells = f32::from(MAX_BANK_RISE) / crate::WORLD_UNITS_PER_CELL;
+        for c in 2..22usize {
+            let bed_cells = f32::from(bed(c)) / crate::WORLD_UNITS_PER_CELL;
+            let low_bank_cells = f32::from(bed(c) + 128) / crate::WORLD_UNITS_PER_CELL;
+            let cliff_cells = f32::from(bed(c) + 1500) / crate::WORLD_UNITS_PER_CELL;
+
+            let north_edge = at(c, 5);
+            let south_edge = at(c, 8);
+            assert!(
+                north_edge[1] > north_edge[0] && south_edge[1] > south_edge[0],
+                "channel vertices at col {c} must have positive water depth"
+            );
+            assert!(
+                north_edge[1] < low_bank_cells + 0.25,
+                "water near low bank at col {c} must not bubble over bank: level={}, bank={low_bank_cells}",
+                north_edge[1]
+            );
+            assert!(
+                south_edge[1] <= bed_cells + max_rise_cells + 0.05
+                    && south_edge[1] < cliff_cells - 1.5,
+                "steep cliff at col {c} must be clamped: level={}, bed={bed_cells}, cliff={cliff_cells}",
+                south_edge[1]
+            );
+            let dry_low_bank = at(c, 4);
+            assert!(
+                dry_low_bank[1] <= dry_low_bank[0],
+                "dry low bank at col {c} must not read as submerged: {dry_low_bank:?}"
+            );
+        }
     }
 
     #[test]
