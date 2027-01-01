@@ -383,6 +383,12 @@ pub struct UrlPromptModal {
     pub url: Text,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingPluginsModal {
+    pub game_id: u32,
+    pub plugins: Vec<Plugin>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MetaserverScreen<'a> {
     ServerSelect(&'a ServerSelect),
@@ -393,4 +399,5 @@ pub enum MetaserverScreen<'a> {
     FindPlayer(&'a MetaserverRoom, &'a FindPlayerModal),
     PlayerInfo(&'a MetaserverRoom, &'a PlayerInfoModal),
     UrlPrompt(Option<&'a MetaserverRoom>, &'a UrlPromptModal),
+    MissingPlugins(&'a MetaserverRoom, &'a MissingPluginsModal),
 }

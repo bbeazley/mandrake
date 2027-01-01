@@ -189,6 +189,9 @@ impl MetaserverSession {
                 let under = self.room.connected.then_some(&self.room);
                 Some(MetaserverScreen::UrlPrompt(under, u))
             }
+            MetaserverUi::MissingPlugins(m) => {
+                Some(MetaserverScreen::MissingPlugins(&self.room, m))
+            }
         }
     }
 }

@@ -102,6 +102,7 @@ impl MetaserverUiStyle for M3MetaserverStyle {
     type FindPlayer = find_player::FindPlayerScreen;
     type PlayerInfo = player_info::PlayerInfoScreen;
     type UrlPrompt = M3UrlPromptModal;
+    type MissingPlugins = ();
 
     fn open_room(
         &mut self,

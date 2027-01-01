@@ -129,6 +129,7 @@ impl FakeGame {
             | Request::SaveNetPlayer(_)
             | Request::DescribeNetGame(_)
             | Request::NetChatTo(..)
+            | Request::OpenUrl(_)
             | Request::ReloadPlugins
             | Request::ResolveMissingPlugins { .. }
             | Request::StartPluginFetch { .. }

@@ -424,7 +424,9 @@ impl Menu {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn metaserver_game_host_port(&self, game_id: u32) -> Option<(String, u16)> {
-        let mandrake_session::MetaserverScreen::Room(room) = self.session.metaserver_screen()?
+        let (mandrake_session::MetaserverScreen::Room(room)
+        | mandrake_session::MetaserverScreen::MissingPlugins(room, _)) =
+            self.session.metaserver_screen()?
         else {
             return None;
         };

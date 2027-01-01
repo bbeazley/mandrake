@@ -2,7 +2,7 @@ use mandrake_common::FourCC;
 use mandrake_session::MetaserverScreen;
 use mandrake_session::metaserver::{
     FindPlayerModal, GamePasswordPrompt, MetaserverConnecting, MetaserverError, MetaserverRoom,
-    PlayerInfoModal, ServerSelect, UrlPromptModal,
+    MissingPluginsModal, PlayerInfoModal, ServerSelect, UrlPromptModal,
 };
 
 use super::{MetaserverFrame, MetaserverScreenKind};
@@ -18,6 +18,7 @@ pub trait MetaserverUiStyle {
     type FindPlayer;
     type PlayerInfo;
     type UrlPrompt;
+    type MissingPlugins;
 
     fn open_server_select(
         &mut self,
@@ -155,6 +156,26 @@ pub trait MetaserverUiStyle {
         data: &UrlPromptModal,
         frame: &mut MetaserverFrame<'_>,
     );
+
+    fn open_missing_plugins(
+        &mut self,
+        _data: &MissingPluginsModal,
+        _res: &mut Resources,
+        _stack: &mut DialogStack,
+    ) -> Option<Self::MissingPlugins> {
+        None
+    }
+
+    fn missing_plugins_dialog_id(_screen: &Self::MissingPlugins) -> FourCC {
+        FourCC([0; 4])
+    }
+
+    fn frame_missing_plugins(
+        _screen: &mut Self::MissingPlugins,
+        _data: &MissingPluginsModal,
+        _frame: &mut MetaserverFrame<'_>,
+    ) {
+    }
 }
 
 enum ModalState<S: MetaserverUiStyle> {
@@ -164,6 +185,7 @@ enum ModalState<S: MetaserverUiStyle> {
     FindPlayer(S::FindPlayer),
     PlayerInfo(S::PlayerInfo),
     UrlPrompt(S::UrlPrompt),
+    MissingPlugins(S::MissingPlugins),
 }
 
 enum ActiveState<S: MetaserverUiStyle> {
@@ -259,7 +281,8 @@ impl<S: MetaserverUiStyle> GenericMetaserverController<S> {
             | MetaserverScreen::PasswordPrompt(r, _)
             | MetaserverScreen::FindPlayer(r, _)
             | MetaserverScreen::PlayerInfo(r, _)
-            | MetaserverScreen::UrlPrompt(Some(r), _) => {
+            | MetaserverScreen::UrlPrompt(Some(r), _)
+            | MetaserverScreen::MissingPlugins(r, _) => {
                 self.style.open_room(r, &mut ctx, res, stack).map(|base| {
                     let modal = open_room_modal(&mut self.style, screen, &mut ctx, res, stack);
                     ActiveState::Room {
@@ -294,7 +317,8 @@ impl<S: MetaserverUiStyle> GenericMetaserverController<S> {
                 },
                 MetaserverScreen::Room(r)
                 | MetaserverScreen::FindPlayer(r, _)
-                | MetaserverScreen::PlayerInfo(r, _),
+                | MetaserverScreen::PlayerInfo(r, _)
+                | MetaserverScreen::MissingPlugins(r, _),
             ) => {
                 S::frame_room(base, r, frame);
             }
@@ -348,6 +372,16 @@ impl<S: MetaserverUiStyle> GenericMetaserverController<S> {
                 S::sync_room_background(base, r, frame.stack, frame.now_tick);
                 S::frame_url_prompt(u, data, frame);
             }
+            (
+                ActiveState::Room {
+                    base,
+                    modal: ModalState::MissingPlugins(m),
+                },
+                MetaserverScreen::MissingPlugins(r, data),
+            ) => {
+                S::sync_room_background(base, r, frame.stack, frame.now_tick);
+                S::frame_missing_plugins(m, data, frame);
+            }
             (ActiveState::StandaloneUrlPrompt(u), MetaserverScreen::UrlPrompt(_, data)) => {
                 S::frame_url_prompt(u, data, frame);
             }
@@ -400,6 +434,9 @@ fn open_room_modal<S: MetaserverUiStyle>(
         MetaserverScreen::UrlPrompt(_, u) => style
             .open_url_prompt(u, true, ctx, res, stack)
             .map_or(ModalState::None, ModalState::UrlPrompt),
+        MetaserverScreen::MissingPlugins(_, m) => style
+            .open_missing_plugins(m, res, stack)
+            .map_or(ModalState::None, ModalState::MissingPlugins),
         _ => ModalState::None,
     }
 }
@@ -412,6 +449,7 @@ fn pop_modal<S: MetaserverUiStyle>(modal: &mut ModalState<S>, stack: &mut Dialog
         ModalState::FindPlayer(f) => S::find_player_dialog_id(f),
         ModalState::PlayerInfo(i) => S::player_info_dialog_id(i),
         ModalState::UrlPrompt(u) => S::url_prompt_dialog_id(u),
+        ModalState::MissingPlugins(m) => S::missing_plugins_dialog_id(m),
     };
     if stack.top().is_some_and(|d| d.id == expected) {
         stack.pop();

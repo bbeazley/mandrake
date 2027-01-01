@@ -9,8 +9,8 @@ use mandrake_net::metaserver::wire::{
 use super::RoomTarget;
 use super::config::{MetaserverPlugin, MetaserverSettings};
 use super::types::{
-    FindPlayerModal, GamePasswordPrompt, MetaserverConnecting, MetaserverError, PlayerInfoModal,
-    RoomTab, ServerSelect, UrlPromptModal,
+    FindPlayerModal, GamePasswordPrompt, MetaserverConnecting, MetaserverError,
+    MissingPluginsModal, PlayerInfoModal, RoomTab, ServerSelect, UrlPromptModal,
 };
 use crate::text::Text;
 
@@ -85,6 +85,10 @@ pub enum MetaserverAction {
     SaveProfile,
     ConfirmUrl,
     DeclineUrl,
+    DismissMissingPlugins,
+    DownloadMissingPlugins,
+    ReloadMissingPlugins,
+    OpenMissingPluginUrl(Text),
     Tick {
         now_ms: u64,
     },
@@ -207,6 +211,12 @@ impl std::fmt::Debug for MetaserverAction {
             Self::SaveProfile => f.write_str("SaveProfile"),
             Self::ConfirmUrl => f.write_str("ConfirmUrl"),
             Self::DeclineUrl => f.write_str("DeclineUrl"),
+            Self::DismissMissingPlugins => f.write_str("DismissMissingPlugins"),
+            Self::DownloadMissingPlugins => f.write_str("DownloadMissingPlugins"),
+            Self::ReloadMissingPlugins => f.write_str("ReloadMissingPlugins"),
+            Self::OpenMissingPluginUrl(url) => {
+                f.debug_tuple("OpenMissingPluginUrl").field(url).finish()
+            }
             Self::Tick { now_ms } => f.debug_struct("Tick").field("now_ms", now_ms).finish(),
         }
     }
@@ -490,6 +500,7 @@ pub(super) enum MetaserverUi {
     FindPlayer(FindPlayerModal),
     PlayerInfo(PlayerInfoModal),
     UrlPrompt(UrlPromptModal),
+    MissingPlugins(MissingPluginsModal),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -509,6 +520,7 @@ pub(crate) enum SessionBridge {
         password: Text,
     },
     NotifyLobbyDisconnected,
+    ReloadPlugins,
     ResolveMissingPlugins {
         source: crate::plugin_fetch::PluginFetchSource,
         plugins: Vec<crate::plugin_fetch::MissingPluginSpec>,
@@ -544,6 +556,7 @@ impl std::fmt::Debug for SessionBridge {
                 .field("password", &"<REDACTED>")
                 .finish(),
             Self::NotifyLobbyDisconnected => f.write_str("NotifyLobbyDisconnected"),
+            Self::ReloadPlugins => f.write_str("ReloadPlugins"),
             Self::ResolveMissingPlugins { source, plugins } => f
                 .debug_struct("ResolveMissingPlugins")
                 .field("source", source)

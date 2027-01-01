@@ -250,18 +250,32 @@ fn net_missing_plugins_flow_resolves_confirms_and_resumes_lobby() {
         Screen::Net(NetScreen::MissingPlugins(..))
     ));
     let reqs = s.take_requests();
-    assert!(reqs.iter().any(|r| matches!(
+    assert!(
+        reqs.iter()
+            .all(|r| !matches!(r, Request::ResolveMissingPlugins { .. })),
+        "entering MissingPlugins must show the 1.8.5 dialog first without auto-bypassing"
+    );
+
+    s.act(Action::OpenPluginUrl(text(
+        "https://tain.totalcodex.net/items/search?q=Required%20Pack",
+    )));
+    assert!(s.take_requests().iter().any(|r| matches!(
+        r,
+        Request::OpenUrl(url) if url.0 == b"https://tain.totalcodex.net/items/search?q=Required%20Pack"
+    )));
+
+    s.act(Action::FindMissingPlugins);
+    assert!(s.take_requests().iter().any(|r| matches!(
         r,
         Request::ResolveMissingPlugins {
             source: PluginFetchSource::NetLobby,
-            explicit: false,
+            explicit: true,
             ..
         }
     )));
-
     s.game_event(GameEvent::PluginFetch(PluginFetchEvent::Resolved {
         source: PluginFetchSource::NetLobby,
-        explicit: false,
+        explicit: true,
         items: vec![confirm_item("Required Pack", 0x5566_7788)],
         unavailable: Vec::new(),
         error: None,
@@ -271,7 +285,7 @@ fn net_missing_plugins_flow_resolves_confirms_and_resumes_lobby() {
         Some(PluginFetchModal::Confirm { .. })
     ));
 
-    // User decline/Cancel must NOT download and keeps MissingPlugins open for manual Find.
+    // User decline/Cancel must NOT download and keeps MissingPlugins open for manual Download.
     s.act(Action::CancelPluginFetch);
     assert!(s.plugin_fetch_modal().is_none());
     assert!(s.take_requests().is_empty());
@@ -422,6 +436,35 @@ fn metaserver_missing_plugins_join_triggers_fetch_and_joins_after_hot_mount() {
 
     s.take_requests();
     s.metaserver_action(MetaserverAction::JoinGame(42));
+    assert!(
+        s.take_requests()
+            .iter()
+            .all(|r| !matches!(r, Request::ResolveMissingPlugins { .. })),
+        "metaserver JoinGame should open MissingPlugins dialog first"
+    );
+    assert!(matches!(
+        s.metaserver_screen(),
+        Some(MetaserverScreen::MissingPlugins(_, modal))
+            if modal.game_id == 42 && modal.plugins.len() == 1
+    ));
+
+    s.metaserver_action(MetaserverAction::OpenMissingPluginUrl(text(
+        "https://tain.totalcodex.net/items/search?q=Mazzarin",
+    )));
+    assert!(s.drain_metaserver_requests().iter().any(|r| matches!(
+        r,
+        mandrake_session::metaserver::MetaserverRequest::OpenUrl(url)
+            if url.0 == b"https://tain.totalcodex.net/items/search?q=Mazzarin"
+    )));
+
+    s.metaserver_action(MetaserverAction::ReloadMissingPlugins);
+    assert!(
+        s.take_requests()
+            .iter()
+            .any(|r| matches!(r, Request::ReloadPlugins))
+    );
+
+    s.metaserver_action(MetaserverAction::DownloadMissingPlugins);
     let reqs = s.take_requests();
     assert!(reqs.iter().any(|r| matches!(
         r,

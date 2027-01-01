@@ -415,11 +415,10 @@ impl RoomScreen {
             .and_then(|l| l.selected_game_id());
         let can_join = sel_game.and_then(|id| room.game(id)).is_some_and(|g| {
             let compat_ok = g.incompatible.is_none()
-                || (room.auto_fetch_plugins
-                    && matches!(
-                        g.incompatible,
-                        Some(mandrake_session::metaserver::GameIncompatibility::MissingPlugins(_))
-                    ));
+                || matches!(
+                    g.incompatible,
+                    Some(mandrake_session::metaserver::GameIncompatibility::MissingPlugins(_))
+                );
             compat_ok && !g.is_closed && (!g.in_progress || g.allows_midgame)
         });
         dialog.set_enabled_if(JOIN, can_join);

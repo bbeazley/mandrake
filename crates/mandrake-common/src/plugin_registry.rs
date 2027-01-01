@@ -611,14 +611,26 @@ pub fn validate_fetch_url(
     allowed_hosts: &[String],
     allow_insecure_loopback_http: bool,
 ) -> Result<ParsedUrl, RegistryError> {
+    let parsed = validate_redirect_target_url(url, allow_insecure_loopback_http)?;
+    if !host_in_allowlist(&parsed.host, allowed_hosts) {
+        return Err(RegistryError::HostNotAllowed(parsed.host));
+    }
+    Ok(parsed)
+}
+
+/// Validate a redirect target URL returned by an already-allowlisted origin.
+/// Enforces valid URL syntax (no userinfo), HTTPS (unless loopback tests are
+/// enabled), and SSRF IP blocking, while permitting redirects to external CDN /
+/// object-storage hosts (e.g. Cloudflare R2, S3, GitHub asset mirrors).
+pub fn validate_redirect_target_url(
+    url: &str,
+    allow_insecure_loopback_http: bool,
+) -> Result<ParsedUrl, RegistryError> {
     let parsed = parse_http_url(url)?;
     match parsed.scheme.as_str() {
         "https" => {}
         "http" if allow_insecure_loopback_http && is_loopback_host(&parsed.host) => {}
         _ => return Err(RegistryError::InsecureScheme(url.to_owned())),
-    }
-    if !host_in_allowlist(&parsed.host, allowed_hosts) {
-        return Err(RegistryError::HostNotAllowed(parsed.host));
     }
     if let Ok(ip) = parsed.host.parse::<IpAddr>() {
         let allowed_loopback = allow_insecure_loopback_http && ip.is_loopback();
@@ -787,6 +799,97 @@ pub fn resolve_redirect_url(current: &ParsedUrl, location: &str) -> Result<Strin
         "{}://{host_part}{port_part}{dir}{clean}",
         current.scheme
     ))
+}
+
+const TAIN_HOST: &str = "tain.totalcodex.net";
+
+pub fn tain_direct_download_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let parsed = if trimmed.contains("://") {
+        parse_http_url(trimmed).ok()?
+    } else {
+        parse_http_url(&format!("https://{trimmed}")).ok()?
+    };
+    if parsed.host != TAIN_HOST {
+        return None;
+    }
+    let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+    if parsed.port != default_port {
+        return None;
+    }
+    let path = parsed
+        .path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let slug = path
+        .strip_prefix("/items/show/")
+        .or_else(|| path.strip_prefix("/items/download/"))?;
+    if slug.is_empty()
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains("..")
+        || slug == "."
+        || slug.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    Some(format!("https://{TAIN_HOST}/items/download/{slug}"))
+}
+
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use fmt::Write as _;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+pub fn browser_url_for_missing_plugin(plugin_name: &str, raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if !trimmed.is_empty() {
+        let has_http = trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+        let has_https = trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        if has_http || has_https {
+            if let Ok(parsed) = parse_http_url(trimmed) {
+                if has_http && parsed.host == TAIN_HOST {
+                    return Some(format!("https://{}", &trimmed[7..]));
+                }
+                return Some(trimmed.to_owned());
+            }
+        } else if !trimmed.contains("://") {
+            let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+            let host_only = authority.split(':').next().unwrap_or("");
+            let scheme = if normalize_host(host_only) == TAIN_HOST {
+                "https"
+            } else {
+                "http"
+            };
+            let candidate = format!("{scheme}://{trimmed}");
+            if parse_http_url(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+    }
+    let name = plugin_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let encoded = percent_encode_query_component(name);
+    Some(format!("https://{TAIN_HOST}/items/search?q={encoded}"))
 }
 
 #[cfg(test)]
@@ -1051,5 +1154,88 @@ mod tests {
         assert!(is_plausible_server_downloads_base(b"/plugins/"));
         assert!(!is_plausible_server_downloads_base(b"file:///etc/passwd"));
         assert!(!is_plausible_server_downloads_base(b"//evil.example/p/"));
+    }
+
+    #[test]
+    fn tain_direct_download_url_rewrites_show_and_download_slugs() {
+        assert_eq!(
+            tain_direct_download_url("https://tain.totalcodex.net/items/show/mazzarins-demise-vi"),
+            Some("https://tain.totalcodex.net/items/download/mazzarins-demise-vi".to_owned())
+        );
+        assert_eq!(
+            tain_direct_download_url(
+                "http://TAIN.TOTALCODEX.NET/items/show/hm-remix-v05/?ref=1#top"
+            ),
+            Some("https://tain.totalcodex.net/items/download/hm-remix-v05".to_owned())
+        );
+        assert_eq!(
+            tain_direct_download_url("  tain.totalcodex.net/items/show/wwii-recon  "),
+            Some("https://tain.totalcodex.net/items/download/wwii-recon".to_owned())
+        );
+        assert_eq!(
+            tain_direct_download_url("tain.totalcodex.net/items/download/wwii-recon/"),
+            Some("https://tain.totalcodex.net/items/download/wwii-recon".to_owned())
+        );
+
+        assert_eq!(tain_direct_download_url(""), None);
+        assert_eq!(
+            tain_direct_download_url("https://example.com/items/show/foo"),
+            None
+        );
+        assert_eq!(
+            tain_direct_download_url("https://tain.totalcodex.net/items/show/"),
+            None
+        );
+        assert_eq!(
+            tain_direct_download_url("https://tain.totalcodex.net/items/show/a/b"),
+            None
+        );
+        assert_eq!(
+            tain_direct_download_url("https://tain.totalcodex.net/items/show/.."),
+            None
+        );
+        assert_eq!(
+            tain_direct_download_url("https://tain.totalcodex.net/items/show/a..b"),
+            None
+        );
+        assert_eq!(
+            tain_direct_download_url("https://tain.totalcodex.net/items/search?q=mazz"),
+            None
+        );
+        assert_eq!(
+            tain_direct_download_url("https://tain.totalcodex.net:8443/items/show/foo"),
+            None
+        );
+    }
+
+    #[test]
+    fn browser_url_for_missing_plugin_normalizes_and_falls_back_to_tain_search() {
+        assert_eq!(
+            browser_url_for_missing_plugin("Mazz", "http://tain.totalcodex.net/items/show/mazz"),
+            Some("https://tain.totalcodex.net/items/show/mazz".to_owned())
+        );
+        assert_eq!(
+            browser_url_for_missing_plugin("Mazz", "tain.totalcodex.net/items/show/mazz"),
+            Some("https://tain.totalcodex.net/items/show/mazz".to_owned())
+        );
+        assert_eq!(
+            browser_url_for_missing_plugin("Mod", "example.org/maps/mod"),
+            Some("http://example.org/maps/mod".to_owned())
+        );
+        assert_eq!(
+            browser_url_for_missing_plugin("Mod", "https://example.org/maps/mod"),
+            Some("https://example.org/maps/mod".to_owned())
+        );
+        assert_eq!(
+            browser_url_for_missing_plugin("Mazzarin's Demise VI", ""),
+            Some(
+                "https://tain.totalcodex.net/items/search?q=Mazzarin%27s%20Demise%20VI".to_owned()
+            )
+        );
+        assert_eq!(
+            browser_url_for_missing_plugin("Bad Url Mod", "not a valid url"),
+            Some("https://tain.totalcodex.net/items/search?q=Bad%20Url%20Mod".to_owned())
+        );
+        assert_eq!(browser_url_for_missing_plugin("   ", ""), None);
     }
 }

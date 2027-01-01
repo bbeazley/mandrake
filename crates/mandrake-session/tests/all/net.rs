@@ -1042,6 +1042,12 @@ fn a_missing_plugin_is_downloaded_from_our_server() {
     downloading(joiner, &mut pipe, true);
     pipe.event(joiner, GameEvent::Net(NetEvent::DownloadsFrom(text(URL))));
     pipe.set_map(host, true);
+    assert!(matches!(
+        pipe.net(joiner),
+        NetScreen::MissingPlugins(_, missing) if missing == [plugin()]
+    ));
+    assert!(pipe.net_requests(joiner).is_empty());
+    pipe.act(joiner, Action::FindMissingPlugins);
     assert_eq!(
         pipe.net_requests(joiner),
         [NetRequest::DownloadPlugins {
@@ -1076,6 +1082,7 @@ fn a_failed_or_cancelled_or_refused_download_shows_srsw_or_leaves() {
     downloading(joiner, &mut pipe, true);
     pipe.event(joiner, GameEvent::Net(NetEvent::DownloadsFrom(text(URL))));
     pipe.set_map(host, true);
+    pipe.act(joiner, Action::FindMissingPlugins);
     pipe.event(joiner, GameEvent::Net(NetEvent::Plugins(Vec::new())));
     pipe.event(
         joiner,
@@ -1093,6 +1100,7 @@ fn a_failed_or_cancelled_or_refused_download_shows_srsw_or_leaves() {
     downloading(joiner, &mut pipe, true);
     pipe.event(joiner, GameEvent::Net(NetEvent::DownloadsFrom(text(URL))));
     pipe.set_map(host, true);
+    pipe.act(joiner, Action::FindMissingPlugins);
     pipe.clear_requests();
     pipe.act(joiner, Action::Cancel);
     assert_eq!(
@@ -1113,6 +1121,8 @@ fn a_failed_or_cancelled_or_refused_download_shows_srsw_or_leaves() {
     pipe.set_map(host, true);
     assert!(matches!(pipe.net(joiner), NetScreen::MissingPlugins(..)));
     pipe.event(joiner, GameEvent::Net(NetEvent::DownloadsFrom(text(URL))));
+    assert!(matches!(pipe.net(joiner), NetScreen::MissingPlugins(..)));
+    pipe.act(joiner, Action::FindMissingPlugins);
     assert!(matches!(pipe.net(joiner), NetScreen::Downloading(..)));
 }
 
@@ -3019,6 +3029,8 @@ fn host_description_changes_update_missing_plugins_and_trigger_download_after_do
     downloading(joiner, &mut pipe, true);
     pipe.event(joiner, GameEvent::Net(NetEvent::DownloadsFrom(text(URL))));
     pipe.set_map(host, true);
+    assert!(matches!(pipe.net(joiner), NetScreen::MissingPlugins(..)));
+    pipe.act(joiner, Action::FindMissingPlugins);
     assert!(matches!(pipe.net(joiner), NetScreen::Downloading(..)));
 
     pipe.act(host, Action::OpenOptions);
@@ -3030,6 +3042,11 @@ fn host_description_changes_update_missing_plugins_and_trigger_download_after_do
 
     pipe.event(joiner, GameEvent::Net(NetEvent::Plugins(vec![plugin()])));
     pipe.event(joiner, GameEvent::Net(NetEvent::DownloadDone(None)));
+    assert!(matches!(
+        pipe.net(joiner),
+        NetScreen::MissingPlugins(_, missing) if missing == [plugin_b.clone()]
+    ));
+    pipe.act(joiner, Action::FindMissingPlugins);
     assert_eq!(
         pipe.net_requests(joiner),
         [NetRequest::DownloadPlugins {
@@ -3049,6 +3066,7 @@ fn host_lost_during_download_cancels_download_and_owner_updates_postgame_restart
     downloading(joiner, &mut pipe, true);
     pipe.event(joiner, GameEvent::Net(NetEvent::DownloadsFrom(text(URL))));
     pipe.set_map(host, true);
+    pipe.act(joiner, Action::FindMissingPlugins);
     assert!(matches!(pipe.net(joiner), NetScreen::Downloading(..)));
 
     pipe.clear_requests();

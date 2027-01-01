@@ -501,6 +501,11 @@ impl Myth2Scene {
                     warn!("net: the chat line to {to:?} wasn't sent");
                 }
             }
+            Request::OpenUrl(url) => {
+                if let Err(err) = crate::metaserver::open_url(&url) {
+                    warn!("url: {err}");
+                }
+            }
             Request::Net(NetRequest::Password(password)) => {
                 if let Some(host) = self.net_play().and_then(NetPlay::host_mut) {
                     host.set_password(password.0);

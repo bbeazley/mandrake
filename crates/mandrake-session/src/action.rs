@@ -71,6 +71,7 @@ pub enum Action {
     Ok,
     ReloadPlugins,
     FindMissingPlugins,
+    OpenPluginUrl(Text),
     ConfirmPluginFetch,
     CancelPluginFetch,
     DismissPluginFetchNotice,
@@ -192,6 +193,7 @@ impl std::fmt::Debug for Action {
             Self::Ok => f.write_str("Ok"),
             Self::ReloadPlugins => f.write_str("ReloadPlugins"),
             Self::FindMissingPlugins => f.write_str("FindMissingPlugins"),
+            Self::OpenPluginUrl(url) => f.debug_tuple("OpenPluginUrl").field(url).finish(),
             Self::ConfirmPluginFetch => f.write_str("ConfirmPluginFetch"),
             Self::CancelPluginFetch => f.write_str("CancelPluginFetch"),
             Self::DismissPluginFetchNotice => f.write_str("DismissPluginFetchNotice"),
@@ -303,6 +305,7 @@ pub enum Request {
     SaveNetPlayer(NetSettings),
     DescribeNetGame(Box<crate::films::FilmGame>),
     NetChatTo(crate::net::ChatTo, Text),
+    OpenUrl(Text),
     ReloadPlugins,
     ResolveMissingPlugins {
         source: crate::plugin_fetch::PluginFetchSource,

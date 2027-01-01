@@ -396,6 +396,7 @@ impl MetaserverUiStyle for TflMetaserverStyle {
     type FindPlayer = ();
     type PlayerInfo = ();
     type UrlPrompt = url_prompt::UrlPromptScreen;
+    type MissingPlugins = ();
 
     fn open_room(
         &mut self,

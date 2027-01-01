@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -124,6 +125,12 @@ pub(crate) fn download_and_install_item_with_policy(
         return download_and_install_m2pt_item(game_dir, item, max_bytes, cancel, on_progress);
     }
     policy.validate_url(&item.source_url)?;
+    let is_checksum_only = item.sha256.trim().is_empty();
+    if is_checksum_only && (item.plugin_checksum == 0 || item.plugin_checksum == u32::MAX) {
+        return Err(
+            "refused unverified plugin download without SHA-256 or expected checksum".to_owned(),
+        );
+    }
     if item.size_bytes > max_bytes {
         return Err(format!(
             "{}: declared size {} bytes exceeds cap of {max_bytes} bytes",
@@ -132,7 +139,10 @@ pub(crate) fn download_and_install_item_with_policy(
     }
 
     let plugins_dir = game_dir.join("plugins");
-    if item.archive_kind == ArchiveKind::Raw && !item.target_filename.is_empty() {
+    if !is_checksum_only
+        && item.archive_kind == ArchiveKind::Raw
+        && !item.target_filename.is_empty()
+    {
         let existing_dest = resolve_existing_ci_path(&plugins_dir, &item.target_filename);
         if existing_dest.exists() {
             if let Ok(existing_file) = fs::File::open(&existing_dest)
@@ -179,14 +189,43 @@ pub(crate) fn download_and_install_item_with_policy(
         on_progress,
     )?;
 
+    let (archive_kind, expected_sha256, target_filename) = if is_checksum_only {
+        let mut magic = [0u8; 4];
+        let is_zip = fs::File::open(part_guard.path())
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+            && &magic == b"PK\x03\x04";
+        let kind = if is_zip {
+            ArchiveKind::Zip
+        } else {
+            ArchiveKind::Raw
+        };
+        let target = if is_zip {
+            String::new()
+        } else if !item.target_filename.is_empty() {
+            item.target_filename.clone()
+        } else {
+            sanitize_peer_plugin_filename(&item.plugin_name).map_err(|e| e.to_string())?
+        };
+        let (_, actual_sha256) =
+            mandrake_tag::plugin_catalog::sha256_file_hex_bounded(part_guard.path(), max_bytes)?;
+        (kind, actual_sha256, target)
+    } else {
+        (
+            item.archive_kind,
+            item.sha256.clone(),
+            item.target_filename.clone(),
+        )
+    };
+
     let expected_checksum = (item.plugin_checksum != 0).then_some(item.plugin_checksum);
     let (installed, _) = mandrake_tag::plugin_catalog::install_staged_myth2_download_with_options(
         part_guard.path(),
         &plugins_dir,
-        item.archive_kind,
-        &item.sha256,
+        archive_kind,
+        &expected_sha256,
         expected_checksum,
-        &item.target_filename,
+        &target_filename,
         max_bytes,
         false,
     )?;

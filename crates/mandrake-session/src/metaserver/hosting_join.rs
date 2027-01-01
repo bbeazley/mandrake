@@ -7,7 +7,9 @@ use super::compat::{build_hosted_game_blob, check_game_compatibility_with_tfl};
 use super::protocol::{
     MetaserverGameContext, MetaserverRequest, MetaserverUi, PendingMetaserverJoin, SessionBridge,
 };
-use super::types::{ErrorReturn, GameIncompatibility, GamePasswordPrompt, MetaserverError};
+use super::types::{
+    ErrorReturn, GameIncompatibility, GamePasswordPrompt, MetaserverError, MissingPluginsModal,
+};
 use super::wire_state::DISCONNECTED_NOTICE;
 use crate::net::{DataChecksums, TflExternalPlugin};
 use crate::text::Text;
@@ -30,6 +32,19 @@ impl MetaserverSession {
                 tfl_data,
                 tfl_external_plugins,
             );
+        }
+        if let MetaserverUi::MissingPlugins(modal) = &mut self.ui
+            && let Some(game) = self.room.games.iter().find(|g| g.game_id == modal.game_id)
+        {
+            match &game.incompatible {
+                Some(GameIncompatibility::MissingPlugins(missing)) => {
+                    modal.plugins = missing.clone();
+                }
+                None => {
+                    modal.plugins.clear();
+                }
+                Some(_) => {}
+            }
         }
     }
 
@@ -273,7 +288,7 @@ impl MetaserverSession {
     }
 
     pub(super) fn attempt_join_game(&mut self, game_kind: GameKind, game_id: u32) -> SessionBridge {
-        self.attempt_join_game_with_fetch(game_kind, game_id, self.auto_fetch_plugins)
+        self.attempt_join_game_with_fetch(game_kind, game_id)
     }
 
     pub(crate) fn join_game_after_plugin_fetch(
@@ -281,35 +296,37 @@ impl MetaserverSession {
         game_kind: GameKind,
         game_id: u32,
     ) -> SessionBridge {
-        if !matches!(self.ui, MetaserverUi::Room) {
+        let ok = match &self.ui {
+            MetaserverUi::Room => true,
+            MetaserverUi::MissingPlugins(modal) => modal.game_id == game_id,
+            _ => false,
+        };
+        if !ok {
             return SessionBridge::None;
         }
-        self.attempt_join_game_with_fetch(game_kind, game_id, false)
+        self.ui = MetaserverUi::Room;
+        self.attempt_join_game_with_fetch(game_kind, game_id)
     }
 
     pub(super) fn attempt_join_game_with_fetch(
         &mut self,
         game_kind: GameKind,
         game_id: u32,
-        allow_auto_fetch: bool,
     ) -> SessionBridge {
         let Some(game) = self.room.game(game_id).cloned() else {
             return SessionBridge::None;
         };
         if let Some(incompat) = &game.incompatible {
-            if allow_auto_fetch
-                && game_kind == GameKind::Myth2
+            if game_kind == GameKind::Myth2
                 && let GameIncompatibility::MissingPlugins(missing) = incompat
                 && !game.is_closed
                 && (!game.in_progress || game.allows_midgame)
             {
-                return SessionBridge::ResolveMissingPlugins {
-                    source: crate::plugin_fetch::PluginFetchSource::MetaserverRoom { game_id },
-                    plugins: missing
-                        .iter()
-                        .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
-                        .collect(),
-                };
+                self.ui = MetaserverUi::MissingPlugins(MissingPluginsModal {
+                    game_id,
+                    plugins: missing.clone(),
+                });
+                return SessionBridge::None;
             }
             self.ui = MetaserverUi::Error(MetaserverError {
                 message: incompat.message(),

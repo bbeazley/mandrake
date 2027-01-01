@@ -103,7 +103,7 @@ impl Session {
                 let installed = self.effective_installed_plugins();
                 let missing = missing_plugins(&net.lobby.description, &installed);
                 if !missing.is_empty() && net.download_tried != missing {
-                    self.missing_or_download(missing);
+                    self.start_server_download(missing);
                     return;
                 }
             }
@@ -135,6 +135,31 @@ impl Session {
     }
 
     pub(in crate::session) fn missing_or_download(&mut self, missing: Vec<Plugin>) {
+        self.state = State::Net(NetState::MissingPlugins(missing));
+    }
+
+    pub(in crate::session) fn download_missing_lobby_plugins(&mut self, missing: Vec<Plugin>) {
+        let specs: Vec<_> = missing
+            .iter()
+            .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
+            .collect();
+        let any_direct_tain = specs.iter().any(|spec| {
+            spec.checksum != 0
+                && spec.checksum != u32::MAX
+                && mandrake_common::plugin_registry::tain_direct_download_url(&spec.display_url())
+                    .is_some()
+        });
+        if (!any_direct_tain || !self.plugin_auto_fetch) && self.start_server_download(missing) {
+            return;
+        }
+        self.begin_plugin_resolve(
+            crate::plugin_fetch::PluginFetchSource::NetLobby,
+            specs,
+            true,
+        );
+    }
+
+    pub(in crate::session) fn start_server_download(&mut self, missing: Vec<Plugin>) -> bool {
         let allowed = self.networking.as_ref().is_some_and(|n| n.allow_downloads);
         let has_unsafe_target = missing.iter().any(|p| {
             p.checksum == 0
@@ -159,43 +184,23 @@ impl Session {
                 }),
             _ => None,
         };
-        match url {
-            Some(url) => {
-                tracing::info!(
-                    count = missing.len(),
-                    url = %String::from_utf8_lossy(&url.0),
-                    "session: downloading the game's plugins from our server"
-                );
-                self.net_push(NetRequest::DownloadPlugins {
-                    url,
-                    plugins: missing.clone(),
-                });
-                self.state = State::Net(NetState::Downloading(PluginDownload {
-                    plugins: missing,
-                    progress: Default::default(),
-                }));
-            }
-            None => {
-                let specs: Vec<_> = missing
-                    .iter()
-                    .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
-                    .collect();
-                self.state = State::Net(NetState::MissingPlugins(missing));
-                if self.plugin_auto_fetch
-                    && self.game_kind == GameKind::Myth2
-                    && self.plugin_fetch.is_none()
-                    && !specs.is_empty()
-                    && self.checked_missing_plugins != specs
-                {
-                    self.checked_missing_plugins = specs.clone();
-                    self.begin_plugin_resolve(
-                        crate::plugin_fetch::PluginFetchSource::NetLobby,
-                        specs,
-                        false,
-                    );
-                }
-            }
-        }
+        let Some(url) = url else {
+            return false;
+        };
+        tracing::info!(
+            count = missing.len(),
+            url = %String::from_utf8_lossy(&url.0),
+            "session: downloading the game's plugins from our server"
+        );
+        self.net_push(NetRequest::DownloadPlugins {
+            url,
+            plugins: missing.clone(),
+        });
+        self.state = State::Net(NetState::Downloading(PluginDownload {
+            plugins: missing,
+            progress: Default::default(),
+        }));
+        true
     }
 
     pub(in crate::session) fn try_enter_lobby(&mut self) {

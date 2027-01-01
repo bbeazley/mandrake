@@ -201,6 +201,9 @@ impl Session {
                         .push(ChatLine::notice(b"Connection to metaserver lost."));
                 }
             }
+            SessionBridge::ReloadPlugins => {
+                self.requests.push(Request::ReloadPlugins);
+            }
             SessionBridge::ResolveMissingPlugins { source, plugins } => {
                 self.begin_plugin_resolve(source, plugins, true);
             }

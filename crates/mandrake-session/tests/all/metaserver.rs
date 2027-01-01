@@ -2465,6 +2465,11 @@ fn startup_target_join_supports_myth2_plugin_fetch_and_tfl_external_gor() {
         make_game_entry(31, [198, 51, 100, 31], 3453, 1, &mod_desc, verb::ADD as u8);
     mod_entry.aux.creating_player_id = 333;
     m2_session.metaserver_wire_event(MetaserverEvent::GameList(vec![mod_entry]));
+    assert!(matches!(
+        m2_session.metaserver_screen(),
+        Some(MetaserverScreen::MissingPlugins(_, modal)) if modal.game_id == 31
+    ));
+    m2_session.metaserver_action(MetaserverAction::DownloadMissingPlugins);
     let reqs = m2_session.take_requests();
     assert!(reqs.iter().any(|r| matches!(
         r,

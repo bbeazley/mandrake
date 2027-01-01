@@ -121,6 +121,7 @@ pub struct List {
     chat: VecDeque<ChatRow>,
     chat_base: usize,
     missing: Vec<MissingPluginRow>,
+    missing_plugin_url_click: Option<usize>,
     sba: Option<Arc<InterfaceArt>>,
     nepi: Option<Arc<InterfaceArt>>,
     negi: Option<Arc<InterfaceArt>>,
@@ -264,6 +265,7 @@ impl List {
             chat: VecDeque::new(),
             chat_base: 0,
             missing: Vec::new(),
+            missing_plugin_url_click: None,
             sba,
             nepi: None,
             negi,
@@ -486,6 +488,11 @@ impl List {
             self.add_row(&row.name, index as i32, true);
         }
         self.missing = rows;
+        self.missing_plugin_url_click = None;
+    }
+
+    pub fn take_missing_plugin_url_click(&mut self) -> Option<usize> {
+        self.missing_plugin_url_click.take()
     }
 
     fn row_at_point(&self, point: (i32, i32)) -> Option<(usize, i32, i32)> {
@@ -1254,7 +1261,9 @@ impl ControlProc for List {
                     let index = usize::try_from(self.rows[row].value).ok()?;
                     Some((index, down, across))
                 });
-            mpll::click(&mut self.missing, hit, click.held, self.baie.as_ref());
+            if let Some(idx) = mpll::click(&mut self.missing, hit, click.held, self.baie.as_ref()) {
+                self.missing_plugin_url_click = Some(idx);
+            }
         }
         if !click.held {
             self.tracking = Track::None;

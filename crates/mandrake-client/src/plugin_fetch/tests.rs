@@ -606,12 +606,22 @@ fn e2e_security_policy_rejects_non_https_host_redirects_ssrf_and_size_caps() {
     let (base, server) = spawn_mock_server(
         vec![
             MockRoute {
-                path: "/redir".to_owned(),
+                path: "/redir_http".to_owned(),
                 status: 302,
                 body: Vec::new(),
                 headers: vec![(
                     "Location".to_owned(),
-                    "https://evil.example.org/evil.plug".to_owned(),
+                    "http://evil.example.org/evil.plug".to_owned(),
+                )],
+                omit_content_length: false,
+            },
+            MockRoute {
+                path: "/redir_ssrf".to_owned(),
+                status: 302,
+                body: Vec::new(),
+                headers: vec![(
+                    "Location".to_owned(),
+                    "https://169.254.169.254/evil.plug".to_owned(),
                 )],
                 omit_content_length: false,
             },
@@ -623,13 +633,20 @@ fn e2e_security_policy_rejects_non_https_host_redirects_ssrf_and_size_caps() {
                 omit_content_length: true,
             },
         ],
-        2,
+        3,
     );
 
     let policy = FetchSecurityPolicy::for_loopback_tests(vec!["127.0.0.1".to_owned()]);
     let agent = build_fetch_agent(&policy, 5);
-    let err_redir = http_get_with_redirects(&agent, &format!("{base}/redir"), &policy).unwrap_err();
-    assert!(err_redir.contains("allowed_hosts"), "{err_redir}");
+    let err_redir_http =
+        http_get_with_redirects(&agent, &format!("{base}/redir_http"), &policy).unwrap_err();
+    assert!(err_redir_http.contains("HTTPS"), "{err_redir_http}");
+    let err_redir_ssrf =
+        http_get_with_redirects(&agent, &format!("{base}/redir_ssrf"), &policy).unwrap_err();
+    assert!(
+        err_redir_ssrf.contains("private or reserved"),
+        "{err_redir_ssrf}"
+    );
 
     let cancel = AtomicBool::new(false);
     let err_cap = download_and_install_item_with_policy(
@@ -1255,5 +1272,177 @@ fn e2e_peer_m2pt_rejects_stock_traversal_sha_mismatch_wrong_type_size_cap_and_18
         mandrake_conf::plugin_settings::read_plugins_settings_file(&toml_path).allow_peer_uploads
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_tain_resolution_and_checksum_verified_zip_and_raw_install() {
+    let prod_policy =
+        FetchSecurityPolicy::production(mandrake_common::plugin_registry::default_allowed_hosts());
+    let resolved = resolve_missing_plugins_with_peer_and_policy(
+        None,
+        "",
+        None,
+        None,
+        &[MissingPluginSpec {
+            name: b"Heroes Remix".to_vec(),
+            checksum: 0xCAFE_BABE,
+            url: b"tain.totalcodex.net/items/show/heroes-remix".to_vec(),
+        }],
+        TEST_CAP,
+        &prod_policy,
+    )
+    .expect("direct Tain resolution should succeed without a registry");
+    assert!(resolved.unavailable.is_empty());
+    assert!(resolved.error.is_none());
+    assert_eq!(resolved.items.len(), 1);
+    assert_eq!(
+        resolved.items[0].source_url,
+        "https://tain.totalcodex.net/items/download/heroes-remix"
+    );
+    assert!(resolved.items[0].sha256.is_empty());
+    assert_eq!(resolved.items[0].size_bytes, 0);
+
+    let dir = temp_dir("direct-tain");
+    let game_dir = dir.join("game");
+    fs::create_dir_all(game_dir.join("plugins")).unwrap();
+
+    let zip_plug = synthetic_myth2_plugin("Tain Zip Mod", 0xCAFE_BABE);
+    let zip_bytes = build_stored_zip(&[("readme.txt", b"docs"), ("Tain Zip Mod", &zip_plug)]);
+    let raw_plug = synthetic_myth2_plugin("Tain Raw Mod", 0xDEAD_BEEF);
+    let wrong_plug = synthetic_myth2_plugin("Wrong Mod", 0x1357_2468);
+    let wrong_zip = build_stored_zip(&[("Wrong Mod", &wrong_plug)]);
+
+    let (cdn_base, cdn_server) = spawn_mock_server(
+        vec![MockRoute {
+            path: "/storage/tain-zip.zip".to_owned(),
+            status: 200,
+            body: zip_bytes,
+            headers: Vec::new(),
+            omit_content_length: false,
+        }],
+        1,
+    );
+
+    let (origin_base, origin_server) = spawn_mock_server(
+        vec![
+            MockRoute {
+                path: "/items/download/heroes-remix".to_owned(),
+                status: 302,
+                body: Vec::new(),
+                headers: vec![(
+                    "Location".to_owned(),
+                    format!("{cdn_base}/storage/tain-zip.zip"),
+                )],
+                omit_content_length: false,
+            },
+            MockRoute {
+                path: "/items/download/raw-mod".to_owned(),
+                status: 200,
+                body: raw_plug,
+                headers: Vec::new(),
+                omit_content_length: false,
+            },
+            MockRoute {
+                path: "/items/download/wrong-zip".to_owned(),
+                status: 200,
+                body: wrong_zip,
+                headers: Vec::new(),
+                omit_content_length: false,
+            },
+        ],
+        3,
+    );
+
+    let policy = FetchSecurityPolicy::for_loopback_tests(vec!["127.0.0.1".to_owned()]);
+    let cancel = AtomicBool::new(false);
+
+    let err_no_csum = download_and_install_item_with_policy(
+        &game_dir,
+        &PluginFetchConfirmItem {
+            plugin_name: "Unverified".to_owned(),
+            plugin_checksum: 0,
+            source_url: format!("{origin_base}/items/download/never"),
+            sha256: String::new(),
+            size_bytes: 0,
+            archive_kind: ArchiveKind::Zip,
+            checksum_mismatch_warning: None,
+            target_filename: "Unverified".to_owned(),
+        },
+        TEST_CAP,
+        &policy,
+        &cancel,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(err_no_csum.contains("unverified"), "{err_no_csum}");
+
+    let installed_zip = download_and_install_item_with_policy(
+        &game_dir,
+        &PluginFetchConfirmItem {
+            plugin_name: "Tain Zip Mod".to_owned(),
+            plugin_checksum: 0xCAFE_BABE,
+            source_url: format!("{origin_base}/items/download/heroes-remix"),
+            sha256: String::new(),
+            size_bytes: 0,
+            archive_kind: ArchiveKind::Zip,
+            checksum_mismatch_warning: None,
+            target_filename: "Tain Zip Mod".to_owned(),
+        },
+        TEST_CAP,
+        &policy,
+        &cancel,
+        &mut |_, _| {},
+    )
+    .expect("direct Tain ZIP install should succeed");
+    assert_eq!(installed_zip.len(), 1);
+    assert_eq!(installed_zip[0].verified.checksum, 0xCAFE_BABE);
+    assert!(game_dir.join("plugins/Tain Zip Mod").is_file());
+
+    let installed_raw = download_and_install_item_with_policy(
+        &game_dir,
+        &PluginFetchConfirmItem {
+            plugin_name: "Tain Raw Mod".to_owned(),
+            plugin_checksum: 0xDEAD_BEEF,
+            source_url: format!("{origin_base}/items/download/raw-mod"),
+            sha256: String::new(),
+            size_bytes: 0,
+            archive_kind: ArchiveKind::Zip,
+            checksum_mismatch_warning: None,
+            target_filename: "Tain Raw Mod".to_owned(),
+        },
+        TEST_CAP,
+        &policy,
+        &cancel,
+        &mut |_, _| {},
+    )
+    .expect("direct Tain raw install should succeed");
+    assert_eq!(installed_raw.len(), 1);
+    assert_eq!(installed_raw[0].verified.checksum, 0xDEAD_BEEF);
+    assert!(game_dir.join("plugins/Tain Raw Mod").is_file());
+
+    let err_wrong = download_and_install_item_with_policy(
+        &game_dir,
+        &PluginFetchConfirmItem {
+            plugin_name: "Expected Mod".to_owned(),
+            plugin_checksum: 0x9999_8888,
+            source_url: format!("{origin_base}/items/download/wrong-zip"),
+            sha256: String::new(),
+            size_bytes: 0,
+            archive_kind: ArchiveKind::Zip,
+            checksum_mismatch_warning: None,
+            target_filename: "Expected Mod".to_owned(),
+        },
+        TEST_CAP,
+        &policy,
+        &cancel,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(err_wrong.contains("checksum"), "{err_wrong}");
+    assert!(!game_dir.join("plugins/Wrong Mod").exists());
+
+    let _ = origin_server.join();
+    let _ = cdn_server.join();
     let _ = fs::remove_dir_all(&dir);
 }

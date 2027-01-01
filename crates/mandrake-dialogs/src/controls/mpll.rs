@@ -55,6 +55,14 @@ pub fn line_height(sba: Option<&Arc<InterfaceArt>>) -> i32 {
     stored(sba, ICON_BITMAP).map_or(NO_ICON_LINE_HEIGHT, |(_, b)| b.height + ICON_INSET)
 }
 
+fn has_http_scheme(url: &[u8]) -> bool {
+    url.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+}
+
 pub fn draw_row(
     row: &MissingPluginRow,
     rect: Rect,
@@ -131,7 +139,7 @@ pub fn draw_row(
     pen.1 += URL_DOWN;
     if !row.url.is_empty() {
         line = b"|i".to_vec();
-        if !row.url.starts_with(b"http://") {
+        if !has_http_scheme(&row.url) {
             line.extend_from_slice(b"http://");
         }
         line.extend_from_slice(&row.url);
@@ -162,32 +170,37 @@ pub fn draw_row(
     }
 }
 
+fn click_with_button_size(
+    rows: &mut [MissingPluginRow],
+    hit: Option<(usize, i32, i32)>,
+    held: bool,
+    button_size: Option<(i32, i32)>,
+) -> Option<usize> {
+    let on_button = hit.and_then(|(row, down, from_right)| {
+        let (width, height) = button_size?;
+        let inside =
+            down >= BUTTON_DOWN && down < height + BUTTON_DOWN && (0..width).contains(&from_right);
+        inside.then_some(row)
+    });
+    let mut clicked = None;
+    for (i, row) in rows.iter_mut().enumerate() {
+        let pressed = on_button == Some(i) && held;
+        if on_button == Some(i) && row.pressed && !held {
+            clicked = Some(i);
+        }
+        row.pressed = pressed;
+    }
+    clicked
+}
+
 pub fn click(
     rows: &mut [MissingPluginRow],
     hit: Option<(usize, i32, i32)>,
     held: bool,
     baie: Option<&Arc<InterfaceArt>>,
-) -> bool {
-    let on_button = hit.and_then(|(row, down, from_right)| {
-        let (_, b) = stored(baie, BUTTON_BITMAP)?;
-        let inside = down >= BUTTON_DOWN
-            && down < b.height + BUTTON_DOWN
-            && (0..b.width).contains(&from_right);
-        inside.then_some(row)
-    });
-    let mut changed = false;
-    for (i, row) in rows.iter_mut().enumerate() {
-        let pressed = on_button == Some(i) && held;
-        if on_button == Some(i) && row.pressed && !held {
-            tracing::info!(
-                plugin = %String::from_utf8_lossy(&row.name),
-                "dialogs: the plugin look-up isn't built"
-            );
-        }
-        changed |= row.pressed != pressed;
-        row.pressed = pressed;
-    }
-    changed
+) -> Option<usize> {
+    let size = stored(baie, BUTTON_BITMAP).map(|(_, b)| (b.width, b.height));
+    click_with_button_size(rows, hit, held, size)
 }
 
 #[cfg(test)]
@@ -200,7 +213,26 @@ mod tests {
             MissingPluginRow::new(b"A", b"a.net", 1),
             MissingPluginRow::new(b"B", b"", 2),
         ];
-        assert!(!click(&mut rows, Some((0, 4, 4)), true, None));
+        assert_eq!(click(&mut rows, Some((0, 4, 4)), true, None), None);
         assert!(rows.iter().all(|r| !r.pressed));
+    }
+
+    #[test]
+    fn release_on_pressed_button_returns_row_index() {
+        let mut rows = vec![
+            MissingPluginRow::new(b"A", b"tain.totalcodex.net/items/show/a", 1),
+            MissingPluginRow::new(b"B", b"", 2),
+        ];
+        assert_eq!(
+            click_with_button_size(&mut rows, Some((0, 4, 4)), true, Some((24, 20))),
+            None
+        );
+        assert!(rows[0].pressed);
+        assert!(!rows[1].pressed);
+        assert_eq!(
+            click_with_button_size(&mut rows, Some((0, 4, 4)), false, Some((24, 20))),
+            Some(0)
+        );
+        assert!(!rows[0].pressed);
     }
 }

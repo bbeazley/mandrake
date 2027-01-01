@@ -396,6 +396,46 @@ impl MetaserverSession {
                 }
                 SessionBridge::None
             }
+            MetaserverAction::DismissMissingPlugins => {
+                if let MetaserverUi::MissingPlugins(modal) = &self.ui {
+                    let game_id = modal.game_id;
+                    let empty = modal.plugins.is_empty();
+                    self.ui = MetaserverUi::Room;
+                    if empty {
+                        return self.join_game_after_plugin_fetch(game_kind, game_id);
+                    }
+                }
+                SessionBridge::None
+            }
+            MetaserverAction::DownloadMissingPlugins => {
+                if let MetaserverUi::MissingPlugins(modal) = &self.ui
+                    && !modal.plugins.is_empty()
+                {
+                    return SessionBridge::ResolveMissingPlugins {
+                        source: crate::plugin_fetch::PluginFetchSource::MetaserverRoom {
+                            game_id: modal.game_id,
+                        },
+                        plugins: modal
+                            .plugins
+                            .iter()
+                            .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
+                            .collect(),
+                    };
+                }
+                SessionBridge::None
+            }
+            MetaserverAction::ReloadMissingPlugins => {
+                if matches!(self.ui, MetaserverUi::MissingPlugins(_)) {
+                    return SessionBridge::ReloadPlugins;
+                }
+                SessionBridge::None
+            }
+            MetaserverAction::OpenMissingPluginUrl(url) => {
+                if matches!(self.ui, MetaserverUi::MissingPlugins(_)) && !url.0.is_empty() {
+                    self.requests.push(MetaserverRequest::OpenUrl(url));
+                }
+                SessionBridge::None
+            }
             _ => SessionBridge::None,
         }
     }
@@ -638,7 +678,8 @@ impl MetaserverSession {
             MetaserverUi::Error(_) => self.handle_dismiss_error(),
             MetaserverUi::PasswordPrompt(_)
             | MetaserverUi::FindPlayer(_)
-            | MetaserverUi::PlayerInfo(_) => {
+            | MetaserverUi::PlayerInfo(_)
+            | MetaserverUi::MissingPlugins(_) => {
                 self.ui = MetaserverUi::Room;
                 SessionBridge::None
             }

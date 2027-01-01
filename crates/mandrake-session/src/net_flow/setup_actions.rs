@@ -288,15 +288,13 @@ impl Session {
                 self.net_push(NetRequest::ReloadPlugins);
             }
             (NetState::MissingPlugins(missing), Action::FindMissingPlugins) => {
-                let specs: Vec<_> = missing
-                    .iter()
-                    .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
-                    .collect();
-                self.begin_plugin_resolve(
-                    crate::plugin_fetch::PluginFetchSource::NetLobby,
-                    specs,
-                    true,
-                );
+                let missing = missing.clone();
+                self.download_missing_lobby_plugins(missing);
+            }
+            (NetState::MissingPlugins(_), Action::OpenPluginUrl(url)) => {
+                if !url.0.is_empty() {
+                    self.requests.push(Request::OpenUrl(url));
+                }
             }
             (NetState::Downloading(_), Action::Cancel) => {
                 tracing::info!("session: the download was cancelled");

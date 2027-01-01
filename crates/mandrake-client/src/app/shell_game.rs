@@ -926,6 +926,7 @@ impl Myth2Scene {
                 | Request::SaveNetPlayer(_)
                 | Request::DescribeNetGame(_)
                 | Request::NetChatTo(..)
+                | Request::OpenUrl(_)
                 | Request::ResolveMissingPlugins { .. }
                 | Request::StartPluginFetch { .. }
                 | Request::CancelPluginFetch) => {

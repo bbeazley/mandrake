@@ -10,7 +10,7 @@ pub mod url_prompt;
 use mandrake_common::FourCC;
 use mandrake_session::metaserver::{
     FindPlayerModal, GamePasswordPrompt, MetaserverConnecting, MetaserverError, MetaserverRoom,
-    PlayerInfoModal, ServerSelect, UrlPromptModal,
+    MissingPluginsModal, PlayerInfoModal, ServerSelect, UrlPromptModal,
 };
 use mandrake_session::{Action, FrameInput, MetaserverAction, MetaserverScreen, SoundCue, Text};
 
@@ -56,6 +56,7 @@ pub enum MetaserverScreenKind {
     FindPlayer,
     PlayerInfo,
     UrlPrompt,
+    MissingPlugins,
 }
 
 impl MetaserverScreenKind {
@@ -69,13 +70,18 @@ impl MetaserverScreenKind {
             MetaserverScreen::FindPlayer(_, _) => Self::FindPlayer,
             MetaserverScreen::PlayerInfo(_, _) => Self::PlayerInfo,
             MetaserverScreen::UrlPrompt(_, _) => Self::UrlPrompt,
+            MetaserverScreen::MissingPlugins(_, _) => Self::MissingPlugins,
         }
     }
 
     pub const fn uses_room_base(self) -> bool {
         matches!(
             self,
-            Self::Room | Self::PasswordPrompt | Self::FindPlayer | Self::PlayerInfo
+            Self::Room
+                | Self::PasswordPrompt
+                | Self::FindPlayer
+                | Self::PlayerInfo
+                | Self::MissingPlugins
         )
     }
 }
@@ -94,6 +100,7 @@ impl MetaserverUiStyle for Myth2MetaserverStyle {
     type FindPlayer = find_player::FindPlayerScreen;
     type PlayerInfo = player_info::PlayerInfoScreen;
     type UrlPrompt = url_prompt::UrlPromptScreen;
+    type MissingPlugins = crate::screens::plugins_missing::MissingPluginsDialog;
 
     fn open_server_select(
         &mut self,
@@ -261,6 +268,47 @@ impl MetaserverUiStyle for Myth2MetaserverStyle {
         frame: &mut MetaserverFrame<'_>,
     ) {
         screen.frame(data, frame);
+    }
+
+    fn open_missing_plugins(
+        &mut self,
+        data: &MissingPluginsModal,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self::MissingPlugins> {
+        crate::screens::plugins_missing::MissingPluginsDialog::open(&data.plugins, res, stack)
+    }
+
+    fn missing_plugins_dialog_id(_screen: &Self::MissingPlugins) -> FourCC {
+        crate::screens::plugins_missing::SRSW
+    }
+
+    fn frame_missing_plugins(
+        screen: &mut Self::MissingPlugins,
+        data: &MissingPluginsModal,
+        frame: &mut MetaserverFrame<'_>,
+    ) {
+        use crate::screens::plugins_missing::MissingPluginDialogEvent;
+        for event in screen.sync_and_poll(&data.plugins, frame.stack, frame.hits) {
+            match event {
+                MissingPluginDialogEvent::Ok => frame
+                    .out
+                    .metaserver_actions
+                    .push(MetaserverAction::DismissMissingPlugins),
+                MissingPluginDialogEvent::Reload => frame
+                    .out
+                    .metaserver_actions
+                    .push(MetaserverAction::ReloadMissingPlugins),
+                MissingPluginDialogEvent::Download => frame
+                    .out
+                    .metaserver_actions
+                    .push(MetaserverAction::DownloadMissingPlugins),
+                MissingPluginDialogEvent::OpenUrl(url) => frame
+                    .out
+                    .metaserver_actions
+                    .push(MetaserverAction::OpenMissingPluginUrl(url)),
+            }
+        }
     }
 }
 

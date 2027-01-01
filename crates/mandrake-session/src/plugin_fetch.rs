@@ -173,6 +173,8 @@ pub fn format_confirm_message(items: &[PluginFetchConfirmItem], unavailable: &[S
                 "Host offers {} ({size}, sha256:{short_sha})",
                 item.plugin_name
             ));
+        } else if short_sha.is_empty() && item.size_bytes == 0 {
+            lines.push(item.plugin_name.clone());
         } else if short_sha.is_empty() {
             lines.push(format!("{} ({size})", item.plugin_name));
         } else {

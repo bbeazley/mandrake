@@ -144,8 +144,9 @@ front end that does not render the original font, and `Text::from_plain_utf8` go
 | `SaveNetPlayer(NetSettings)` | store the player name, colours, last address in the settings file | |
 | `DescribeNetGame(FilmGame)` | look the lobby's map up in the tags | `NetEvent::GameDescribed` |
 | `NetChatTo(ChatTo, Text)` | chat to one player or team | |
+| `OpenUrl(Text)` | open an HTTP(S) plugin or Tain link in the user's browser | |
 | `ReloadPlugins` | rescan `<game>/plugins/` (and downloads), rebuild dialog/menu catalogs, and call `Session::refresh_plugins` | |
-| `ResolveMissingPlugins { source, explicit, plugins }` | match missing plugins against the curated registry (and host/room peer transfer index where applicable) | `GameEvent::PluginFetch(PluginFetchEvent::Resolved { .. })` |
+| `ResolveMissingPlugins { source, explicit, plugins }` | resolve missing plugins from direct Tain download URLs (`tain.totalcodex.net/items/show/<slug>` -> `https://tain.totalcodex.net/items/download/<slug>`), M2PT peer offers, or the curated registry | `GameEvent::PluginFetch(PluginFetchEvent::Resolved { .. })` |
 | `StartPluginFetch { source, items }` | download, verify, stage, and hot-mount the confirmed plugins | `GameEvent::PluginFetch(PluginFetchEvent::Progress { .. })`, then `GameEvent::PluginFetch(PluginFetchEvent::Done { .. })` |
 | `CancelPluginFetch` | abort any in-flight plugin resolution or download worker | |
 
@@ -346,12 +347,12 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
   and decides who may do what: `net::may_start` (everyone else ready; when the host is an observer,
   also allows manual Start with two or more ready bot sides even when no other human is present),
   `net::may_change_options`, `net::may_kick` (including kicking `BOT_MARK` virtual bot rows),
-  `net::description_valid`, `net::missing_plugins` (the `MissingPlugins` screen;
-  with our own dedicated server it can download them instead, `NetRequest::DownloadPlugins`). When
-  entering `MissingPlugins` with `plugin_auto_fetch` enabled (or when clicking `FIND`,
-  `Action::FindMissingPlugins`), the session emits `Request::ResolveMissingPlugins`, prompts with
-  `PluginFetchModal::Confirm` for explicit user approval, hot-mounts installed plugins via
-  `Session::refresh_plugins`, and automatically resumes joining the lobby.
+  `net::description_valid`, `net::missing_plugins` (always opens the 1.8.5 `MissingPlugins`
+  dialog first so the user can inspect missing plugins, click per-row Tain browser links via
+  `Action::OpenPluginUrl` -> `Request::OpenUrl`, reload from disk via `Action::ReloadPlugins`, or
+  click `Download`, `Action::FindMissingPlugins`, to download directly from Tain — falling back to
+  dedicated server `NetRequest::DownloadPlugins`, M2PT peer transfer, or curated registry — then
+  hot-mount via `Session::refresh_plugins` and automatically resume joining the lobby).
 - On configuration code `net::CODE_START` (100) every peer builds the same new-game data
   (`mandrake_net::game_description::new_game_data` from the description, the sorted players with Ready
   set, and the local id) into `NetGameStart`. Both the simulation and the film start from it, so it
@@ -388,9 +389,11 @@ screens with no sockets or GPU:
   `RoomGame` including `creating_player_id`, `RoomChatLine`, and game compatibility checks via
   `check_game_compatibility` / `check_game_compatibility_with_tfl`, refreshed cleanly on
   `Session::refresh_plugins` — joining a `GameIncompatibility::MissingPlugins` Myth II game
-  resolves via the plugin fetch flow and resumes joining once confirmed, downloaded, and
-  hot-mounted), plus modal prompts (`GamePasswordPrompt`, `FindPlayerModal`, `PlayerInfoModal`,
-  `UrlPromptModal`).
+  opens `MetaserverScreen::MissingPlugins` (`MissingPluginsModal`) first, allowing per-row Tain
+  links (`MetaserverAction::OpenMissingPluginUrl`), reload (`ReloadMissingPlugins`), or one-click
+  `Download` (`DownloadMissingPlugins`) to fetch, verify, hot-mount, and automatically join), plus
+  modal prompts (`GamePasswordPrompt`, `FindPlayerModal`, `PlayerInfoModal`, `UrlPromptModal`,
+  `MissingPluginsModal`).
 - **Startup targets & transient login**: `Session::set_metaserver_startup_target` arms an optional
   `MetaserverStartupTarget` (`room_id` plus `MetaserverStartupAction`: `EnterRoomOnly`,
   `JoinGame { host_user_id, game_name }`, or `HostGame`) that selects the requested room first

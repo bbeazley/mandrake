@@ -157,10 +157,6 @@ impl Session {
                 if let Some(net) = &mut self.net {
                     net.download_url = Some(url);
                 }
-                if let State::Net(NetState::MissingPlugins(missing)) = &self.state {
-                    let missing = missing.clone();
-                    self.missing_or_download(missing);
-                }
             }
             (State::Net(NetState::Downloading(d)), NetEvent::DownloadProgress(progress)) => {
                 d.progress = progress;

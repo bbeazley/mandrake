@@ -3,7 +3,7 @@ use std::path::Path;
 use mandrake_common::plugin_fetch_io::FetchUrlPolicy;
 use mandrake_common::plugin_registry::{
     ArchiveKind, PluginRegistryEntry, RegistryMatchQuality, is_protected_stock_archive_name,
-    sanitize_peer_plugin_filename, target_filename_for_entry,
+    sanitize_peer_plugin_filename, tain_direct_download_url, target_filename_for_entry,
 };
 use mandrake_session::plugin_fetch::{MissingPluginSpec, PluginFetchConfirmItem};
 
@@ -179,11 +179,49 @@ pub(crate) fn resolve_missing_plugins_with_peer_and_policy(
     let mut resolved_indices = vec![false; plugins.len()];
     let mut peer_notice: Option<String> = None;
 
+    for (idx, spec) in plugins.iter().enumerate() {
+        if spec.checksum == 0 || spec.checksum == u32::MAX {
+            continue;
+        }
+        let name = spec.display_name();
+        let raw_url = spec.display_url();
+        if mandrake_m3_in_m2::is_m3_virtual_url(&raw_url) || is_protected_stock_archive_name(&name)
+        {
+            continue;
+        }
+        if let Some(download_url) = tain_direct_download_url(&raw_url)
+            && policy.validate_url(&download_url).is_ok()
+        {
+            resolved_indices[idx] = true;
+            let plugin_name = if name.trim().is_empty() {
+                format!("plugin-{:08x}", spec.checksum)
+            } else {
+                name.clone()
+            };
+            let target_filename = sanitize_peer_plugin_filename(&name).unwrap_or_default();
+            if !items.iter().any(|existing| {
+                existing.plugin_name.eq_ignore_ascii_case(&plugin_name)
+                    && existing.plugin_checksum == spec.checksum
+            }) {
+                items.push(PluginFetchConfirmItem {
+                    plugin_name,
+                    plugin_checksum: spec.checksum,
+                    source_url: download_url,
+                    sha256: String::new(),
+                    size_bytes: 0,
+                    archive_kind: ArchiveKind::Zip,
+                    checksum_mismatch_warning: None,
+                    target_filename,
+                });
+            }
+        }
+    }
+
     if let Some(target) = peer {
         if let Some(addr) = resolve_peer_socket(target) {
             let mut query_checksums = Vec::new();
-            for spec in plugins {
-                if spec.checksum == 0 || spec.checksum == u32::MAX {
+            for (idx, spec) in plugins.iter().enumerate() {
+                if resolved_indices[idx] || spec.checksum == 0 || spec.checksum == u32::MAX {
                     continue;
                 }
                 let virtual_url = mandrake_rec::mac_roman::decode(
@@ -214,6 +252,9 @@ pub(crate) fn resolve_missing_plugins_with_peer_and_policy(
                             offers.len()
                         );
                         for (idx, spec) in plugins.iter().enumerate() {
+                            if resolved_indices[idx] {
+                                continue;
+                            }
                             if let Some(offer) = offers.iter().find(|o| o.checksum == spec.checksum)
                                 && !is_protected_stock_archive_name(&offer.name)
                                 && offer.size_bytes > 0

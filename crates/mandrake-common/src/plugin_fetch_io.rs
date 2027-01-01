@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::VirtualFileSystem;
-use crate::plugin_registry::{ParsedUrl, validate_fetch_url};
+use crate::plugin_registry::{ParsedUrl, validate_fetch_url, validate_redirect_target_url};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::plugin_registry::{PluginRegistryManifest, resolve_redirect_url};
 
@@ -45,6 +45,11 @@ impl FetchUrlPolicy {
 
     pub fn validate_url(&self, url: &str) -> Result<ParsedUrl, String> {
         validate_fetch_url(url, &self.allowed_hosts, self.allow_insecure_loopback_http)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn validate_redirect_url(&self, url: &str) -> Result<ParsedUrl, String> {
+        validate_redirect_target_url(url, self.allow_insecure_loopback_http)
             .map_err(|e| e.to_string())
     }
 }
@@ -136,8 +141,8 @@ pub fn http_get_with_validated_redirects<R>(
     mut send_get: impl FnMut(&str) -> Result<(HttpResponseHead, R), String>,
 ) -> Result<(String, HttpResponseHead, R), String> {
     let mut current_url = initial_url.trim().to_owned();
+    let mut parsed = policy.validate_url(&current_url)?;
     for hop in 0..=MAX_HTTP_REDIRECTS {
-        let parsed = policy.validate_url(&current_url)?;
         let (head, resp) = send_get(&current_url)?;
         if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_HTTP_REDIRECTS {
@@ -150,7 +155,7 @@ pub fn http_get_with_validated_redirects<R>(
                 .as_deref()
                 .ok_or_else(|| format!("redirect HTTP {} missing Location header", head.status))?;
             let next_url = resolve_redirect_url(&parsed, location).map_err(|e| e.to_string())?;
-            policy.validate_url(&next_url)?;
+            parsed = policy.validate_redirect_url(&next_url)?;
             current_url = next_url;
             continue;
         }
@@ -552,5 +557,89 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn redirects_allow_https_cdn_from_allowlisted_origin_but_block_downgrade_and_ssrf() {
+        let policy = FetchUrlPolicy::production(vec!["tain.totalcodex.net".to_owned()]);
+
+        // Allowlisted origin redirecting to external HTTPS object storage succeeds.
+        let r2_url = "https://699e794559d0126e4c3e6ddd90576150.r2.cloudflarestorage.com/tain-storage/files/HM_RM05.zip";
+        let (final_url, _head, body) = http_get_with_validated_redirects(
+            "https://tain.totalcodex.net/items/download/heroes-and-madmen-remix-v05",
+            &policy,
+            |url| {
+                if url.contains("tain.totalcodex.net") {
+                    Ok((
+                        HttpResponseHead {
+                            status: 302,
+                            location: Some(r2_url.to_owned()),
+                            content_length: None,
+                        },
+                        Vec::<u8>::new(),
+                    ))
+                } else {
+                    Ok((
+                        HttpResponseHead {
+                            status: 200,
+                            location: None,
+                            content_length: Some(4),
+                        },
+                        b"zip!".to_vec(),
+                    ))
+                }
+            },
+        )
+        .expect("HTTPS redirect from allowlisted origin should succeed");
+        assert_eq!(final_url, r2_url);
+        assert_eq!(body, b"zip!");
+
+        // Unallowlisted initial origin is still rejected.
+        let err_origin = http_get_with_validated_redirects(
+            "https://untrusted.example/plugin.zip",
+            &policy,
+            |_| -> Result<(HttpResponseHead, ()), String> {
+                unreachable!("must not contact untrusted origin")
+            },
+        )
+        .unwrap_err();
+        assert!(err_origin.contains("allowed_hosts"), "{err_origin}");
+
+        // HTTP downgrade on redirect is still rejected.
+        let err_http = http_get_with_validated_redirects(
+            "https://tain.totalcodex.net/items/download/hm",
+            &policy,
+            |_| {
+                Ok((
+                    HttpResponseHead {
+                        status: 302,
+                        location: Some("http://cdn.example/hm.zip".to_owned()),
+                        content_length: None,
+                    },
+                    (),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(err_http.contains("HTTPS"), "{err_http}");
+
+        // SSRF IP on redirect is still rejected.
+        let err_ssrf = http_get_with_validated_redirects(
+            "https://tain.totalcodex.net/items/download/hm",
+            &policy,
+            |_| {
+                Ok((
+                    HttpResponseHead {
+                        status: 302,
+                        location: Some("https://169.254.169.254/latest/meta-data".to_owned()),
+                        content_length: None,
+                    },
+                    (),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(err_ssrf.contains("private or reserved"), "{err_ssrf}");
     }
 }
