@@ -39,6 +39,20 @@ impl BallisticApp {
         });
         ui.add_space(4.0);
 
+        if let Some(load) = &self.m2_studio.catalog_load {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!(
+                        "Loading Myth II catalog from {}...",
+                        load.dir.display()
+                    ))
+                    .color(palette.secondary_text),
+                );
+            });
+            return;
+        }
+
         if self.m2_studio.catalog.is_none() {
             ui.label(
                 RichText::new("Select a Myth II folder to load archives (`small install`, `large install`, plugins).")
@@ -91,7 +105,8 @@ impl BallisticApp {
                 self.m2_studio.active_plugins.push(file_name);
             }
             if let Some(dir) = self.myth2_dir.clone() {
-                self.reload_m2_catalog(&dir);
+                let ctx = ui.ctx().clone();
+                self.reload_m2_catalog_async(&ctx, dir);
             }
         }
 

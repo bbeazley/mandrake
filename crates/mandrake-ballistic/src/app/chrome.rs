@@ -677,7 +677,7 @@ impl BallisticApp {
                 for game in crate::theme::EditorGame::ALL {
                     let selected = self.editor_game == game;
                     if ui.selectable_label(selected, game.full_name()).clicked() && !selected {
-                        self.set_editor_game(game);
+                        self.set_editor_game_async(&ctx, game);
                         ui.close();
                     }
                 }
@@ -756,7 +756,7 @@ impl BallisticApp {
                 if ui.button("Reload Catalog  (Ctrl+R)").clicked() {
                     ui.close();
                     if let Some(dir) = self.myth2_dir.clone() {
-                        self.reload_m2_catalog(&dir);
+                        self.reload_m2_catalog_async(&ctx, dir);
                     } else {
                         self.error_banner = Some("Select a Myth II folder first".to_owned());
                     }
@@ -883,7 +883,7 @@ impl BallisticApp {
                 for game in crate::theme::EditorGame::ALL {
                     let selected = self.editor_game == game;
                     if ui.selectable_label(selected, game.full_name()).clicked() && !selected {
-                        self.set_editor_game(game);
+                        self.set_editor_game_async(&ctx, game);
                         ui.close();
                     }
                 }
@@ -1141,6 +1141,14 @@ impl BallisticApp {
                         );
                     }
                 }
+                if self.m3_catalog_load.is_some() {
+                    badge(
+                        ui,
+                        "Loading Catalog...",
+                        palette.badge_ballistic_bg,
+                        palette.badge_text,
+                    );
+                }
                 match &self.validation {
                     DataDirValidation::Valid {
                         ballistic_plugin, ..
@@ -1224,6 +1232,21 @@ impl BallisticApp {
             }
         });
         ui.separator();
+
+        if let Some(load) = &self.m3_catalog_load {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!(
+                        "Loading Myth III catalog from {}...",
+                        load.dir.display()
+                    ))
+                    .color(palette.secondary_text),
+                );
+            });
+            return;
+        }
 
         if self.catalog.is_none() {
             ui.add_space(12.0);
@@ -1618,34 +1641,42 @@ impl BallisticApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.editor_game == crate::theme::EditorGame::Myth2 {
-                    let cat_count = self
-                        .m2_studio
-                        .catalog
-                        .as_ref()
-                        .map_or(0, |c| c.entries().len());
-                    let map_count = self
-                        .m2_studio
-                        .catalog
-                        .as_ref()
-                        .map_or(0, |c| c.maps().len());
-                    ui.label(
-                        RichText::new(format!(
+                    let summary = if self.m2_studio.catalog_load.is_some() {
+                        format!(
+                            "Myth II Catalog: loading...  |  Plugin: {} tags",
+                            self.m2_studio.plugin_project.tags.len()
+                        )
+                    } else {
+                        let cat_count = self
+                            .m2_studio
+                            .catalog
+                            .as_ref()
+                            .map_or(0, |c| c.entries().len());
+                        let map_count = self
+                            .m2_studio
+                            .catalog
+                            .as_ref()
+                            .map_or(0, |c| c.maps().len());
+                        format!(
                             "Myth II Catalog: {cat_count} tags ({map_count} maps)  |  Plugin: {} tags",
                             self.m2_studio.plugin_project.tags.len()
-                        ))
-                        .small()
-                        .color(palette.muted_text),
-                    );
+                        )
+                    };
+                    ui.label(RichText::new(summary).small().color(palette.muted_text));
                 } else {
-                    let catalog_count = self.catalog.as_ref().map_or(0, TagCatalog::total_tags);
-                    ui.label(
-                        RichText::new(format!(
+                    let summary = if self.m3_catalog_load.is_some() {
+                        format!(
+                            "Catalog: loading...  |  Plugin: {} tags",
+                            self.project.tags.len()
+                        )
+                    } else {
+                        let catalog_count = self.catalog.as_ref().map_or(0, TagCatalog::total_tags);
+                        format!(
                             "Catalog: {catalog_count} tags  |  Plugin: {} tags",
                             self.project.tags.len()
-                        ))
-                        .small()
-                        .color(palette.muted_text),
-                    );
+                        )
+                    };
+                    ui.label(RichText::new(summary).small().color(palette.muted_text));
                 }
             });
         });

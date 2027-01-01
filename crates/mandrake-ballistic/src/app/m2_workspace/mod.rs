@@ -34,9 +34,23 @@ pub struct M2OpenTab {
     pub summary_lines: Vec<(&'static str, String)>,
 }
 
+pub(crate) struct M2CatalogLoadOutcome {
+    pub(crate) generation: u64,
+    pub(crate) dir: PathBuf,
+    pub(crate) result: anyhow::Result<M2Catalog>,
+}
+
+pub(crate) struct RunningM2CatalogLoad {
+    pub(crate) generation: u64,
+    pub(crate) dir: PathBuf,
+    pub(crate) rx: mpsc::Receiver<M2CatalogLoadOutcome>,
+}
+
 pub struct M2StudioAppState {
     pub catalog: Option<M2Catalog>,
     pub catalog_error: Option<String>,
+    pub catalog_generation: u64,
+    pub(crate) catalog_load: Option<RunningM2CatalogLoad>,
     pub active_plugins: Vec<String>,
     pub plugin_project: M2PluginProject,
     pub plugin_revision: u64,
@@ -65,6 +79,8 @@ impl Default for M2StudioAppState {
         Self {
             catalog: None,
             catalog_error: None,
+            catalog_generation: 0,
+            catalog_load: None,
             active_plugins: Vec::new(),
             plugin_project: M2PluginProject::new_empty(),
             plugin_revision: 1,
@@ -149,8 +165,94 @@ impl BallisticApp {
         }
     }
 
+    pub(super) fn set_editor_game_async(&mut self, ctx: &egui::Context, game: EditorGame) {
+        if self.editor_game == game
+            && (game == EditorGame::Myth3
+                || self.m2_studio.catalog.is_some()
+                || self.m2_studio.catalog_load.is_some())
+        {
+            return;
+        }
+        self.editor_game = game;
+        self.viewport.invalidate();
+        match game {
+            EditorGame::Myth2 => {
+                if self.myth2_dir.is_none() {
+                    self.myth2_dir = discover_myth2_dir();
+                }
+                if let Some(dir) = self.myth2_dir.clone() {
+                    self.reload_m2_catalog_async(ctx, dir);
+                } else {
+                    self.m2_studio.catalog_generation =
+                        self.m2_studio.catalog_generation.wrapping_add(1);
+                    self.m2_studio.catalog_load = None;
+                    self.m2_studio.catalog = None;
+                    self.m2_studio.catalog_error = Some(
+                        "Myth II data folder not found. Select a Myth II folder to load archives."
+                            .to_owned(),
+                    );
+                    self.status_message =
+                        "Myth II Mode active (select Myth II folder to begin)".to_owned();
+                }
+            }
+            EditorGame::Myth3 => {
+                self.m2_studio.catalog_generation =
+                    self.m2_studio.catalog_generation.wrapping_add(1);
+                self.m2_studio.catalog_load = None;
+                self.status_message = "Switched to Myth III workspace".to_owned();
+            }
+        }
+        self.save_ballistic_state();
+    }
+
     pub(super) fn reload_m2_catalog(&mut self, dir: &Path) {
-        match M2Catalog::open(dir, &self.m2_studio.active_plugins) {
+        self.m2_studio.catalog_generation = self.m2_studio.catalog_generation.wrapping_add(1);
+        self.m2_studio.catalog_load = None;
+        let result = M2Catalog::open(dir, &self.m2_studio.active_plugins);
+        self.apply_m2_catalog_load_result(dir, result);
+    }
+
+    pub(super) fn reload_m2_catalog_async(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        self.m2_studio.catalog_generation = self.m2_studio.catalog_generation.wrapping_add(1);
+        let generation = self.m2_studio.catalog_generation;
+        self.m2_studio.catalog_load = None;
+        self.m2_studio.catalog = None;
+        self.m2_studio.catalog_error = None;
+        self.viewport.invalidate();
+        self.error_banner = None;
+        self.status_message = format!("Loading Myth II catalog from {}...", dir.display());
+
+        let active_plugins = self.m2_studio.active_plugins.clone();
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        let load_dir = dir.clone();
+        self.m2_studio.catalog_load = Some(RunningM2CatalogLoad {
+            generation,
+            dir,
+            rx,
+        });
+        std::thread::spawn(move || {
+            let result = M2Catalog::open(&load_dir, &active_plugins);
+            let _ = tx.send(M2CatalogLoadOutcome {
+                generation,
+                dir: load_dir,
+                result,
+            });
+            repaint_ctx.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn apply_m2_catalog_outcome(&mut self, outcome: M2CatalogLoadOutcome) -> bool {
+        if outcome.generation != self.m2_studio.catalog_generation {
+            return false;
+        }
+        self.apply_m2_catalog_load_result(&outcome.dir, outcome.result);
+        true
+    }
+
+    fn apply_m2_catalog_load_result(&mut self, dir: &Path, result: anyhow::Result<M2Catalog>) {
+        match result {
             Ok(catalog) => {
                 let map_count = catalog.maps().len();
                 let tag_count = catalog.entries().len();
@@ -836,6 +938,7 @@ impl BallisticApp {
     }
 
     pub(super) fn render_game_switcher(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let palette = BallisticPalette::for_ui(ui);
         for game in EditorGame::ALL {
             let selected = self.editor_game == game;
@@ -856,7 +959,7 @@ impl BallisticApp {
                 .clicked()
                 && !selected
             {
-                self.set_editor_game(game);
+                self.set_editor_game_async(&ctx, game);
             }
         }
     }
@@ -1196,7 +1299,14 @@ impl BallisticApp {
                 if ui.button("Select Myth II Folder...").clicked() {
                     self.trigger_pick_myth2_folder(&ctx);
                 }
-                if let Some(cat) = &self.m2_studio.catalog {
+                if self.m2_studio.catalog_load.is_some() {
+                    badge(
+                        ui,
+                        "Loading Myth II...",
+                        palette.badge_ballistic_bg,
+                        palette.badge_text,
+                    );
+                } else if let Some(cat) = &self.m2_studio.catalog {
                     badge(
                         ui,
                         &format!("Myth II ({} maps)", cat.maps().len()),
@@ -1213,5 +1323,162 @@ impl BallisticApp {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod m2_catalog_async_tests {
+    use std::time::{Duration, Instant};
+
+    use mandrake_tag::header::{SBTagHeader, encode_c_string};
+
+    use super::*;
+
+    fn write_m2_fixture(dir: &Path, tag_name: &str, payload: &[u8]) -> TagKey {
+        let tags_dir = dir.join("tags");
+        std::fs::create_dir_all(&tags_dir).expect("mkdir tags");
+        let mut proj = M2PluginProject::new_empty();
+        let header = SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string(tag_name),
+            tag_type: FourCC(*b"stli"),
+            tag_id: FourCC(*b"m2t1"),
+            tag_data_offset: 0,
+            tag_data_size: payload.len() as i32,
+            user_data: 0,
+            version: 1,
+            destination: 0,
+            owner_index: 0,
+            signature: SBTagHeader::SIGNATURE,
+        };
+        proj.upsert_tag(header, payload.to_vec());
+        proj.save_as(&tags_dir.join("small install"))
+            .expect("save small install");
+        TagKey::new(FourCC(*b"stli"), FourCC(*b"m2t1"))
+    }
+
+    fn poll_until_m2_loaded(app: &mut BallisticApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.is_m2_catalog_loading() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for async M2 catalog load"
+            );
+            app.poll_background_tasks(ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn async_m2_catalog_load_completes_and_updates_state() {
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!(
+            "mandrake-ballistic-m2-async-ok-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let key = write_m2_fixture(&base, "M2 Test String", b"myth2\0");
+
+        let mut app = BallisticApp::new_with_options(None, None, None, None, None);
+        app.set_config_dir(None);
+        app.editor_game = EditorGame::Myth3;
+        app.m2_studio.catalog = None;
+        app.myth2_dir = Some(base.clone());
+        app.set_editor_game_async(&ctx, EditorGame::Myth2);
+
+        assert_eq!(app.editor_game(), EditorGame::Myth2);
+        assert!(app.is_m2_catalog_loading());
+        assert!(app.m2_studio.catalog.is_none());
+        assert!(app.status_message.contains("Loading Myth II catalog"));
+
+        poll_until_m2_loaded(&mut app, &ctx);
+
+        assert!(!app.is_m2_catalog_loading());
+        let entry = app
+            .m2_studio
+            .catalog
+            .as_ref()
+            .and_then(|c| c.get(key))
+            .expect("loaded M2 catalog tag");
+        assert_eq!(entry.name, "M2 Test String");
+        assert!(app.status_message.contains("Loaded Myth II archive"));
+        assert!(app.m2_studio.catalog_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_m2_catalog_outcome_is_rejected() {
+        let ctx = egui::Context::default();
+        let base_a = std::env::temp_dir().join(format!(
+            "mandrake-ballistic-m2-stale-a-{}",
+            std::process::id()
+        ));
+        let base_b = std::env::temp_dir().join(format!(
+            "mandrake-ballistic-m2-stale-b-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_a);
+        let _ = std::fs::remove_dir_all(&base_b);
+        let key = write_m2_fixture(&base_a, "Archive A", b"aaaa\0");
+        write_m2_fixture(&base_b, "Archive B", b"bbbbbb\0");
+
+        let mut app = BallisticApp::new_with_options(None, None, None, None, None);
+        app.set_config_dir(None);
+        app.editor_game = EditorGame::Myth2;
+        app.reload_m2_catalog_async(&ctx, base_a.clone());
+        let stale_gen = app.m2_studio.catalog_generation;
+
+        app.reload_m2_catalog_async(&ctx, base_b.clone());
+        assert_ne!(app.m2_studio.catalog_generation, stale_gen);
+        poll_until_m2_loaded(&mut app, &ctx);
+
+        let stale_cat = M2Catalog::open(&base_a, &[]).expect("open archive A");
+        let applied = app.apply_m2_catalog_outcome(M2CatalogLoadOutcome {
+            generation: stale_gen,
+            dir: base_a.clone(),
+            result: Ok(stale_cat),
+        });
+        assert!(!applied, "stale M2 generation must be rejected");
+
+        let entry = app
+            .m2_studio
+            .catalog
+            .as_ref()
+            .and_then(|c| c.get(key))
+            .expect("archive B tag must remain active");
+        assert_eq!(entry.name, "Archive B");
+
+        let _ = std::fs::remove_dir_all(&base_a);
+        let _ = std::fs::remove_dir_all(&base_b);
+    }
+
+    #[test]
+    fn switching_to_myth3_cancels_inflight_m2_catalog_load() {
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!(
+            "mandrake-ballistic-m2-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        write_m2_fixture(&base, "Cancelled Archive", b"cancel\0");
+
+        let mut app = BallisticApp::new_with_options(None, None, None, None, None);
+        app.set_config_dir(None);
+        app.editor_game = EditorGame::Myth3;
+        app.m2_studio.catalog = None;
+        app.myth2_dir = Some(base.clone());
+        app.set_editor_game_async(&ctx, EditorGame::Myth2);
+        let started_gen = app.m2_studio.catalog_generation;
+        assert!(app.is_m2_catalog_loading());
+
+        app.set_editor_game_async(&ctx, EditorGame::Myth3);
+        assert_eq!(app.editor_game(), EditorGame::Myth3);
+        assert!(!app.is_m2_catalog_loading());
+        assert_ne!(app.m2_studio.catalog_generation, started_gen);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

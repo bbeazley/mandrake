@@ -1695,7 +1695,7 @@ impl BallisticApp {
                 return;
             } else if do_reload {
                 if let Some(dir) = self.myth2_dir.clone() {
-                    self.reload_m2_catalog(&dir);
+                    self.reload_m2_catalog_async(ctx, dir);
                 } else {
                     self.error_banner = Some("Select a Myth II folder first".to_owned());
                 }

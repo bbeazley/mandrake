@@ -384,6 +384,18 @@ struct RunningLightmapBake {
     rx: Receiver<LightmapBakeJobOutcome>,
 }
 
+pub(super) struct M3CatalogLoadOutcome {
+    pub(super) generation: u64,
+    pub(super) dir: PathBuf,
+    pub(super) result: anyhow::Result<TagCatalog>,
+}
+
+struct RunningM3CatalogLoad {
+    generation: u64,
+    dir: PathBuf,
+    rx: Receiver<M3CatalogLoadOutcome>,
+}
+
 struct CachedCatalogGroup {
     group: FourCC,
     items: Vec<(TagKey, String, TagOrigin)>,
@@ -459,6 +471,7 @@ pub struct BallisticApp {
     picker_rx: Option<Receiver<PickerRequest>>,
     running: Option<RunningMandrake>,
     lightmap_bake: Option<RunningLightmapBake>,
+    m3_catalog_load: Option<RunningM3CatalogLoad>,
     allow_close: bool,
     viewport: MeshViewport,
     mesh_sessions: HashMap<TagKey, MeshEditorSession>,
@@ -540,6 +553,7 @@ impl BallisticApp {
             picker_rx: None,
             running: None,
             lightmap_bake: None,
+            m3_catalog_load: None,
             allow_close: false,
             viewport: MeshViewport::new(wgpu_state),
             mesh_sessions: HashMap::new(),
@@ -611,6 +625,14 @@ impl BallisticApp {
         self.m2_context.as_ref()
     }
 
+    pub fn is_m3_catalog_loading(&self) -> bool {
+        self.m3_catalog_load.is_some()
+    }
+
+    pub fn is_m2_catalog_loading(&self) -> bool {
+        self.m2_studio.catalog_load.is_some()
+    }
+
     pub fn set_myth2_dir(&mut self, dir: PathBuf) {
         let dir = mandrake_tag::tfl::Game::Myth2.normalize_game_dir(&dir);
         self.myth2_dir = Some(dir.clone());
@@ -618,6 +640,21 @@ impl BallisticApp {
         self.invalidate_m2_palette_sidebar_cache();
         if self.editor_game == crate::theme::EditorGame::Myth2 {
             self.reload_m2_catalog(&dir);
+        }
+        if self.m2_target_mode {
+            self.load_myth2_context(&dir);
+            self.mark_all_mesh_lints_dirty();
+        }
+        self.save_ballistic_state();
+    }
+
+    pub(super) fn set_myth2_dir_async(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        let dir = mandrake_tag::tfl::Game::Myth2.normalize_game_dir(&dir);
+        self.myth2_dir = Some(dir.clone());
+        self.m2_sprites_synced_key = None;
+        self.invalidate_m2_palette_sidebar_cache();
+        if self.editor_game == crate::theme::EditorGame::Myth2 {
+            self.reload_m2_catalog_async(ctx, dir.clone());
         }
         if self.m2_target_mode {
             self.load_myth2_context(&dir);

@@ -7,31 +7,15 @@ impl BallisticApp {
         self.game_dir = Some(normalized.clone());
         self.validation = validation;
         self.catalog_generation = self.catalog_generation.wrapping_add(1);
+        self.m3_catalog_load = None;
         self.catalog_group_cache = None;
+        self.invalidate_m2_palette_sidebar_cache();
         self.bump_scene_revision();
         self.viewport.invalidate();
 
         if self.validation.is_valid() {
-            match TagCatalog::load(&normalized) {
-                Ok(catalog) => {
-                    let count = catalog.total_tags();
-                    let dups = catalog.find_duplicates().len();
-                    self.status_message = format!(
-                        "Loaded {count} Myth III tags from {} ({dups} duplicates)",
-                        normalized.display()
-                    );
-                    if !catalog.warnings().is_empty() {
-                        self.error_banner = Some(catalog.warnings().join(" | "));
-                    } else {
-                        self.error_banner = None;
-                    }
-                    self.catalog = Some(catalog);
-                }
-                Err(e) => {
-                    self.catalog = None;
-                    self.error_banner = Some(format!("Failed to load tag catalog: {e}"));
-                }
-            }
+            let result = TagCatalog::load(&normalized);
+            self.apply_m3_catalog_load_result(&normalized, result);
         } else {
             self.catalog = None;
             if let DataDirValidation::Invalid { reason } = &self.validation {
@@ -43,10 +27,98 @@ impl BallisticApp {
         }
     }
 
+    pub(super) fn set_game_dir_async(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        let normalized = normalize_myth3_dir(&dir);
+        let validation = validate_myth3_dir(Some(&normalized));
+        self.game_dir = Some(normalized.clone());
+        self.validation = validation;
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
+        let generation = self.catalog_generation;
+        self.m3_catalog_load = None;
+        self.catalog = None;
+        self.catalog_group_cache = None;
+        self.invalidate_m2_palette_sidebar_cache();
+        self.bump_scene_revision();
+        self.viewport.invalidate();
+
+        if !self.validation.is_valid() {
+            if let DataDirValidation::Invalid { reason } = &self.validation {
+                self.error_banner = Some(format!(
+                    "Invalid Myth III folder ({}): {reason}",
+                    normalized.display()
+                ));
+            }
+            self.refresh_all_open_tabs(ctx);
+            return;
+        }
+
+        self.error_banner = None;
+        self.status_message = format!("Loading Myth III catalog from {}...", normalized.display());
+
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        let load_dir = normalized.clone();
+        self.m3_catalog_load = Some(RunningM3CatalogLoad {
+            generation,
+            dir: normalized,
+            rx,
+        });
+        std::thread::spawn(move || {
+            let result = TagCatalog::load(&load_dir);
+            let _ = tx.send(M3CatalogLoadOutcome {
+                generation,
+                dir: load_dir,
+                result,
+            });
+            repaint_ctx.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    fn apply_m3_catalog_load_result(&mut self, dir: &Path, result: anyhow::Result<TagCatalog>) {
+        self.catalog_group_cache = None;
+        self.invalidate_m2_palette_sidebar_cache();
+        self.bump_scene_revision();
+        self.viewport.invalidate();
+        match result {
+            Ok(catalog) => {
+                let count = catalog.total_tags();
+                let dups = catalog.find_duplicates().len();
+                self.status_message = format!(
+                    "Loaded {count} Myth III tags from {} ({dups} duplicates)",
+                    dir.display()
+                );
+                if !catalog.warnings().is_empty() {
+                    self.error_banner = Some(catalog.warnings().join(" | "));
+                } else {
+                    self.error_banner = None;
+                }
+                self.catalog = Some(catalog);
+            }
+            Err(e) => {
+                self.catalog = None;
+                self.error_banner = Some(format!("Failed to load tag catalog: {e}"));
+                self.status_message = "Failed to load Myth III catalog".to_owned();
+            }
+        }
+    }
+
+    pub(super) fn apply_m3_catalog_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        outcome: M3CatalogLoadOutcome,
+    ) -> bool {
+        if outcome.generation != self.catalog_generation {
+            return false;
+        }
+        self.apply_m3_catalog_load_result(&outcome.dir, outcome.result);
+        self.refresh_all_open_tabs(ctx);
+        true
+    }
+
     pub(super) fn reload_catalog(&mut self, ctx: &egui::Context) {
         if let Some(dir) = self.game_dir.clone() {
-            self.set_game_dir(dir);
-            self.refresh_all_open_tabs(ctx);
+            self.set_game_dir_async(ctx, dir);
         }
     }
 
@@ -765,11 +837,10 @@ impl BallisticApp {
         if let Some(rx) = self.picker_rx.take() {
             match rx.try_recv() {
                 Ok(PickerRequest::Myth3Folder(Some(dir))) => {
-                    self.set_game_dir(dir);
-                    self.refresh_all_open_tabs(ctx);
+                    self.set_game_dir_async(ctx, dir);
                 }
                 Ok(PickerRequest::Myth2Folder(Some(dir))) => {
-                    self.set_myth2_dir(dir);
+                    self.set_myth2_dir_async(ctx, dir);
                     if self.editor_game == crate::theme::EditorGame::Myth3 && !self.m2_target_mode {
                         self.set_m2_target_mode(true);
                     }
@@ -1306,6 +1377,48 @@ impl BallisticApp {
                 }
             }
         }
+
+        if let Some(job) = self.m3_catalog_load.take() {
+            match job.rx.try_recv() {
+                Ok(outcome) => {
+                    if self.apply_m3_catalog_outcome(ctx, outcome) {
+                        ctx.request_repaint();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.m3_catalog_load = Some(job);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if job.generation == self.catalog_generation {
+                        self.catalog = None;
+                        self.error_banner =
+                            Some("Myth III catalog loader stopped unexpectedly".to_owned());
+                        self.refresh_all_open_tabs(ctx);
+                    }
+                }
+            }
+        }
+
+        if let Some(job) = self.m2_studio.catalog_load.take() {
+            match job.rx.try_recv() {
+                Ok(outcome) => {
+                    if self.apply_m2_catalog_outcome(outcome) {
+                        ctx.request_repaint();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.m2_studio.catalog_load = Some(job);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if job.generation == self.m2_studio.catalog_generation {
+                        self.m2_studio.catalog = None;
+                        let msg = "Myth II catalog loader stopped unexpectedly".to_owned();
+                        self.m2_studio.catalog_error = Some(msg.clone());
+                        self.error_banner = Some(msg);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn delete_project_tag(&mut self, ctx: &egui::Context, key: TagKey) {
@@ -1316,5 +1429,146 @@ impl BallisticApp {
             self.status_message = format!("Deleted {key} from active plugin");
             self.refresh_all_open_tabs(ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod m3_catalog_async_tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn write_m3_fixture(dir: &Path, tag_name: &str, payload: &[u8]) -> TagKey {
+        let tags_dir = dir.join("tags");
+        std::fs::create_dir_all(&tags_dir).expect("mkdir tags");
+        let mut proj = PluginProject::new_empty();
+        let key = proj
+            .create_tag(FourCC(*b"stli"), FourCC(*b"tst1"), tag_name)
+            .expect("create stli tag");
+        assert!(proj.replace_tag_data(key, payload.to_vec()));
+        proj.save_as(&tags_dir.join("small.tag"))
+            .expect("save small.tag");
+        key
+    }
+
+    fn poll_until_m3_loaded(app: &mut BallisticApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.is_m3_catalog_loading() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for async M3 catalog load"
+            );
+            app.poll_background_tasks(ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn async_m3_catalog_load_completes_and_refreshes_open_tabs() {
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!(
+            "mandrake-ballistic-m3-async-refresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let key = write_m3_fixture(&base, "Original String", b"hello\0");
+
+        let mut app = BallisticApp::new_with_options(Some(base.clone()), None, None, None, None);
+        app.set_config_dir(None);
+        app.open_or_focus_tab(&ctx, key);
+        assert_eq!(app.open_tabs.len(), 1);
+        assert_eq!(app.open_tabs[0].name, "Original String");
+        assert_eq!(app.open_tabs[0].byte_len, 6);
+
+        write_m3_fixture(&base, "Updated String", b"hello world updated\0");
+        app.reload_catalog(&ctx);
+        assert!(app.is_m3_catalog_loading());
+        assert!(app.catalog.is_none());
+        assert!(app.status_message.contains("Loading Myth III catalog"));
+
+        poll_until_m3_loaded(&mut app, &ctx);
+
+        assert!(!app.is_m3_catalog_loading());
+        assert!(app.catalog.is_some());
+        assert_eq!(app.open_tabs.len(), 1);
+        assert_eq!(app.open_tabs[0].name, "Updated String");
+        assert_eq!(app.open_tabs[0].byte_len, 20);
+        assert!(app.status_message.contains("Loaded"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_m3_catalog_outcome_is_rejected_without_clobbering_state() {
+        let ctx = egui::Context::default();
+        let base_a = std::env::temp_dir().join(format!(
+            "mandrake-ballistic-m3-stale-a-{}",
+            std::process::id()
+        ));
+        let base_b = std::env::temp_dir().join(format!(
+            "mandrake-ballistic-m3-stale-b-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_a);
+        let _ = std::fs::remove_dir_all(&base_b);
+        let key = write_m3_fixture(&base_a, "Dir A Tag", b"aaa\0");
+        write_m3_fixture(&base_b, "Dir B Tag", b"bbbbbb\0");
+
+        let mut app = BallisticApp::new_with_options(None, None, None, None, None);
+        app.set_config_dir(None);
+        app.set_game_dir_async(&ctx, base_a.clone());
+        let stale_gen = app.catalog_generation;
+
+        app.set_game_dir_async(&ctx, base_b.clone());
+        assert_ne!(app.catalog_generation, stale_gen);
+        poll_until_m3_loaded(&mut app, &ctx);
+
+        let entry_b = app
+            .catalog
+            .as_ref()
+            .and_then(|c| c.get(key))
+            .expect("catalog B tag");
+        assert_eq!(entry_b.name, "Dir B Tag");
+
+        let stale_catalog = TagCatalog::load(&base_a).expect("load dir A catalog");
+        let applied = app.apply_m3_catalog_outcome(
+            &ctx,
+            M3CatalogLoadOutcome {
+                generation: stale_gen,
+                dir: base_a.clone(),
+                result: Ok(stale_catalog),
+            },
+        );
+        assert!(!applied, "stale generation outcome must be rejected");
+        let still_b = app
+            .catalog
+            .as_ref()
+            .and_then(|c| c.get(key))
+            .expect("catalog B must remain active");
+        assert_eq!(still_b.name, "Dir B Tag");
+
+        let _ = std::fs::remove_dir_all(&base_a);
+        let _ = std::fs::remove_dir_all(&base_b);
+    }
+
+    #[test]
+    fn async_m3_invalid_dir_reports_error_without_spawning_worker() {
+        let ctx = egui::Context::default();
+        let empty = std::env::temp_dir().join(format!(
+            "mandrake-ballistic-m3-invalid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).expect("mkdir empty");
+
+        let mut app = BallisticApp::new_with_options(None, None, None, None, None);
+        app.set_config_dir(None);
+        app.set_game_dir_async(&ctx, empty.clone());
+
+        assert!(!app.is_m3_catalog_loading());
+        assert!(app.catalog.is_none());
+        assert!(app.error_banner.is_some());
+
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }
