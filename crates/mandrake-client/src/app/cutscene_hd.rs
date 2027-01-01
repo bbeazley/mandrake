@@ -53,7 +53,14 @@ pub(crate) fn tfl_hd_path(id: mandrake_common::FourCC) -> Option<PathBuf> {
 }
 
 fn hd_file(dir: &Path, stem: &std::ffi::OsStr) -> PathBuf {
-    dir.join(stem).with_extension("ivf")
+    let mut name = stem.to_os_string();
+    name.push(".ivf");
+    if let Some(name_str) = name.to_str()
+        && let Some(found) = mandrake_common::fs_ci::find_ci_child_file(dir, name_str)
+    {
+        return found;
+    }
+    dir.join(name)
 }
 
 pub(crate) fn tfl_file_stem(id: mandrake_common::FourCC) -> String {
@@ -1078,6 +1085,16 @@ mod tests {
             hd_file(Path::new("/x").join(TFL_FOLDER).as_path(), "00pr".as_ref()),
             PathBuf::from("/x/tfl/00pr.ivf")
         );
+    }
+
+    #[test]
+    fn hd_file_resolves_case_insensitively() {
+        let dir = std::env::temp_dir().join(format!("m2-cutscene-hd-ci-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lower = dir.join("prologue.ivf");
+        std::fs::write(&lower, b"ivf").unwrap();
+        assert_eq!(hd_file(&dir, std::ffi::OsStr::new("PROLOGUE")), lower);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

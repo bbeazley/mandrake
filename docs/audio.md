@@ -179,9 +179,12 @@ Myth II `.mov` cutscenes:
 
 ### Playback (`crates/mandrake-client/src/app/cutscene.rs`)
 
-- `Cutscene::open(game_dir, name, ...)` looks for `<game>/cutscenes/<name>` with the extensions in
-  `EXTENSIONS` (`["mov", "smk", "mpg"]`), playing Smacker (`.smk`) via `mandrake-smacker` and
-  QuickTime (`.mov`) via `mandrake-mov`. Myth III cutscenes from `movies/` use the same `.mov`
+- `Cutscene::open(game_dir, name, ...)` resolves `<game>/cutscenes/<name>` (and any relative
+  subpath) case-insensitively with the playable extensions in `EXTENSIONS` (`["mov", "smk"]`),
+  playing QuickTime (`.mov`) via `mandrake-mov` and Smacker (`.smk`) via `mandrake-smacker`. If a
+  candidate fails to open (for example, an unsupported `.mov` codec), it logs a warning naming the
+  file and reason and falls through to remaining candidates; MPEG-1 (`.mpg`) cutscenes are reported
+  as unsupported rather than playable. Myth III cutscenes from `movies/` use the same `.mov`
   decoder.
 - A decoder thread sends RGBA frames and sound ahead of time (`LEAD_FRAMES`, scaled dynamically by
   frame duration).

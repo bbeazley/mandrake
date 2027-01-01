@@ -15,7 +15,8 @@ use tracing::{info, warn};
 use winit::event::{ElementState, WindowEvent};
 
 pub(crate) const FOLDER: &str = "cutscenes";
-pub(crate) const EXTENSIONS: [&str; 3] = ["mov", "smk", "mpg"];
+pub(crate) const EXTENSIONS: [&str; 2] = ["mov", "smk"];
+const UNSUPPORTED_EXTENSIONS: [&str; 1] = ["mpg"];
 const CHANNEL: usize = 7;
 const LEAD_FRAMES: usize = 8;
 
@@ -25,19 +26,71 @@ fn lead_frames(frame_micros: u32) -> usize {
     (TARGET_LEAD_MICROS.div_ceil(frame_micros.max(1)) as usize).clamp(LEAD_FRAMES, MAX_LEAD_FRAMES)
 }
 
-pub(crate) fn candidates(game_dir: &Path, name: &str) -> Vec<PathBuf> {
-    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-    EXTENSIONS
+fn resolve_cutscene_target<'a>(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    name: &'a str,
+) -> Option<(PathBuf, &'a str)> {
+    let parts: Vec<&str> = name
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts.is_empty() || parts.contains(&"..") {
+        return None;
+    }
+    let (&file_name, sub_dirs) = parts.split_last()?;
+    let stem = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(stem, _)| stem);
+    if stem.is_empty() {
+        return None;
+    }
+    let mut dir = mandrake_common::fs_ci::vfs_find_ci_child_dir(vfs, game_dir, FOLDER)?;
+    for sub in sub_dirs {
+        dir = mandrake_common::fs_ci::vfs_find_ci_child_dir(vfs, &dir, sub)?;
+    }
+    Some((dir, stem))
+}
+
+fn find_with_extensions(game_dir: &Path, name: &str, extensions: &[&str]) -> Vec<PathBuf> {
+    let vfs = mandrake_common::game_vfs();
+    let Some((dir, stem)) = resolve_cutscene_target(vfs, game_dir, name) else {
+        return Vec::new();
+    };
+    extensions
         .iter()
-        .map(|ext| game_dir.join(FOLDER).join(format!("{stem}.{ext}")))
-        .filter(|path| crate::game_files::is_file(path))
+        .filter_map(|ext| {
+            mandrake_common::fs_ci::vfs_find_ci_child_file(vfs, &dir, &format!("{stem}.{ext}"))
+        })
         .collect()
+}
+
+pub(crate) fn candidates(game_dir: &Path, name: &str) -> Vec<PathBuf> {
+    find_with_extensions(game_dir, name, &EXTENSIONS)
+}
+
+fn unsupported_candidates(game_dir: &Path, name: &str) -> Vec<PathBuf> {
+    find_with_extensions(game_dir, name, &UNSUPPORTED_EXTENSIONS)
+}
+
+fn warn_unsupported_format(name: &str, path: &Path) {
+    let file = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |f| f.to_string_lossy().into_owned(),
+    );
+    warn!(
+        "Warning: Skipping cutscene '{name}': '{file}' uses unsupported MPEG-1 (.mpg) format (supported: .mov, .smk)."
+    );
 }
 
 pub(crate) fn found(game_dir: &Path, name: &str) -> bool {
     let found = !candidates(game_dir, name).is_empty();
     if !found {
-        warn!("Warning: Unable to find cutscene '{name}'.");
+        if let Some(path) = unsupported_candidates(game_dir, name).first() {
+            warn_unsupported_format(name, path);
+        } else {
+            warn!("Warning: Unable to find cutscene '{name}'.");
+        }
     }
     found
 }
@@ -136,6 +189,41 @@ struct FilmInfo {
     rows_doubled: bool,
 }
 
+fn format_fourcc(code: [u8; 4]) -> String {
+    if code.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        String::from_utf8_lossy(&code).into_owned()
+    } else {
+        format!(
+            "0x{:02X}{:02X}{:02X}{:02X}",
+            code[0], code[1], code[2], code[3]
+        )
+    }
+}
+
+fn describe_mov_error(mov: &mandrake_mov::Mov<'_>, err: mandrake_mov::MovError) -> String {
+    match err {
+        mandrake_mov::MovError::Unsupported(reason) if reason.contains("video codec") => {
+            if let Some(video) = &mov.container().video {
+                return format!(
+                    "unsupported MOV video codec '{}' (supported: mp4v)",
+                    format_fourcc(video.codec)
+                );
+            }
+            err.to_string()
+        }
+        mandrake_mov::MovError::Unsupported(reason) if reason.contains("audio codec") => {
+            if let Some(audio) = &mov.container().audio {
+                return format!(
+                    "unsupported MOV audio codec '{}' (supported: mp4a, raw , twos, sowt)",
+                    format_fourcc(audio.codec)
+                );
+            }
+            err.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 fn open_film(data: &[u8]) -> Result<FilmInfo, String> {
     match mandrake_smacker::Smacker::open(data) {
         Ok(smk) => {
@@ -154,7 +242,8 @@ fn open_film(data: &[u8]) -> Result<FilmInfo, String> {
         }
         Err(smk_err) => match mandrake_mov::Mov::open(data) {
             Ok(mov) => {
-                mov.validate_codecs().map_err(|e| e.to_string())?;
+                mov.validate_codecs()
+                    .map_err(|e| describe_mov_error(&mov, e))?;
                 let header = mov.header();
                 Ok(FilmInfo {
                     format: CutsceneFormat::Mov,
@@ -382,19 +471,22 @@ impl Cutscene {
         link: Option<AudioLink>,
         hd: bool,
     ) -> Option<Self> {
-        let mut warned = false;
-        for path in candidates(game_dir, name) {
+        let playable = candidates(game_dir, name);
+        if playable.is_empty() {
+            if let Some(path) = unsupported_candidates(game_dir, name).first() {
+                warn_unsupported_format(name, path);
+            }
+            return None;
+        }
+        for path in playable {
             match Self::start(&path, link.clone(), hd) {
                 Ok(cutscene) => return Some(cutscene),
                 Err(e) => {
-                    if !warned {
-                        let file = path.file_name().map(|f| f.to_string_lossy().into_owned());
-                        warn!(
-                            "Warning: Failed to play cutscene '{}' ({e}).",
-                            file.unwrap_or_default()
-                        );
-                        warned = true;
-                    }
+                    let file = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |f| f.to_string_lossy().into_owned(),
+                    );
+                    warn!("Warning: Skipping cutscene '{file}' ({e}).");
                 }
             }
         }
@@ -881,6 +973,34 @@ mod tests {
         assert_eq!(hd_display_size((8, 8), (0, 0), (0, 0)), (8, 8));
     }
 
+    fn synthetic_smk4() -> Vec<u8> {
+        let mut f = vec![0u8; 104];
+        f[0..4].copy_from_slice(b"SMK4");
+        f[4] = 4;
+        f[8] = 4;
+        f[12] = 1;
+        f[16] = 100;
+        let mut bits = vec![0u8, 0, 0, 1, 1, 0];
+        bits.extend((0..8).map(|i| (0x03u8 >> i) & 1));
+        bits.extend([0, 1, 0]);
+        bits.extend((0..8).map(|i| (0x2au8 >> i) & 1));
+        bits.push(0);
+        for _ in 0..3 {
+            bits.extend((0..16).map(|i| ((0x0101u16 >> i) & 1) as u8));
+        }
+        bits.extend([0, 0]);
+        let mut trees = vec![0u8; bits.len().div_ceil(8)];
+        for (i, &b) in bits.iter().enumerate() {
+            trees[i / 8] |= b << (i % 8);
+        }
+        f[52..56].copy_from_slice(&(trees.len() as u32).to_le_bytes());
+        f.extend(4u32.to_le_bytes());
+        f.push(0);
+        f.extend(&trees);
+        f.extend([0u8; 4]);
+        f
+    }
+
     #[test]
     fn the_name_takes_each_extension_in_the_engines_order() {
         let dir = std::env::temp_dir().join(format!("m2-cutscene-{}", std::process::id()));
@@ -889,15 +1009,87 @@ mod tests {
         assert!(candidates(&dir, "prologue.smk").is_empty());
         assert!(!found(&dir, "prologue.smk"));
         std::fs::write(folder.join("prologue.mpg"), b"").unwrap();
+        assert!(candidates(&dir, "prologue.smk").is_empty());
+        assert!(!found(&dir, "prologue"));
+        assert!(Cutscene::open(&dir, "prologue", None, false).is_none());
+
         std::fs::write(folder.join("prologue.smk"), b"").unwrap();
         std::fs::write(folder.join("prologue.mov"), b"").unwrap();
         let names: Vec<_> = candidates(&dir, "prologue.smk")
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["prologue.mov", "prologue.smk", "prologue.mpg"]);
+        assert_eq!(names, ["prologue.mov", "prologue.smk"]);
         assert!(found(&dir, "prologue"));
         assert!(Cutscene::open(&dir, "prologue.smk", None, false).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn candidates_resolve_case_insensitively_and_support_subpaths() {
+        let dir = std::env::temp_dir().join(format!("m2-cutscene-ci-{}", std::process::id()));
+        let folder = dir.join("Cutscenes");
+        let sub = folder.join("Bonus");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(folder.join("PROLOGUE.SMK"), b"").unwrap();
+        std::fs::write(folder.join("Prologue.Mov"), b"").unwrap();
+        std::fs::write(folder.join("ONLY_MPG.MPG"), b"").unwrap();
+        std::fs::write(sub.join("01_Intro.SMK"), b"").unwrap();
+
+        let names: Vec<_> = candidates(&dir, "prologue.smk")
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["Prologue.Mov", "PROLOGUE.SMK"]);
+        assert!(found(&dir, "PROLOGUE"));
+
+        let sub_names: Vec<_> = candidates(&dir, "bonus/01_intro.smk")
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(sub_names, ["01_Intro.SMK"]);
+        assert!(found(&dir, "bonus\\01_intro"));
+
+        assert!(!found(&dir, "only_mpg"));
+        assert_eq!(
+            unsupported_candidates(&dir, "only_mpg")
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["ONLY_MPG.MPG"]
+        );
+        assert!(candidates(&dir, "../escape").is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unsupported_mov_falls_back_to_playable_smk() {
+        let unsupported = synthetic_mov_with_video_codec(b"SVQ3");
+        let err = open_film(&unsupported)
+            .err()
+            .expect("SVQ3 must be rejected");
+        assert!(err.contains("SVQ3"), "{err}");
+
+        let dir = std::env::temp_dir().join(format!("m2-cutscene-fallback-{}", std::process::id()));
+        let folder = dir.join("Cutscenes");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Intro.Mov"), &unsupported).unwrap();
+        std::fs::write(folder.join("INTRO.SMK"), synthetic_smk4()).unwrap();
+
+        let found_candidates: Vec<_> = candidates(&dir, "intro")
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(found_candidates, ["Intro.Mov", "INTRO.SMK"]);
+
+        let film = Cutscene::open(&dir, "intro", None, false)
+            .expect("should fall through from unsupported .mov to playable .smk");
+        assert_eq!(
+            film.path.file_name().and_then(|n| n.to_str()),
+            Some("INTRO.SMK")
+        );
+        drop(film);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
