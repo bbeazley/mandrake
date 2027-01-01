@@ -346,56 +346,58 @@ pub(crate) fn pick_view(
     }
 }
 
-pub(crate) fn units_for_water_cached(
+pub(crate) fn units_for_water_cached_into(
     sim: &TflSim,
     cache: &TflLiveCache,
     cells: (u32, u32),
     fraction: i32,
-) -> Vec<ViewUnit> {
+    out: &mut Vec<ViewUnit>,
+) {
+    out.clear();
     let live = cache.live_slice();
-    let mut units: Vec<ViewUnit> = sim
-        .monsters
-        .iter()
-        .filter(|m| m.identifier != 0)
-        .filter_map(|m| {
-            let index = i32::try_from(m.object).ok()?;
-            let i = live.binary_search_by_key(&index, |(_, o)| o.object).ok()?;
-            let moving = cache.moving_slot(i);
-            if fraction < FRACTION_ONE && moving.is_some() {
-                let d = cache.interpolate_one(i, moving, cells, fraction);
-                Some(unit_view(m, &d))
-            } else {
-                Some(unit_view(m, &live[i].1))
-            }
-        })
-        .collect();
-    units.sort_by_key(|u| u.id);
-    units
+    out.extend(
+        sim.monsters
+            .iter()
+            .filter(|m| m.identifier != 0)
+            .filter_map(|m| {
+                let index = i32::try_from(m.object).ok()?;
+                let i = live.binary_search_by_key(&index, |(_, o)| o.object).ok()?;
+                let moving = cache.moving_slot(i);
+                if fraction < FRACTION_ONE && moving.is_some() {
+                    let d = cache.interpolate_one(i, moving, cells, fraction);
+                    Some(unit_view(m, &d))
+                } else {
+                    Some(unit_view(m, &live[i].1))
+                }
+            }),
+    );
+    out.sort_by_key(|u| u.id);
 }
 
-pub(crate) fn framed_units_from_live(
+pub(crate) fn framed_units_from_live_into(
     sim: &TflSim,
     live: &[(i16, DrawnObject)],
     framed_objects: &[usize],
-) -> Vec<ViewUnit> {
+    out: &mut Vec<ViewUnit>,
+) {
+    out.clear();
     if framed_objects.is_empty() {
-        return Vec::new();
+        return;
     }
-    let mut units: Vec<ViewUnit> = sim
-        .monsters
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.identifier != 0 && framed_objects.contains(&m.object))
-        .filter_map(|(slot, m)| {
-            let index = i32::try_from(m.object).ok()?;
-            let i = live.binary_search_by_key(&index, |(_, o)| o.object).ok()?;
-            let mut unit = unit_view(m, &live[i].1);
-            unit.pick = Some(unit_pick(sim, slot, &live[i].1));
-            Some(unit)
-        })
-        .collect();
-    units.sort_by_key(|u| u.id);
-    units
+    out.extend(
+        sim.monsters
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.identifier != 0 && framed_objects.contains(&m.object))
+            .filter_map(|(slot, m)| {
+                let index = i32::try_from(m.object).ok()?;
+                let i = live.binary_search_by_key(&index, |(_, o)| o.object).ok()?;
+                let mut unit = unit_view(m, &live[i].1);
+                unit.pick = Some(unit_pick(sim, slot, &live[i].1));
+                Some(unit)
+            }),
+    );
+    out.sort_by_key(|u| u.id);
 }
 
 pub(crate) fn film_sight(sim: &TflSim, observer: bool) -> Option<ViewSight> {

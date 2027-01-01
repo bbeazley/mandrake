@@ -76,6 +76,75 @@ struct Kind {
     footprint: Vec<(i16, i16)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelCameraKey {
+    eye: [u32; 3],
+    view: [[u32; 4]; 4],
+}
+
+impl ModelCameraKey {
+    fn from_camera(camera: &Camera) -> (Self, [f32; 3], [[f32; 4]; 4]) {
+        let eye = camera.eye_position();
+        let view = camera.view_matrix().cols;
+        let key = Self {
+            eye: eye.map(f32::to_bits),
+            view: view.map(|col| col.map(f32::to_bits)),
+        };
+        (key, eye, view)
+    }
+}
+
+#[derive(Default)]
+struct ModelSortCache {
+    model_gen: u64,
+    sorted_key: Option<(ModelCameraKey, u64)>,
+    reflected_key: Option<(ModelCameraKey, u64, Option<FrameTime>)>,
+}
+
+impl ModelSortCache {
+    fn bump(&mut self) {
+        self.model_gen = self.model_gen.wrapping_add(1);
+    }
+
+    fn record_shown_transition(&mut self, prev: Option<usize>, next: Option<usize>) -> bool {
+        if prev.is_some() != next.is_some() {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn should_sort(&mut self, cam_key: ModelCameraKey) -> bool {
+        let key = (cam_key, self.model_gen);
+        if self.sorted_key == Some(key) {
+            return false;
+        }
+        self.sorted_key = Some(key);
+        true
+    }
+
+    fn should_reflect(&mut self, cam_key: ModelCameraKey, waves_time: Option<FrameTime>) -> bool {
+        let key = (cam_key, self.model_gen, waves_time);
+        if self.reflected_key == Some(key) {
+            return false;
+        }
+        self.reflected_key = Some(key);
+        true
+    }
+}
+
+#[derive(Default)]
+struct TflModelScratch {
+    keys: Vec<Option<f32>>,
+    keyed: Vec<(f32, usize, Slot)>,
+    first: Vec<(f32, usize, Slot)>,
+    depth_keys: Vec<f32>,
+    moved_vertices: Vec<ModelVertex>,
+    reflection_out: Vec<(f32, mandrake_view::model_surfaces::ReflectionTriangle)>,
+    reflection_triangles: Vec<mandrake_view::model_surfaces::ReflectionTriangle>,
+}
+
 #[derive(Default)]
 pub(crate) struct TflModels {
     kinds: Vec<Kind>,
@@ -95,6 +164,8 @@ pub(crate) struct TflModels {
     pick: ModelPick,
     kind_ids: BTreeMap<(FourCC, usize), Option<usize>>,
     linked: bool,
+    sort_cache: ModelSortCache,
+    scratch: TflModelScratch,
 }
 
 pub(crate) fn tfl_model_axes(yaw: u16, pitch: u16) -> [[f32; 3]; 3] {
@@ -329,6 +400,22 @@ impl TflModels {
                 }
             }
         }
+        self.sort_cache.bump();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.placed.is_empty()
+    }
+
+    fn has_reflecting_waves(&self) -> bool {
+        self.waves.is_some()
+            && self.placed.iter().filter(|p| p.reflects).any(|p| {
+                self.kinds[p.layers[0].kind]
+                    .geom
+                    .surfaces
+                    .iter()
+                    .any(|s| s.flags & GEOMETRY_SURFACE_CATEGORY_2 != 0)
+            })
     }
 
     pub(crate) fn pick(&self) -> &ModelPick {
@@ -656,6 +743,7 @@ impl TflModels {
                 };
                 p.layers.push(layer);
             }
+            self.sort_cache.bump();
         }
     }
 
@@ -686,9 +774,10 @@ impl TflModels {
                 continue;
             };
             let m = p.matrix;
-            let moved: Vec<ModelVertex> = k.vertices[first..]
-                .iter()
-                .map(|v| {
+            self.scratch.moved_vertices.clear();
+            self.scratch
+                .moved_vertices
+                .extend(k.vertices[first..].iter().map(|v| {
                     let l = v.position;
                     let r: [f32; 3] = std::array::from_fn(|i| {
                         m[0][i] * l[0] + m[1][i] * l[1] + m[2][i] * l[2] + m[3][i]
@@ -704,9 +793,10 @@ impl TflModels {
                     out.position =
                         std::array::from_fn(|j| m[j][0] * d[0] + m[j][1] * d[1] + m[j][2] * d[2]);
                     out
-                })
-                .collect();
-            layer.mesh.write_vertices(queue, first, &moved);
+                }));
+            layer
+                .mesh
+                .write_vertices(queue, first, &self.scratch.moved_vertices);
         }
     }
 
@@ -730,10 +820,14 @@ impl TflModels {
             let mesh = &mut p.mesh;
             for (s, m) in k.materials.iter().enumerate() {
                 let bitmap = m.and_then(|m| k.bitmap(coll, m, index, time));
-                if p.shown[s] == bitmap && mesh.submeshes[s].texture_bind_group.is_some() {
+                let prev = p.shown[s];
+                if prev == bitmap
+                    && (bitmap.is_none() || mesh.submeshes[s].texture_bind_group.is_some())
+                {
                     continue;
                 }
                 p.shown[s] = bitmap;
+                self.sort_cache.record_shown_transition(prev, bitmap);
                 let sub = &mut mesh.submeshes[s];
                 sub.bitmap_index = bitmap;
                 sub.texture_bind_group = bitmap.and_then(|b| {
@@ -763,41 +857,42 @@ impl TflModels {
     }
 
     pub(crate) fn sort(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &mut TranslucentBatch,
         first_pass: &mut TranslucentBatch,
         camera: &Camera,
     ) {
-        let eye = camera.eye_position();
-        let view = camera.view_matrix().cols;
-        let mut keyed: Vec<(f32, usize, Slot)> = Vec::new();
-        let mut first: Vec<(f32, usize, Slot)> = Vec::new();
+        let (cam_key, eye, view) = ModelCameraKey::from_camera(camera);
+        if !self.sort_cache.should_sort(cam_key) {
+            return;
+        }
+        self.scratch.keyed.clear();
+        self.scratch.first.clear();
         let mut instance = 0;
-        let mut depth_keys: Vec<f32> = Vec::new();
         for (n, p) in self.placed.iter().enumerate() {
             let k = &self.kinds[p.layers[0].kind];
-            let keys = self.pick.keys(n, eye, &view);
-            depth_keys.clear();
-            depth_keys.resize(k.vertices.len(), 0.0);
-            for (key, slot) in keys.iter().zip(&k.slots) {
+            self.pick.keys_into(n, eye, &view, &mut self.scratch.keys);
+            self.scratch.depth_keys.clear();
+            self.scratch.depth_keys.resize(k.vertices.len(), 0.0);
+            for (key, slot) in self.scratch.keys.iter().zip(&k.slots) {
                 if let Some(key) = *key {
                     let first = slot.first as usize;
-                    if let Some(v) = depth_keys.get_mut(first..first + 3) {
+                    if let Some(v) = self.scratch.depth_keys.get_mut(first..first + 3) {
                         v.fill(key);
                     }
                 }
             }
             for layer in &p.layers {
-                layer.mesh.write_depth_keys(queue, &depth_keys);
+                layer.mesh.write_depth_keys(queue, &self.scratch.depth_keys);
             }
-            for ((key, slot), s) in keys.iter().zip(&k.slots).zip(&k.geom.surfaces) {
+            for ((key, slot), s) in self.scratch.keys.iter().zip(&k.slots).zip(&k.geom.surfaces) {
                 let Some(key) = *key else { continue };
                 let list = if s.flags & GEOMETRY_SURFACE_CATEGORY_2 != 0 {
-                    &mut first
+                    &mut self.scratch.first
                 } else {
-                    &mut keyed
+                    &mut self.scratch.keyed
                 };
                 for (l, layer) in p.layers.iter().enumerate() {
                     if layer
@@ -813,14 +908,18 @@ impl TflModels {
             }
             instance += p.layers.len();
         }
-        batch.prepare(device, queue, Self::draw_list(keyed));
-        first_pass.prepare(device, queue, Self::draw_list(first));
+        batch.prepare(device, queue, Self::draw_list(&mut self.scratch.keyed));
+        first_pass.prepare(device, queue, Self::draw_list(&mut self.scratch.first));
     }
 
-    fn draw_list(mut keyed: Vec<(f32, usize, Slot)>) -> TranslucentDrawList {
+    fn draw_list(keyed: &mut [(f32, usize, Slot)]) -> TranslucentDrawList {
         keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut list = TranslucentDrawList::default();
-        for (key, instance, slot) in keyed {
+        let mut list = TranslucentDrawList {
+            indices: Vec::with_capacity(keyed.len() * 3),
+            keys: Vec::with_capacity(keyed.len()),
+            ..TranslucentDrawList::default()
+        };
+        for &(key, instance, slot) in keyed.iter() {
             let start = list.indices.len() as u32;
             list.indices
                 .extend([slot.first, slot.first + 1, slot.first + 2]);
@@ -841,29 +940,40 @@ impl TflModels {
     }
 
     pub(crate) fn draws(&self) -> Vec<(&wgpu::BindGroup, &ModelMesh)> {
-        self.placed
-            .iter()
-            .flat_map(|p| p.layers.iter().map(|l| (&l.bind_group, &l.mesh)))
-            .collect()
+        let count: usize = self.placed.iter().map(|p| p.layers.len()).sum();
+        let mut out = Vec::with_capacity(count);
+        for p in &self.placed {
+            for l in &p.layers {
+                out.push((&l.bind_group, &l.mesh));
+            }
+        }
+        out
     }
 
     pub(crate) fn reflect(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &mut mandrake_render::ReflectionBatch,
         camera: &Camera,
     ) {
-        let eye = camera.eye_position();
-        let view = camera.view_matrix().cols;
+        let (cam_key, eye, view) = ModelCameraKey::from_camera(camera);
+        let waves_key = self
+            .has_reflecting_waves()
+            .then_some(self.waves_time)
+            .flatten();
+        if !self.sort_cache.should_reflect(cam_key, waves_key) {
+            return;
+        }
         let half_w = self.cells.0 as f32 * TFL_CELL_SIZE * 0.5;
         let half_d = self.cells.1 as f32 * TFL_CELL_SIZE * 0.5;
         let w = WORLD_PER_RENDER_UNIT;
-        let mut out: Vec<(f32, mandrake_view::model_surfaces::ReflectionTriangle)> = Vec::new();
+        self.scratch.reflection_out.clear();
         let mut instance = 0;
         for (n, p) in self.placed.iter().enumerate().filter(|(_, p)| p.reflects) {
             let k = &self.kinds[p.layers[0].kind];
-            let keys = self.pick.mirrored_keys(n, eye, &view);
+            self.pick
+                .mirrored_keys_into(n, eye, &view, &mut self.scratch.keys);
             let m = p.matrix;
             let corner = |s: &mandrake_tag::GeometrySurface, v: &ModelVertex| -> ModelVertex {
                 let l = v.position;
@@ -884,7 +994,9 @@ impl TflModels {
                 }
                 ModelVertex::new(q, [0.0; 3], v.uv).with_alpha(v.alpha)
             };
-            for ((key, slot), (si, s)) in keys
+            for ((key, slot), (si, s)) in self
+                .scratch
+                .keys
                 .iter()
                 .zip(&k.slots)
                 .zip(k.geom.surfaces.iter().enumerate())
@@ -903,7 +1015,7 @@ impl TflModels {
                         .flatten()
                         .is_some()
                     {
-                        out.push((
+                        self.scratch.reflection_out.push((
                             key,
                             mandrake_view::model_surfaces::ReflectionTriangle {
                                 instance: instance + l,
@@ -918,17 +1030,30 @@ impl TflModels {
             }
             instance += p.layers.len();
         }
-        out.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let triangles: Vec<_> = out.into_iter().map(|(_, t)| t).collect();
-        batch.prepare(device, queue, &triangles);
+        self.scratch
+            .reflection_out
+            .sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.scratch.reflection_triangles.clear();
+        self.scratch
+            .reflection_triangles
+            .extend(self.scratch.reflection_out.drain(..).map(|(_, t)| t));
+        batch.prepare(device, queue, &self.scratch.reflection_triangles);
     }
 
     pub(crate) fn reflection_draws(&self) -> Vec<(&wgpu::BindGroup, &ModelMesh)> {
-        self.placed
+        let count: usize = self
+            .placed
             .iter()
             .filter(|p| p.reflects)
-            .flat_map(|p| p.layers.iter().map(|l| (&l.reflection_bind_group, &l.mesh)))
-            .collect()
+            .map(|p| p.layers.len())
+            .sum();
+        let mut out = Vec::with_capacity(count);
+        for p in self.placed.iter().filter(|p| p.reflects) {
+            for l in &p.layers {
+                out.push((&l.reflection_bind_group, &l.mesh));
+            }
+        }
+        out
     }
 }
 
@@ -1067,68 +1192,75 @@ impl ModelPick {
         })
     }
 
-    pub(crate) fn keys(&self, n: usize, eye: [f32; 3], view: &[[f32; 4]; 4]) -> Vec<Option<f32>> {
-        self.keys_of(n, eye, view, false)
-    }
-
-    pub(crate) fn mirrored_keys(
+    pub(crate) fn keys_into(
         &self,
         n: usize,
         eye: [f32; 3],
         view: &[[f32; 4]; 4],
-    ) -> Vec<Option<f32>> {
-        self.keys_of(n, eye, view, true)
+        out: &mut Vec<Option<f32>>,
+    ) {
+        self.keys_of_into(n, eye, view, false, out);
     }
 
-    fn keys_of(
+    pub(crate) fn mirrored_keys_into(
+        &self,
+        n: usize,
+        eye: [f32; 3],
+        view: &[[f32; 4]; 4],
+        out: &mut Vec<Option<f32>>,
+    ) {
+        self.keys_of_into(n, eye, view, true, out);
+    }
+
+    fn keys_of_into(
         &self,
         n: usize,
         eye: [f32; 3],
         view: &[[f32; 4]; 4],
         mirrored: bool,
-    ) -> Vec<Option<f32>> {
+        out: &mut Vec<Option<f32>>,
+    ) {
+        out.clear();
         let Some((surfaces, lists)) = self.models.get(n) else {
-            return Vec::new();
+            return;
         };
         let m = |q: [f32; 3]| if mirrored { [q[0], -q[1], q[2]] } else { q };
         let unit = 1.0 / WORLD_PER_RENDER_UNIT;
         let depth =
             |q: [f32; 3]| -(view[0][2] * q[0] + view[1][2] * q[1] + view[2][2] * q[2] + view[3][2]);
-        let mut keys: Vec<Option<f32>> = surfaces
-            .iter()
-            .map(|s| {
-                let (normal, corners) = (m(s.normal), s.corners.map(m));
-                let faces = (0..3)
-                    .map(|a| normal[a] * (eye[a] - corners[0][a]))
-                    .sum::<f32>()
-                    > 0.0;
-                if !faces && s.flags & GEOMETRY_SURFACE_TWO_SIDED == 0 {
-                    return None;
-                }
-                let d = corners.map(depth);
-                let mut key = if s.flags & GEOMETRY_SURFACE_DEPTH_NEAREST != 0 {
-                    d.into_iter().fold(f32::INFINITY, f32::min)
-                } else {
-                    d.into_iter().fold(f32::NEG_INFINITY, f32::max)
-                };
-                if s.flags & GEOMETRY_SURFACE_DEPTH_FARTHER != 0 {
-                    key += 0x400 as f32 * unit;
-                }
-                (key > 0.0).then_some(key)
-            })
-            .collect();
-        for i in 0..keys.len() {
-            let Some(mut key) = keys[i] else { continue };
+        out.reserve(surfaces.len());
+        for s in surfaces {
+            let (normal, corners) = (m(s.normal), s.corners.map(m));
+            let faces = (0..3)
+                .map(|a| normal[a] * (eye[a] - corners[0][a]))
+                .sum::<f32>()
+                > 0.0;
+            if !faces && s.flags & GEOMETRY_SURFACE_TWO_SIDED == 0 {
+                out.push(None);
+                continue;
+            }
+            let d = corners.map(depth);
+            let mut key = if s.flags & GEOMETRY_SURFACE_DEPTH_NEAREST != 0 {
+                d.into_iter().fold(f32::INFINITY, f32::min)
+            } else {
+                d.into_iter().fold(f32::NEG_INFINITY, f32::max)
+            };
+            if s.flags & GEOMETRY_SURFACE_DEPTH_FARTHER != 0 {
+                key += 0x400 as f32 * unit;
+            }
+            out.push((key > 0.0).then_some(key));
+        }
+        for i in 0..out.len() {
+            let Some(mut key) = out[i] else { continue };
             for &l in &lists[i] {
-                if let Some(lk) = keys.get(usize::from(l)).copied().flatten()
+                if let Some(lk) = out.get(usize::from(l)).copied().flatten()
                     && key >= lk
                 {
                     key = lk - unit;
                 }
             }
-            keys[i] = Some(key);
+            out[i] = Some(key);
         }
-        keys
     }
 
     pub(crate) fn pick(
@@ -1152,8 +1284,10 @@ impl ModelPick {
             |q: [f32; 3]| -(view[0][2] * q[0] + view[1][2] * q[1] + view[2][2] * q[2] + view[3][2]);
         let p = [cursor.0 as f32, cursor.1 as f32];
         let mut best: Option<(f32, [f32; 3])> = None;
+        let mut keys = Vec::new();
         for (n, (surfaces, _)) in self.models.iter().enumerate() {
-            for (s, key) in surfaces.iter().zip(self.keys(n, eye, &view)) {
+            self.keys_into(n, eye, &view, &mut keys);
+            for (s, &key) in surfaces.iter().zip(&keys) {
                 let Some(key) = key else { continue };
                 if !s.textured || best.is_some_and(|(b, _)| key > b) {
                     continue;
@@ -1368,5 +1502,80 @@ mod tests {
         let fallback = decode_tfl_model_bitmap(&coll, Some(&bound), &palette, None, 1).unwrap();
         assert_eq!(fallback.dimensions(), (1, 1));
         assert_eq!(fallback.get_pixel(0, 0).0, [44, 55, 66, 255]);
+    }
+
+    #[test]
+    fn model_sort_cache_skips_unchanged_and_invalidates_on_shown_transitions() {
+        let mut cache = ModelSortCache::default();
+        let cam_a = Camera::default();
+        let mut cam_b = Camera::default();
+        cam_b.target[0] += 5.0;
+        let (key_a, _, _) = ModelCameraKey::from_camera(&cam_a);
+        let (key_b, _, _) = ModelCameraKey::from_camera(&cam_b);
+
+        assert!(cache.should_sort(key_a));
+        assert!(!cache.should_sort(key_a));
+        assert!(cache.should_reflect(key_a, None));
+        assert!(!cache.should_reflect(key_a, None));
+
+        // Frame-only bitmap change (Some -> Some) keeps sort/reflect cached.
+        assert!(!cache.record_shown_transition(Some(0), Some(1)));
+        assert!(!cache.should_sort(key_a));
+        assert!(!cache.should_reflect(key_a, None));
+
+        // None -> None also does not bump.
+        assert!(!cache.record_shown_transition(None, None));
+        assert!(!cache.should_sort(key_a));
+
+        // None -> Some visibility transition bumps model_gen and invalidates both.
+        assert!(cache.record_shown_transition(None, Some(0)));
+        assert!(cache.should_sort(key_a));
+        assert!(!cache.should_sort(key_a));
+        assert!(cache.should_reflect(key_a, None));
+        assert!(!cache.should_reflect(key_a, None));
+
+        // Some -> None visibility transition bumps model_gen and invalidates both.
+        assert!(cache.record_shown_transition(Some(0), None));
+        assert!(cache.should_sort(key_a));
+        assert!(cache.should_reflect(key_a, None));
+
+        // Camera change invalidates both, then subsequent frame skips.
+        assert!(cache.should_sort(key_b));
+        assert!(!cache.should_sort(key_b));
+        assert!(cache.should_reflect(key_b, None));
+        assert!(!cache.should_reflect(key_b, None));
+
+        // Wave time change invalidates only reflect, not sort.
+        let t1 = Some(FrameTime::whole(10));
+        assert!(!cache.should_sort(key_b));
+        assert!(cache.should_reflect(key_b, t1));
+        assert!(!cache.should_reflect(key_b, t1));
+    }
+
+    #[test]
+    fn model_pick_keys_into_reuses_scratch_buffer() {
+        let surface = PickSurface {
+            corners: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normal: [0.0, 0.0, 1.0],
+            flags: GEOMETRY_SURFACE_TWO_SIDED,
+            textured: true,
+        };
+        let pick = ModelPick {
+            models: vec![(vec![surface], vec![Vec::new()])],
+            extents: vec![[0.0, 0.0, 1.0, 1.0]],
+            cells: (8, 8),
+            waves: None,
+        };
+        let cam = Camera::default();
+        let eye = cam.eye_position();
+        let view = cam.view_matrix().cols;
+        let mut scratch = Vec::with_capacity(8);
+        let ptr = scratch.as_ptr();
+        pick.keys_into(0, eye, &view, &mut scratch);
+        assert_eq!(scratch.len(), 1);
+        assert_eq!(scratch.as_ptr(), ptr);
+        pick.mirrored_keys_into(0, eye, &view, &mut scratch);
+        assert_eq!(scratch.len(), 1);
+        assert_eq!(scratch.as_ptr(), ptr);
     }
 }

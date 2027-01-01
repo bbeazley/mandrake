@@ -360,6 +360,9 @@ pub(super) struct TflPrepareScratch {
     )>,
     pub(super) local_ground: Vec<(DrawnObject, ObjectRule)>,
     pub(super) fire_lights: Vec<mandrake_render::PointLight>,
+    pub(super) framed_ids: Vec<usize>,
+    pub(super) framed_units: Vec<crate::world_view::ViewUnit>,
+    pub(super) water_units: Vec<crate::world_view::ViewUnit>,
 }
 
 #[derive(Default)]
