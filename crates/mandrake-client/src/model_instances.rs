@@ -602,6 +602,52 @@ pub(crate) fn log_region_culled_surfaces(
     );
 }
 
+#[derive(Default)]
+pub(crate) struct ModelMediaScratch {
+    with_mesh: Vec<(usize, ModelMeshKey, u16)>,
+    c2: Vec<(usize, ModelMeshKey)>,
+    c2_instances: Vec<mandrake_view::model_surfaces::SurfaceInstance<'static>>,
+    refl: Vec<(usize, ModelMeshKey, u16)>,
+    refl_inputs: Vec<(
+        mandrake_view::model_surfaces::SurfaceInstance<'static>,
+        &'static [ModelVertex],
+        u16,
+    )>,
+    triangles: Vec<mandrake_view::model_surfaces::ReflectionTriangle>,
+}
+
+fn recycle_surface_instances<'a>(
+    mut buf: Vec<mandrake_view::model_surfaces::SurfaceInstance<'static>>,
+) -> Vec<mandrake_view::model_surfaces::SurfaceInstance<'a>> {
+    buf.clear();
+    buf.into_iter().map(|_| unreachable!()).collect()
+}
+
+fn return_surface_instances(
+    mut buf: Vec<mandrake_view::model_surfaces::SurfaceInstance<'_>>,
+) -> Vec<mandrake_view::model_surfaces::SurfaceInstance<'static>> {
+    buf.clear();
+    buf.into_iter().map(|_| unreachable!()).collect()
+}
+
+type ReflectionInput<'a> = (
+    mandrake_view::model_surfaces::SurfaceInstance<'a>,
+    &'a [ModelVertex],
+    u16,
+);
+
+fn recycle_reflection_inputs<'a>(
+    mut buf: Vec<ReflectionInput<'static>>,
+) -> Vec<ReflectionInput<'a>> {
+    buf.clear();
+    buf.into_iter().map(|_| unreachable!()).collect()
+}
+
+fn return_reflection_inputs(mut buf: Vec<ReflectionInput<'_>>) -> Vec<ReflectionInput<'static>> {
+    buf.clear();
+    buf.into_iter().map(|_| unreachable!()).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_model_media<'a>(
     device: &wgpu::Device,
@@ -616,6 +662,7 @@ pub(crate) fn prepare_model_media<'a>(
     mesh_tag: &MeshTag,
     local_time: i32,
     region: Option<&mandrake_view::view_region::ViewRegion>,
+    scratch: &mut ModelMediaScratch,
 ) -> ModelMediaDraws<'a> {
     use mandrake_view::model_surfaces::{
         ReflectionMedia, SurfaceInstance, SurfaceRegion, WorldFrame, category2_draw_list,
@@ -626,87 +673,114 @@ pub(crate) fn prepare_model_media<'a>(
         region,
         frame: WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height),
     });
-    let with_mesh: Vec<(&ModelInstance, &ModelMesh, u16)> = instances
-        .iter()
-        .filter(|i| i.in_region.get())
-        .flat_map(|i| {
-            i.draws()
-                .filter_map(move |(key, t)| i.mesh_for(key, meshes).map(|m| (i, m, t)))
-        })
-        .collect();
-    let c2: Vec<(&ModelInstance, &ModelMesh)> = with_mesh
-        .iter()
-        .map(|&(i, m, _)| (i, m))
-        .filter(|(_, m)| m.engine.as_ref().is_some_and(|e| e.has_category2()))
-        .collect();
-    let c2_instances: Vec<SurfaceInstance<'_>> = c2
-        .iter()
-        .map(|(i, m)| SurfaceInstance {
-            model_matrix: i.model_matrix,
-            geometry: m.engine.as_ref().expect("filtered"),
-            texture_words: &m.texture_words,
-        })
-        .collect();
-    category2.prepare(
-        device,
-        queue,
-        category2_draw_list(&c2_instances, &view, surface_region.as_ref()),
-    );
-    let category2_draws = c2.iter().map(|(i, m)| (&i.bind_group, *m)).collect();
+
+    scratch.with_mesh.clear();
+    scratch.c2.clear();
+    for (idx, inst) in instances.iter().enumerate() {
+        if !inst.in_region.get() {
+            continue;
+        }
+        for (key, t) in inst.draws() {
+            let Some(mesh) = inst.mesh_for(key, meshes) else {
+                continue;
+            };
+            scratch.with_mesh.push((idx, key, t));
+            if mesh.engine.as_ref().is_some_and(|e| e.has_category2()) {
+                scratch.c2.push((idx, key));
+            }
+        }
+    }
+
+    let category2_draws = if scratch.c2.is_empty() {
+        category2.prepare(
+            device,
+            queue,
+            category2_draw_list(&[], &view, surface_region.as_ref()),
+        );
+        Vec::new()
+    } else {
+        let mut c2_instances = recycle_surface_instances(std::mem::take(&mut scratch.c2_instances));
+        let mut draws = Vec::with_capacity(scratch.c2.len());
+        for &(idx, key) in &scratch.c2 {
+            let inst = &instances[idx];
+            let mesh = inst.mesh_for(key, meshes).expect("filtered");
+            c2_instances.push(SurfaceInstance {
+                model_matrix: inst.model_matrix,
+                geometry: mesh.engine.as_ref().expect("filtered"),
+                texture_words: &mesh.texture_words,
+            });
+            draws.push((&inst.bind_group, mesh));
+        }
+        category2.prepare(
+            device,
+            queue,
+            category2_draw_list(&c2_instances, &view, surface_region.as_ref()),
+        );
+        scratch.c2_instances = return_surface_instances(c2_instances);
+        draws
+    };
 
     let mut reflection_draws = Vec::new();
-    let mut triangles = Vec::new();
+    scratch.triangles.clear();
     if let Some(map) = map_media.filter(|m| !m.no_reflections) {
-        let refl: Vec<(&ModelInstance, &ModelMesh, u16, &wgpu::BindGroup)> = with_mesh
-            .iter()
-            .copied()
-            .filter_map(|(i, m, t)| {
-                (i.reflects && m.engine.is_some())
-                    .then(|| i.reflection_bind_group.as_ref().map(|bg| (i, m, t, bg)))
-                    .flatten()
-            })
-            .collect();
-        let height = |x: i32, y: i32| map.cell_media_height(x, y);
-        let media = ReflectionMedia {
-            media_height: &height,
-            wobble: map.surface.wobble,
-            local_time,
-            sine: &mandrake_math::engine::trig_tables().sine,
-            transparency: map.reflection_transparency,
-            frame: WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height),
-        };
-        let inputs: Vec<(SurfaceInstance<'_>, &[ModelVertex], u16)> = refl
-            .iter()
-            .map(|&(i, m, t, _)| {
-                (
+        scratch.refl.clear();
+        for &(idx, key, t) in &scratch.with_mesh {
+            let inst = &instances[idx];
+            if inst.reflects
+                && inst.reflection_bind_group.is_some()
+                && inst
+                    .mesh_for(key, meshes)
+                    .is_some_and(|m| m.engine.is_some())
+            {
+                scratch.refl.push((idx, key, t));
+            }
+        }
+        if !scratch.refl.is_empty() {
+            let height = |x: i32, y: i32| map.cell_media_height(x, y);
+            let media = ReflectionMedia {
+                media_height: &height,
+                wobble: map.surface.wobble,
+                local_time,
+                sine: &mandrake_math::engine::trig_tables().sine,
+                transparency: map.reflection_transparency,
+                frame: WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height),
+            };
+            let mut inputs = recycle_reflection_inputs(std::mem::take(&mut scratch.refl_inputs));
+            reflection_draws.reserve(scratch.refl.len());
+            for &(idx, key, t) in &scratch.refl {
+                let inst = &instances[idx];
+                let mesh = inst.mesh_for(key, meshes).expect("filtered");
+                let bg = inst.reflection_bind_group.as_ref().expect("filtered");
+                inputs.push((
                     SurfaceInstance {
-                        model_matrix: i.model_matrix,
-                        geometry: m.engine.as_ref().expect("filtered"),
-                        texture_words: &m.texture_words,
+                        model_matrix: inst.model_matrix,
+                        geometry: mesh.engine.as_ref().expect("filtered"),
+                        texture_words: &mesh.texture_words,
                     },
-                    m.cpu_vertices.as_slice(),
+                    mesh.cpu_vertices.as_slice(),
                     t,
-                )
-            })
-            .collect();
-        triangles = reflection_triangles(
-            &inputs,
-            &view,
-            camera.eye_position(),
-            &media,
-            surface_region.as_ref(),
-        );
-        reflection_draws = refl.iter().map(|&(_, m, _, bg)| (bg, m)).collect();
+                ));
+                reflection_draws.push((bg, mesh));
+            }
+            scratch.triangles = reflection_triangles(
+                &inputs,
+                &view,
+                camera.eye_position(),
+                &media,
+                surface_region.as_ref(),
+            );
+            scratch.refl_inputs = return_reflection_inputs(inputs);
+        }
     }
-    reflections.prepare(device, queue, &triangles);
+    reflections.prepare(device, queue, &scratch.triangles);
     debug!(
         "Model media: {} category-2 surfaces, {} reflected surfaces",
         category2.keys().len(),
-        triangles.len()
+        scratch.triangles.len()
     );
     if tracing::enabled!(tracing::Level::TRACE) {
         let mut by_instance: std::collections::BTreeMap<usize, Vec<u16>> = Default::default();
-        for t in &triangles {
+        for t in &scratch.triangles {
             by_instance.entry(t.instance).or_default().push(t.surface);
         }
         for (i, mut surfaces) in by_instance {

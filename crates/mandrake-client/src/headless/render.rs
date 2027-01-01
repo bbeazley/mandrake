@@ -364,8 +364,8 @@ pub(crate) fn render_headless_frame(
                                     camera.near,
                                     camera.far,
                                 ),
-                                &scene.fire_embers,
-                                &scene.fire_distortions,
+                                scene.fire_embers,
+                                scene.fire_distortions,
                             );
                         }
                         cpu.push(started.elapsed().as_secs_f64() * 1000.0);

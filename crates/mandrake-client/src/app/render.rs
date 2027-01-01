@@ -1,6 +1,6 @@
-use crate::app::frame_budget::{FrameScene, Lap, Mark, lap};
+use crate::app::frame_budget::{FrameClock, FrameScene, Lap, Mark, lap};
 use crate::app::shell::{acquire_surface, clear_target};
-use crate::app::{ClientApp, detach};
+use crate::app::{ClientApp, GpuWindowState, detach};
 use crate::game_speed::{self, GameMode, GameSpeed};
 use crate::interface_setup::world_frame;
 use crate::myth2_rig::{Myth2RenderRig, RigFrame, RigLandscapeMode, RigTargets};
@@ -102,12 +102,38 @@ fn budget_scene(
     }
 }
 
+fn recycle_overlay_draws<'a>(
+    mut buf: Vec<mandrake_render::OverlayDraw<'static>>,
+) -> Vec<mandrake_render::OverlayDraw<'a>> {
+    buf.clear();
+    buf.into_iter().map(|_| unreachable!()).collect()
+}
+
+fn return_overlay_draws(
+    mut buf: Vec<mandrake_render::OverlayDraw<'_>>,
+) -> Vec<mandrake_render::OverlayDraw<'static>> {
+    buf.clear();
+    buf.into_iter().map(|_| unreachable!()).collect()
+}
+
 impl ClientApp {
     pub(crate) fn render_frame(
         &mut self,
         surface: Option<window_surface::FrameSurface<'_>>,
         front_end: Option<&mut dyn DrawInterface>,
     ) {
+        let mut clock = self.step_sim_for_render();
+        let Some(surface) = surface else {
+            return;
+        };
+        let Some(mut gpu) = self.gpu_state.take() else {
+            return;
+        };
+        self.render_frame_with_gpu(&mut gpu, surface, front_end, &mut clock);
+        self.gpu_state = Some(gpu);
+    }
+
+    fn step_sim_for_render(&mut self) -> Option<FrameClock> {
         if let Some(budget) = &mut self.frame_budget
             && budget.reached_seek_tick(self.sim.current_tick)
         {
@@ -125,34 +151,10 @@ impl ClientApp {
         self.update_physics_and_simulation();
         self.sync_replay_theater_for_render();
         lap(&mut clock, Lap::Sim);
+        clock
+    }
 
-        let (
-            Some(gpu),
-            Some(window_surface::FrameSurface {
-                surface,
-                canvas,
-                config,
-            }),
-        ) = (&mut self.gpu_state, surface)
-        else {
-            return;
-        };
-
-        let Some(frame) =
-            acquire_surface(surface, &gpu.rig.device, config, &mut gpu.surface_timeouts)
-        else {
-            return;
-        };
-
-        lap(&mut clock, Lap::Acquire);
-
-        let target = window_surface::frame_texture(canvas, &frame);
-        let formats = window_surface::SurfaceFormats::of(&gpu.surface_config);
-        let view = target.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(formats.scene),
-            ..Default::default()
-        });
-
+    fn poll_hot_reloads(&mut self, gpu: &mut GpuWindowState) {
         if let Some(reload) = self.fog_reload.as_mut() {
             reload.poll(&mut self.fog);
         }
@@ -180,6 +182,397 @@ impl ClientApp {
             }
         }
         self.fog_seconds = self.fog.seconds_now();
+    }
+
+    fn sync_hud_selection_and_inventory(&mut self) {
+        if let (Some(hud), world) = (self.hud.as_mut(), &self.sim.engine) {
+            let ids = &self.selected_unit_ids;
+            let eliminated = crate::world_view::myth2::local_team_eliminated(world);
+            let cached = self
+                .hud_selection
+                .as_ref()
+                .is_some_and(|(prev_ids, prev_elim)| prev_ids == ids && *prev_elim == eliminated);
+            if !cached {
+                hud.set_selection(world, ids);
+                self.hud_selection = Some((ids.clone(), eliminated));
+            }
+        }
+        if let Some(hud) = self.hud.as_mut() {
+            if !self.controls.options.use_control_bar_inventory {
+                self.inventory_cache.mark_control_bar_unsynced();
+                if let Some(shown) = hud.exit_control_bar_inventory() {
+                    crate::region_view::VIEW_BARS.set_control_bar(shown);
+                }
+            } else if hud.control_bar_inventory_open() {
+                let tick = self.sim.current_tick;
+                let selection = &self.selected_unit_ids;
+                let engine = &self.sim.engine;
+                let tags = hud.tags_lookup();
+                if let Some(inv) = self.inventory_cache.sync_control_bar(tick, selection, || {
+                    let monsters = crate::unit_info::selected_monsters(engine, selection);
+                    crate::command_bar::SelectionInventory::from_selection(
+                        engine, &monsters, tags, false,
+                    )
+                }) {
+                    hud.set_control_bar_inventory_items(inv);
+                }
+            } else {
+                self.inventory_cache.mark_control_bar_unsynced();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_and_encode_hud(
+        &mut self,
+        gpu: &mut GpuWindowState,
+        encoder: &mut wgpu::CommandEncoder,
+        interface_view: &wgpu::TextureView,
+        window: (u32, u32),
+        world: &crate::world_view::WorldView,
+        region_view: Option<&mandrake_view::view_region::RegionView>,
+        view_region: Option<&mandrake_view::view_region::ViewRegion>,
+    ) {
+        let skips = self.skip_passes;
+        let ingame_fade = (!skips.fade)
+            .then(|| self.sim.engine.ingame_fade.overlay())
+            .flatten();
+        let Some(hud) = self.hud.as_mut().filter(|_| !skips.interface) else {
+            if let Some((color, alpha)) = ingame_fade {
+                gpu.screen_fade
+                    .encode_color(&gpu.rig.queue, encoder, interface_view, color, alpha);
+            }
+            return;
+        };
+
+        hud.set_paused(self.sim_paused && self.hints_open != Some(true));
+        hud.update_console(media::local_time(self.sim.current_tick));
+        let keyed = self.scores.toggled
+            || self
+                .controls
+                .is_held(crate::controls::ControlAction::ShowScores, &self.held_keys)
+            || (self.caps_lock_key.is_down()
+                && self.controls.options.caps_lock == crate::controls::CapsLock::PlayerStats);
+        hud.update_scores(&self.sim, &self.film_names, keyed);
+        let keys = self.controls.is_held(
+            crate::controls::ControlAction::ShowKeyBindings,
+            &self.held_keys,
+        );
+        hud.set_key_bindings(keys.then_some(&self.controls));
+        gpu.hud_images
+            .update(&gpu.overlay, &gpu.rig.device, &gpu.rig.queue, hud);
+        let now_ms = self.machine_clock.elapsed().as_millis() as i32;
+        self.detach_menu
+            .follow_mode(hud.console.selection_mode, now_ms);
+        let menu = self.detach_menu.shown(now_ms).filter(|m| {
+            matches!(
+                m.0,
+                detach::MENU_TEAMMATES
+                    | detach::MENU_ALLIANCES
+                    | detach::MENU_INVENTORY
+                    | detach::MENU_INVENTORY_EAGER_FADE
+            )
+        });
+        let w = &self.sim.engine;
+        if let (Some((mode, _, _)), Some(tags)) = (menu, hud.prompt_tags()) {
+            let rows = match mode {
+                detach::MENU_TEAMMATES => self
+                    .sim
+                    .statistics()
+                    .map(|stats| detach::menu_rows(w, stats.statistics)),
+                detach::MENU_ALLIANCES => Some(detach::alliance_menu_rows(w, &self.film_names)),
+                detach::MENU_INVENTORY | detach::MENU_INVENTORY_EAGER_FADE => {
+                    let tick = self.sim.current_tick;
+                    let selection = &self.selected_unit_ids;
+                    let tags = hud.tags_lookup();
+                    let (inv, _) = self.inventory_cache.get_or_build(tick, selection, || {
+                        let monsters = crate::unit_info::selected_monsters(w, selection);
+                        crate::command_bar::SelectionInventory::from_selection(
+                            w, &monsters, tags, false,
+                        )
+                    });
+                    inv.as_ref().map(|inv| {
+                        let active = (mode == detach::MENU_INVENTORY_EAGER_FADE)
+                            .then(|| self.detach_menu.eager_slot());
+                        detach::inventory_menu_rows(inv, active)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(rows) = rows {
+                gpu.detach_menu_images.update(
+                    &gpu.overlay,
+                    &gpu.rig.device,
+                    &gpu.rig.queue,
+                    tags,
+                    rows,
+                    hud.view_frame(),
+                );
+            }
+        }
+        let ui = self.ui;
+        let (size, origin) = world_frame(ui.logical.0, ui.logical.1);
+        let minimap_key = if let Some(mm) = self.minimap.as_mut() {
+            let mm_local = media::local_time(self.sim.current_tick);
+            let mm_key = minimap::MinimapFrameKey::of(
+                mm,
+                self.sim.current_tick,
+                mm_local,
+                size,
+                origin,
+                gpu.rig.view_region_version(),
+                &self.render_camera,
+            );
+            let cache_hit =
+                mm_key.can_reuse(mm) && gpu.minimap_images.cached_frame(mm_key).is_some();
+            if cache_hit {
+                Some(mm_key)
+            } else {
+                mm.update(world, mm_local, size);
+                let outline = minimap_outline(
+                    &self.render_camera,
+                    &self.mesh_tag,
+                    gpu.rig.sprite_mgr.scenery_objects.media.as_deref(),
+                    region_view.zip(view_region),
+                );
+                gpu.minimap_images
+                    .update(&gpu.overlay, &gpu.rig.device, &gpu.rig.queue, &mm.map);
+                let frame = mm.map.draws(&outline, origin);
+                let post_key = minimap::MinimapFrameKey::of(
+                    mm,
+                    self.sim.current_tick,
+                    mm_local,
+                    size,
+                    origin,
+                    gpu.rig.view_region_version(),
+                    &self.render_camera,
+                );
+                gpu.minimap_images.store_frame(post_key, frame);
+                Some(post_key)
+            }
+        } else {
+            None
+        };
+
+        if let Some(theater) = self.replay_theater.as_ref().filter(|t| t.state.visible) {
+            let (font, locale) = hud
+                .prompt_tags()
+                .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+            gpu.replay_hud_renderer.update(
+                &gpu.overlay,
+                &gpu.rig.device,
+                &gpu.rig.queue,
+                ui.logical.0 as i32,
+                ui.logical.1 as i32,
+                &theater.state,
+                &theater.stats,
+                &theater.kill_feed,
+                font,
+                locale,
+            );
+        }
+        if self.dev_console.is_open() {
+            let (font, locale) = hud
+                .prompt_tags()
+                .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+            let top_bar_height = hud.status.rect.bottom.max(0);
+            let status =
+                crate::dev_console::ConsoleStatus::new("Myth II", self.mesh_tag.mesh_id.as_str());
+            gpu.dev_console_renderer.update(
+                &gpu.overlay,
+                &gpu.rig.device,
+                &gpu.rig.queue,
+                ui.logical.0 as i32,
+                ui.logical.1 as i32,
+                top_bar_height,
+                &self.dev_console,
+                status,
+                font,
+                locale,
+            );
+        }
+
+        let mut draws = recycle_overlay_draws(std::mem::take(&mut self.hud_draws_scratch));
+        if let Some(frame) = minimap_key.and_then(|k| gpu.minimap_images.cached_frame(k).flatten())
+        {
+            gpu.minimap_images.draws_into(frame, &mut draws);
+        }
+        let map_len = draws.len();
+        draws.extend(gpu.hud_images.console_draws());
+        if let Some((_, band, text)) = menu {
+            draws.extend(gpu.detach_menu_images.draws(band, text));
+        }
+        draws.extend(gpu.hud_images.score_draws());
+        draws.extend(gpu.hud_images.fps_draws());
+        draws.extend(gpu.hud_images.key_binding_draws());
+        draws.extend(gpu.hud_images.draws(hud, self.translucent_bars));
+        if let Some(theater) = self.replay_theater.as_ref().filter(|t| t.state.visible) {
+            draws.extend(gpu.replay_hud_renderer.draws(
+                ui.logical.0 as i32,
+                ui.logical.1 as i32,
+                &theater.state,
+                &theater.stats,
+            ));
+        }
+        if self.dev_console.is_open() {
+            let elapsed_ms = self.machine_clock.elapsed().as_millis() as u64;
+            draws.extend(gpu.dev_console_renderer.draws(
+                &self.dev_console,
+                crate::dev_console::DevConsole::cursor_blink_visible(elapsed_ms),
+            ));
+        }
+        encode_combined_hud_with_ingame_fade(
+            BarTargets {
+                device: &gpu.rig.device,
+                queue: &gpu.rig.queue,
+                overlay: &mut gpu.overlay,
+                scaler: &mut gpu.interface_scaler,
+                view: interface_view,
+                window,
+            },
+            encoder,
+            Some(&gpu.screen_fade),
+            (&ui, self.ui_mode.filter(self.ui_filter).into()),
+            &draws,
+            map_len,
+            ingame_fade,
+        );
+        self.hud_draws_scratch = return_overlay_draws(draws);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_frame_readbacks(
+        &mut self,
+        gpu: &mut GpuWindowState,
+        encoder: wgpu::CommandEncoder,
+        frame: wgpu::SurfaceTexture,
+        window: (u32, u32),
+        end_fade: f32,
+        billboard_count: usize,
+        world_readback: Option<Option<Readback>>,
+        readback: Option<Option<Readback>>,
+        want_shot: bool,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] want_bug_bundle: bool,
+        clock: &mut Option<FrameClock>,
+    ) {
+        let command_buffer = encoder.finish();
+        lap(clock, Lap::Encode);
+        let submission = gpu.rig.queue.submit(std::iter::once(command_buffer));
+        lap(clock, Lap::Submit);
+        if self.frame_budget.as_ref().is_some_and(|b| b.wait_for_gpu()) {
+            let _ = gpu.rig.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: None,
+            });
+            lap(clock, Lap::GpuWait);
+        }
+        gpu.rig.queue.present(frame);
+        lap(clock, Lap::Present);
+        if let Some(end) = self.map_end.as_mut() {
+            end.frame_presented(end_fade);
+        }
+        let film_ended = crate::app::window::replay_film_ended(self.replay.is_some(), &self.sim);
+        if let (Some(budget), Some(clock)) = (self.frame_budget.as_mut(), clock.take()) {
+            let scene = budget_scene(
+                &self.sim,
+                billboard_count,
+                gpu.rig
+                    .model_instances
+                    .iter()
+                    .filter(|i| i.in_region.get())
+                    .count(),
+                budget.needs_scan_middle(self.sim.current_tick),
+            );
+            budget.end_frame(clock, scene, gpu.gpu_timer.as_mut(), &gpu.rig.device);
+            if film_ended {
+                budget.finish_early();
+            }
+        }
+        if let Some(hud) = self.hud.as_mut() {
+            hud.fps
+                .frame_presented(self.machine_clock.elapsed().as_millis() as u32);
+        }
+        let world_pixels =
+            world_readback.map(|copy| copy.and_then(|copy| copy.read(&gpu.rig.device).ok()));
+        let pixels = readback.map(|copy| {
+            copy.ok_or_else(|| anyhow::anyhow!("this window's surface can't be read"))
+                .and_then(|copy| copy.read(&gpu.rig.device))
+        });
+        if want_shot {
+            match pixels.as_ref() {
+                Some(Ok((size, pixels))) => self.save_screenshot(*size, pixels),
+                Some(Err(e)) => self.screenshot_failed(e),
+                None => {}
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if want_bug_bundle {
+            let cam = &self.render_camera;
+            crate::crash_report::update_camera_atomic([
+                cam.target[0],
+                cam.target[1],
+                cam.target[2],
+                cam.distance,
+                cam.yaw,
+                cam.pitch,
+            ]);
+            let film_path = self.write_recording_now();
+            match pixels {
+                Some(Ok((size, ref pixels))) => {
+                    match crate::crash_report::record_manual_bundle(
+                        size,
+                        pixels,
+                        film_path.as_deref(),
+                    ) {
+                        Ok(path) => {
+                            info!("Bug bundle saved to {}", path.display());
+                            println!("{}", crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE);
+                            self.print_line(crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE);
+                        }
+                        Err(e) => warn!("Bug bundle save failed: {e}"),
+                    }
+                }
+                Some(Err(e)) => warn!("Bug bundle screenshot readback failed: {e:#}"),
+                None => {}
+            }
+        }
+        if let Some(read) = world_pixels {
+            let rect = self.world_rect(window);
+            let snapshot = read.map(|(size, pixels)| {
+                super::save_game::snapshot_of_frame(size, &pixels.to_rgba8(), rect)
+            });
+            self.snapshot_drawn(snapshot);
+        }
+    }
+
+    fn render_frame_with_gpu(
+        &mut self,
+        gpu: &mut GpuWindowState,
+        surface: window_surface::FrameSurface<'_>,
+        front_end: Option<&mut dyn DrawInterface>,
+        clock: &mut Option<FrameClock>,
+    ) {
+        let window_surface::FrameSurface {
+            surface,
+            canvas,
+            config,
+        } = surface;
+        let Some(frame) =
+            acquire_surface(surface, &gpu.rig.device, config, &mut gpu.surface_timeouts)
+        else {
+            return;
+        };
+
+        lap(clock, Lap::Acquire);
+
+        let target = window_surface::frame_texture(canvas, &frame);
+        let formats = window_surface::SurfaceFormats::of(&gpu.surface_config);
+        let view = target.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(formats.scene),
+            ..Default::default()
+        });
+
+        self.poll_hot_reloads(gpu);
         let local_time = media::local_time(self.sim.current_tick);
         let window = (gpu.surface_config.width, gpu.surface_config.height);
         let scene_size = gpu.rig.ensure_scene_scale(
@@ -311,262 +704,23 @@ impl ClientApp {
                 skips.world,
             ),
             gpu.gpu_timer.as_ref(),
-            &mut clock,
-        );
-        let (region_view, view_region) = (
-            world_output.region_view.as_ref(),
-            world_output.view_region.as_ref(),
+            clock,
         );
         let world_readback = self
             .snapshot_wanted
             .is_some()
             .then(|| Readback::encode(&gpu.rig.device, &mut encoder, target));
 
-        if let (Some(hud), world) = (self.hud.as_mut(), &self.sim.engine) {
-            let ids = &self.selected_unit_ids;
-            let eliminated = crate::world_view::myth2::local_team_eliminated(world);
-            let cached = self
-                .hud_selection
-                .as_ref()
-                .is_some_and(|(prev_ids, prev_elim)| prev_ids == ids && *prev_elim == eliminated);
-            if !cached {
-                hud.set_selection(world, ids);
-                self.hud_selection = Some((ids.clone(), eliminated));
-            }
-        }
-        if let Some(hud) = self.hud.as_mut() {
-            if !self.controls.options.use_control_bar_inventory {
-                self.inventory_cache.mark_control_bar_unsynced();
-                if let Some(shown) = hud.exit_control_bar_inventory() {
-                    crate::region_view::VIEW_BARS.set_control_bar(shown);
-                }
-            } else if hud.control_bar_inventory_open() {
-                let tick = self.sim.current_tick;
-                let selection = &self.selected_unit_ids;
-                let engine = &self.sim.engine;
-                let tags = hud.tags_lookup();
-                if let Some(inv) = self.inventory_cache.sync_control_bar(tick, selection, || {
-                    let monsters = crate::unit_info::selected_monsters(engine, selection);
-                    crate::command_bar::SelectionInventory::from_selection(
-                        engine, &monsters, tags, false,
-                    )
-                }) {
-                    hud.set_control_bar_inventory_items(inv);
-                }
-            } else {
-                self.inventory_cache.mark_control_bar_unsynced();
-            }
-        }
-        let ingame_fade = (!skips.fade)
-            .then(|| self.sim.engine.ingame_fade.overlay())
-            .flatten();
-        if let Some(hud) = self.hud.as_mut().filter(|_| !skips.interface) {
-            hud.set_paused(self.sim_paused && self.hints_open != Some(true));
-            hud.update_console(media::local_time(self.sim.current_tick));
-            let keyed = self.scores.toggled
-                || self
-                    .controls
-                    .is_held(crate::controls::ControlAction::ShowScores, &self.held_keys)
-                || (self.caps_lock_key.is_down()
-                    && self.controls.options.caps_lock == crate::controls::CapsLock::PlayerStats);
-            hud.update_scores(&self.sim, &self.film_names, keyed);
-            let keys = self.controls.is_held(
-                crate::controls::ControlAction::ShowKeyBindings,
-                &self.held_keys,
-            );
-            hud.set_key_bindings(keys.then_some(&self.controls));
-            gpu.hud_images
-                .update(&gpu.overlay, &gpu.rig.device, &gpu.rig.queue, hud);
-            let now_ms = self.machine_clock.elapsed().as_millis() as i32;
-            self.detach_menu
-                .follow_mode(hud.console.selection_mode, now_ms);
-            let menu = self.detach_menu.shown(now_ms).filter(|m| {
-                matches!(
-                    m.0,
-                    detach::MENU_TEAMMATES
-                        | detach::MENU_ALLIANCES
-                        | detach::MENU_INVENTORY
-                        | detach::MENU_INVENTORY_EAGER_FADE
-                )
-            });
-            let w = &self.sim.engine;
-            if let (Some((mode, _, _)), Some(tags)) = (menu, hud.prompt_tags()) {
-                let rows = match mode {
-                    detach::MENU_TEAMMATES => self
-                        .sim
-                        .statistics()
-                        .map(|stats| detach::menu_rows(w, stats.statistics)),
-                    detach::MENU_ALLIANCES => Some(detach::alliance_menu_rows(w, &self.film_names)),
-                    detach::MENU_INVENTORY | detach::MENU_INVENTORY_EAGER_FADE => {
-                        let tick = self.sim.current_tick;
-                        let selection = &self.selected_unit_ids;
-                        let tags = hud.tags_lookup();
-                        let (inv, _) = self.inventory_cache.get_or_build(tick, selection, || {
-                            let monsters = crate::unit_info::selected_monsters(w, selection);
-                            crate::command_bar::SelectionInventory::from_selection(
-                                w, &monsters, tags, false,
-                            )
-                        });
-                        inv.as_ref().map(|inv| {
-                            let active = (mode == detach::MENU_INVENTORY_EAGER_FADE)
-                                .then(|| self.detach_menu.eager_slot());
-                            detach::inventory_menu_rows(inv, active)
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(rows) = rows {
-                    gpu.detach_menu_images.update(
-                        &gpu.overlay,
-                        &gpu.rig.device,
-                        &gpu.rig.queue,
-                        tags,
-                        rows,
-                        hud.view_frame(),
-                    );
-                }
-            }
-            let ui = self.ui;
-            let (size, origin) = world_frame(ui.logical.0, ui.logical.1);
-            let map_draws = if let Some(mm) = self.minimap.as_mut() {
-                let mm_local = media::local_time(self.sim.current_tick);
-                let mm_key = minimap::MinimapFrameKey::of(
-                    mm,
-                    self.sim.current_tick,
-                    mm_local,
-                    size,
-                    origin,
-                    gpu.rig.view_region_version(),
-                    &self.render_camera,
-                );
-                let cache_hit =
-                    mm_key.can_reuse(mm) && gpu.minimap_images.cached_frame(mm_key).is_some();
-                if !cache_hit {
-                    mm.update(&world, mm_local, size);
-                    let outline = minimap_outline(
-                        &self.render_camera,
-                        &self.mesh_tag,
-                        gpu.rig.sprite_mgr.scenery_objects.media.as_deref(),
-                        region_view.zip(view_region),
-                    );
-                    gpu.minimap_images.update(
-                        &gpu.overlay,
-                        &gpu.rig.device,
-                        &gpu.rig.queue,
-                        &mm.map,
-                    );
-                    let frame = mm.map.draws(&outline, origin);
-                    let post_key = minimap::MinimapFrameKey::of(
-                        mm,
-                        self.sim.current_tick,
-                        mm_local,
-                        size,
-                        origin,
-                        gpu.rig.view_region_version(),
-                        &self.render_camera,
-                    );
-                    gpu.minimap_images.store_frame(post_key, frame);
-                }
-                gpu.minimap_images
-                    .cached_frame(minimap::MinimapFrameKey::of(
-                        mm,
-                        self.sim.current_tick,
-                        mm_local,
-                        size,
-                        origin,
-                        gpu.rig.view_region_version(),
-                        &self.render_camera,
-                    ))
-                    .flatten()
-                    .map(|frame| gpu.minimap_images.draws(frame))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let mut draws = Vec::with_capacity(64);
-            draws.extend(gpu.hud_images.console_draws());
-            if let Some((_, band, text)) = menu {
-                draws.extend(gpu.detach_menu_images.draws(band, text));
-            }
-            draws.extend(gpu.hud_images.score_draws());
-            draws.extend(gpu.hud_images.fps_draws());
-            draws.extend(gpu.hud_images.key_binding_draws());
-            draws.extend(gpu.hud_images.draws(hud, self.translucent_bars));
-            if let Some(theater) = self.replay_theater.as_ref().filter(|t| t.state.visible) {
-                let (font, locale) = hud
-                    .prompt_tags()
-                    .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
-                gpu.replay_hud_renderer.update(
-                    &gpu.overlay,
-                    &gpu.rig.device,
-                    &gpu.rig.queue,
-                    ui.logical.0 as i32,
-                    ui.logical.1 as i32,
-                    &theater.state,
-                    &theater.stats,
-                    &theater.kill_feed,
-                    font,
-                    locale,
-                );
-                draws.extend(gpu.replay_hud_renderer.draws(
-                    ui.logical.0 as i32,
-                    ui.logical.1 as i32,
-                    &theater.state,
-                    &theater.stats,
-                ));
-            }
-            if self.dev_console.is_open() {
-                let (font, locale) = hud
-                    .prompt_tags()
-                    .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
-                let top_bar_height = hud.status.rect.bottom.max(0);
-                let status = crate::dev_console::ConsoleStatus::new(
-                    "Myth II",
-                    self.mesh_tag.mesh_id.as_str(),
-                );
-                gpu.dev_console_renderer.update(
-                    &gpu.overlay,
-                    &gpu.rig.device,
-                    &gpu.rig.queue,
-                    ui.logical.0 as i32,
-                    ui.logical.1 as i32,
-                    top_bar_height,
-                    &self.dev_console,
-                    status,
-                    font,
-                    locale,
-                );
-                let elapsed_ms = self.machine_clock.elapsed().as_millis() as u64;
-                draws.extend(gpu.dev_console_renderer.draws(
-                    &self.dev_console,
-                    crate::dev_console::DevConsole::cursor_blink_visible(elapsed_ms),
-                ));
-            }
-            encode_hud_with_ingame_fade(
-                BarTargets {
-                    device: &gpu.rig.device,
-                    queue: &gpu.rig.queue,
-                    overlay: &mut gpu.overlay,
-                    scaler: &mut gpu.interface_scaler,
-                    view: &interface_view,
-                    window,
-                },
-                &mut encoder,
-                Some(&gpu.screen_fade),
-                (&ui, self.ui_mode.filter(self.ui_filter).into()),
-                &map_draws,
-                &draws,
-                ingame_fade,
-            );
-        } else if let Some((color, alpha)) = ingame_fade {
-            gpu.screen_fade.encode_color(
-                &gpu.rig.queue,
-                &mut encoder,
-                &interface_view,
-                color,
-                alpha,
-            );
-        }
+        self.sync_hud_selection_and_inventory();
+        self.assemble_and_encode_hud(
+            gpu,
+            &mut encoder,
+            &interface_view,
+            window,
+            &world,
+            world_output.region_view.as_ref(),
+            world_output.view_region.as_ref(),
+        );
 
         if let Some(front_end) = front_end {
             draw_dialogs(
@@ -611,95 +765,19 @@ impl ClientApp {
         let want_bug_bundle = std::mem::take(&mut self.bug_bundle_requested);
         let readback = (want_shot || want_bug_bundle)
             .then(|| Readback::encode(&gpu.rig.device, &mut encoder, shot_source));
-        let command_buffer = encoder.finish();
-        lap(&mut clock, Lap::Encode);
-        let submission = gpu.rig.queue.submit(std::iter::once(command_buffer));
-        lap(&mut clock, Lap::Submit);
-        if self.frame_budget.as_ref().is_some_and(|b| b.wait_for_gpu()) {
-            let _ = gpu.rig.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission.clone()),
-                timeout: None,
-            });
-            lap(&mut clock, Lap::GpuWait);
-        }
-        gpu.rig.queue.present(frame);
-        lap(&mut clock, Lap::Present);
-        if let Some(end) = self.map_end.as_mut() {
-            end.frame_presented(end_fade);
-        }
-        let film_ended = crate::app::window::replay_film_ended(self.replay.is_some(), &self.sim);
-        let billboard_count = world_output.billboard_count;
-        if let (Some(budget), Some(clock)) = (self.frame_budget.as_mut(), clock.take()) {
-            let scene = budget_scene(
-                &self.sim,
-                billboard_count,
-                gpu.rig
-                    .model_instances
-                    .iter()
-                    .filter(|i| i.in_region.get())
-                    .count(),
-                budget.needs_scan_middle(self.sim.current_tick),
-            );
-            budget.end_frame(clock, scene, gpu.gpu_timer.as_mut(), &gpu.rig.device);
-            if film_ended {
-                budget.finish_early();
-            }
-        }
-        if let Some(hud) = self.hud.as_mut() {
-            hud.fps
-                .frame_presented(self.machine_clock.elapsed().as_millis() as u32);
-        }
-        let world_pixels =
-            world_readback.map(|copy| copy.and_then(|copy| copy.read(&gpu.rig.device).ok()));
-        let pixels = readback.map(|copy| {
-            copy.ok_or_else(|| anyhow::anyhow!("this window's surface can't be read"))
-                .and_then(|copy| copy.read(&gpu.rig.device))
-        });
-        if want_shot {
-            match pixels.as_ref() {
-                Some(Ok((size, pixels))) => self.save_screenshot(*size, pixels),
-                Some(Err(e)) => self.screenshot_failed(e),
-                None => {}
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if want_bug_bundle {
-            let cam = &self.render_camera;
-            crate::crash_report::update_camera_atomic([
-                cam.target[0],
-                cam.target[1],
-                cam.target[2],
-                cam.distance,
-                cam.yaw,
-                cam.pitch,
-            ]);
-            let film_path = self.write_recording_now();
-            match pixels {
-                Some(Ok((size, ref pixels))) => {
-                    match crate::crash_report::record_manual_bundle(
-                        size,
-                        pixels,
-                        film_path.as_deref(),
-                    ) {
-                        Ok(path) => {
-                            info!("Bug bundle saved to {}", path.display());
-                            println!("{}", crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE);
-                            self.print_line(crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE);
-                        }
-                        Err(e) => warn!("Bug bundle save failed: {e}"),
-                    }
-                }
-                Some(Err(e)) => warn!("Bug bundle screenshot readback failed: {e:#}"),
-                None => {}
-            }
-        }
-        if let Some(read) = world_pixels {
-            let rect = self.world_rect(window);
-            let snapshot = read.map(|(size, pixels)| {
-                super::save_game::snapshot_of_frame(size, &pixels.to_rgba8(), rect)
-            });
-            self.snapshot_drawn(snapshot);
-        }
+        self.finish_frame_readbacks(
+            gpu,
+            encoder,
+            frame,
+            window,
+            end_fade,
+            world_output.billboard_count,
+            world_readback,
+            readback,
+            want_shot,
+            want_bug_bundle,
+            clock,
+        );
     }
 
     fn save_screenshot(&mut self, size: (u32, u32), pixels: &screenshot::Pixels) {
@@ -836,6 +914,79 @@ pub(crate) fn draw_dialogs(
         size: dialogs.logical,
     });
     scaler.composite(queue, encoder, view, window, filter);
+}
+
+fn encode_combined_hud_with_ingame_fade(
+    to: BarTargets<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    screen_fade: Option<&mandrake_render::ScreenFade>,
+    ui_filter: (
+        &ui_scale::UiScale,
+        mandrake_view::interface_picture::InterfaceFilter,
+    ),
+    all_draws: &[mandrake_render::OverlayDraw<'_>],
+    map_len: usize,
+    ingame_fade: Option<([f32; 3], f32)>,
+) {
+    let BarTargets {
+        device,
+        queue,
+        overlay,
+        scaler,
+        view,
+        window,
+    } = to;
+    overlay.begin_frame();
+    scaler.begin_frame();
+    if let (Some(screen_fade), Some((color, alpha))) = (screen_fade, ingame_fade) {
+        let (map_draws, hud_draws) = all_draws.split_at(map_len);
+        if !map_draws.is_empty() {
+            encode_bars(
+                BarTargets {
+                    device,
+                    queue,
+                    overlay,
+                    scaler,
+                    view,
+                    window,
+                },
+                encoder,
+                ui_filter,
+                map_draws,
+                &mut None,
+            );
+        }
+        screen_fade.encode_color(queue, encoder, view, color, alpha);
+        encode_bars(
+            BarTargets {
+                device,
+                queue,
+                overlay,
+                scaler,
+                view,
+                window,
+            },
+            encoder,
+            ui_filter,
+            hud_draws,
+            &mut None,
+        );
+    } else {
+        encode_bars(
+            BarTargets {
+                device,
+                queue,
+                overlay,
+                scaler,
+                view,
+                window,
+            },
+            encoder,
+            ui_filter,
+            all_draws,
+            &mut None,
+        );
+    }
 }
 
 pub(crate) fn encode_hud_with_ingame_fade(
@@ -1191,5 +1342,18 @@ mod tests {
         assert_eq!(px(2), &[0, 0, 0, 255]);
         assert_eq!(px(4), &[200, 160, 40, 255]);
         assert_eq!(px(6), &[240, 220, 180, 255]);
+    }
+
+    #[test]
+    fn recycle_overlay_draws_preserves_allocation() {
+        let initial: Vec<mandrake_render::OverlayDraw<'static>> = Vec::with_capacity(64);
+        let ptr = initial.as_ptr();
+        let cap = initial.capacity();
+        let borrowed = recycle_overlay_draws(initial);
+        assert_eq!(borrowed.as_ptr(), ptr);
+        assert_eq!(borrowed.capacity(), cap);
+        let returned = return_overlay_draws(borrowed);
+        assert_eq!(returned.as_ptr(), ptr);
+        assert_eq!(returned.capacity(), cap);
     }
 }

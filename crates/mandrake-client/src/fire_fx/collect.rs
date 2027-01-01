@@ -26,6 +26,7 @@ const DEFAULT_FIRE_EMBER_COLOR: [f32; 3] = [1.0, 0.52, 0.14];
 const MAX_STEP_DT: f32 = 0.05;
 const MAX_SUBSTEP_SPAN: f32 = 1.0;
 
+#[derive(Default)]
 pub(crate) struct FireFrameEffects {
     #[cfg(test)]
     pub(crate) lights: Vec<PointLight>,
@@ -35,6 +36,45 @@ pub(crate) struct FireFrameEffects {
     pub(crate) distortions: Vec<FireDistortion>,
 }
 
+impl FireFrameEffects {
+    pub(crate) fn clear(&mut self) {
+        #[cfg(test)]
+        self.lights.clear();
+        self.blast_lights.clear();
+        self.ambient_lights.clear();
+        self.embers.clear();
+        self.distortions.clear();
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct FireFxScratch {
+    flame_clusters: Vec<FlameCluster>,
+    blast_scored: Vec<(f32, PointLight)>,
+    ambient_scored: Vec<(f32, PointLight)>,
+    lightning_sources: Vec<ActiveLightningSource>,
+    proj_trail_sources: Vec<ActiveProjectileTrailSource>,
+    proj_object_positions: crate::fast_hash::FxHashMap<i32, (bool, [f32; 3])>,
+    active_clusters: Vec<(usize, f32, f32)>,
+    nearby_torches_scored: Vec<(f32, [f32; 3])>,
+    nearby_torches: Vec<[f32; 3]>,
+}
+
+impl FireFxScratch {
+    fn clear(&mut self) {
+        self.flame_clusters.clear();
+        self.blast_scored.clear();
+        self.ambient_scored.clear();
+        self.lightning_sources.clear();
+        self.proj_trail_sources.clear();
+        self.proj_object_positions.clear();
+        self.active_clusters.clear();
+        self.nearby_torches_scored.clear();
+        self.nearby_torches.clear();
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct FlameCluster {
     pub(super) pos: [f32; 3],
     pub(super) weight: f32,
@@ -69,6 +109,7 @@ impl FlameCluster {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_fire_effects(
     state: &mut FireFxState,
@@ -83,6 +124,47 @@ pub(crate) fn collect_fire_effects(
     paused: bool,
     light_env: FireLightEnvironment,
 ) -> FireFrameEffects {
+    let in_flight = if sim.combat.flight.flights.is_empty() {
+        Vec::new()
+    } else {
+        sim.projectiles_in_flight()
+    };
+    let mut out = FireFrameEffects::default();
+    collect_fire_effects_into(
+        state,
+        local_sprites,
+        objects,
+        sim,
+        &in_flight,
+        mesh_cells,
+        static_lights,
+        camera_focus,
+        time_seconds,
+        tick_fraction,
+        paused,
+        light_env,
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_fire_effects_into(
+    state: &mut FireFxState,
+    local_sprites: &[LocalSurface],
+    objects: &[DrawnObject],
+    sim: &Simulation,
+    in_flight_projectiles: &[mandrake_sim::ProjectileView],
+    mesh_cells: (u16, u16),
+    static_lights: &[PointLight],
+    camera_focus: [f32; 3],
+    time_seconds: f32,
+    tick_fraction: i32,
+    paused: bool,
+    light_env: FireLightEnvironment,
+    out: &mut FireFrameEffects,
+) {
+    out.clear();
     let frame = WorldFrame::new(mesh_cells.0, mesh_cells.1);
     let frac = (tick_fraction as f32 / 65536.0).clamp(0.0, 1.0);
     let sim_tick_f = if sim.current_tick == 0 {
@@ -100,14 +182,15 @@ pub(crate) fn collect_fire_effects(
     state.sync_active_explosions(sim, mesh_cells);
     state.prune(sim_tick_f, sim.current_tick);
 
-    let mut flame_clusters: Vec<FlameCluster> = Vec::new();
+    let mut scratch = std::mem::take(&mut state.scratch);
+    scratch.clear();
 
     for cell in sim.engine.fire.cells.iter().flatten() {
         let wx = i32::from(cell.x) * 512 + 256;
         let wy = i32::from(cell.y) * 512 + 256;
         let wz = sim.mesh_height_at(wx, wy);
         let pos = frame.from_engine([wx as f32, wy as f32, wz as f32]);
-        FlameCluster::add_or_push(&mut flame_clusters, pos, 1.0, 2.5);
+        FlameCluster::add_or_push(&mut scratch.flame_clusters, pos, 1.0, 2.5);
     }
 
     for s in local_sprites {
@@ -123,7 +206,7 @@ pub(crate) fn collect_fire_effects(
         } else {
             mandrake_view::media::surface_opacity(s.transparency)
         };
-        FlameCluster::add_or_push(&mut flame_clusters, pos, opacity, 2.5);
+        FlameCluster::add_or_push(&mut scratch.flame_clusters, pos, opacity, 2.5);
     }
 
     for o in objects {
@@ -131,7 +214,7 @@ pub(crate) fn collect_fire_effects(
             continue;
         }
         if is_continuous_fire_source(o.collection, o.sequence) {
-            FlameCluster::add_or_push(&mut flame_clusters, o.position, 1.0, 2.4);
+            FlameCluster::add_or_push(&mut scratch.flame_clusters, o.position, 1.0, 2.4);
         }
     }
 
@@ -141,7 +224,6 @@ pub(crate) fn collect_fire_effects(
     let torch_radius = lerp_f32(3.2, 10.5, darkness);
     let torch_intensity = lerp_f32(0.34, 2.20, darkness) * intensity_scale;
 
-    let mut blast_scored: Vec<(f32, PointLight)> = Vec::with_capacity(state.blasts.len());
     append_blast_lights(
         &state.blasts,
         sim_tick_f,
@@ -149,13 +231,10 @@ pub(crate) fn collect_fire_effects(
         time_seconds,
         darkness,
         intensity_scale,
-        &mut blast_scored,
+        &mut scratch.blast_scored,
     );
 
-    let mut ambient_scored: Vec<(f32, PointLight)> =
-        Vec::with_capacity(flame_clusters.len() + static_lights.len());
-
-    for c in &flame_clusters {
+    for c in &scratch.flame_clusters {
         let qx = c.pos[0].floor();
         let qz = c.pos[2].floor();
         let phase = spatial_hash(qx, qz, 1.0) * core::f32::consts::TAU;
@@ -182,7 +261,7 @@ pub(crate) fn collect_fire_effects(
         let dz = light.pos[2] - camera_focus[2];
         let dist = (dx * dx + dz * dz).sqrt();
         let score = (light.color[3].abs() * radius) / (1.0 + dist * 0.07);
-        ambient_scored.push((score, light));
+        scratch.ambient_scored.push((score, light));
     }
 
     for &tl in static_lights {
@@ -196,35 +275,41 @@ pub(crate) fn collect_fire_effects(
         let dz = light.pos[2] - camera_focus[2];
         let dist = (dx * dx + dz * dz).sqrt();
         let score = (0.95 * light.color[3].abs() * torch_radius) / (1.0 + dist * 0.07);
-        ambient_scored.push((score, light));
+        scratch.ambient_scored.push((score, light));
     }
 
     #[cfg(test)]
-    let lights: Vec<PointLight> = {
+    {
         let mut scored_lights: Vec<(f32, PointLight)> =
-            Vec::with_capacity(blast_scored.len() + ambient_scored.len());
-        scored_lights.extend_from_slice(&blast_scored);
-        scored_lights.extend_from_slice(&ambient_scored);
+            Vec::with_capacity(scratch.blast_scored.len() + scratch.ambient_scored.len());
+        scored_lights.extend_from_slice(&scratch.blast_scored);
+        scored_lights.extend_from_slice(&scratch.ambient_scored);
         scored_lights.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        scored_lights
-            .into_iter()
-            .take(MAX_FIRE_LIGHTS)
-            .map(|(_, l)| l)
-            .collect()
-    };
+        out.lights.extend(
+            scored_lights
+                .into_iter()
+                .take(MAX_FIRE_LIGHTS)
+                .map(|(_, l)| l),
+        );
+    }
 
-    blast_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let blast_lights: Vec<PointLight> = blast_scored.into_iter().map(|(_, l)| l).collect();
+    scratch
+        .blast_scored
+        .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    out.blast_lights
+        .extend(scratch.blast_scored.iter().map(|(_, l)| *l));
 
-    ambient_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let ambient_lights: Vec<PointLight> = ambient_scored.into_iter().map(|(_, l)| l).collect();
+    scratch
+        .ambient_scored
+        .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    out.ambient_lights
+        .extend(scratch.ambient_scored.iter().map(|(_, l)| *l));
 
-    let mut distortions: Vec<FireDistortion> = Vec::new();
     for blast in &state.blasts {
         if !blast.shockwave || blast.shockwave_strength <= 0.0 {
             continue;
         }
-        if distortions.len() >= MAX_FIRE_DISTORTIONS {
+        if out.distortions.len() >= MAX_FIRE_DISTORTIONS {
             break;
         }
         let age = (sim_tick_f - blast.birth_tick) / 30.0;
@@ -240,7 +325,7 @@ pub(crate) fn collect_fire_effects(
             continue;
         }
         let seed = spatial_hash(blast.pos[0], blast.pos[2], blast.birth_tick) * 23.0;
-        distortions.push(FireDistortion {
+        out.distortions.push(FireDistortion {
             pos_radius: [blast.pos[0], blast.pos[1] + 0.45, blast.pos[2], radius],
             params: [radius, blast.shockwave_strength, seed, progress],
         });
@@ -253,7 +338,6 @@ pub(crate) fn collect_fire_effects(
         ]
     });
 
-    let mut lightning_sources: Vec<ActiveLightningSource> = Vec::new();
     for r in &sim.engine.lightning.records {
         if r.segments <= 0 {
             continue;
@@ -282,7 +366,7 @@ pub(crate) fn collect_fire_effects(
                 .seen_lightning_impacts
                 .iter()
                 .any(|&(idx, id, _)| idx == r.index && id == r.identifier);
-        lightning_sources.push(ActiveLightningSource {
+        scratch.lightning_sources.push(ActiveLightningSource {
             index: r.index,
             identifier: r.identifier,
             tip,
@@ -293,14 +377,11 @@ pub(crate) fn collect_fire_effects(
         });
     }
 
-    let mut proj_trail_sources: Vec<ActiveProjectileTrailSource> = Vec::new();
-    let in_flight_projectiles = sim.projectiles_in_flight();
-    let mut proj_object_positions: std::collections::HashMap<i32, (bool, [f32; 3])> =
-        std::collections::HashMap::new();
     if !in_flight_projectiles.is_empty() {
         for o in objects {
             if o.kind == crate::object_sprites::ObjectKind::Projectile {
-                proj_object_positions
+                scratch
+                    .proj_object_positions
                     .entry(o.object)
                     .or_insert((o.hidden, o.position));
             }
@@ -316,7 +397,7 @@ pub(crate) fn collect_fire_effects(
         else {
             continue;
         };
-        let pos = match proj_object_positions.get(&p.object) {
+        let pos = match scratch.proj_object_positions.get(&p.object) {
             Some(&(true, _)) => continue,
             Some(&(false, pos)) => pos,
             None => frame.from_engine(p.world.map(|c| c as f32)),
@@ -326,65 +407,69 @@ pub(crate) fn collect_fire_effects(
             (p.velocity[2] as f32) * (30.0 / 512.0),
             (p.velocity[1] as f32) * (30.0 / 512.0),
         ];
-        proj_trail_sources.push(ActiveProjectileTrailSource {
-            id: p.id,
-            pos,
-            vel,
-            style,
-            color,
-        });
+        scratch
+            .proj_trail_sources
+            .push(ActiveProjectileTrailSource {
+                id: p.id,
+                pos,
+                vel,
+                style,
+                color,
+            });
     }
 
-    flame_clusters.sort_by(|a, b| {
+    scratch.flame_clusters.sort_by(|a, b| {
         let da = (a.pos[0] - camera_focus[0]).powi(2) + (a.pos[2] - camera_focus[2]).powi(2);
         let db = (b.pos[0] - camera_focus[0]).powi(2) + (b.pos[2] - camera_focus[2]).powi(2);
         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let mut active_clusters: Vec<(&FlameCluster, f32, f32)> = Vec::new();
-    for c in flame_clusters.iter().take(36) {
+    for (cluster_idx, c) in scratch.flame_clusters.iter().take(36).enumerate() {
         let mean_opacity = (c.opacity_sum / c.weight.max(1.0)).clamp(0.0, 1.0);
         if mean_opacity < 0.28 {
             continue;
         }
-        if distortions.len() < MAX_FIRE_DISTORTIONS {
+        if out.distortions.len() < MAX_FIRE_DISTORTIONS {
             let half_w = (1.05 + c.weight.sqrt() * 0.52).min(2.8);
             let height = (2.35 + c.weight.sqrt() * 0.50).min(3.8);
             let strength_px = (4.2 + c.weight.sqrt() * 0.55).min(6.0) * mean_opacity;
             let qx = c.pos[0].floor();
             let qz = c.pos[2].floor();
             let seed = spatial_hash(qx, qz, 11.0) * 23.0;
-            distortions.push(FireDistortion {
+            out.distortions.push(FireDistortion {
                 pos_radius: [c.pos[0], c.pos[1] + 0.25, c.pos[2], half_w],
                 params: [height, strength_px, seed, 0.0],
             });
         }
         let target_count = (10.0 + c.weight.sqrt() * 4.5).min(24.0);
         let rate = (target_count / 2.05) * mean_opacity;
-        active_clusters.push((c, mean_opacity, rate));
+        scratch
+            .active_clusters
+            .push((cluster_idx, mean_opacity, rate));
     }
 
-    let mut nearby_torches_scored: Vec<(f32, [f32; 3])> = static_lights
-        .iter()
-        .filter_map(|tl| {
-            let dx = tl.pos[0] - camera_focus[0];
-            let dz = tl.pos[2] - camera_focus[2];
-            let dist_sq = dx * dx + dz * dz;
-            (dist_sq <= 45.0 * 45.0).then_some((dist_sq, [tl.pos[0], tl.pos[1], tl.pos[2]]))
-        })
-        .collect();
-    nearby_torches_scored
+    for tl in static_lights {
+        let dx = tl.pos[0] - camera_focus[0];
+        let dz = tl.pos[2] - camera_focus[2];
+        let dist_sq = dx * dx + dz * dz;
+        if dist_sq <= 45.0 * 45.0 {
+            scratch
+                .nearby_torches_scored
+                .push((dist_sq, [tl.pos[0], tl.pos[1], tl.pos[2]]));
+        }
+    }
+    scratch
+        .nearby_torches_scored
         .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut nearby_torches: Vec<[f32; 3]> = Vec::with_capacity(nearby_torches_scored.len().min(16));
-    for (_, pos) in nearby_torches_scored.into_iter().take(16) {
-        if distortions.len() < MAX_FIRE_DISTORTIONS {
+    for &(_, pos) in scratch.nearby_torches_scored.iter().take(16) {
+        if out.distortions.len() < MAX_FIRE_DISTORTIONS {
             let seed = spatial_hash(pos[0], pos[2], 29.0) * 19.0;
-            distortions.push(FireDistortion {
+            out.distortions.push(FireDistortion {
                 pos_radius: [pos[0], pos[1], pos[2], 0.85],
                 params: [1.85, 3.2, seed, 0.0],
             });
         }
-        nearby_torches.push(pos);
+        scratch.nearby_torches.push(pos);
     }
 
     let (is_first_frame, step_dt, step_count) = match state.last_time_seconds {
@@ -420,7 +505,8 @@ pub(crate) fn collect_fire_effects(
     state.spawn_blast_sparks(sim_tick_f, wind);
 
     if is_first_frame {
-        for &(c, mean_opacity, _) in &active_clusters {
+        for &(cluster_idx, mean_opacity, _) in &scratch.active_clusters {
+            let c = &scratch.flame_clusters[cluster_idx];
             let count = (10 + (c.weight.sqrt() * 4.5) as usize).min(24);
             let weight_factor = c.weight.sqrt().min(2.4) * 0.52;
             for _ in 0..count {
@@ -443,7 +529,7 @@ pub(crate) fn collect_fire_effects(
                 );
             }
         }
-        for &pos in &nearby_torches {
+        for &pos in &scratch.nearby_torches {
             for _ in 0..4 {
                 if state.embers.len() >= MAX_FIRE_EMBERS {
                     break;
@@ -462,9 +548,9 @@ pub(crate) fn collect_fire_effects(
                 );
             }
         }
-        if !lightning_sources.is_empty() {
-            let per_bolt = (MAX_ELECTRIC_SPARKS / lightning_sources.len()).clamp(3, 12);
-            for src in &lightning_sources {
+        if !scratch.lightning_sources.is_empty() {
+            let per_bolt = (MAX_ELECTRIC_SPARKS / scratch.lightning_sources.len()).clamp(3, 12);
+            for src in &scratch.lightning_sources {
                 if src.impact_just_arrived {
                     state.seen_lightning_impacts.push((
                         src.index,
@@ -536,7 +622,7 @@ pub(crate) fn collect_fire_effects(
                 }
             }
         }
-        for src in proj_trail_sources.iter().take(16) {
+        for src in scratch.proj_trail_sources.iter().take(16) {
             let mut rng =
                 (u64::from(src.id) << 32) ^ u64::from(sim.current_tick) ^ 0xD1B5_4A32_D192_ED03;
             for _ in 0..6 {
@@ -546,7 +632,7 @@ pub(crate) fn collect_fire_effects(
         }
     } else if !paused && step_count > 0 {
         let total_dt = step_dt * step_count as f32;
-        let total_ground_rate: f32 = active_clusters.iter().map(|(_, _, r)| *r).sum();
+        let total_ground_rate: f32 = scratch.active_clusters.iter().map(|(_, _, r)| *r).sum();
         if total_ground_rate > 0.0 {
             state.ground_spawn_accum =
                 (state.ground_spawn_accum + total_ground_rate * total_dt).min(64.0);
@@ -557,15 +643,16 @@ pub(crate) fn collect_fire_effects(
                 }
                 let pick = rand_unit(&mut state.rng_state) * total_ground_rate;
                 let mut acc = 0.0;
-                let mut chosen = active_clusters[active_clusters.len() - 1];
-                for &entry in &active_clusters {
+                let mut chosen = scratch.active_clusters[scratch.active_clusters.len() - 1];
+                for &entry in &scratch.active_clusters {
                     acc += entry.2;
                     if pick <= acc {
                         chosen = entry;
                         break;
                     }
                 }
-                let (c, mean_opacity, _) = chosen;
+                let (cluster_idx, mean_opacity, _) = chosen;
+                let c = &scratch.flame_clusters[cluster_idx];
                 let r_spr = rand_unit(&mut state.rng_state);
                 let spread = 0.12 + (0.28 + r_spr * 0.48) * c.weight.sqrt().min(2.4) * 0.52;
                 state.spawn_rising_ember(
@@ -580,8 +667,8 @@ pub(crate) fn collect_fire_effects(
                 );
             }
         }
-        if !nearby_torches.is_empty() {
-            let total_torch_rate = nearby_torches.len() as f32 * (4.0 / 1.85);
+        if !scratch.nearby_torches.is_empty() {
+            let total_torch_rate = scratch.nearby_torches.len() as f32 * (4.0 / 1.85);
             state.torch_spawn_accum =
                 (state.torch_spawn_accum + total_torch_rate * total_dt).min(32.0);
             while state.torch_spawn_accum >= 1.0 {
@@ -589,9 +676,9 @@ pub(crate) fn collect_fire_effects(
                 if state.embers.len() >= MAX_FIRE_EMBERS {
                     continue;
                 }
-                let idx = state.torch_rr % nearby_torches.len();
+                let idx = state.torch_rr % scratch.nearby_torches.len();
                 state.torch_rr = state.torch_rr.wrapping_add(1);
-                let pos = nearby_torches[idx];
+                let pos = scratch.nearby_torches[idx];
                 state.spawn_rising_ember(
                     EmberKind::Torch,
                     pos,
@@ -604,14 +691,15 @@ pub(crate) fn collect_fire_effects(
                 );
             }
         }
-        if !lightning_sources.is_empty() {
-            let newly_impacted = lightning_sources
+        if !scratch.lightning_sources.is_empty() {
+            let newly_impacted = scratch
+                .lightning_sources
                 .iter()
                 .filter(|s| s.impact_just_arrived)
                 .count();
             if let Some(raw_burst) = 24usize.checked_div(newly_impacted) {
                 let burst_each = raw_burst.clamp(3, 10);
-                for src in &lightning_sources {
+                for src in &scratch.lightning_sources {
                     if !src.impact_just_arrived {
                         continue;
                     }
@@ -648,14 +736,14 @@ pub(crate) fn collect_fire_effects(
                 }
             }
 
-            let bolt_rate = (lightning_sources.len() as f32 * 34.0).min(150.0);
+            let bolt_rate = (scratch.lightning_sources.len() as f32 * 34.0).min(150.0);
             state.lightning_spawn_accum =
                 (state.lightning_spawn_accum + bolt_rate * total_dt).min(24.0);
             let mut rng = state.rng_state;
             while state.lightning_spawn_accum >= 1.0 {
                 state.lightning_spawn_accum -= 1.0;
-                let pick = (rand_unit(&mut rng) * lightning_sources.len() as f32) as usize;
-                let src = &lightning_sources[pick.min(lightning_sources.len() - 1)];
+                let pick = (rand_unit(&mut rng) * scratch.lightning_sources.len() as f32) as usize;
+                let src = &scratch.lightning_sources[pick.min(scratch.lightning_sources.len() - 1)];
                 let at_mid = rand_unit(&mut rng) < 0.28;
                 let origin = if at_mid { src.mid } else { src.tip };
                 let speeds = if at_mid { (2.8, 6.2) } else { (4.2, 9.2) };
@@ -683,22 +771,25 @@ pub(crate) fn collect_fire_effects(
             }
             state.rng_state = rng;
         }
-        if !proj_trail_sources.is_empty() {
-            let trail_rate = (proj_trail_sources.len() as f32 * 24.0).min(110.0);
+        if !scratch.proj_trail_sources.is_empty() {
+            let trail_rate = (scratch.proj_trail_sources.len() as f32 * 24.0).min(110.0);
             state.proj_trail_spawn_accum =
                 (state.proj_trail_spawn_accum + trail_rate * total_dt).min(24.0);
             let mut rng = state.rng_state;
             while state.proj_trail_spawn_accum >= 1.0 {
                 state.proj_trail_spawn_accum -= 1.0;
-                let pick = (rand_unit(&mut rng) * proj_trail_sources.len() as f32) as usize;
-                let src = &proj_trail_sources[pick.min(proj_trail_sources.len() - 1)];
+                let pick = (rand_unit(&mut rng) * scratch.proj_trail_sources.len() as f32) as usize;
+                let src =
+                    &scratch.proj_trail_sources[pick.min(scratch.proj_trail_sources.len() - 1)];
                 state.spawn_projectile_trail_ember(&mut rng, src, wind, None);
             }
             state.rng_state = rng;
         }
     }
 
-    let mut embers: Vec<FireEmber> = Vec::with_capacity(state.embers.len());
+    state.scratch = scratch;
+
+    out.embers.reserve(state.embers.len());
     for e in &state.embers {
         let phase = (e.age / e.lifetime.max(1.0e-4)).clamp(0.0, 1.0);
         let mut emit_vel = e.vel;
@@ -767,20 +858,11 @@ pub(crate) fn collect_fire_effects(
         if alpha < 0.01 {
             continue;
         }
-        embers.push(FireEmber {
+        out.embers.push(FireEmber {
             pos_size: [e.pos[0], e.pos[1], e.pos[2], radius],
             color_alpha: [hdr_color[0], hdr_color[1], hdr_color[2], alpha],
             velocity: [emit_vel[0], emit_vel[1], emit_vel[2], e.streak_scale],
         });
-    }
-
-    FireFrameEffects {
-        #[cfg(test)]
-        lights,
-        blast_lights,
-        ambient_lights,
-        embers,
-        distortions,
     }
 }
 

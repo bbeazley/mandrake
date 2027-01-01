@@ -1884,10 +1884,13 @@ impl MinimapImages {
         self.cached_frame.as_ref().and_then(|(_, f)| f.as_ref())
     }
 
-    pub fn draws<'a>(&'a self, frame: &MinimapFrame) -> Vec<mandrake_render::OverlayDraw<'a>> {
+    pub fn draws_into<'a>(
+        &'a self,
+        frame: &MinimapFrame,
+        out: &mut Vec<mandrake_render::OverlayDraw<'a>>,
+    ) {
         use mandrake_render::{OverlayDraw, OverlayLayer};
         let layer = OverlayLayer::PostRasterization(3);
-        let mut out = Vec::new();
         if let Some(img) = &self.map {
             out.push(OverlayDraw {
                 layer,
@@ -1909,6 +1912,11 @@ impl MinimapImages {
                 ));
             }
         }
+    }
+
+    pub fn draws<'a>(&'a self, frame: &MinimapFrame) -> Vec<mandrake_render::OverlayDraw<'a>> {
+        let mut out = Vec::new();
+        self.draws_into(frame, &mut out);
         out
     }
 }

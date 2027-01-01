@@ -1883,3 +1883,59 @@ fn non_fiery_area_tags_excluded_from_fiery_explosion_heuristic_and_sparks() {
         "genuine fiery explosion 25sf must still spawn BlastSpark particles"
     );
 }
+
+#[test]
+fn collect_fire_effects_into_reuses_output_buffers_across_frames() {
+    let mut sim = Simulation::new(0);
+    sim.current_tick = 10;
+    let torch = PointLight {
+        pos: [12.0, 1.0, 12.0, 8.0],
+        color: [1.0, 0.5, 0.1, 1.0],
+    };
+    let mut state = FireFxState::default();
+    let mut out = FireFrameEffects::default();
+
+    collect_fire_effects_into(
+        &mut state,
+        &[],
+        &[],
+        &sim,
+        &[],
+        (128, 128),
+        &[torch],
+        [10.0, 0.0, 10.0],
+        1.0,
+        0,
+        false,
+        FireLightEnvironment::default(),
+        &mut out,
+    );
+    assert!(!out.ambient_lights.is_empty());
+    assert!(!out.embers.is_empty());
+    assert!(!out.distortions.is_empty());
+
+    let ambient_ptr = out.ambient_lights.as_ptr();
+    let ambient_cap = out.ambient_lights.capacity();
+    let distortions_ptr = out.distortions.as_ptr();
+    let distortions_cap = out.distortions.capacity();
+
+    collect_fire_effects_into(
+        &mut state,
+        &[],
+        &[],
+        &sim,
+        &[],
+        (128, 128),
+        &[torch],
+        [10.0, 0.0, 10.0],
+        1.0 + 1.0 / 60.0,
+        0,
+        false,
+        FireLightEnvironment::default(),
+        &mut out,
+    );
+    assert_eq!(out.ambient_lights.as_ptr(), ambient_ptr);
+    assert_eq!(out.ambient_lights.capacity(), ambient_cap);
+    assert_eq!(out.distortions.as_ptr(), distortions_ptr);
+    assert_eq!(out.distortions.capacity(), distortions_cap);
+}

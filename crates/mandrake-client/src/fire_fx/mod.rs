@@ -21,7 +21,11 @@ pub(crate) use classify::{
 };
 #[cfg(test)]
 pub(crate) use classify::{baked_map_darkness, classify_drawn_object, is_fiery_explosion};
-pub(crate) use collect::{collect_fire_effects, deduplicate_legacy_scene_lights};
+#[cfg(test)]
+pub(crate) use collect::collect_fire_effects;
+pub(crate) use collect::{
+    FireFrameEffects, collect_fire_effects_into, deduplicate_legacy_scene_lights,
+};
 
 use blasts::{ExplosionKey, TrackedBlast};
 use embers::ActiveEmber;
@@ -47,6 +51,7 @@ pub(crate) struct FireFxState {
     proj_trail_spawn_accum: f32,
     torch_rr: usize,
     projectile_lighting: Arc<ProjectileLightingConfig>,
+    scratch: collect::FireFxScratch,
 }
 
 impl Default for FireFxState {
@@ -69,6 +74,7 @@ impl Default for FireFxState {
             proj_trail_spawn_accum: 0.0,
             torch_rr: 0,
             projectile_lighting: Arc::clone(&DEFAULT_PROJECTILE_LIGHTING_CONFIG),
+            scratch: collect::FireFxScratch::default(),
         }
     }
 }

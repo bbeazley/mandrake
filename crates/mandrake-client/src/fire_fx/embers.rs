@@ -47,6 +47,7 @@ pub(super) struct ActiveEmber {
     pub(super) opacity_scale: f32,
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct ActiveLightningSource {
     pub(super) index: i16,
     pub(super) identifier: i16,
@@ -57,6 +58,7 @@ pub(super) struct ActiveLightningSource {
     pub(super) color: [f32; 3],
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct ActiveProjectileTrailSource {
     pub(super) id: u32,
     pub(super) pos: [f32; 3],

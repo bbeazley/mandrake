@@ -642,6 +642,7 @@ fn sort_lights_by_focus(lights: &mut [mandrake_render::PointLight], focus: [f32;
     });
 }
 
+#[cfg(test)]
 pub(crate) fn merge_daytime_bounce_lights(
     mut lightning: Vec<mandrake_render::PointLight>,
     mut blasts: Vec<mandrake_render::PointLight>,
@@ -649,26 +650,42 @@ pub(crate) fn merge_daytime_bounce_lights(
     ambient: Vec<mandrake_render::PointLight>,
     camera_focus: [f32; 3],
 ) -> Vec<mandrake_render::PointLight> {
-    sort_lights_by_focus(&mut lightning, camera_focus);
-    sort_lights_by_focus(&mut blasts, camera_focus);
-    sort_lights_by_focus(&mut projectiles, camera_focus);
+    merge_daytime_bounce_lights_from(
+        &mut lightning,
+        &mut blasts,
+        &mut projectiles,
+        &ambient,
+        camera_focus,
+    )
+}
+
+fn merge_daytime_bounce_lights_from(
+    lightning: &mut [mandrake_render::PointLight],
+    blasts: &mut [mandrake_render::PointLight],
+    projectiles: &mut [mandrake_render::PointLight],
+    ambient: &[mandrake_render::PointLight],
+    camera_focus: [f32; 3],
+) -> Vec<mandrake_render::PointLight> {
+    sort_lights_by_focus(lightning, camera_focus);
+    sort_lights_by_focus(blasts, camera_focus);
+    sort_lights_by_focus(projectiles, camera_focus);
 
     let mut out = Vec::with_capacity(crate::lighting::MAX_ACTIVE_LIGHTS);
-    for light in lightning {
+    for &light in lightning.iter() {
         if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
             return out;
         }
         out.push(light);
     }
     let blasts_start = out.len();
-    for light in blasts {
+    for &light in blasts.iter() {
         if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
             return out;
         }
         out.push(light);
     }
     let blasts_end = out.len();
-    for light in projectiles {
+    for &light in projectiles.iter() {
         if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
             return out;
         }
@@ -685,7 +702,7 @@ pub(crate) fn merge_daytime_bounce_lights(
     }
 
     let active_count = out.len();
-    for light in ambient {
+    for &light in ambient.iter() {
         if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
             break;
         }
@@ -703,16 +720,35 @@ pub(crate) fn merge_daytime_bounce_lights(
     out
 }
 
+#[cfg(test)]
 pub(crate) fn merge_night_enhanced_lights(
-    lightning: Vec<mandrake_render::PointLight>,
-    blasts: Vec<mandrake_render::PointLight>,
-    projectiles: Vec<mandrake_render::PointLight>,
+    mut lightning: Vec<mandrake_render::PointLight>,
+    mut blasts: Vec<mandrake_render::PointLight>,
+    mut projectiles: Vec<mandrake_render::PointLight>,
     ambient: Vec<mandrake_render::PointLight>,
     local_only: Vec<mandrake_render::PointLight>,
     camera_focus: [f32; 3],
 ) -> Vec<mandrake_render::PointLight> {
+    merge_night_enhanced_lights_from(
+        &mut lightning,
+        &mut blasts,
+        &mut projectiles,
+        &ambient,
+        local_only,
+        camera_focus,
+    )
+}
+
+fn merge_night_enhanced_lights_from(
+    lightning: &mut [mandrake_render::PointLight],
+    blasts: &mut [mandrake_render::PointLight],
+    projectiles: &mut [mandrake_render::PointLight],
+    ambient: &[mandrake_render::PointLight],
+    local_only: Vec<mandrake_render::PointLight>,
+    camera_focus: [f32; 3],
+) -> Vec<mandrake_render::PointLight> {
     let mut out =
-        merge_daytime_bounce_lights(lightning, blasts, projectiles, ambient, camera_focus);
+        merge_daytime_bounce_lights_from(lightning, blasts, projectiles, ambient, camera_focus);
     let remaining = crate::lighting::MAX_ACTIVE_LIGHTS.saturating_sub(out.len());
     if remaining > 0 && !local_only.is_empty() {
         let dedup_local = crate::fire_fx::deduplicate_legacy_scene_lights(local_only, &out);
@@ -991,6 +1027,8 @@ pub(crate) struct Myth2FrameCaches {
     mirror_billboards: Vec<BillboardInstance>,
     unit_shadows: UnitShadowCache,
     proj_defs_scratch: HashMap<i32, mandrake_common::FourCC>,
+    fire_effects: crate::fire_fx::FireFrameEffects,
+    model_media_scratch: crate::model_instances::ModelMediaScratch,
     pub(crate) media_revision: u64,
 }
 
@@ -1147,18 +1185,18 @@ pub(crate) enum FrameScenery<'a> {
     },
 }
 
-pub(crate) struct Myth2PrepareState<'a> {
+pub(crate) struct Myth2PrepareState<'a, 'b> {
     pub(crate) caches: &'a mut Myth2FrameCaches,
-    pub(crate) lightning_random: &'a mut LocalRandom,
-    pub(crate) clock: &'a mut Option<FrameClock>,
+    pub(crate) lightning_random: &'b mut LocalRandom,
+    pub(crate) clock: &'b mut Option<FrameClock>,
 }
 
 pub(crate) struct Myth2World<'a> {
     pub(crate) region_view: Option<RegionView>,
     pub(crate) view_region: Option<ViewRegion>,
     pub(crate) frame: WorldFrame<'a>,
-    pub(crate) fire_embers: Vec<FireEmber>,
-    pub(crate) fire_distortions: Vec<FireDistortion>,
+    pub(crate) fire_embers: &'a [FireEmber],
+    pub(crate) fire_distortions: &'a [FireDistortion],
 }
 
 impl<'a> Myth2World<'a> {
@@ -1166,7 +1204,7 @@ impl<'a> Myth2World<'a> {
         v: &Myth2View<'_>,
         gpu: &mut Myth2Gpu<'_, 'a>,
         scenery: FrameScenery<'_>,
-        state: Myth2PrepareState<'_>,
+        state: Myth2PrepareState<'a, '_>,
         landscape: impl FnOnce(Vec<ObjectShadow>),
     ) -> Self {
         let Myth2PrepareState {
@@ -1399,16 +1437,25 @@ impl<'a> Myth2World<'a> {
             )),
             &v.mesh_tag.landscape_shading,
         );
-        let (mut fire_lights, fire_embers, fire_distortions, night_fx_lights) = if v.fire_enhanced {
+        let need_in_flight = v.fire_enhanced
+            || v.lighting.is_some_and(|l| l.enabled || l.point_shadows)
+            || resolved_ambient.ambient_blend > 0.0;
+        let in_flight_projectiles = if need_in_flight && !v.sim.combat.flight.flights.is_empty() {
+            v.sim.projectiles_in_flight()
+        } else {
+            Vec::new()
+        };
+        let mut fire_lights = if v.fire_enhanced {
             let state = gpu
                 .fire_state
                 .as_deref_mut()
                 .unwrap_or(&mut fallback_fire_state);
-            let fx = crate::fire_fx::collect_fire_effects(
+            crate::fire_fx::collect_fire_effects_into(
                 state,
                 &local_sprites,
                 &v.world.objects,
                 v.sim,
+                &in_flight_projectiles,
                 (v.mesh_tag.cell_width, v.mesh_tag.cell_height),
                 &scenery_lights,
                 v.camera.target,
@@ -1416,6 +1463,7 @@ impl<'a> Myth2World<'a> {
                 v.animator.fraction(),
                 v.fire_paused,
                 effective_light_env,
+                &mut caches.fire_effects,
             );
             if !base_enabled {
                 let frame = mandrake_view::model_surfaces::WorldFrame::new(
@@ -1430,39 +1478,35 @@ impl<'a> Myth2World<'a> {
                 } else {
                     crate::lighting::LightScaleMode::Daytime
                 };
-                let lightning_lights = crate::lighting::collect_lightning_lights(
+                let mut lightning_lights = crate::lighting::collect_lightning_lights(
                     v.sim,
                     frame,
                     scale,
                     v.fire_time,
                     &proj_config,
                 );
-                let projectile_lights = crate::lighting::collect_configured_projectile_lights(
+                let mut projectile_lights = crate::lighting::collect_configured_projectile_lights(
                     v.sim,
+                    &in_flight_projectiles,
                     &v.world.objects,
                     frame,
                     scale,
                     v.fire_time,
                     &proj_config,
                 );
-                let day_lights = merge_daytime_bounce_lights(
-                    lightning_lights,
-                    fx.blast_lights,
-                    projectile_lights,
-                    fx.ambient_lights,
+                merge_daytime_bounce_lights_from(
+                    &mut lightning_lights,
+                    &mut caches.fire_effects.blast_lights,
+                    &mut projectile_lights,
+                    &caches.fire_effects.ambient_lights,
                     v.camera.target,
-                );
-                (day_lights, fx.embers, fx.distortions, None)
-            } else {
-                (
-                    Vec::new(),
-                    fx.embers,
-                    fx.distortions,
-                    Some((fx.blast_lights, fx.ambient_lights)),
                 )
+            } else {
+                Vec::new()
             }
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), None)
+            caches.fire_effects.clear();
+            Vec::new()
         };
         let lights = match v.lighting {
             Some(l) if l.enabled => {
@@ -1471,22 +1515,23 @@ impl<'a> Myth2World<'a> {
                     v.mesh_tag.cell_height,
                 );
                 let scale = crate::lighting::LightScaleMode::Night(l.intensity);
-                let lightning_lights = crate::lighting::collect_lightning_lights(
+                let mut lightning_lights = crate::lighting::collect_lightning_lights(
                     v.sim,
                     frame,
                     scale,
                     v.fire_time,
                     &proj_config,
                 );
-                let projectile_lights = crate::lighting::collect_configured_projectile_lights(
+                let mut projectile_lights = crate::lighting::collect_configured_projectile_lights(
                     v.sim,
+                    &in_flight_projectiles,
                     &v.world.objects,
                     frame,
                     scale,
                     v.fire_time,
                     &proj_config,
                 );
-                if let Some((blast_lights, ambient_lights)) = night_fx_lights {
+                if v.fire_enhanced {
                     let local_only = crate::lighting::collect_scene_lights(
                         &local_sprites,
                         sprite_mgr,
@@ -1496,11 +1541,11 @@ impl<'a> Myth2World<'a> {
                         l.intensity,
                         Some(&proj_config),
                     );
-                    merge_night_enhanced_lights(
-                        lightning_lights,
-                        blast_lights,
-                        projectile_lights,
-                        ambient_lights,
+                    merge_night_enhanced_lights_from(
+                        &mut lightning_lights,
+                        &mut caches.fire_effects.blast_lights,
+                        &mut projectile_lights,
+                        &caches.fire_effects.ambient_lights,
                         local_only,
                         v.camera.target,
                     )
@@ -1509,7 +1554,7 @@ impl<'a> Myth2World<'a> {
                         .fire_state
                         .as_deref_mut()
                         .unwrap_or(&mut fallback_fire_state);
-                    let blast_lights = crate::fire_fx::collect_blast_lights(
+                    let mut blast_lights = crate::fire_fx::collect_blast_lights(
                         state,
                         v.sim,
                         (v.mesh_tag.cell_width, v.mesh_tag.cell_height),
@@ -1518,11 +1563,11 @@ impl<'a> Myth2World<'a> {
                         v.animator.fraction(),
                         effective_light_env,
                     );
-                    let mut merged = merge_daytime_bounce_lights(
-                        lightning_lights,
-                        blast_lights,
-                        projectile_lights,
-                        Vec::new(),
+                    let mut merged = merge_daytime_bounce_lights_from(
+                        &mut lightning_lights,
+                        &mut blast_lights,
+                        &mut projectile_lights,
+                        &[],
                         v.camera.target,
                     );
                     let remaining = crate::lighting::MAX_ACTIVE_LIGHTS.saturating_sub(merged.len());
@@ -1561,14 +1606,14 @@ impl<'a> Myth2World<'a> {
                     .fire_state
                     .as_deref_mut()
                     .unwrap_or(&mut fallback_fire_state);
-                let lightning_lights = crate::lighting::collect_lightning_lights(
+                let mut lightning_lights = crate::lighting::collect_lightning_lights(
                     v.sim,
                     frame,
                     scale,
                     v.fire_time,
                     &proj_config,
                 );
-                let blast_lights = crate::fire_fx::collect_blast_lights(
+                let mut blast_lights = crate::fire_fx::collect_blast_lights(
                     state,
                     v.sim,
                     (v.mesh_tag.cell_width, v.mesh_tag.cell_height),
@@ -1577,19 +1622,20 @@ impl<'a> Myth2World<'a> {
                     v.animator.fraction(),
                     effective_light_env,
                 );
-                let projectile_lights = crate::lighting::collect_configured_projectile_lights(
+                let mut projectile_lights = crate::lighting::collect_configured_projectile_lights(
                     v.sim,
+                    &in_flight_projectiles,
                     &v.world.objects,
                     frame,
                     scale,
                     v.fire_time,
                     &proj_config,
                 );
-                fire_lights = merge_daytime_bounce_lights(
-                    lightning_lights,
-                    blast_lights,
-                    projectile_lights,
-                    Vec::new(),
+                fire_lights = merge_daytime_bounce_lights_from(
+                    &mut lightning_lights,
+                    &mut blast_lights,
+                    &mut projectile_lights,
+                    &[],
                     v.camera.target,
                 );
                 Vec::new()
@@ -1619,7 +1665,7 @@ impl<'a> Myth2World<'a> {
         let mut proj_defs = std::mem::take(&mut caches.proj_defs_scratch);
         proj_defs.clear();
         if v.fire_enhanced {
-            for p in v.sim.projectiles_in_flight() {
+            for p in &in_flight_projectiles {
                 proj_defs.insert(p.object, p.definition);
             }
         }
@@ -1665,6 +1711,7 @@ impl<'a> Myth2World<'a> {
             shadows,
             sun_shadow_bounds: sun_shadow_info.map(|(b, _, _)| b),
         };
+        let model_media_scratch = &mut caches.model_media_scratch;
         let models = || {
             let mut media = prepare_model_media(
                 gpu.device,
@@ -1679,6 +1726,7 @@ impl<'a> Myth2World<'a> {
                 v.mesh_tag,
                 v.local_time,
                 view_region.as_ref(),
+                model_media_scratch,
             );
             let translucent_models =
                 translucent_model_instances(gpu.model_instances, gpu.model_meshes);
@@ -1735,8 +1783,8 @@ impl<'a> Myth2World<'a> {
             region_view,
             view_region,
             frame,
-            fire_embers,
-            fire_distortions,
+            fire_embers: &caches.fire_effects.embers,
+            fire_distortions: &caches.fire_effects.distortions,
         }
     }
 

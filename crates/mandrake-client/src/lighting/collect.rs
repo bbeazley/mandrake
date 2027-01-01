@@ -79,18 +79,18 @@ thread_local! {
 
 pub(crate) fn collect_configured_projectile_lights(
     sim: &Simulation,
+    in_flight: &[mandrake_sim::ProjectileView],
     objects: &[crate::object_sprites::DrawnObject],
     frame: WorldFrame,
     scale: LightScaleMode,
     time_seconds: f32,
     config: &ProjectileLightingConfig,
 ) -> Vec<PointLight> {
-    if sim.combat.flight.flights.is_empty() {
+    if in_flight.is_empty() {
         return Vec::new();
     }
-    let in_flight = sim.projectiles_in_flight();
     configured_projectile_lights_from(
-        &in_flight,
+        in_flight,
         |def| {
             sim.combat
                 .definitions

@@ -809,8 +809,8 @@ impl Myth2RenderRig {
             fire.update(
                 queue,
                 mandrake_render::fire::FireUniforms::new(fire_time, camera.near, camera.far),
-                &scene.fire_embers,
-                &scene.fire_distortions,
+                scene.fire_embers,
+                scene.fire_distortions,
             );
         }
 
