@@ -607,7 +607,8 @@ impl ObserverController {
             c.forward.step(fwd, a.forward, MOVE_SCALE),
             c.strafe.step(left, a.left, MOVE_SCALE),
             c.turn.step(turn, a.turn_left, ANGLE_SCALE),
-            c.orbit.step(orbit, a.orbit_left, ANGLE_SCALE),
+            // Orbiting left around the forward pivot decreases yaw so the eye moves left.
+            c.orbit.step(orbit, -a.orbit_left, ANGLE_SCALE),
             if self.zoom_locked {
                 0.0
             } else {
@@ -1594,29 +1595,67 @@ mod tests {
     #[test]
     fn test_observer_orbit_circles_pivot_and_turn_rotates_in_place() {
         let cam = myth_camera();
+        let right = cam.ground_right();
         let pivot = |c: &ObserverController| {
             let f = c.yaw;
             let r = myth_observer::ORBIT_PIVOT_DISTANCE;
             [c.origin[0] - r * f.sin(), c.origin[2] - r * f.cos()]
         };
-        let mut ctl = ObserverController::from_camera(&cam);
-        let p0 = pivot(&ctl);
-        for _ in 0..20 {
-            ctl.step(myth_observer::ObserverAxes {
-                orbit_left: 1.0,
-                ..Default::default()
-            });
-        }
-        let p1 = pivot(&ctl);
-        assert!((p0[0] - p1[0]).abs() < 1e-3 && (p0[1] - p1[1]).abs() < 1e-3);
-        assert!(
-            (ctl.yaw - cam.yaw).abs() > 0.5,
-            "orbit should change the heading"
-        );
         let expected: f32 = (0..20)
             .map(|t| ((t + 1) as f32 * 163.0).min(654.0) * myth_observer::ANGLE_SCALE)
             .sum();
-        assert!(((ctl.yaw - cam.yaw).rem_euclid(TAU) - expected).abs() < 1e-4);
+
+        let mut left = ObserverController::from_camera(&cam);
+        let p0 = pivot(&left);
+        for step in 0..20 {
+            left.step(myth_observer::ObserverAxes {
+                orbit_left: 1.0,
+                ..Default::default()
+            });
+            if step == 0 {
+                let d = [
+                    left.origin[0] - cam.eye_position()[0],
+                    left.origin[2] - cam.eye_position()[2],
+                ];
+                assert!(
+                    d[0] * right[0] + d[1] * right[2] < 0.0,
+                    "orbit_left should move the eye to the camera's left"
+                );
+            }
+        }
+        let p1 = pivot(&left);
+        assert!((p0[0] - p1[0]).abs() < 1e-3 && (p0[1] - p1[1]).abs() < 1e-3);
+        assert!(
+            (left.yaw - cam.yaw).abs() > 0.5,
+            "orbit left should change the heading"
+        );
+        assert!(((cam.yaw - left.yaw).rem_euclid(TAU) - expected).abs() < 1e-4);
+
+        let mut right_orbit = ObserverController::from_camera(&cam);
+        let p0 = pivot(&right_orbit);
+        for step in 0..20 {
+            right_orbit.step(myth_observer::ObserverAxes {
+                orbit_left: -1.0,
+                ..Default::default()
+            });
+            if step == 0 {
+                let d = [
+                    right_orbit.origin[0] - cam.eye_position()[0],
+                    right_orbit.origin[2] - cam.eye_position()[2],
+                ];
+                assert!(
+                    d[0] * right[0] + d[1] * right[2] > 0.0,
+                    "orbit_right should move the eye to the camera's right"
+                );
+            }
+        }
+        let p1 = pivot(&right_orbit);
+        assert!((p0[0] - p1[0]).abs() < 1e-3 && (p0[1] - p1[1]).abs() < 1e-3);
+        assert!(
+            (right_orbit.yaw - cam.yaw).abs() > 0.5,
+            "orbit right should change the heading"
+        );
+        assert!(((right_orbit.yaw - cam.yaw).rem_euclid(TAU) - expected).abs() < 1e-4);
 
         let mut turn = ObserverController::from_camera(&cam);
         let origin = turn.origin;
