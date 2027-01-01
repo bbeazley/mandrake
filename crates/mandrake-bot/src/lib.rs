@@ -151,6 +151,7 @@ pub struct BotBrain {
     enemy_memory: strategy::EnemyMemory,
     squad_memory: strategy::SquadMemoryState,
     micro_memory: MicroMemoryState,
+    influence_scratch: InfluenceGrid,
 }
 
 impl BotBrain {
@@ -240,6 +241,7 @@ impl BotBrain {
             enemy_memory: strategy::EnemyMemory::default(),
             squad_memory: strategy::SquadMemoryState::default(),
             micro_memory: MicroMemoryState::default(),
+            influence_scratch: InfluenceGrid::default(),
         }
     }
 
@@ -499,10 +501,16 @@ impl BotBrain {
                 tick,
             );
         }
-        let influence = terrain.build_influence(&snapshot.friendly_points, &snapshot.enemy_points);
+        let mut influence_built = false;
 
         if due_strategic {
             self.ensure_game_plan(world, tick, identity.team);
+            terrain.build_influence_into(
+                &snapshot.friendly_points,
+                &snapshot.enemy_points,
+                &mut self.influence_scratch,
+            );
+            influence_built = true;
             if let Some(gp) = self.game_plan.as_mut() {
                 plan::update_game_plan(
                     gp,
@@ -511,7 +519,7 @@ impl BotBrain {
                     identity.team,
                     &snapshot,
                     terrain,
-                    &influence,
+                    &self.influence_scratch,
                 );
             }
             let evaluated =
@@ -522,7 +530,7 @@ impl BotBrain {
                     params: &self.params,
                     snapshot: &snapshot,
                     terrain,
-                    influence: &influence,
+                    influence: &self.influence_scratch,
                     roles: &mut self.roles,
                     policy: &self.policy,
                     game_plan: self.game_plan.as_ref(),
@@ -570,32 +578,38 @@ impl BotBrain {
         } else {
             self.remaining_budget()
         };
-        if due_squad
-            && squad_budget > 0
-            && let Some(plan) = self.strategic_plan.as_ref()
-        {
-            let orders = strategy::issue_squad_tactical_orders_view(
-                &mut strategy::SquadOrderCtx {
-                    world,
-                    encoder,
-                    tick,
-                    bot_net_id: self.bot_net_id,
-                    params: &self.params,
-                    roles: &mut self.roles,
-                    plan,
-                    snapshot: &snapshot,
-                    terrain,
-                    influence: &influence,
-                    micro_memory: &self.micro_memory,
-                    memory: &mut self.squad_memory,
-                },
-                squad_budget,
-            );
-            for pkt in orders {
-                if self.remaining_budget() == 0 {
-                    break;
+        if due_squad && squad_budget > 0 && self.strategic_plan.is_some() {
+            if !influence_built {
+                terrain.build_influence_into(
+                    &snapshot.friendly_points,
+                    &snapshot.enemy_points,
+                    &mut self.influence_scratch,
+                );
+            }
+            if let Some(plan) = self.strategic_plan.as_ref() {
+                let orders = strategy::issue_squad_tactical_orders_view(
+                    &mut strategy::SquadOrderCtx {
+                        world,
+                        encoder,
+                        tick,
+                        bot_net_id: self.bot_net_id,
+                        params: &self.params,
+                        roles: &mut self.roles,
+                        plan,
+                        snapshot: &snapshot,
+                        terrain,
+                        influence: &self.influence_scratch,
+                        micro_memory: &self.micro_memory,
+                        memory: &mut self.squad_memory,
+                    },
+                    squad_budget,
+                );
+                for pkt in orders {
+                    if self.remaining_budget() == 0 {
+                        break;
+                    }
+                    self.record_emitted(tick, &mut emitted, pkt);
                 }
-                self.record_emitted(tick, &mut emitted, pkt);
             }
         }
 

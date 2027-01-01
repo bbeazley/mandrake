@@ -640,20 +640,28 @@ fn flush_metaserver_stream(
     Ok(())
 }
 
-fn read_metaserver_stream(
+const MAX_METASERVER_READ_BYTES_PER_POLL: usize = 128 * 1024;
+
+fn read_metaserver_stream<R: Read>(
     client: &mut MetaserverClient,
-    stream: &mut TcpStream,
+    stream: &mut R,
 ) -> io::Result<bool> {
     let mut buf = [0u8; 8192];
-    loop {
-        match stream.read(&mut buf) {
+    let mut total_read = 0usize;
+    while total_read < MAX_METASERVER_READ_BYTES_PER_POLL {
+        let cap = (MAX_METASERVER_READ_BYTES_PER_POLL - total_read).min(buf.len());
+        match stream.read(&mut buf[..cap]) {
             Ok(0) => return Ok(true),
-            Ok(n) => client.receive(&buf[..n]),
+            Ok(n) => {
+                total_read += n;
+                client.receive(&buf[..n]);
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
+    Ok(false)
 }
 
 /// How a bot introduces itself to a room: kind bot, and no room-move feature, since it doesn't
@@ -3386,5 +3394,86 @@ mod tests {
         let outcome = bot_thread.join().expect("bot thread");
         assert_eq!(outcome.exit_code, BotExitCode::Ok);
         host.leave();
+    }
+
+    #[test]
+    fn read_metaserver_stream_yields_at_per_poll_byte_cap() {
+        struct InfiniteStream {
+            bytes_read: usize,
+        }
+
+        impl Read for InfiniteStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(0x5A);
+                self.bytes_read += buf.len();
+                Ok(buf.len())
+            }
+        }
+
+        let login_cfg = LoginConfig {
+            login_host: "127.0.0.1".to_owned(),
+            login_port: 6321,
+            login: Vec::new(),
+            password: Vec::new(),
+            guest: true,
+            update_appearance: false,
+            player_data: room_player_data(GameKind::Myth2, ""),
+            language: 0,
+            game_kind: GameKind::Myth2,
+            declaration: Some(bot_declaration()),
+        };
+        let mut client = MetaserverClient::new(login_cfg, 0);
+        let mut stream = InfiniteStream { bytes_read: 0 };
+
+        let eof = read_metaserver_stream(&mut client, &mut stream).expect("read should yield");
+        assert!(!eof);
+        assert_eq!(stream.bytes_read, MAX_METASERVER_READ_BYTES_PER_POLL);
+    }
+
+    #[test]
+    fn enter_room_does_not_hang_on_continuous_metaserver_stream() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::clone(&stop);
+
+        let peer = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let chunk = [0xFFu8; 8192];
+            while !stop_peer.load(Ordering::Relaxed) {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let lookup = MetaserverLookup {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            logins: Vec::new(),
+            password: String::new(),
+            passwords: Vec::new(),
+            room_id: None,
+            game_id: None,
+            game_name: None,
+            timeout: Duration::from_secs(1),
+        };
+        let started = Instant::now();
+        let res = enter_room(GameKind::Myth2, &lookup, "", false);
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let _ = peer.join();
+
+        assert!(res.is_err(), "continuous garbage stream must fail");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "enter_room should not stall past its deadline (took {elapsed:?})"
+        );
     }
 }

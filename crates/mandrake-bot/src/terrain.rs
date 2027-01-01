@@ -282,41 +282,64 @@ impl TerrainGrid {
         friendly_units: &[((i32, i32), i32)],
         enemy_units: &[((i32, i32), i32)],
     ) -> InfluenceGrid {
-        let len = self.tiles.len();
-        let mut grid = InfluenceGrid {
-            enemy_threat: vec![0; len],
-            friendly_presence: vec![0; len],
-        };
-        let influence_radius = 10 * WORLD_UNITS_PER_CELL;
-
-        for (idx, tile) in self.tiles.iter().enumerate() {
-            let mut threat = 0i32;
-            for &(epos, eval) in enemy_units {
-                let d = distance2d(tile.center.0 - epos.0, tile.center.1 - epos.1);
-                if d < influence_radius {
-                    let weight = influence_radius - d;
-                    threat = threat.saturating_add(
-                        ((i64::from(eval) * i64::from(weight)) / i64::from(influence_radius))
-                            as i32,
-                    );
-                }
-            }
-            let mut friendly = 0i32;
-            for &(fpos, fval) in friendly_units {
-                let d = distance2d(tile.center.0 - fpos.0, tile.center.1 - fpos.1);
-                if d < influence_radius {
-                    let weight = influence_radius - d;
-                    friendly = friendly.saturating_add(
-                        ((i64::from(fval) * i64::from(weight)) / i64::from(influence_radius))
-                            as i32,
-                    );
-                }
-            }
-            grid.enemy_threat[idx] = threat;
-            grid.friendly_presence[idx] = friendly;
-        }
-
+        let mut grid = InfluenceGrid::default();
+        self.build_influence_into(friendly_units, enemy_units, &mut grid);
         grid
+    }
+
+    pub fn build_influence_into(
+        &self,
+        friendly_units: &[((i32, i32), i32)],
+        enemy_units: &[((i32, i32), i32)],
+        grid: &mut InfluenceGrid,
+    ) {
+        let len = self.tiles.len();
+        grid.enemy_threat.resize(len, 0);
+        grid.enemy_threat.fill(0);
+        grid.friendly_presence.resize(len, 0);
+        grid.friendly_presence.fill(0);
+        if len == 0 || self.grid_width == 0 || self.grid_height == 0 {
+            return;
+        }
+        self.stamp_influence(enemy_units, &mut grid.enemy_threat);
+        self.stamp_influence(friendly_units, &mut grid.friendly_presence);
+    }
+
+    fn stamp_influence(&self, units: &[((i32, i32), i32)], out: &mut [i32]) {
+        let influence_radius = 10 * WORLD_UNITS_PER_CELL;
+        let radius64 = i64::from(influence_radius);
+        let tile_wu = i64::from(TILE_WORLD_UNITS);
+        let last_tx = self.grid_width as i64 - 1;
+        let last_ty = self.grid_height as i64 - 1;
+
+        for &(pos, val) in units {
+            let min_tx = (i64::from(pos.0) - radius64).div_euclid(tile_wu);
+            let max_tx = (i64::from(pos.0) + radius64).div_euclid(tile_wu);
+            let min_ty = (i64::from(pos.1) - radius64).div_euclid(tile_wu);
+            let max_ty = (i64::from(pos.1) + radius64).div_euclid(tile_wu);
+            if max_tx < 0 || min_tx > last_tx || max_ty < 0 || min_ty > last_ty {
+                continue;
+            }
+            let x0 = min_tx.max(0) as usize;
+            let x1 = max_tx.min(last_tx) as usize;
+            let y0 = min_ty.max(0) as usize;
+            let y1 = max_ty.min(last_ty) as usize;
+
+            for ty in y0..=y1 {
+                let row = ty * self.grid_width;
+                for tx in x0..=x1 {
+                    let idx = row + tx;
+                    let tile = &self.tiles[idx];
+                    let d = distance2d(tile.center.0 - pos.0, tile.center.1 - pos.1);
+                    if d < influence_radius {
+                        let weight = influence_radius - d;
+                        out[idx] = out[idx].saturating_add(
+                            ((i64::from(val) * i64::from(weight)) / radius64) as i32,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     pub fn choose_vanguard_anchor(
@@ -1940,5 +1963,86 @@ mod tests {
         assert_eq!(view.sample_cell_terrain(1, 0).media, MediaDepth::Shallow);
         assert_eq!(view.sample_cell_terrain(2, 0).media, MediaDepth::Deep);
         assert_eq!(view.sample_cell_terrain(3, 0).media, MediaDepth::Deep);
+    }
+
+    #[test]
+    fn build_influence_matches_brute_force_on_edges_negatives_and_overlaps() {
+        use mandrake_sim::engine_rng::EngineWorld;
+
+        let mut world = EngineWorld::default();
+        world.cells.width = 23;
+        world.cells.height = 19;
+        let cell_count = (world.cells.width * world.cells.height) as usize;
+        world.cells.flags = vec![0x0077; cell_count];
+        world.cells.models = vec![-1; cell_count];
+        world.heights = vec![(0, -25); cell_count].into();
+        let grid = TerrainGrid::from_world(&world);
+
+        let max_x = world.cells.width * WORLD_UNITS_PER_CELL;
+        let max_y = world.cells.height * WORLD_UNITS_PER_CELL;
+
+        let enemies = [
+            ((-4_500, -1_000), 120),
+            ((-500, 256), 300),
+            ((0, 0), i32::MAX / 2),
+            ((128, 128), i32::MAX / 2),
+            ((128, 128), -500_000_000),
+            ((max_x + 4_000, max_y + 3_000), 250),
+            ((max_x - 100, max_y - 100), 180),
+            ((5_120, 5_120), 90),
+            ((-50_000, 50_000), 999),
+            ((200_000, 200_000), 999),
+        ];
+        let friendlies = [
+            ((-2_048, -2_048), 75),
+            ((2_048, 0), 150),
+            ((max_x - 256, 256), 400),
+            ((max_x / 2, max_y / 2), i32::MAX - 10),
+            ((max_x / 2, max_y / 2), 1_000),
+            ((max_x / 2, max_y / 2), -200),
+            ((max_x + 20_000, -20_000), 500),
+        ];
+
+        let influence_radius = 10 * WORLD_UNITS_PER_CELL;
+        let mut expected_enemy = vec![0i32; grid.tiles.len()];
+        let mut expected_friendly = vec![0i32; grid.tiles.len()];
+        for (idx, tile) in grid.tiles.iter().enumerate() {
+            let mut threat = 0i32;
+            for &(epos, eval) in &enemies {
+                let d = distance2d(tile.center.0 - epos.0, tile.center.1 - epos.1);
+                if d < influence_radius {
+                    let weight = influence_radius - d;
+                    threat = threat.saturating_add(
+                        ((i64::from(eval) * i64::from(weight)) / i64::from(influence_radius))
+                            as i32,
+                    );
+                }
+            }
+            let mut friendly = 0i32;
+            for &(fpos, fval) in &friendlies {
+                let d = distance2d(tile.center.0 - fpos.0, tile.center.1 - fpos.1);
+                if d < influence_radius {
+                    let weight = influence_radius - d;
+                    friendly = friendly.saturating_add(
+                        ((i64::from(fval) * i64::from(weight)) / i64::from(influence_radius))
+                            as i32,
+                    );
+                }
+            }
+            expected_enemy[idx] = threat;
+            expected_friendly[idx] = friendly;
+        }
+
+        let actual = grid.build_influence(&friendlies, &enemies);
+        assert_eq!(actual.enemy_threat, expected_enemy);
+        assert_eq!(actual.friendly_presence, expected_friendly);
+
+        let mut reused = InfluenceGrid {
+            enemy_threat: vec![777; grid.tiles.len() + 5],
+            friendly_presence: vec![-888; 2],
+        };
+        grid.build_influence_into(&friendlies, &enemies, &mut reused);
+        assert_eq!(reused.enemy_threat, expected_enemy);
+        assert_eq!(reused.friendly_presence, expected_friendly);
     }
 }
