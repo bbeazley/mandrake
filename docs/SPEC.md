@@ -216,7 +216,7 @@ Sockets live only in `transport`, `endpoint::Endpoint` (including metaserver joi
 `join_over_metaserver_as` and reverse-connect proxy peers `accept_outbound_peer`), and the native
 TCP side of opt-in `M2PT` peer plugin transfer (`plugin_transfer/{wire,demux,host,client}`). `wire::Message`
 is the framing, `game_description::GameDescription` the game, `metaserver::is_private_or_special_ip`
-the shared SSRF/private-IP guard, and `lan` the LAN list. See [networking.md](networking.md).
+the strict metaserver IP guard (delegating to `mandrake-common`'s canonical classifier), and `lan` the LAN list. See [networking.md](networking.md).
 
 **mandrake-bot**: the deterministic tactical AI bot brain, world adapters, standalone network bot
 client, and headless self-play/imitation arena across all 13 non-co-op multiplayer modes for Myth II,

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use mandrake_common::plugin_registry::{is_disallowed_ssrf_ip, is_loopback_host, parse_http_url};
 use mandrake_common::report::{
     BuildInfo, EnvironmentInfo, FailureInfo, FilmAttachment, LocalReportBundle, MAX_BODY_BYTES,
     MAX_CONFIG_TOML_BYTES, MAX_CONTACT_BYTES, MAX_DESCRIPTION_BYTES, MAX_FAILURE_MESSAGE_BYTES,
@@ -24,6 +25,7 @@ use mandrake_tag::tfl::Game;
 
 use crate::folders::GlobalGameFolders;
 use crate::launch::LaunchOutcome;
+use crate::net_http::{build_ssrf_safe_agent_with_send_timeout, read_bounded_response};
 
 pub const RECENT_SCREENSHOT_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 pub const RECENT_MANUAL_BUNDLE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
@@ -880,35 +882,63 @@ pub fn format_preview_json(submission: &ReportSubmission) -> String {
         .unwrap_or_else(|e| format!("{{\"error\": \"Failed to format preview: {e}\"}}"))
 }
 
+pub fn validate_report_endpoint_url(endpoint: &str) -> Result<(String, bool), String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err("Report endpoint URL is empty.".to_owned());
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("Report endpoint URL must not include query strings or fragments.".to_owned());
+    }
+    let parsed =
+        parse_http_url(trimmed).map_err(|e| format!("Invalid report endpoint URL: {e}"))?;
+    let host_is_loopback = is_loopback_host(&parsed.host);
+    match parsed.scheme.as_str() {
+        "https" => {}
+        "http" if host_is_loopback => {}
+        _ => {
+            return Err(
+                "Report endpoint URL must use https:// (http:// is only allowed for loopback hosts)."
+                    .to_owned(),
+            );
+        }
+    }
+    if let Ok(ip) = parsed.host.parse::<std::net::IpAddr>()
+        && !(host_is_loopback && ip.is_loopback())
+        && is_disallowed_ssrf_ip(ip)
+    {
+        return Err(format!(
+            "Report endpoint host {ip} is not allowed (private or special-use IP)."
+        ));
+    }
+    Ok((trimmed.trim_end_matches('/').to_owned(), host_is_loopback))
+}
+
 pub fn upload_report(
     endpoint: &str,
     mut submission: ReportSubmission,
 ) -> Result<UploadSuccess, String> {
     validate_submission(&submission).map_err(|e| format!("Invalid report payload: {e}"))?;
 
-    let base = endpoint.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("Report endpoint URL is empty.".to_owned());
-    }
+    let (base, allow_loopback_http) = validate_report_endpoint_url(endpoint)?;
     let challenge_url = format!("{base}/challenge");
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_send_body(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(15)))
-        .user_agent(format!("mandrake-launcher/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
+    let user_agent = format!("mandrake-launcher/{}", env!("CARGO_PKG_VERSION"));
+    let agent = build_ssrf_safe_agent_with_send_timeout(
+        allow_loopback_http,
+        Duration::from_secs(10),
+        Some(Duration::from_secs(20)),
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+        &user_agent,
+    );
 
     let mut challenge_resp = agent
         .get(&challenge_url)
         .call()
         .map_err(|e| format!("Could not reach report server: {e}"))?;
     let challenge_status = challenge_resp.status().as_u16();
-    let challenge_body = read_response_bytes(&mut challenge_resp, MAX_CHALLENGE_RESPONSE_BYTES)?;
+    let challenge_body = read_bounded_response(&mut challenge_resp, MAX_CHALLENGE_RESPONSE_BYTES)?;
     if challenge_status != 200 {
         return Err(format_http_error(
             challenge_status,
@@ -950,7 +980,7 @@ pub fn upload_report(
             }
 
             let mut resp = agent
-                .post(base)
+                .post(&base)
                 .header("Content-Type", "application/json")
                 .header("Content-Encoding", "gzip")
                 .header("Content-Length", &gz_bytes.len().to_string())
@@ -958,7 +988,7 @@ pub fn upload_report(
                 .map_err(|e| format!("Upload failed: {e}"))?;
 
             let status = resp.status().as_u16();
-            let body = read_response_bytes(&mut resp, MAX_UPLOAD_RESPONSE_BYTES)?;
+            let body = read_bounded_response(&mut resp, MAX_UPLOAD_RESPONSE_BYTES)?;
 
             if status == 201 || status == 202 {
                 let parsed: serde_json::Value = serde_json::from_slice(&body)
@@ -981,19 +1011,6 @@ pub fn upload_report(
                 Err(format_http_error(status, resp.headers(), &body, "upload"))
             }
         })
-}
-
-fn read_response_bytes(
-    resp: &mut ureq::http::Response<ureq::Body>,
-    max_bytes: u64,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(max_bytes)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("Failed to read server response: {e}"))?;
-    Ok(out)
 }
 
 fn format_http_error(
@@ -1175,5 +1192,45 @@ mod tests {
         assert!(msg.contains("STATUS_APPLICATION_HANG"), "{msg}");
         assert!(msg.contains("-805306369"), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_report_endpoint_url_enforces_https_ssrf_and_no_query_or_fragment() {
+        assert_eq!(
+            validate_report_endpoint_url("https://reports.example/api/v1/reports/").unwrap(),
+            ("https://reports.example/api/v1/reports".to_owned(), false)
+        );
+        assert_eq!(
+            validate_report_endpoint_url("http://127.0.0.1:8080/api/v1/reports").unwrap(),
+            ("http://127.0.0.1:8080/api/v1/reports".to_owned(), true)
+        );
+        assert_eq!(
+            validate_report_endpoint_url("http://localhost:8080/api/v1/reports").unwrap(),
+            ("http://localhost:8080/api/v1/reports".to_owned(), true)
+        );
+        assert_eq!(
+            validate_report_endpoint_url("http://[::1]:8080/api/v1/reports").unwrap(),
+            ("http://[::1]:8080/api/v1/reports".to_owned(), true)
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "http://reports.example/api/v1/reports",
+            "ftp://reports.example/api/v1/reports",
+            "https://reports.example/api/v1/reports?foo=1",
+            "https://reports.example/api/v1/reports#frag",
+            concat!("https://user:pass", "@", "reports.example/api/v1/reports"),
+            "https://10.0.0.1/api/v1/reports",
+            "https://169.254.169.254/latest/meta-data",
+            "https://192.88.99.1/api/v1/reports",
+            "https://[64:ff9b::10.0.0.1]/api/v1/reports",
+            "http://192.168.1.10/api/v1/reports",
+        ] {
+            assert!(
+                validate_report_endpoint_url(rejected).is_err(),
+                "expected report URL to be rejected: {rejected}"
+            );
+        }
     }
 }

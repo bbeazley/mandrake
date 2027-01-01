@@ -26,6 +26,7 @@ const UPSCALE: usize = 4;
 const PAD: usize = 8;
 const GROUND: [u8; 3] = [106, 104, 96];
 const ALGO_BASE: &str = "rife4.6/u4/v1";
+const MAX_WEIGHTS_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PolicyMode {
@@ -74,8 +75,9 @@ fn core_of(archive: &TagArchive, coll_id: FourCC) -> Option<CorePermutations> {
         .find_map(|e| {
             let u = archive.get_tag_data(e).ok()?;
             let mid = FourCC(u.get(0..4)?.try_into().ok()?);
+            let core_id = FourCC(u.get(4..8)?.try_into().ok()?);
             let m = tag_data(archive, b"mons", mid)?;
-            (m.get(4..8)? == coll_id.0).then(|| FourCC(u[4..8].try_into().unwrap()))
+            (m.get(4..8)? == coll_id.0).then_some(core_id)
         })?;
     let data = tag_data(archive, b"core", core)?;
     CorePermutations::from_bytes(&data)
@@ -591,13 +593,26 @@ struct DownloadProgress {
     total: AtomicU64,
 }
 
+fn validate_weights_download_url(url: &str) -> Result<bool, String> {
+    let parsed = mandrake_common::plugin_registry::parse_http_url(url)
+        .map_err(|e| format!("invalid RIFE v4.6 weights URL: {e}"))?;
+    match parsed.scheme.as_str() {
+        "https" => Ok(true),
+        "http" if mandrake_common::plugin_registry::is_loopback_host(&parsed.host) => Ok(false),
+        _ => Err(format!(
+            "RIFE v4.6 weights URL must use https:// (http:// is only allowed for loopback hosts): {url}"
+        )),
+    }
+}
+
 fn download_weights_from(
     url: &str,
     cache_dir: &Path,
     progress: &DownloadProgress,
 ) -> Result<Rife46Weights, String> {
+    let is_https = validate_weights_download_url(url)?;
     tracing::info!("sprite interpolation: downloading RIFE v4.6 weights from {url}");
-    let bytes = if url.starts_with("https://") {
+    let bytes = if is_https {
         download_https_via_curl(url, cache_dir, progress)?
     } else {
         let mut resp = ureq::get(url)
@@ -609,9 +624,17 @@ fn download_weights_from(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
         {
+            if len > MAX_WEIGHTS_DOWNLOAD_BYTES {
+                return Err(format!(
+                    "RIFE v4.6 weights response ({len} bytes) exceeds {MAX_WEIGHTS_DOWNLOAD_BYTES} byte limit"
+                ));
+            }
             progress.total.store(len, Ordering::Relaxed);
         }
-        let mut reader = resp.body_mut().as_reader().take(32 * 1024 * 1024);
+        let mut reader = resp
+            .body_mut()
+            .as_reader()
+            .take(MAX_WEIGHTS_DOWNLOAD_BYTES + 1);
         let mut bytes = Vec::with_capacity(11 * 1024 * 1024);
         let mut buf = [0u8; 64 * 1024];
         loop {
@@ -622,6 +645,11 @@ fn download_weights_from(
                 break;
             }
             bytes.extend_from_slice(&buf[..n]);
+            if bytes.len() as u64 > MAX_WEIGHTS_DOWNLOAD_BYTES {
+                return Err(format!(
+                    "RIFE v4.6 weights download exceeded {MAX_WEIGHTS_DOWNLOAD_BYTES} byte limit"
+                ));
+            }
             progress
                 .downloaded
                 .store(bytes.len() as u64, Ordering::Relaxed);
@@ -644,11 +672,18 @@ fn download_https_via_curl(
     let _ = std::fs::create_dir_all(cache_dir);
     let tmp = cache_dir.join(format!(".rife46-download-{}.tmp", std::process::id()));
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let max_filesize = MAX_WEIGHTS_DOWNLOAD_BYTES.to_string();
     let mut child = std::process::Command::new(curl)
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--max-redirs",
             "5",
+            "--max-filesize",
+            &max_filesize,
             "--connect-timeout",
             "15",
             "--max-time",
@@ -656,6 +691,7 @@ fn download_https_via_curl(
             "-o",
         ])
         .arg(&tmp)
+        .arg("--")
         .arg(url)
         .spawn()
         .map_err(|e| format!("failed to launch {curl} for RIFE v4.6 weights: {e}"))?;
@@ -680,6 +716,14 @@ fn download_https_via_curl(
                 return Err(format!("failed waiting on {curl}: {e}"));
             }
         }
+    }
+    if let Ok(meta) = std::fs::metadata(&tmp)
+        && meta.len() > MAX_WEIGHTS_DOWNLOAD_BYTES
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "downloaded RIFE v4.6 weights exceeded {MAX_WEIGHTS_DOWNLOAD_BYTES} byte limit"
+        ));
     }
     let bytes = std::fs::read(&tmp)
         .map_err(|e| format!("failed reading downloaded weights {}: {e}", tmp.display()))?;
@@ -1743,5 +1787,79 @@ mod tests {
         assert!(tmp_dir.join("subdir.m2si").is_dir());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn core_of_handles_truncated_unit_tag_without_panicking() {
+        use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+
+        let mut mons = vec![0u8; 16];
+        mons[4..8].copy_from_slice(b"warr");
+        let short_unit = b"warr12".to_vec();
+        let make_tag = |group: &[u8; 4], id: &[u8; 4], data: Vec<u8>| MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string("warr"),
+                tag_type: FourCC(*group),
+                tag_id: FourCC(*id),
+                tag_data_offset: 0,
+                tag_data_size: data.len() as i32,
+                user_data: 0,
+                version: 1,
+                destination: -1,
+                owner_index: -1,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data,
+        };
+        let header = SBMonoHeader {
+            r#type: 1,
+            version: 0,
+            name: encode_c_string("truncated-unit-test"),
+            description: encode_c_string("test"),
+            entry_tag_count: 0,
+            tag_list_count: 2,
+            checksum: [0; 4],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let bytes = write_monolith(
+            &header,
+            &[],
+            &[
+                make_tag(b"mons", b"warr", mons),
+                make_tag(b"unit", b"warr", short_unit),
+            ],
+        )
+        .expect("write synthetic monolith");
+        let archive = TagArchive::from_bytes(bytes).expect("synthetic archive");
+        assert!(core_of(&archive, FourCC(*b"warr")).is_none());
+    }
+
+    #[test]
+    fn validate_weights_download_url_requires_https_except_loopback() {
+        assert!(validate_weights_download_url("https://example.com/rife46.m2rw").unwrap());
+        assert!(!validate_weights_download_url("http://127.0.0.1:8080/rife46.m2rw").unwrap());
+        assert!(!validate_weights_download_url("http://localhost:8080/rife46.m2rw").unwrap());
+        assert!(!validate_weights_download_url("http://[::1]:8080/rife46.m2rw").unwrap());
+
+        for rejected in [
+            "http://example.com/rife46.m2rw",
+            "http://192.168.1.5/rife46.m2rw",
+            "file:///etc/passwd",
+            "ftp://example.com/rife46.m2rw",
+            "--output=/tmp/pwn",
+        ] {
+            assert!(
+                validate_weights_download_url(rejected).is_err(),
+                "expected weights URL to be rejected: {rejected}"
+            );
+        }
     }
 }

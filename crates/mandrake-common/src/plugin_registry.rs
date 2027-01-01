@@ -539,27 +539,49 @@ pub fn host_in_allowlist(host: &str, allowed_hosts: &[String]) -> bool {
     })
 }
 
-pub fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
+pub fn is_special_or_private_ip(ip: IpAddr, reject_all_ipv4_mapped: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => is_disallowed_ssrf_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_ssrf_ipv4(mapped);
-            }
-            let seg = v6.segments();
-            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
-            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
-            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
-            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
-            v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
-                || is_site_local
-                || is_doc
-        }
+        IpAddr::V6(v6) => is_disallowed_ssrf_ipv6(v6, reject_all_ipv4_mapped),
     }
+}
+
+pub fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
+    is_special_or_private_ip(ip, false)
+}
+
+fn is_disallowed_ssrf_ipv6(v6: std::net::Ipv6Addr, reject_all_ipv4_mapped: bool) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return reject_all_ipv4_mapped || is_disallowed_ssrf_ipv4(mapped);
+    }
+    let seg = v6.segments();
+    let is_ipv4_compat = seg[0..6] == [0, 0, 0, 0, 0, 0];
+    let is_ipv4_translated = seg[0..6] == [0, 0, 0, 0, 0xffff, 0];
+    let is_discard = seg[0..4] == [0x0100, 0, 0, 0];
+    let is_nat64_well_known = seg[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+    let is_nat64_local = seg[0..3] == [0x0064, 0xff9b, 0x0001];
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_benchmarking = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+    let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+    let is_6to4 = seg[0] == 0x2002;
+    let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+    v6.is_unspecified()
+        || v6.is_loopback()
+        || v6.is_multicast()
+        || is_ipv4_compat
+        || is_ipv4_translated
+        || is_discard
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_teredo
+        || is_benchmarking
+        || is_doc
+        || is_6to4
+        || is_ula
+        || is_link_local
+        || is_site_local
 }
 
 fn is_disallowed_ssrf_ipv4(v4: std::net::Ipv4Addr) -> bool {
@@ -567,6 +589,7 @@ fn is_disallowed_ssrf_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let is_unspecified = oct[0] == 0;
     let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
     let is_ietf_protocol = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+    let is_6to4_relay_anycast = oct[0] == 192 && oct[1] == 88 && oct[2] == 99;
     let is_benchmarking = oct[0] == 198 && (oct[1] & 0xfe) == 18;
     let is_reserved_or_future = oct[0] >= 240;
     is_unspecified
@@ -578,6 +601,7 @@ fn is_disallowed_ssrf_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || v4.is_documentation()
         || is_cgnat
         || is_ietf_protocol
+        || is_6to4_relay_anycast
         || is_benchmarking
         || is_reserved_or_future
 }
@@ -871,18 +895,43 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 1).into(),
             Ipv4Addr::new(169, 254, 169, 254).into(),
             Ipv4Addr::new(100, 64, 0, 1).into(),
+            Ipv4Addr::new(192, 88, 99, 1).into(),
             Ipv4Addr::new(0, 0, 0, 0).into(),
             Ipv6Addr::LOCALHOST.into(),
             Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1).into(),
             Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).into(),
             Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped().into(),
+            "::127.0.0.1".parse().unwrap(),
+            "::93.184.216.34".parse().unwrap(),
+            "::ffff:0:10.0.0.1".parse().unwrap(),
+            "::ffff:0:93.184.216.34".parse().unwrap(),
+            "100::1".parse().unwrap(),
+            "64:ff9b::127.0.0.1".parse().unwrap(),
+            "64:ff9b::93.184.216.34".parse().unwrap(),
+            "64:ff9b:1::10.0.0.1".parse().unwrap(),
+            "2001::1".parse().unwrap(),
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap(),
+            "2001:2::1".parse().unwrap(),
+            "2002:7f00:0001::1".parse().unwrap(),
+            "2002:5db8:d822::1".parse().unwrap(),
         ];
         for ip in blocked {
             assert!(is_disallowed_ssrf_ip(*ip), "expected blocked IP {ip}");
+            assert!(
+                is_special_or_private_ip(*ip, true),
+                "expected strict-blocked IP {ip}"
+            );
         }
         assert!(!is_disallowed_ssrf_ip(
             Ipv4Addr::new(140, 82, 114, 4).into()
         ));
+        assert!(!is_disallowed_ssrf_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
+
+        let mapped_public: IpAddr = "::ffff:93.184.216.34".parse().unwrap();
+        assert!(!is_disallowed_ssrf_ip(mapped_public));
+        assert!(is_special_or_private_ip(mapped_public, true));
     }
 
     #[test]

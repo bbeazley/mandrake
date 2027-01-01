@@ -49,11 +49,30 @@ pub fn build_ssrf_safe_agent(
     recv_body_timeout: Duration,
     user_agent: &str,
 ) -> ureq::Agent {
+    build_ssrf_safe_agent_with_send_timeout(
+        allow_loopback_http,
+        connect_timeout,
+        None,
+        recv_response_timeout,
+        recv_body_timeout,
+        user_agent,
+    )
+}
+
+pub fn build_ssrf_safe_agent_with_send_timeout(
+    allow_loopback_http: bool,
+    connect_timeout: Duration,
+    send_body_timeout: Option<Duration>,
+    recv_response_timeout: Duration,
+    recv_body_timeout: Duration,
+    user_agent: &str,
+) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .https_only(!allow_loopback_http)
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_connect(Some(connect_timeout))
+        .timeout_send_body(send_body_timeout)
         .timeout_recv_response(Some(recv_response_timeout))
         .timeout_recv_body(Some(recv_body_timeout))
         .user_agent(user_agent)

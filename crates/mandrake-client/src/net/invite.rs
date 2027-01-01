@@ -8,18 +8,7 @@ const MAX_ROOM_API_BYTES: u64 = 16 * 1024;
 const INVITE_DIALOG_TITLE: &str = "Join Multiplayer Game";
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim();
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    bare.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
-}
+pub(crate) use mandrake_common::plugin_registry::is_loopback_host;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_room_resolve_url(
