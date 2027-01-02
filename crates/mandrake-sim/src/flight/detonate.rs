@@ -191,9 +191,16 @@ impl Simulation {
         if p.record_flags & 2 != 0 && proj.flags & 0xa000 == 0 {
             return Ok(true);
         }
-        self.engine_sites.add(FREQUENCY_DRAW_SITE, 1);
-        crate::engine_rng::log_draw(FREQUENCY_DRAW_SITE, self.rng.state);
-        if frequency_corrected(&mut self.rng, proj.impact_frequency, 0x6b8) {
+        let mut rng = crate::engine_rng::EngineRng {
+            rng: &mut self.rng,
+            sites: &mut self.engine_sites,
+        };
+        if crate::explosions::frequency_corrected_engine(
+            &mut rng,
+            FREQUENCY_DRAW_SITE,
+            proj.impact_frequency,
+            0x6b8,
+        ) {
             self.replace_record(p, tick)?;
             return Ok(false);
         }

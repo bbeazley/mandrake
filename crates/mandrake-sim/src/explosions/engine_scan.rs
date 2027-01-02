@@ -255,10 +255,7 @@ impl crate::engine_rng::EngineWorld {
         mask: u32,
         info: &ExplosionInfo,
     ) -> bool {
-        if o.flags & 0x10_0000 != 0 && damage.damage_type == 9 {
-            return false;
-        }
-        if o.flags & 0x8200 != 0 || mask & (1 << o.kind) == 0 {
+        if !in_scan_flags(o.flags, o.kind, damage, mask) {
             return false;
         }
         if damage.flags & 0x2000 != 0
@@ -284,41 +281,22 @@ impl crate::engine_rng::EngineWorld {
         point: [i32; 3],
         info: ExplosionInfo,
     ) -> Result<usize, Unmodelled> {
-        if self.explosions.len() >= 0x40
-            && let Some(k) = eviction_choice(self.explosions.iter().map(|e| (e.reach, e.radius)))
-        {
-            self.explosions.remove(k);
-        }
-        let slot = (0..0x40i16)
-            .find(|s| self.explosions.iter().all(|e| e.slot != *s))
-            .unwrap_or(0);
-        let mut r = i32::from(damage.radius_lower_bound as u16);
-        if damage.radius_delta > 0 {
-            r += ((u32::from(rng.draw(draw_site::DELAYED_EXPLOSION_RADIUS))
-                * damage.radius_delta as u32)
-                >> 16) as i32;
-        }
-        let r = i32::from(r as i16);
-        let radius = r.clamp(0, 0x1000) as i16;
-        let ((x0, x1), (y0, y1)) = scan_cells(point, r, self.mesh_cells);
-        let at = self
-            .explosions
-            .iter()
-            .position(|e| e.slot > slot)
-            .unwrap_or(self.explosions.len());
-        let mut record = Explosion {
+        let PreparedExplosion {
+            at,
+            mut record,
+            x: (x0, x1),
+            y: (y0, y1),
+        } = prepare_delayed_explosion(
+            &mut self.explosions,
+            rng,
             definition,
             damage,
-            reach: 0,
-            radius,
-            victims: Vec::new(),
             owner,
             point,
-            created: self.current_time.max(0) as u32,
-            info: Some(info),
-            slot,
-            updating: false,
-        };
+            self.current_time.max(0) as u32,
+            Some(info),
+            self.mesh_cells,
+        );
         if x1 <= x0 {
             record.radius = 0;
             record.damage.word_0c = 0;
@@ -329,40 +307,10 @@ impl crate::engine_rng::EngineWorld {
             |cx, cy| (x0..x1).contains(&cx) && (y0..=y1).contains(&cy),
             None,
         );
-        objects.sort_by_key(|o| {
-            (
-                o.position[1] >> 9,
-                o.position[0] >> 9,
-                std::cmp::Reverse(o.link),
-            )
+        let radius = record.radius;
+        populate_delayed_victims(&mut record, &mut objects, point, radius, |o| {
+            self.in_scan_engine(o, &damage, 0x5e, &info)
         });
-        let mut next = 0;
-        for o in &objects {
-            if o.undamaged || !self.in_scan_engine(o, &damage, 0x5e, &info) {
-                continue;
-            }
-            let d = distance3d(point, o.position);
-            if d < i32::from(radius) {
-                push_victim(
-                    &mut record.victims,
-                    &mut next,
-                    Victim {
-                        object: o.victim_object,
-                        index: o.index,
-                        identifier: o.identifier,
-                        kind: o.kind,
-                        distance: d as i16,
-                    },
-                    o.flags,
-                    |v| {
-                        objects
-                            .iter()
-                            .rfind(|o| o.index == v.index)
-                            .map_or(0, |o| o.flags)
-                    },
-                );
-            }
-        }
         let n = record.victims.len();
         self.explosions.insert(at, record);
         Ok(n)
@@ -377,13 +325,7 @@ impl crate::engine_rng::EngineWorld {
         point: [i32; 3],
         info: ExplosionInfo,
     ) -> Result<Option<Option<FourCC>>, Unmodelled> {
-        let mut r = i32::from(damage.radius_lower_bound as u16);
-        if damage.radius_delta > 0 {
-            r += ((u32::from(rng.draw(draw_site::AREA_DAMAGE_RADIUS)) * damage.radius_delta as u32)
-                >> 16) as i32;
-        }
-        let r = i32::from(r as i16);
-        let radius = r.clamp(0, 0x1000);
+        let (r, radius) = roll_damage_radius(&damage, draw_site::AREA_DAMAGE_RADIUS, rng);
         let mask = if damage.damage_type == 10 { 4 } else { 0x5e };
         let ((x0, x1), (y0, y1)) = scan_cells(point, r, self.mesh_cells);
         if x1 <= x0 {
@@ -391,7 +333,7 @@ impl crate::engine_rng::EngineWorld {
         }
         self.area_scans += 1;
         let mut started = None;
-        let mut objects = EngineAreaObjects::new((x0, x1), (y0, y1));
+        let mut objects = AreaGrid::new((x0, x1), (y0, y1));
         let scan = EngineAreaScanCtx {
             definition,
             damage: &damage,
@@ -422,7 +364,7 @@ impl crate::engine_rng::EngineWorld {
         (x, y): (i32, i32),
         scan: &EngineAreaScanCtx<'_>,
         started: &mut Option<Option<FourCC>>,
-        objects: &mut EngineAreaObjects,
+        objects: &mut AreaGrid<EngineScanObject>,
     ) -> Result<(), Unmodelled> {
         let EngineAreaScanCtx {
             definition,
@@ -433,16 +375,33 @@ impl crate::engine_rng::EngineWorld {
             radius,
             mask,
         } = *scan;
-        let read =
-            |w: &Self, objects: &mut EngineAreaObjects, below: u64| -> Vec<EngineScanObject> {
-                let slice = objects.cell(w, x, y);
-                if below == u64::MAX {
-                    slice.to_vec()
-                } else {
-                    slice.iter().filter(|o| o.link < below).copied().collect()
-                }
-            };
-        if objects.cell(self, x, y).is_empty() {
+        let read = |w: &Self,
+                    objects: &mut AreaGrid<EngineScanObject>,
+                    below: u64|
+         -> Vec<EngineScanObject> {
+            let slice = objects.cell(x, y, |(x0, x1), (y0, y1), out| {
+                w.scan_objects_engine_into(
+                    |cx, cy| (x0..x1).contains(&cx) && (y0..=y1).contains(&cy),
+                    None,
+                    out,
+                );
+            });
+            if below == u64::MAX {
+                slice.to_vec()
+            } else {
+                slice.iter().filter(|o| o.link < below).copied().collect()
+            }
+        };
+        if objects
+            .cell(x, y, |(x0, x1), (y0, y1), out| {
+                self.scan_objects_engine_into(
+                    |cx, cy| (x0..x1).contains(&cx) && (y0..=y1).contains(&cy),
+                    None,
+                    out,
+                );
+            })
+            .is_empty()
+        {
             return Ok(());
         }
         let mut cell = read(self, objects, u64::MAX);

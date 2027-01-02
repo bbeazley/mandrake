@@ -395,44 +395,33 @@ impl crate::Simulation {
         desc: &GroupDescriptor,
         record: Option<i32>,
     ) -> Result<bool, Unmodelled> {
-        let w = &self.engine;
-        let m = &w.monsters[v];
-        let Some(projectile) = w.held_projectile(carried) else {
-            return Err(Unmodelled::new(
-                draw_site::HELD_OBJECT_NOT_AT_REST,
-                format!(
-                    "held_object_drops: {victim} holds object {carried}, not a projectile at rest"
-                ),
-            ));
-        };
-        let mons_flags = mons_flags(&w.monster_definitions[m.definition].ai.raw);
-        let charges = w.carried_charges(carried);
-        let artifact = w.artifact_flags(projectile)?;
-        let recharge = w.artifact_recharge(projectile)?;
-        let gameplay = w.formation_globals.gameplay_version;
+        let plan = HeldDropPlan::resolve(&self.engine, v, victim, carried)?;
         let mut desc = *desc;
-        if let Some(flags) = artifact {
-            let recharges = gameplay > game_options::GAMEPLAY_1_7_2 && flags & 0x6_0000 == 0x6_0000;
-            if recharges {
-                let mut w = SimSpawn {
-                    sim: self,
-                    tick,
-                    source: None,
-                    reserved: record,
-                    source_record: None,
-                    engine: true,
-                    updating_object: None,
-                };
-                drop_ammunition(&mut w, mons_flags, recharge, charges, &desc, 1)?;
-            }
-            if recharges || flags & 0x400 != 0 {
-                let w = &mut self.engine;
-                w.delete_held_object(carried)?;
-                return Ok(true);
-            }
+        if plan.recharges {
+            let mut w = SimSpawn {
+                sim: self,
+                tick,
+                source: None,
+                reserved: record,
+                source_record: None,
+                engine: true,
+                updating_object: None,
+            };
+            drop_ammunition(
+                &mut w,
+                plan.mons_flags,
+                plan.recharge,
+                plan.charges,
+                &desc,
+                1,
+            )?;
+        }
+        if plan.delete_held {
+            self.engine.delete_held_object(carried)?;
+            return Ok(true);
         }
         desc.shading_object = carried;
-        let new = ammunition_group_part(
+        let Some(new) = ammunition_group_part(
             &mut SimSpawn {
                 sim: self,
                 tick,
@@ -443,68 +432,112 @@ impl crate::Simulation {
                 updating_object: None,
             },
             &desc,
-            projectile,
-        )?;
-        let Some(new) = new else {
+            plan.projectile,
+        )?
+        else {
             return Ok(false);
         };
-        self.replace_carried_object(carried, new)?;
-        let definition = self
-            .combat
-            .flight
-            .flights
-            .iter()
-            .find(|p| p.index == new)
-            .map(|p| p.definition);
-        let keeps = match definition {
-            Some(d) => self.engine.artifact_flags(d)?.is_some_and(|f| f & 8 != 0),
-            None => false,
-        };
-
-        if keeps
-            && let Some(shape) = self
-                .combat
-                .flight
-                .flights
-                .iter_mut()
-                .find(|p| p.index == new)
-                .and_then(|p| p.shape.as_mut())
-        {
-            shape.charges = charges;
-        }
+        replace_carried_in_flights(
+            &mut self.engine,
+            &mut self.combat.flight.flights,
+            carried,
+            new,
+            plan.charges,
+        )?;
         Ok(false)
     }
+}
 
-    pub(super) fn replace_carried_object(
-        &mut self,
+struct HeldDropPlan {
+    projectile: FourCC,
+    mons_flags: u32,
+    charges: i16,
+    recharges: bool,
+    delete_held: bool,
+    recharge: Option<FourCC>,
+}
+
+impl HeldDropPlan {
+    fn resolve(
+        w: &EngineWorld,
+        v: usize,
+        victim_label: impl std::fmt::Display,
         carried: i32,
-        record: i32,
-    ) -> Result<(), Unmodelled> {
-        let w = &mut self.engine;
-        let Some(at) = w.projectiles.iter().position(|p| p.object.index == carried) else {
+    ) -> Result<Self, Unmodelled> {
+        let Some(projectile) = w.held_projectile(carried) else {
             return Err(Unmodelled::new(
-                draw_site::REPLACE_CARRIED_NOT_AT_REST,
-                format!("replace_object: object {carried} isn't at rest"),
+                draw_site::HELD_OBJECT_NOT_AT_REST,
+                format!(
+                    "held_object_drops: {victim_label} holds object {carried}, not a projectile at rest"
+                ),
             ));
         };
-        let new = self
-            .combat
-            .flight
-            .flights
-            .iter_mut()
-            .find(|p| p.index == record);
-        let Some(shape) = new.and_then(|p| p.shape.as_mut()) else {
-            return Err(Unmodelled::new(
-                draw_site::REPLACE_CARRIED_NOT_AT_REST,
-                format!("replace_object: record {record} has no object"),
-            ));
+        let mons_flags = mons_flags(&w.monster_definitions[w.monsters[v].definition].ai.raw);
+        let charges = w.carried_charges(carried);
+        let (recharges, delete_held, recharge) = if let Some(flags) =
+            w.artifact_flags(projectile)?
+        {
+            let gameplay = w.formation_globals.gameplay_version;
+            let recharges = gameplay > game_options::GAMEPLAY_1_7_2 && flags & 0x6_0000 == 0x6_0000;
+            let recharge = if recharges {
+                w.artifact_recharge(projectile)?
+            } else {
+                None
+            };
+            (recharges, recharges || flags & 0x400 != 0, recharge)
+        } else {
+            (false, false, None)
         };
-        let old = w.projectiles.remove(at);
-        w.free_objects.insert(shape.index);
-        shape.index = carried;
-        shape.identifier = old.object.identifier;
-        Ok(())
+        Ok(Self {
+            projectile,
+            mons_flags,
+            charges,
+            recharges,
+            delete_held,
+            recharge,
+        })
     }
+}
+
+fn replace_carried_in_flights(
+    w: &mut EngineWorld,
+    flights: &mut [Box<crate::projectiles::FlightProjectile>],
+    carried: i32,
+    record: i32,
+    charges: i16,
+) -> Result<(), Unmodelled> {
+    let definition = flights
+        .iter()
+        .find(|p| p.index == record)
+        .map(|p| p.definition);
+    let keeps = match definition {
+        Some(d) => w.artifact_flags(d)?.is_some_and(|f| f & 8 != 0),
+        None => false,
+    };
+    let Some(at) = w.projectiles.iter().position(|p| p.object.index == carried) else {
+        return Err(Unmodelled::new(
+            draw_site::REPLACE_CARRIED_NOT_AT_REST,
+            format!("replace_object: object {carried} isn't at rest"),
+        ));
+    };
+    let Some(shape) = flights
+        .iter_mut()
+        .find(|p| p.index == record)
+        .and_then(|p| p.shape.as_mut())
+    else {
+        return Err(Unmodelled::new(
+            draw_site::REPLACE_CARRIED_NOT_AT_REST,
+            format!("replace_object: record {record} has no object"),
+        ));
+    };
+    let old = w.projectiles.remove(at);
+    w.free_objects.insert(shape.index);
+    shape.index = carried;
+    shape.identifier = old.object.identifier;
+    if keeps {
+        shape.charges = charges;
+    }
+    Ok(())
 }
 
 impl WorldHooks<'_, '_> {
@@ -639,42 +672,36 @@ impl WorldHooks<'_, '_> {
         let w = &mut *self.world;
         let id = w.monsters[v].identifier;
         let carried = object;
-        let Some(projectile) = w.held_projectile(carried) else {
-            return Err(Unmodelled::new(
-                draw_site::HELD_OBJECT_NOT_AT_REST,
-                format!("held_object_drops: {id} holds object {carried}, not a projectile at rest"),
-            ));
-        };
-        let mons_flags = mons_flags(&w.monster_definitions[w.monsters[v].definition].ai.raw);
-        let charges = w.carried_charges(carried);
-        if let Some(flags) = w.artifact_flags(projectile)? {
-            let gameplay = w.formation_globals.gameplay_version;
-            let recharges = gameplay > game_options::GAMEPLAY_1_7_2 && flags & 0x6_0000 == 0x6_0000;
-            if recharges {
-                let recharge = w.artifact_recharge(projectile)?;
-                let m = &w.monsters[v];
-                let source = crate::projectile_groups::EngineSpawn::monster_object(
-                    w, v, m.position, m.facing,
-                );
-                let mut spawn = crate::projectile_groups::EngineSpawn {
-                    world: &mut *w,
-                    rng: &mut *self.rng,
-                    source: Some(source),
-                    host: None,
-                };
-                drop_ammunition(&mut spawn, mons_flags, recharge, charges, desc, 1)?;
-            }
-            if recharges || flags & 0x400 != 0 {
-                w.delete_held_object(carried)?;
-                return Ok(true);
-            }
+        let plan = HeldDropPlan::resolve(w, v, id, carried)?;
+        if plan.recharges {
+            let m = &w.monsters[v];
+            let source =
+                crate::projectile_groups::EngineSpawn::monster_object(w, v, m.position, m.facing);
+            let mut spawn = crate::projectile_groups::EngineSpawn {
+                world: &mut *w,
+                rng: &mut *self.rng,
+                source: Some(source),
+                host: None,
+            };
+            drop_ammunition(
+                &mut spawn,
+                plan.mons_flags,
+                plan.recharge,
+                plan.charges,
+                desc,
+                1,
+            )?;
+        }
+        if plan.delete_held {
+            w.delete_held_object(carried)?;
+            return Ok(true);
         }
         let mut desc = *desc;
         desc.shading_object = carried;
         let m = &w.monsters[v];
         let source =
             crate::projectile_groups::EngineSpawn::monster_object(w, v, m.position, m.facing);
-        let new = ammunition_group_part(
+        let Some(new) = ammunition_group_part(
             &mut crate::projectile_groups::EngineSpawn {
                 world: &mut *w,
                 rng: &mut *self.rng,
@@ -682,44 +709,15 @@ impl WorldHooks<'_, '_> {
                 host: None,
             },
             &desc,
-            projectile,
-        )?;
-        let Some(new) = new else {
+            plan.projectile,
+        )?
+        else {
             return Ok(false);
         };
-        let definition = w
-            .projectile_records
-            .iter()
-            .find(|p| p.index == new)
-            .map(|p| p.definition);
-        let keeps = match definition {
-            Some(d) => w.artifact_flags(d)?.is_some_and(|f| f & 8 != 0),
-            None => false,
-        };
-        let Some(at) = w.projectiles.iter().position(|p| p.object.index == carried) else {
-            return Err(Unmodelled::new(
-                draw_site::REPLACE_CARRIED_NOT_AT_REST,
-                format!("replace_object: object {carried} isn't at rest"),
-            ));
-        };
-        let Some(shape) = w
-            .projectile_records
-            .iter_mut()
-            .find(|p| p.index == new)
-            .and_then(|p| p.shape.as_mut())
-        else {
-            return Err(Unmodelled::new(
-                draw_site::REPLACE_CARRIED_NOT_AT_REST,
-                format!("replace_object: record {new} has no object"),
-            ));
-        };
-        let old = w.projectiles.remove(at);
-        w.free_objects.insert(shape.index);
-        shape.index = carried;
-        shape.identifier = old.object.identifier;
-        if keeps {
-            shape.charges = charges;
-        }
+        let mut records = std::mem::take(&mut w.projectile_records);
+        let res = replace_carried_in_flights(w, &mut records, carried, new, plan.charges);
+        w.projectile_records = records;
+        res?;
         Ok(false)
     }
 

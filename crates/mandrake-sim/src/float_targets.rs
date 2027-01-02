@@ -1,5 +1,5 @@
-use crate::engine_move::{table_sin_cos, trig_tables};
 use crate::particles::transition_cos;
+use mandrake_math::engine::trig_tables;
 
 #[derive(Clone, Copy)]
 pub struct Fnv(pub u64);
@@ -33,16 +33,6 @@ fn model_hit_angle(angle: u16) -> f64 {
     const TWO_PI: f32 = f32::from_bits(0x40c9_0fdb);
     const EPS: f32 = 1.525_878_9e-5;
     f64::from((f32::from(angle) * TWO_PI) * EPS)
-}
-
-pub fn engine_sin_cos_raw() -> u64 {
-    let mut h = Fnv::default();
-    for i in (0..1024).filter(|i| i & 0xff != 0) {
-        let (s, c) = table_sin_cos(i);
-        h.u64(s.to_bits());
-        h.u64(c.to_bits());
-    }
-    h.0
 }
 
 pub fn engine_tables() -> u64 {
@@ -93,8 +83,7 @@ pub fn model_rotation() -> u64 {
 pub fn hashes(particle_stride: u32) -> Vec<(&'static str, u64)> {
     let (raw, steps) = particle_cos(particle_stride);
     vec![
-        ("engine_move.sin_cos.raw", engine_sin_cos_raw()),
-        ("engine_move.tables", engine_tables()),
+        ("mandrake_math.engine.tables", engine_tables()),
         ("particles.cos.raw", raw),
         ("particles.cos.steps", steps),
         ("model_hit.sin_cos.raw", model_sin_cos_raw()),

@@ -53,49 +53,16 @@ impl Simulation {
         if def.flags & 0x200 != 0 {
             self.start_cell_model_animation(i)?;
         }
-        if let Some(c) = self.scenery_snapshot(i) {
-            let to = [
-                c.position[0],
-                c.position[1],
-                c.position[2] + ((i32::from(c.bottom) + i32::from(c.top)) >> 1),
-            ];
-            let v = crate::projectile_groups::line_segment_to_vector(point, to, magnitude);
-            {
-                let w = &mut self.engine;
-                let o = &mut w.scenery[i].object;
-                for (a, b) in o.velocity.iter_mut().zip(v) {
-                    *a = a.wrapping_add(b);
-                }
-            }
-        }
+        apply_scenery_impulse(&mut self.engine, i, magnitude, point);
         if def.flags & 0x20 != 0 {
             self.scenery_model_effect(i, &def)?;
         }
         if def.destroyed_sequence != -1 {
-            let crate::engine_rng::EngineWorld {
-                scenery,
-                collections,
-                ..
-            } = &mut self.engine;
-            let o = &mut scenery[i].object;
-            let headers = collections
-                .get(&o.collection)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
             let mut rng = crate::engine_rng::EngineRng {
                 rng: &mut self.rng,
                 sites: &mut self.engine_sites,
             };
-            crate::engine_rng::set_object_shape(
-                o,
-                headers,
-                i32::from(def.destroyed_sequence),
-                0x100,
-                0xf,
-                &mut rng,
-            )?;
-            o.flags &= !0x400;
-            o.kind = 0;
+            set_scenery_destroyed_shape(&mut self.engine, &mut rng, i, def.destroyed_sequence)?;
             self.combat.flight.scenery.retain(|c| c.object != index);
             return self.scenery_group(tick, i, def.destroyed_group, magnitude, point);
         }
@@ -107,30 +74,13 @@ impl Simulation {
             w.scenery[i].deleted = true;
             w.free_objects.insert(index);
             if def.flags & 0x80 != 0 {
-                let ((x0, x1), (y0, y1)) = w.cells.unmark_scenery(x, y, radius);
-                let marks: Vec<(i32, i32, i16)> = (0..w.scenery.len())
-                    .filter(|&j| {
-                        let sc = &w.scenery[j];
-                        let (cx, cy) = (sc.position.0 >> 9, sc.position.1 >> 9);
-                        !sc.deleted
-                            && sc.object.kind == 1
-                            && sc.scenery_flags & 0x80 != 0
-                            && (x0..=x1).contains(&cx)
-                            && (y0..=y1).contains(&cy)
-                    })
-                    .filter_map(|j| {
-                        let d = self
-                            .combat
-                            .flight
-                            .scenery_damage
-                            .get(&w.scenery[j].object.index)?;
-                        let r = scenery_mark_radius(w, j, d.largest_scale);
-                        Some((w.scenery[j].position.0, w.scenery[j].position.1, r))
-                    })
-                    .collect();
-                for (x, y, r) in marks {
-                    w.cells.mark_scenery(x, y, r);
-                }
+                unmark_and_remark_scenery_cells(
+                    w,
+                    x,
+                    y,
+                    radius,
+                    &self.combat.flight.scenery_damage,
+                );
                 self.engine_terrain = Some((*w.cells).clone());
             }
         }
@@ -263,51 +213,26 @@ impl Simulation {
         hit: &ObjectHit,
     ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let damage = hit.damage;
-        let mut amount = i32::from(damage.damage_lower_bound as u16);
-        if damage.damage_delta > 0 {
-            self.engine_sites.add(hit.site, 1);
-            crate::engine_rng::log_draw(hit.site, self.rng.state);
-            amount += ((u32::from(self.rng.next_u16()) * damage.damage_delta as u32) >> 16) as i32;
-        }
-        let mut amount = i32::from(amount as i16);
-        if let Some(f) = hit.info.map(|i| f32::from_bits(i.factor_bits))
-            && amount != 0
-            && f != 0.0
-            && (self.engine.formation_globals.gameplay_version > game_options::GAMEPLAY_1_3)
-        {
-            let v = amount as f32 * f;
-            amount = if v.abs() < 2_147_483_648.0 {
-                i32::from(v as i32 as i16)
-            } else {
-                0
+        let gameplay_version = self.engine.formation_globals.gameplay_version;
+        let computed = {
+            let mut rng = crate::engine_rng::EngineRng {
+                rng: &mut self.rng,
+                sites: &mut self.engine_sites,
             };
-        }
-        let mut scale = hit.scale;
-        if damage.flags & 1 != 0 {
-            let Some(info) = hit.info else {
-                self.combat.flight.reports.push((
-                    tick,
-                    Unmodelled::new(
-                        draw_site::EXPLOSION_VELOCITY_SCALE,
-                        "explosion scaled by the velocity, no info",
-                    ),
-                ));
-                return Ok(None);
-            };
-            scale = velocity_scale(info.velocity, scale);
-        }
-        let amount = i32::from(((amount * i32::from(scale)) >> 8) as i16);
-        let magnitude = if damage.flags & 0x1000 != 0 {
-            0
-        } else {
-            i32::from(((i32::from(damage.word_0e) * amount) >> 12) as i16).min(0x100)
+            match compute_object_hit(hit, gameplay_version, &mut rng) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.combat.flight.reports.push((tick, e));
+                    return Ok(None);
+                }
+            }
         };
         let (definition, owner, point, info) = (hit.definition, hit.owner, hit.point, hit.info);
         let impulse = ProjectileImpulse {
             damage: &damage,
             info,
-            amount,
-            magnitude,
+            amount: computed.amount,
+            magnitude: computed.magnitude,
             point,
         };
         match object {
@@ -326,19 +251,7 @@ impl Simulation {
                         .monster_index_by_identifier(unit as u16)
                         .is_some())
                 {
-                    let mut h = crate::engine_damage::DamageInfo::new(
-                        info.unit,
-                        info.attacker,
-                        info.attacker_id,
-                    );
-                    h.point = point;
-                    h.velocity = info.velocity;
-                    h.flags = info.flags;
-                    h.mana = info.mana;
-                    h.factor = f32::from_bits(info.factor_bits);
-                    h.scale = scale;
-                    h.amount = amount as i16;
-                    h.magnitude = magnitude as i16;
+                    let h = explosion_damage_info(info, point, computed);
                     return self.engine_explosion_hit(tick, unit, owner, definition, &damage, h);
                 }
                 self.accelerate_monster(
@@ -348,7 +261,7 @@ impl Simulation {
                         attacker: owner,
                         definition,
                         damage: &damage,
-                        amount,
+                        amount: computed.amount,
                         point,
                     },
                 );
@@ -361,14 +274,7 @@ impl Simulation {
         &self,
         definition: FourCC,
     ) -> Result<mandrake_tag::object::ObjectPhysics, Unmodelled> {
-        (self.engine.catalog.flights.get(&definition))
-            .map(|f| f.physics)
-            .ok_or_else(|| {
-                Unmodelled::new(
-                    draw_site::PROJECTILE_OBJECT_MISSING,
-                    format!("proj {definition} (or its obje) not loaded"),
-                )
-            })
+        projectile_obje_from(&self.engine.catalog, definition)
     }
 
     pub(super) fn damage_projectile_object(
@@ -586,40 +492,8 @@ impl Simulation {
             }
             _ => return Ok(None),
         };
-        let desc = crate::projectile_groups::ProjectileDescriptor {
-            definition,
-            flags: if old.shading_slot == 1 { 6 } else { 0 },
-            position,
-            velocity: old.velocity,
-            facing,
-            elevation,
-            word_1c: 0x100,
-            owner_monster: -1,
-            parent: -1,
-            owner_object: old.index,
-            target: -1,
-            target_point: [0; 3],
-        };
-        let source = crate::projectile_groups::ObjectSnapshot {
-            index: old.index,
-            position,
-            velocity: old.velocity,
-            facing,
-            elevation,
-            radius: 0,
-            bottom: 0,
-            top: 0,
-            kind: 4,
-            owner: old.owner,
-            collection: old.collection,
-            sequence: old.sequence,
-            frame: old.frame,
-            view: old.view,
-            shading: old.permutation,
-            shading_slot: old.shading_slot,
-            core: old.core,
-            colour_row: old.colour_row,
-        };
+        let (desc, source) =
+            wake_descriptor_and_source(definition, &old, position, facing, elevation);
         let made = crate::projectile_groups::new_projectile(
             &mut crate::projectile_groups::SimSpawn {
                 sim: self,
@@ -654,26 +528,13 @@ impl Simulation {
         if self.combat.flight.area_scans > 0 {
             self.combat.flight.relinked.push((old.index, link));
         }
-        let mut freed = None;
-        if let Some(p) = self
+        let freed = self
             .combat
             .flight
             .flights
             .iter_mut()
             .find(|p| p.index == record)
-        {
-            p.record_0a = unit;
-            p.record_36 = record_36;
-            p.record_flags |= u16::from(flags_3d & 0xe0);
-            p.woken = true;
-            p.cell_link = link;
-            if let Some(s) = p.shape.as_mut() {
-                s.flags |= old.flags & 0x410_0400;
-                freed = Some(s.index);
-                s.index = old.index;
-                s.identifier = old.identifier;
-            }
-        }
+            .and_then(|p| finish_woken_projectile(p, &old, unit, record_36, flags_3d, link));
         if let Some(f) = freed {
             self.engine.free_objects.insert(f);
         }
@@ -769,44 +630,23 @@ impl Simulation {
         if obje.flags & 0x80 == 0
             && let Some(p) = self.combat.flight.flights.iter_mut().find(|p| p.index == r)
         {
-            let from = [p.object.x, p.object.y, p.object.z];
-            let v = crate::projectile_groups::line_segment_to_vector(
-                from,
-                [point[0], point[1], point[2] - 0x80],
-                magnitude,
-            );
-            p.object.vx = p.object.vx.wrapping_add(v[0]);
-            p.object.vy = p.object.vy.wrapping_add(v[1]);
-            p.object.vz = p.object.vz.wrapping_add(v[2]);
-            if p.object.shape_flags & crate::projectiles::OBJECT_AT_REST != 0 && p.object.vz < 0 {
-                p.object.vz = p.object.vz.wrapping_neg();
-            }
-            p.object.shape_flags &= !0x110;
-            if let Some(s) = p.shape.as_mut() {
-                s.flags &= !0x110;
-            }
+            apply_projectile_impulse(p, point, magnitude);
         }
         let destroyed =
             self.damage_projectile_object(VictimObject::Flight(id), damage, amount, None)?;
-        let shatter = self.engine.catalog.projectiles.get(&definition).map(|d| {
-            (
-                d.raw.get(0xdf) == Some(&1),
-                d.word(0x64),
-                d.word(0x66) as u16,
-            )
-        });
-        let shatters = !destroyed
-            && shatter.is_some_and(|(flag, limit, _)| flag && magnitude > i32::from(limit))
-            && {
-                let threshold = shatter.map_or(0, |(_, _, t)| t);
-                self.engine_sites
-                    .add(crate::projectiles::FREQUENCY_DRAW_SITE, 1);
-                crate::engine_rng::log_draw(
-                    crate::projectiles::FREQUENCY_DRAW_SITE,
-                    self.rng.state,
-                );
-                crate::combat::frequency_corrected(&mut self.rng, threshold, 0x6b8)
+        let shatters = {
+            let mut rng = crate::engine_rng::EngineRng {
+                rng: &mut self.rng,
+                sites: &mut self.engine_sites,
             };
+            projectile_shatters(
+                &self.engine.catalog,
+                definition,
+                destroyed,
+                magnitude,
+                &mut rng,
+            )
+        };
         if destroyed || shatters {
             return self.detonate_by_damage(tick, r, point, magnitude);
         }

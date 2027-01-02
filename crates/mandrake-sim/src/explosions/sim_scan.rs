@@ -458,10 +458,7 @@ impl Simulation {
         mask: u32,
         owner: u32,
     ) -> bool {
-        if o.flags & 0x10_0000 != 0 && damage.damage_type == 9 {
-            return false;
-        }
-        if o.flags & 0x8200 != 0 || mask & (1 << o.kind) == 0 {
+        if !in_scan_flags(o.flags, o.kind, damage, mask) {
             return false;
         }
         !(damage.flags & 0x2000 != 0 && o.object == VictimObject::Unit(owner))
@@ -481,14 +478,13 @@ impl Simulation {
     ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let info = self.combat.flight.detonating.take();
         let source = info.and_then(|n| n.source);
-        let mut r = i32::from(damage.radius_lower_bound as u16);
-        if damage.radius_delta > 0 {
-            self.engine_sites.add(draw_site::AREA_DAMAGE_RADIUS, 1);
-            crate::engine_rng::log_draw(draw_site::AREA_DAMAGE_RADIUS, self.rng.state);
-            r += ((u32::from(self.rng.next_u16()) * damage.radius_delta as u32) >> 16) as i32;
-        }
-        let r = i32::from(r as i16);
-        let radius = r.clamp(0, 0x1000);
+        let (r, radius) = {
+            let mut rng = crate::engine_rng::EngineRng {
+                rng: &mut self.rng,
+                sites: &mut self.engine_sites,
+            };
+            roll_damage_radius(&damage, draw_site::AREA_DAMAGE_RADIUS, &mut rng)
+        };
         let mask = if damage.damage_type == 10 { 4 } else { 0x5e };
         let ((x0, x1), (y0, y1)) = scan_cells(point, r, self.mesh_cells());
         let mut started = None;
@@ -496,7 +492,7 @@ impl Simulation {
             return Ok(None);
         }
         self.combat.flight.area_scans += 1;
-        let mut objects = AreaObjects::new((x0, x1), (y0, y1));
+        let mut objects = AreaGrid::new((x0, x1), (y0, y1));
         let scan = AreaScanCtx {
             definition,
             damage: &damage,
@@ -528,7 +524,7 @@ impl Simulation {
         source: Option<crate::explosions::ExplosionSource>,
         scan: &AreaScanCtx<'_>,
         started: &mut Option<Option<FourCC>>,
-        objects: &mut AreaObjects,
+        objects: &mut AreaGrid<ScanObject>,
     ) -> Result<(), Unmodelled> {
         let AreaScanCtx {
             definition,
@@ -540,28 +536,47 @@ impl Simulation {
             mask,
         } = *scan;
         let damage = *damage;
-        let read = |sim: &Self, objects: &mut AreaObjects, below: u64| -> Vec<ScanObject> {
-            let slice = objects.cell(sim, source, x, y);
-            let cell: Vec<ScanObject> = if below == u64::MAX {
-                slice.to_vec()
-            } else {
-                slice.iter().filter(|o| o.link < below).copied().collect()
+        let read =
+            |sim: &Self, objects: &mut AreaGrid<ScanObject>, below: u64| -> Vec<ScanObject> {
+                let slice = objects.cell(x, y, |x_range, y_range, out| {
+                    sim.scan_objects_into(
+                        source,
+                        ScanScope::Cells {
+                            x: x_range,
+                            y: y_range,
+                        },
+                        out,
+                    );
+                });
+                let cell: Vec<ScanObject> = if below == u64::MAX {
+                    slice.to_vec()
+                } else {
+                    slice.iter().filter(|o| o.link < below).copied().collect()
+                };
+                #[cfg(feature = "identity-checks")]
+                {
+                    let mut expected: Vec<ScanObject> = sim
+                        .scan_objects(source, ScanScope::Cell(x, y))
+                        .into_iter()
+                        .filter(|o| {
+                            o.position[0] >> 9 == x && o.position[1] >> 9 == y && o.link < below
+                        })
+                        .collect();
+                    expected.sort_by_key(|o| std::cmp::Reverse(o.link));
+                    assert_eq!(cell, expected);
+                }
+                cell
             };
-            #[cfg(feature = "identity-checks")]
-            {
-                let mut expected: Vec<ScanObject> = sim
-                    .scan_objects(source, ScanScope::Cell(x, y))
-                    .into_iter()
-                    .filter(|o| {
-                        o.position[0] >> 9 == x && o.position[1] >> 9 == y && o.link < below
-                    })
-                    .collect();
-                expected.sort_by_key(|o| std::cmp::Reverse(o.link));
-                assert_eq!(cell, expected);
-            }
-            cell
-        };
-        let first_slice = objects.cell(self, source, x, y);
+        let first_slice = objects.cell(x, y, |x_range, y_range, out| {
+            self.scan_objects_into(
+                source,
+                ScanScope::Cells {
+                    x: x_range,
+                    y: y_range,
+                },
+                out,
+            );
+        });
         if first_slice.is_empty() {
             return Ok(());
         }
@@ -623,45 +638,30 @@ impl Simulation {
         owner: u32,
         point: [i32; 3],
     ) -> Result<usize, Unmodelled> {
-        if self.combat.explosions.len() >= 0x40
-            && let Some(k) =
-                eviction_choice(self.combat.explosions.iter().map(|e| (e.reach, e.radius)))
-        {
-            self.combat.explosions.remove(k);
-        }
-        let slot = (0..0x40i16)
-            .find(|s| self.combat.explosions.iter().all(|e| e.slot != *s))
-            .unwrap_or(0);
-        let mut r = i32::from(damage.radius_lower_bound as u16);
-        if damage.radius_delta > 0 {
-            self.engine_sites
-                .add(draw_site::DELAYED_EXPLOSION_RADIUS, 1);
-            crate::engine_rng::log_draw(draw_site::DELAYED_EXPLOSION_RADIUS, self.rng.state);
-            r += ((u32::from(self.rng.next_u16()) * damage.radius_delta as u32) >> 16) as i32;
-        }
-        let r = i32::from(r as i16);
-        let radius = r.clamp(0, 0x1000) as i16;
         let info = self.combat.flight.detonating.take();
         let source = info.and_then(|n| n.source);
-        let ((x0, x1), (y0, y1)) = scan_cells(point, r, self.mesh_cells());
-        let at = self
-            .combat
-            .explosions
-            .iter()
-            .position(|e| e.slot > slot)
-            .unwrap_or(self.combat.explosions.len());
-        let mut record = Explosion {
-            definition,
-            damage,
-            reach: 0,
-            radius,
-            victims: Vec::new(),
-            owner,
-            point,
-            created: tick,
-            info,
-            slot,
-            updating: false,
+        let mesh_cells = self.mesh_cells();
+        let PreparedExplosion {
+            at,
+            mut record,
+            x: (x0, x1),
+            y: (y0, y1),
+        } = {
+            let mut rng = crate::engine_rng::EngineRng {
+                rng: &mut self.rng,
+                sites: &mut self.engine_sites,
+            };
+            prepare_delayed_explosion(
+                &mut self.combat.explosions,
+                &mut rng,
+                definition,
+                damage,
+                owner,
+                point,
+                tick,
+                info,
+                mesh_cells,
+            )
         };
         if x1 <= x0 {
             record.radius = 0;
@@ -676,40 +676,10 @@ impl Simulation {
                 y: (y0, y1),
             },
         );
-        objects.sort_by_key(|o| {
-            (
-                o.position[1] >> 9,
-                o.position[0] >> 9,
-                std::cmp::Reverse(o.link),
-            )
+        let radius = record.radius;
+        populate_delayed_victims(&mut record, &mut objects, point, radius, |o| {
+            Self::in_scan(o, &damage, 0x5e, owner)
         });
-        let mut next = 0;
-        for o in &objects {
-            if o.undamaged || !Self::in_scan(o, &damage, 0x5e, owner) {
-                continue;
-            }
-            let d = distance3d(point, o.position);
-            if d < i32::from(radius) {
-                push_victim(
-                    &mut record.victims,
-                    &mut next,
-                    Victim {
-                        object: o.object,
-                        index: o.index,
-                        identifier: o.identifier,
-                        kind: o.kind,
-                        distance: d as i16,
-                    },
-                    o.flags,
-                    |v| {
-                        objects
-                            .iter()
-                            .rfind(|o| o.index == v.index)
-                            .map_or(0, |o| o.flags)
-                    },
-                );
-            }
-        }
         let n = record.victims.len();
         self.combat.explosions.insert(at, record);
         Ok(n)

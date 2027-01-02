@@ -1319,14 +1319,12 @@ pub(crate) fn detonate_engine_record_at(
     if p.record_flags & 2 != 0 && proj_flags & 0xa000 == 0 {
         return Ok(());
     }
-    let r = rng.draw(crate::projectiles::FREQUENCY_DRAW_SITE);
-    let threshold = impact_frequency;
-    let replaced = if crate::combat::MINIMUM_GAMEPLAY_VERSION <= 0x6b8 {
-        r <= threshold
-    } else {
-        r < threshold || (crate::combat::MINIMUM_GAMEPLAY_VERSION > 0x70d && threshold > 0xfffe)
-    };
-    if replaced {
+    if crate::explosions::frequency_corrected_engine(
+        rng,
+        crate::projectiles::FREQUENCY_DRAW_SITE,
+        impact_frequency,
+        0x6b8,
+    ) {
         replace_engine_record(world, rng, index, group_0, projectile_5c, raw_90)?;
         delete_engine_record(world, index);
         return Ok(());

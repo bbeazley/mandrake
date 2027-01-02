@@ -62,7 +62,8 @@ Runs on x86_64, aarch64 and wasm32 with the same results (see "Floating point" b
 `mandrake_sim::Angle` is an alias for `Angle512`, used by the simplified unit layer
 (`entities::UnitEntity::facing`). The ported engine code does not use `Angle512`: it uses the
 original engine's 16-bit angles (`0x10000` per turn) and its 1024-entry trigonometry tables with
-magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Floating point").
+magnitude `1 << 14`, provided as baked constants by `mandrake_math::engine` (and re-exported by
+`mandrake_sim::engine_move`).
 
 ## Module map
 
@@ -76,7 +77,7 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 | `players` | `GameSetup`, players and teams at map load, `SoloGame`, `set_random_seed`, game option constants |
 | `gameplay` | The gameplay version (`GAMEPLAY_1_8_3`, `GAMEPLAY_1_8_4` / `0x731`, `GAMEPLAY_1_8_5`), `compute_gameplay_version`, `replay_clamp` |
 | `entities` | `UnitEntity` (the simplified per-unit view the client draws), `UnitState`, deterministic hashers for maps keyed by unit id or tag id |
-| `engine_move` | The monster movement model `EngineMover`, movement definitions, modes, the 1024-entry trig tables |
+| `engine_move` | The monster movement model `EngineMover`, movement definitions, modes (re-exports `mandrake_math::engine`'s trig tables and helpers) |
 | `passability` | Mesh cell terrain types and flags (`MeshCells`), the impassable masks, `move_monster` |
 | `pathfinding` | Path planning: `new_path`, the best-first `search`, `adjust_path_destination_for_obstacles` |
 | `collide` | Object collisions during a monster's step and the walker's reactions |
@@ -99,7 +100,6 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 | `connectors` | Walls between scenery posts, taken down when a post is gone |
 | `carried_objects/` | Split across `mod.rs`, `morph.rs`, `pickup.rs`, `launch_and_lifecycle.rs`, `inventory_cmds.rs`: giving a monster an object, artifact morphs, pick-ups, inventories (`Inventory` / `InventoryDrop` / `InventoryPrev` / `InventoryNext`), artifacts |
 | `artifact_order` | `LoadOrder { artifacts, projectiles }`: the order of artifact and projectile definitions as the map load reaches them |
-| `tutorial_heal` (private) | Tutorial-specific healing rule |
 | `flags` | Flags and goals of the multiplayer game types (capture the flag, Rugby goal-crossing scoring, and similar) |
 | `ally` | The 16x16 alliance matrix and its changes |
 | `map_actions/` | Split across `map_actions.rs` and `map_actions/{ambient,effects,goal,group_actions,invisible,knot,lock,math,orders,platoon,query_units,scoring,test_units,unit_control,visibility}.rs`: the map-action script interpreter (`MapActions`, `MapAction`) covering all 62/62 Myth II 1.8.5 registered map-action procedures |
@@ -618,11 +618,11 @@ client's `--film-report` and the replay tools write it out.
 
 Floats are allowed only where every target gives the same bits. IEEE add, subtract, multiply,
 divide, `sqrt`, `floor`/`trunc` and Rust `as` casts are identical on x86_64, aarch64 and wasm32.
-C-library functions are not guaranteed to be, and the simulation uses them in three places only:
+C-library functions are not guaranteed to be, and the simulation uses them in two places only
+(the 1024-entry trig tables in `mandrake_math::engine` are baked constants and use no `libm` calls):
 
 | Where | Call | What the simulation keeps |
 |---|---|---|
-| `engine_move::table_sin_cos` (for `engine_move::trig_tables`) | `sin`, `cos` of `i * TAU / 1024` | `trunc(x * 16384 + 0.5)` table entries |
 | `particles::transition_cos` | `cos` of an `f32` in `0..=pi` | the particle intensity steps |
 | `mandrake_tag::model_hit::build_rotation_matrix` | `sin_cos` of a 16-bit angle | `trunc(x * 16384)` matrix words |
 

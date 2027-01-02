@@ -96,15 +96,80 @@ impl ScanScope {
     }
 }
 
-pub(super) struct AreaObjects {
+pub(super) trait ScanEntry {
+    fn position(&self) -> [i32; 3];
+    fn link(&self) -> u64;
+    fn index(&self) -> i32;
+    fn identifier(&self) -> i16;
+    fn kind(&self) -> u8;
+    fn flags(&self) -> u32;
+    fn undamaged(&self) -> bool;
+    fn victim_object(&self) -> VictimObject;
+}
+
+impl ScanEntry for ScanObject {
+    fn position(&self) -> [i32; 3] {
+        self.position
+    }
+    fn link(&self) -> u64 {
+        self.link
+    }
+    fn index(&self) -> i32 {
+        self.index
+    }
+    fn identifier(&self) -> i16 {
+        self.identifier
+    }
+    fn kind(&self) -> u8 {
+        self.kind
+    }
+    fn flags(&self) -> u32 {
+        self.flags
+    }
+    fn undamaged(&self) -> bool {
+        self.undamaged
+    }
+    fn victim_object(&self) -> VictimObject {
+        self.object
+    }
+}
+
+impl ScanEntry for EngineScanObject {
+    fn position(&self) -> [i32; 3] {
+        self.position
+    }
+    fn link(&self) -> u64 {
+        self.link
+    }
+    fn index(&self) -> i32 {
+        self.index
+    }
+    fn identifier(&self) -> i16 {
+        self.identifier
+    }
+    fn kind(&self) -> u8 {
+        self.kind
+    }
+    fn flags(&self) -> u32 {
+        self.flags
+    }
+    fn undamaged(&self) -> bool {
+        self.undamaged
+    }
+    fn victim_object(&self) -> VictimObject {
+        self.victim_object
+    }
+}
+
+pub(super) struct AreaGrid<T> {
     pub(super) x: (i32, i32),
     pub(super) y: (i32, i32),
     pub(super) built: bool,
-    pub(super) items: Vec<ScanObject>,
+    pub(super) items: Vec<T>,
     pub(super) offsets: Vec<u32>,
 }
 
-impl AreaObjects {
+impl<T: ScanEntry> AreaGrid<T> {
     pub(super) fn new(x: (i32, i32), y: (i32, i32)) -> Self {
         Self {
             x,
@@ -121,32 +186,26 @@ impl AreaObjects {
 
     pub(super) fn cell(
         &mut self,
-        sim: &Simulation,
-        source: Option<ExplosionSource>,
         x: i32,
         y: i32,
-    ) -> &[ScanObject] {
+        populate: impl FnOnce((i32, i32), (i32, i32), &mut Vec<T>),
+    ) -> &[T] {
         let ((x0, x1), (y0, y1)) = (self.x, self.y);
         let width = (x1 - x0) as usize;
         let at = |cx: i32, cy: i32| (cy - y0) as usize * width + (cx - x0) as usize;
         if !self.built {
             let cell_count = width * (y1 - y0 + 1) as usize;
-            let scope = ScanScope::Cells {
-                x: (x0, x1),
-                y: (y0, y1),
-            };
             self.items.clear();
-            sim.scan_objects_into(source, scope, &mut self.items);
+            populate((x0, x1), (y0, y1), &mut self.items);
             self.items.sort_by_key(|o| {
-                (
-                    at(o.position[0] >> 9, o.position[1] >> 9),
-                    std::cmp::Reverse(o.link),
-                )
+                let pos = o.position();
+                (at(pos[0] >> 9, pos[1] >> 9), std::cmp::Reverse(o.link()))
             });
             self.offsets.clear();
             self.offsets.resize(cell_count + 1, 0);
             for o in &self.items {
-                self.offsets[at(o.position[0] >> 9, o.position[1] >> 9) + 1] += 1;
+                let pos = o.position();
+                self.offsets[at(pos[0] >> 9, pos[1] >> 9) + 1] += 1;
             }
             for k in 0..cell_count {
                 self.offsets[k + 1] += self.offsets[k];
@@ -158,64 +217,410 @@ impl AreaObjects {
     }
 }
 
-pub(super) struct EngineAreaObjects {
-    pub(super) x: (i32, i32),
-    pub(super) y: (i32, i32),
-    pub(super) built: bool,
-    pub(super) items: Vec<EngineScanObject>,
-    pub(super) offsets: Vec<u32>,
+pub(crate) fn frequency_corrected_engine(
+    rng: &mut crate::engine_rng::EngineRng,
+    site: u32,
+    threshold: u16,
+    version_cut: u32,
+) -> bool {
+    rng.sites.add(site, 1);
+    crate::engine_rng::log_draw(site, rng.rng.state);
+    crate::combat::frequency_corrected(rng.rng, threshold, version_cut)
 }
 
-impl EngineAreaObjects {
-    pub(super) fn new(x: (i32, i32), y: (i32, i32)) -> Self {
-        Self {
-            x,
-            y,
-            built: false,
-            items: Vec::new(),
-            offsets: Vec::new(),
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ComputedHit {
+    pub(super) scale: i16,
+    pub(super) amount: i32,
+    pub(super) magnitude: i32,
+}
+
+pub(super) fn compute_object_hit(
+    hit: &ObjectHit,
+    gameplay_version: i32,
+    rng: &mut crate::engine_rng::EngineRng,
+) -> Result<ComputedHit, Unmodelled> {
+    let damage = hit.damage;
+    let mut amount = i32::from(damage.damage_lower_bound as u16);
+    if damage.damage_delta > 0 {
+        amount += ((u32::from(rng.draw(hit.site)) * damage.damage_delta as u32) >> 16) as i32;
+    }
+    let mut amount = i32::from(amount as i16);
+    if let Some(f) = hit.info.map(|i| f32::from_bits(i.factor_bits))
+        && amount != 0
+        && f != 0.0
+        && gameplay_version > game_options::GAMEPLAY_1_3
+    {
+        let v = amount as f32 * f;
+        amount = if v.abs() < 2_147_483_648.0 {
+            i32::from(v as i32 as i16)
+        } else {
+            0
+        };
+    }
+    let mut scale = hit.scale;
+    if damage.flags & 1 != 0 {
+        let Some(info) = hit.info else {
+            return Err(Unmodelled::new(
+                draw_site::EXPLOSION_VELOCITY_SCALE,
+                "explosion scaled by the velocity, no info",
+            ));
+        };
+        scale = velocity_scale(info.velocity, scale);
+    }
+    let amount = i32::from(((amount * i32::from(scale)) >> 8) as i16);
+    let magnitude = if damage.flags & 0x1000 != 0 {
+        0
+    } else {
+        i32::from(((i32::from(damage.word_0e) * amount) >> 12) as i16).min(0x100)
+    };
+    Ok(ComputedHit {
+        scale,
+        amount,
+        magnitude,
+    })
+}
+
+pub(super) fn explosion_damage_info(
+    info: ExplosionInfo,
+    point: [i32; 3],
+    computed: ComputedHit,
+) -> crate::engine_damage::DamageInfo {
+    let mut h = crate::engine_damage::DamageInfo::new(info.unit, info.attacker, info.attacker_id);
+    h.point = point;
+    h.velocity = info.velocity;
+    h.flags = info.flags;
+    h.mana = info.mana;
+    h.factor = f32::from_bits(info.factor_bits);
+    h.scale = computed.scale;
+    h.amount = computed.amount as i16;
+    h.magnitude = computed.magnitude as i16;
+    h
+}
+
+pub(super) fn roll_damage_radius(
+    damage: &DamageDefinition,
+    site: u32,
+    rng: &mut crate::engine_rng::EngineRng,
+) -> (i32, i32) {
+    let mut r = i32::from(damage.radius_lower_bound as u16);
+    if damage.radius_delta > 0 {
+        r += ((u32::from(rng.draw(site)) * damage.radius_delta as u32) >> 16) as i32;
+    }
+    let r = i32::from(r as i16);
+    (r, r.clamp(0, 0x1000))
+}
+
+pub(super) fn in_scan_flags(flags: u32, kind: u8, damage: &DamageDefinition, mask: u32) -> bool {
+    if flags & 0x10_0000 != 0 && damage.damage_type == 9 {
+        return false;
+    }
+    !(flags & 0x8200 != 0 || mask & (1 << kind) == 0)
+}
+
+pub(super) struct PreparedExplosion {
+    pub(super) at: usize,
+    pub(super) record: Explosion,
+    pub(super) x: (i32, i32),
+    pub(super) y: (i32, i32),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_delayed_explosion(
+    explosions: &mut Vec<Explosion>,
+    rng: &mut crate::engine_rng::EngineRng,
+    definition: FourCC,
+    damage: DamageDefinition,
+    owner: u32,
+    point: [i32; 3],
+    created: u32,
+    info: Option<ExplosionInfo>,
+    mesh_cells: (i32, i32),
+) -> PreparedExplosion {
+    if explosions.len() >= 0x40
+        && let Some(k) = eviction_choice(explosions.iter().map(|e| (e.reach, e.radius)))
+    {
+        explosions.remove(k);
+    }
+    let slot = (0..0x40i16)
+        .find(|s| explosions.iter().all(|e| e.slot != *s))
+        .unwrap_or(0);
+    let (r, radius) = roll_damage_radius(&damage, draw_site::DELAYED_EXPLOSION_RADIUS, rng);
+    let radius = radius as i16;
+    let (x, y) = scan_cells(point, r, mesh_cells);
+    let at = explosions
+        .iter()
+        .position(|e| e.slot > slot)
+        .unwrap_or(explosions.len());
+    let record = Explosion {
+        definition,
+        damage,
+        reach: 0,
+        radius,
+        victims: Vec::new(),
+        owner,
+        point,
+        created,
+        info,
+        slot,
+        updating: false,
+    };
+    PreparedExplosion { at, record, x, y }
+}
+
+pub(super) fn populate_delayed_victims<T: ScanEntry>(
+    record: &mut Explosion,
+    objects: &mut [T],
+    point: [i32; 3],
+    radius: i16,
+    mut keep: impl FnMut(&T) -> bool,
+) {
+    objects.sort_by_key(|o| {
+        let pos = o.position();
+        (pos[1] >> 9, pos[0] >> 9, std::cmp::Reverse(o.link()))
+    });
+    let mut next = 0;
+    for o in objects.iter() {
+        if o.undamaged() || !keep(o) {
+            continue;
         }
-    }
-
-    pub(super) fn invalidate(&mut self) {
-        self.built = false;
-    }
-
-    pub(super) fn cell(
-        &mut self,
-        world: &crate::engine_rng::EngineWorld,
-        x: i32,
-        y: i32,
-    ) -> &[EngineScanObject] {
-        let ((x0, x1), (y0, y1)) = (self.x, self.y);
-        let width = (x1 - x0) as usize;
-        let at = |cx: i32, cy: i32| (cy - y0) as usize * width + (cx - x0) as usize;
-        if !self.built {
-            let cell_count = width * (y1 - y0 + 1) as usize;
-            self.items.clear();
-            world.scan_objects_engine_into(
-                |cx, cy| (x0..x1).contains(&cx) && (y0..=y1).contains(&cy),
-                None,
-                &mut self.items,
+        let d = distance3d(point, o.position());
+        if d < i32::from(radius) {
+            push_victim(
+                &mut record.victims,
+                &mut next,
+                Victim {
+                    object: o.victim_object(),
+                    index: o.index(),
+                    identifier: o.identifier(),
+                    kind: o.kind(),
+                    distance: d as i16,
+                },
+                o.flags(),
+                |v| {
+                    objects
+                        .iter()
+                        .rfind(|o| o.index() == v.index)
+                        .map_or(0, |o| o.flags())
+                },
             );
-            self.items.sort_by_key(|o| {
-                (
-                    at(o.position[0] >> 9, o.position[1] >> 9),
-                    std::cmp::Reverse(o.link),
-                )
-            });
-            self.offsets.clear();
-            self.offsets.resize(cell_count + 1, 0);
-            for o in &self.items {
-                self.offsets[at(o.position[0] >> 9, o.position[1] >> 9) + 1] += 1;
-            }
-            for k in 0..cell_count {
-                self.offsets[k + 1] += self.offsets[k];
-            }
-            self.built = true;
         }
-        let k = at(x, y);
-        &self.items[self.offsets[k] as usize..self.offsets[k + 1] as usize]
+    }
+}
+
+pub(super) fn apply_scenery_impulse(
+    w: &mut crate::engine_rng::EngineWorld,
+    i: usize,
+    magnitude: i32,
+    point: [i32; 3],
+) {
+    if let Some(c) = w.scenery_snapshot_engine(i) {
+        let to = [
+            c.position[0],
+            c.position[1],
+            c.position[2] + ((i32::from(c.bottom) + i32::from(c.top)) >> 1),
+        ];
+        let v = crate::projectile_groups::line_segment_to_vector(point, to, magnitude);
+        let o = &mut w.scenery[i].object;
+        for (a, b) in o.velocity.iter_mut().zip(v) {
+            *a = a.wrapping_add(b);
+        }
+    }
+}
+
+pub(super) fn set_scenery_destroyed_shape(
+    w: &mut crate::engine_rng::EngineWorld,
+    rng: &mut crate::engine_rng::EngineRng,
+    i: usize,
+    destroyed_sequence: i16,
+) -> Result<(), Unmodelled> {
+    let crate::engine_rng::EngineWorld {
+        scenery,
+        collections,
+        ..
+    } = w;
+    let o = &mut scenery[i].object;
+    let headers = collections
+        .get(&o.collection)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    crate::engine_rng::set_object_shape(
+        o,
+        headers,
+        i32::from(destroyed_sequence),
+        0x100,
+        0xf,
+        rng,
+    )?;
+    o.flags &= !0x400;
+    o.kind = 0;
+    Ok(())
+}
+
+pub(super) fn unmark_and_remark_scenery_cells(
+    w: &mut crate::engine_rng::EngineWorld,
+    x: i32,
+    y: i32,
+    radius: i16,
+    scenery_damage: &std::collections::BTreeMap<i32, SceneryDamage>,
+) {
+    let ((x0, x1), (y0, y1)) = w.cells.unmark_scenery(x, y, radius);
+    let marks: Vec<(i32, i32, i16)> = (0..w.scenery.len())
+        .filter(|&j| {
+            let sc = &w.scenery[j];
+            let (cx, cy) = (sc.position.0 >> 9, sc.position.1 >> 9);
+            !sc.deleted
+                && sc.object.kind == 1
+                && sc.scenery_flags & 0x80 != 0
+                && (x0..=x1).contains(&cx)
+                && (y0..=y1).contains(&cy)
+        })
+        .filter_map(|j| {
+            let d = scenery_damage.get(&w.scenery[j].object.index)?;
+            let r = scenery_mark_radius(w, j, d.largest_scale);
+            Some((w.scenery[j].position.0, w.scenery[j].position.1, r))
+        })
+        .collect();
+    for (mx, my, mr) in marks {
+        w.cells.mark_scenery(mx, my, mr);
+    }
+}
+
+pub(super) fn projectile_obje_from(
+    catalog: &crate::projectile_groups::ProjectileCatalog,
+    definition: FourCC,
+) -> Result<mandrake_tag::object::ObjectPhysics, Unmodelled> {
+    catalog
+        .flights
+        .get(&definition)
+        .map(|f| f.physics)
+        .ok_or_else(|| {
+            Unmodelled::new(
+                draw_site::PROJECTILE_OBJECT_MISSING,
+                format!("proj {definition} (or its obje) not loaded"),
+            )
+        })
+}
+
+pub(super) fn wake_descriptor_and_source(
+    definition: FourCC,
+    old: &crate::engine_rng::EngineObject,
+    position: [i32; 3],
+    facing: u16,
+    elevation: u16,
+) -> (
+    crate::projectile_groups::ProjectileDescriptor,
+    crate::projectile_groups::ObjectSnapshot,
+) {
+    let desc = crate::projectile_groups::ProjectileDescriptor {
+        definition,
+        flags: if old.shading_slot == 1 { 6 } else { 0 },
+        position,
+        velocity: old.velocity,
+        facing,
+        elevation,
+        word_1c: 0x100,
+        owner_monster: -1,
+        parent: -1,
+        owner_object: old.index,
+        target: -1,
+        target_point: [0; 3],
+    };
+    let source = crate::projectile_groups::ObjectSnapshot {
+        index: old.index,
+        position,
+        velocity: old.velocity,
+        facing,
+        elevation,
+        radius: 0,
+        bottom: 0,
+        top: 0,
+        kind: 4,
+        owner: old.owner,
+        collection: old.collection,
+        sequence: old.sequence,
+        frame: old.frame,
+        view: old.view,
+        shading: old.permutation,
+        shading_slot: old.shading_slot,
+        core: old.core,
+        colour_row: old.colour_row,
+    };
+    (desc, source)
+}
+
+pub(super) fn finish_woken_projectile(
+    p: &mut crate::projectiles::FlightProjectile,
+    old: &crate::engine_rng::EngineObject,
+    unit: crate::statistics::UnitRef,
+    record_36: i16,
+    flags_3d: u8,
+    link: u64,
+) -> Option<i32> {
+    p.record_0a = unit;
+    p.record_36 = record_36;
+    p.record_flags |= u16::from(flags_3d & 0xe0);
+    p.woken = true;
+    p.cell_link = link;
+    if let Some(s) = p.shape.as_mut() {
+        s.flags |= old.flags & 0x410_0400;
+        let freed = s.index;
+        s.index = old.index;
+        s.identifier = old.identifier;
+        Some(freed)
+    } else {
+        None
+    }
+}
+
+pub(super) fn apply_projectile_impulse(
+    p: &mut crate::projectiles::FlightProjectile,
+    point: [i32; 3],
+    magnitude: i32,
+) {
+    let from = [p.object.x, p.object.y, p.object.z];
+    let v = crate::projectile_groups::line_segment_to_vector(
+        from,
+        [point[0], point[1], point[2] - 0x80],
+        magnitude,
+    );
+    p.object.vx = p.object.vx.wrapping_add(v[0]);
+    p.object.vy = p.object.vy.wrapping_add(v[1]);
+    p.object.vz = p.object.vz.wrapping_add(v[2]);
+    if p.object.shape_flags & crate::projectiles::OBJECT_AT_REST != 0 && p.object.vz < 0 {
+        p.object.vz = p.object.vz.wrapping_neg();
+    }
+    p.object.shape_flags &= !0x110;
+    if let Some(s) = p.shape.as_mut() {
+        s.flags &= !0x110;
+    }
+}
+
+pub(super) fn projectile_shatters(
+    catalog: &crate::projectile_groups::ProjectileCatalog,
+    definition: FourCC,
+    destroyed: bool,
+    magnitude: i32,
+    rng: &mut crate::engine_rng::EngineRng,
+) -> bool {
+    if destroyed {
+        return false;
+    }
+    let shatter = catalog.projectiles.get(&definition).map(|d| {
+        (
+            d.raw.get(0xdf) == Some(&1),
+            d.word(0x64),
+            d.word(0x66) as u16,
+        )
+    });
+    shatter.is_some_and(|(flag, limit, _)| flag && magnitude > i32::from(limit)) && {
+        let threshold = shatter.map_or(0, |(_, _, t)| t);
+        frequency_corrected_engine(
+            rng,
+            crate::projectiles::FREQUENCY_DRAW_SITE,
+            threshold,
+            0x6b8,
+        )
     }
 }
 

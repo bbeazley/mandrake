@@ -1617,18 +1617,7 @@ pub fn build_world_vector3d(magnitude: i32, facing: u16, elevation: u16) -> [i16
 }
 
 pub fn isqrt(v: u32) -> i32 {
-    let v = u64::from(v);
-    let mut r = (v as f64).sqrt() as u64;
-    while r * r > v {
-        r -= 1;
-    }
-    while (r + 1) * (r + 1) <= v {
-        r += 1;
-    }
-    if v - r * r > r {
-        r += 1;
-    }
-    r as i32
+    mandrake_math::engine::isqrt(v) as i32
 }
 
 pub fn arcsine(s: i32) -> u16 {

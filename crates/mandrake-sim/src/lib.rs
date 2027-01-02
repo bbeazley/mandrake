@@ -64,7 +64,6 @@ pub mod surround_action;
 #[cfg(test)]
 #[path = "../../mandrake-common/tests/support/require_data.rs"]
 pub(crate) mod test_data;
-mod tutorial_heal;
 pub mod veterans;
 pub mod views;
 mod simulation {

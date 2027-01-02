@@ -1,6 +1,5 @@
-use std::sync::OnceLock;
-
 use mandrake_common::FourCC;
+pub use mandrake_math::engine::{TrigTables, angle_index, arctangent, distance2d, trig_tables};
 use mandrake_tag::{SequenceHeader, get_sequence};
 
 use crate::draw_site;
@@ -9,99 +8,6 @@ use crate::passability::{MeshCells, MonsterPassability, move_monster};
 
 pub const MIN_LEG: i32 = 0x54;
 pub const EDGE_MARGIN: i32 = 0x3e0;
-
-pub struct TrigTables {
-    pub cosine: [i16; 1024],
-    pub sine: [i16; 1024],
-    pub tangent: [i32; 1024],
-}
-
-pub fn table_sin_cos(i: usize) -> (f64, f64) {
-    let a = i as f64 * std::f64::consts::TAU * 0.000_976_562_5;
-    a.sin_cos()
-}
-
-pub fn trig_tables() -> &'static TrigTables {
-    static TABLES: OnceLock<TrigTables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut t = TrigTables {
-            cosine: [0; 1024],
-            sine: [0; 1024],
-            tangent: [0; 1024],
-        };
-        for i in 0..1024usize {
-            let (s, c) = match i {
-                0x000 => (0, 0x4000),
-                0x100 => (0x4000, 0),
-                0x200 => (0, -0x4000),
-                0x300 => (-0x4000, 0),
-                _ => {
-                    let (sin, cos) = table_sin_cos(i);
-                    ((sin * 16384.0 + 0.5) as i32, (cos * 16384.0 + 0.5) as i32)
-                }
-            };
-            t.sine[i] = s as i16;
-            t.cosine[i] = c as i16;
-            t.tangent[i] = match i {
-                0x200 => 0,
-                _ if c as i16 == 0 => i32::MIN,
-                _ => (i32::from(s as i16) << 14) / i32::from(c as i16),
-            };
-        }
-        t
-    })
-}
-
-pub fn angle_index(angle: u16) -> usize {
-    (angle.wrapping_add(0x20) >> 6) as usize
-}
-
-pub fn arctangent(x: i32, y: i32) -> u16 {
-    if x == 0 {
-        return if y < 0 { 0xc000 } else { 0x4000 };
-    }
-    let t = y.wrapping_shl(14) / x;
-    if t == 0 {
-        return if x < 0 { 0x8000 } else { 0 };
-    }
-    let base = if y > 0 { 0 } else { 512 } + if t < 0 { 256 } else { 0 };
-    let tab = &trig_tables().tangent[base..];
-    let (mut lo, mut count) = (1usize, 255usize);
-    while count > 0 {
-        let step = count >> 1;
-        let mid = lo + step;
-        if t > tab[mid] {
-            lo = mid + 1;
-            count -= step + 1;
-        } else {
-            count = step;
-        }
-    }
-    if lo <= 0xff && tab[lo].wrapping_sub(t) > t.wrapping_sub(tab[lo - 1]) {
-        lo -= 1;
-    }
-    (((lo + base) << 6) & 0xffff) as u16
-}
-
-pub fn distance2d(dx: i32, dy: i32) -> i32 {
-    let in_range = |v: i32| (-0x7fff..=0x7ffe).contains(&v);
-    if !in_range(dx) || !in_range(dy) {
-        return 0x7fff;
-    }
-    let s = (dx * dx) as u32 as u64 + (dy * dy) as u32 as u64;
-    let s = s as u32 as u64;
-    let mut r = (s as f64).sqrt() as u64;
-    while r * r > s {
-        r -= 1;
-    }
-    while (r + 1) * (r + 1) <= s {
-        r += 1;
-    }
-    if s - r * r > r {
-        r += 1;
-    }
-    (r as i32).min(0x7fff)
-}
 
 pub fn signed_angular_difference(from: u16, to: u16) -> i32 {
     let mut d = i32::from(to) - i32::from(from);
@@ -1423,5 +1329,15 @@ mod tests {
             [0, 1, 2, 1, 0, 1, 2],
             "flag 3 goes back and forth (0x400)"
         );
+    }
+
+    #[test]
+    fn arctangent_signed_division_overflow_does_not_panic() {
+        let a = arctangent(-1, i32::MIN >> 14);
+        assert_eq!(a, mandrake_math::engine::arctangent(-1, i32::MIN >> 14));
+        let t = trig_tables();
+        assert_eq!(t.sine, mandrake_math::engine::SINE);
+        assert_eq!(t.cosine, mandrake_math::engine::COSINE);
+        assert_eq!(t.tangent, mandrake_math::engine::TANGENT);
     }
 }
