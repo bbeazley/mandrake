@@ -8,7 +8,7 @@ use super::{
     Config, DEFAULT_MYTH2_GAME_TYPE, DEFAULT_MYTH2_MAP, DEFAULT_MYTH2_MAX_PLAYERS,
     DEFAULT_MYTH2_TIME_LIMIT_MINUTES, DEFAULT_PORT, DEFAULT_SERVER_NAME, DEFAULT_TFL_DATA_WORDS,
     DiscoveryInputs, GameConfig, MISSING_MYTH2_DATA_HELP, ResolvedConfig, RoomsConfig,
-    SERVER_TOML_NAME, ServerPluginsConfig,
+    SERVER_TOML_NAME, ServerPluginsConfig, SpectatorConfig,
 };
 
 impl Config {
@@ -83,6 +83,7 @@ impl Config {
             control: None,
             rooms: RoomsConfig::default(),
             plugins: ServerPluginsConfig::default(),
+            spectator: SpectatorConfig::default(),
         }
     }
 

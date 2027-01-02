@@ -5,7 +5,9 @@ use std::time::Instant;
 use mandrake_common::game_options::{CARRY_VETERANS, VETERANS};
 use mandrake_host::HostBotDriver;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent};
+use mandrake_net::game_kind::GameKind;
 use mandrake_net::ours::Ours;
+use mandrake_net::spectator::{SpectatorCommand, SpectatorPluginRef};
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::net_game::{FrameStep, NetLoop, PollClock, log_host_event};
 use mandrake_sim::Simulation;
@@ -20,6 +22,7 @@ use crate::server::{
     STOP_FORCED_END_KIND, STOP_FORCED_END_WAIT, Server, alone, boot, human_player_count, log_event,
     postgame_with_controller, run_postgame, should_skip_postgame_for_close, start_sim_with_m3,
 };
+use crate::spectator::SpectatorFeed;
 
 impl Server {
     pub(crate) fn play(
@@ -70,7 +73,28 @@ impl Server {
         if let Some(meta) = &mut self.metaserver {
             meta.on_sim_loaded(&sim, &game, &self.table);
         }
-        let mut net = Net::new(endpoint, clock);
+        if let Some(hub) = &self.spectator {
+            let vets = mandrake_rec::writer::initializer_block(&self.table);
+            let plugins = endpoint
+                .as_host()
+                .map(|h| {
+                    h.lobby()
+                        .description()
+                        .plugins
+                        .0
+                        .iter()
+                        .map(|p| SpectatorPluginRef {
+                            checksum: p.checksum,
+                            name: crate::stats::decode_myth2_text(&p.name),
+                            url: crate::stats::decode_myth2_text(&p.url),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            hub.begin_match(GameKind::Myth2, game.0.clone(), vets, plugins);
+        }
+        let mut spectator_ended = false;
+        let mut net = Net::new(endpoint, clock, self.spectator.as_ref().map(|h| h.feed()));
         net.core.map_loaded();
         let bot_ids = net.endpoint().bot_ids();
         let mut bot_driver = HostBotDriver::from_myth2(
@@ -223,6 +247,9 @@ impl Server {
                     if let Some(meta) = &mut self.metaserver {
                         meta.on_game_end(&sim, &game, end);
                     }
+                    if !spectator_ended && let Some(hub) = &self.spectator {
+                        hub.end_match(end);
+                    }
                 }
                 log_out_of_sync(&sim);
                 net.core.endpoint.leave();
@@ -259,6 +286,9 @@ impl Server {
                     if let Some(meta) = &mut self.metaserver {
                         meta.on_game_end(&sim, &game, end);
                     }
+                    if !spectator_ended && let Some(hub) = &self.spectator {
+                        hub.end_match(end);
+                    }
                     log_out_of_sync(&sim);
                     net.core.endpoint.leave();
                     return Ok((make_result(&sim, film, false, stop.why), Next::Leave));
@@ -274,6 +304,10 @@ impl Server {
                 film = self.write_film(&game, &mut sim, end);
                 if let Some(meta) = &mut self.metaserver {
                     meta.on_game_end(&sim, &game, end);
+                }
+                if !spectator_ended && let Some(hub) = &self.spectator {
+                    hub.end_match(end);
+                    spectator_ended = true;
                 }
                 net.core.map_over();
                 phase = PlayPhase::Barrier { deserted: false };
@@ -299,6 +333,9 @@ impl Server {
                 if let Some(meta) = &mut self.metaserver {
                     meta.on_game_end(&sim, &game, end);
                 }
+                if !spectator_ended && let Some(hub) = &self.spectator {
+                    hub.end_match(end);
+                }
                 log_out_of_sync(&sim);
                 net.core.endpoint.leave();
                 return Ok((make_result(&sim, film, true, stop.why), Next::Leave));
@@ -317,6 +354,10 @@ impl Server {
                     film = self.write_film(&game, &mut sim, end);
                     if let Some(meta) = &mut self.metaserver {
                         meta.on_game_end(&sim, &game, end);
+                    }
+                    if !spectator_ended && let Some(hub) = &self.spectator {
+                        hub.end_match(end);
+                        spectator_ended = true;
                     }
                     net.core.map_over();
                     phase = PlayPhase::Barrier { deserted };
@@ -501,10 +542,11 @@ struct Net {
     autotrades: Vec<u8>,
     /// Teams for which an automatic trade command has already been sent during planning time.
     autotraded_teams: std::collections::BTreeSet<i16>,
+    spectator: Option<SpectatorFeed>,
 }
 
 impl Net {
-    fn new(endpoint: Endpoint, clock: Instant) -> Net {
+    fn new(endpoint: Endpoint, clock: Instant, spectator: Option<SpectatorFeed>) -> Net {
         Net {
             core: NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "game"),
             gate: NetGate::new_map(),
@@ -515,6 +557,7 @@ impl Net {
             said: Vec::new(),
             autotrades: Vec::new(),
             autotraded_teams: std::collections::BTreeSet::new(),
+            spectator,
         }
     }
 
@@ -674,7 +717,21 @@ impl Net {
             (&mut self.forced_end_stamped, &mut self.forced_end_tick);
         let said = &mut self.said;
         let autotrades = &mut self.autotrades;
+        let spectator = self.spectator.as_ref();
         let (news, events) = self.core.poll_events(Some(&mut SimNet(sim)), |c| {
+            if let Some(feed) = spectator {
+                let cmd_tick = c.tick.max(0) as u32;
+                if c.kind != 0 {
+                    feed.push_command(SpectatorCommand {
+                        kind: c.kind,
+                        player: c.player,
+                        tick: cmd_tick,
+                        payload: c.payload.clone(),
+                    });
+                } else {
+                    feed.advance_tick(cmd_tick);
+                }
+            }
             if c.kind == mandrake_rec::CommandType::Chat.to_u8()
                 && c.player != 0
                 && let [_, _, text @ ..] = c.payload.as_slice()
@@ -704,6 +761,15 @@ impl Net {
         }
         self.host_events(owner, Some(sim.current_tick));
         self.core.end_poll(Some(&mut SimNet(sim)));
+        if let Some(feed) = self.spectator.as_ref() {
+            let horizon = sim
+                .net_horizon()
+                .unwrap_or(sim.current_tick)
+                .max(sim.current_tick);
+            if horizon > 0 {
+                feed.advance_tick(horizon);
+            }
+        }
         news.started
     }
 
@@ -877,7 +943,7 @@ mod tests {
         )
         .unwrap();
         let addr = host_ep.listen_addr().unwrap();
-        let mut net = Net::new(host_ep, clock);
+        let mut net = Net::new(host_ep, clock, None);
         let mut alice = Endpoint::join(addr, join_request(b"Alice"), 0).unwrap();
         let mut carol = Endpoint::join(addr, join_request(b"Carol"), 0).unwrap();
 

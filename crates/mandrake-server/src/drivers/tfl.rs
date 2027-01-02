@@ -6,7 +6,9 @@ use mandrake_common::FourCC;
 use mandrake_common::game_options::{CARRY_VETERANS, VETERANS};
 use mandrake_host::HostBotDriver;
 use mandrake_net::endpoint::{Endpoint, Event};
+use mandrake_net::game_kind::GameKind;
 use mandrake_net::player_data::PlayerData;
+use mandrake_net::spectator::SpectatorPluginRef;
 use mandrake_net::tfl::DataChecksums;
 use mandrake_rec::CommandPacket;
 use mandrake_rec::tfl::TflNewGame;
@@ -249,7 +251,11 @@ impl Server {
             .cloned()
             .context("no game description at the start")?;
         let words = mandrake_net::tfl::film_checksums(&description);
-        let mut net = MatchNet::new(endpoint, clock);
+        let mut net = MatchNet::new_with_spectator(
+            endpoint,
+            clock,
+            self.spectator.as_ref().map(|h| h.feed()),
+        );
         net.core.begin_map();
         let names: Vec<String> = game.players.iter().map(|p| p.name.clone()).collect();
         info!(
@@ -307,6 +313,23 @@ impl Server {
         );
         if let Some(meta) = &mut self.metaserver {
             meta.on_tfl_sim_loaded(&sim, &game, &lobby_players);
+        }
+        if let Some(hub) = &self.spectator {
+            let new_game_data = film(&game, words, b"", 0, &veterans, &[]);
+            let plugins = plugin_path
+                .as_deref()
+                .map(|p| {
+                    vec![SpectatorPluginRef {
+                        checksum: description.field_230,
+                        name: p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        url: String::new(),
+                    }]
+                })
+                .unwrap_or_default();
+            hub.begin_match(GameKind::Tfl, new_game_data, veterans.clone(), plugins);
         }
         let bot_ids = net.host().bot_ids();
         let bot_driver = HostBotDriver::from_tfl(

@@ -61,6 +61,10 @@ pub const DEFAULT_ROOM_EMPTY_REAP_SECS: u64 = 30;
 pub const DEFAULT_ROOM_CREATE_RATE_LIMIT: u32 = 5;
 pub const DEFAULT_SERVER_MAX_DOWNLOAD_MB: u64 = 512;
 pub const MAX_SERVER_DOWNLOAD_MB: u64 = 4096;
+pub const DEFAULT_SPECTATOR_PORT: u16 = mandrake_net::spectator::DEFAULT_SPECTATOR_PORT;
+pub const DEFAULT_SPECTATOR_MAX_CLIENTS: usize = 32;
+pub const MAX_ALLOWED_SPECTATORS: usize = 256;
+pub const MAX_SPECTATOR_DELAY_SECONDS: u32 = 300;
 pub(super) const TICKS_A_SECOND: i32 = 30;
 pub(super) const TICKS_A_MINUTE: i32 = 1800;
 pub(super) const MAX_PLANNING_TIME_SECONDS: i64 = 600;
@@ -124,8 +128,48 @@ pub struct Config {
     pub metaserver: Option<MetaserverHostConfig>,
     pub rooms: RoomsConfig,
     pub plugins: ServerPluginsConfig,
+    pub spectator: SpectatorConfig,
     /// Where a controlling program connects (`[control] bind`), on this machine only.
     pub control: Option<SocketAddr>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SpectatorConfig {
+    pub enabled: bool,
+    pub bind: SocketAddr,
+    pub password: String,
+    pub delay_seconds: u32,
+    pub max_spectators: usize,
+}
+
+impl Default for SpectatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_SPECTATOR_PORT)),
+            password: String::new(),
+            delay_seconds: 0,
+            max_spectators: DEFAULT_SPECTATOR_MAX_CLIENTS,
+        }
+    }
+}
+
+impl SpectatorConfig {
+    pub fn delay_ticks(&self) -> u32 {
+        self.delay_seconds.saturating_mul(TICKS_A_SECOND as u32)
+    }
+}
+
+impl fmt::Debug for SpectatorConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpectatorConfig")
+            .field("enabled", &self.enabled)
+            .field("bind", &self.bind)
+            .field("password", &"<redacted>")
+            .field("delay_seconds", &self.delay_seconds)
+            .field("max_spectators", &self.max_spectators)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

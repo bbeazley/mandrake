@@ -98,3 +98,16 @@ allow_peer_uploads = false
 # login = ""
 # password = ""
 # room_id = 0
+
+# Optional: out-of-band spectator relay (M2SP v1) for Myth II, TFL, and Myth III.
+# Spectators stay connected across lobby and match transitions and never consume
+# player slots or add latency to players.
+# [spectator]
+# enabled = false
+# bind = "0.0.0.0:3454"
+# # Optional spectator-only password (separate from [game] password; empty = public).
+# password = ""
+# # Anti-stream-sniping broadcast delay in seconds (0..=300).
+# delay_seconds = 0
+# # Maximum concurrent spectators (1..=256).
+# max_spectators = 32

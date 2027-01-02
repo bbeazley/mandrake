@@ -96,6 +96,7 @@ impl Server {
             .description()
             .clone();
         self.sync_host_plugins(endpoint, &desc);
+        self.sync_spectator_lobby(endpoint);
         loop {
             let now = clock.elapsed().as_millis() as u64;
             self.update_room_players(endpoint);
@@ -188,6 +189,7 @@ impl Server {
             }
             let mut meta_dirty = false;
             let mut plugins_dirty = false;
+            let mut spectator_dirty = false;
             let host = endpoint.as_host_mut().expect("a host");
             for e in host.take_events() {
                 match e {
@@ -281,6 +283,7 @@ impl Server {
                         log_host_event("", &e, None);
                     }
                     HostEvent::PlayerChanged { id } => {
+                        spectator_dirty = true;
                         if !started
                             && id != 0
                             && !host.is_bot(id)
@@ -453,6 +456,9 @@ impl Server {
                     .description()
                     .clone();
                 self.sync_host_plugins(endpoint, &updated_desc);
+            }
+            if meta_dirty || spectator_dirty {
+                self.sync_spectator_lobby(endpoint);
             }
             if let Some(meta) = &mut self.metaserver {
                 let (accepting, update) = {

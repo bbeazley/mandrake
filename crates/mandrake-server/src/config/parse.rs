@@ -11,9 +11,10 @@ use super::{
     Config, DEFAULT_DOWNLOAD_URL, DEFAULT_MAX_ROOMS, DEFAULT_PORT, DEFAULT_ROOM_CREATE_RATE_LIMIT,
     DEFAULT_ROOM_EMPTY_REAP_SECS, DEFAULT_ROOM_IDLE_TIMEOUT_SECS, DEFAULT_ROOM_PORT_END,
     DEFAULT_ROOM_PORT_START, DEFAULT_ROOMS_CONTROL_BIND, DEFAULT_SERVER_MAX_DOWNLOAD_MB,
-    DEFAULT_TFL_DATA_WORDS, GameConfig, MAX_ALLOWED_ROOMS, MAX_PLANNING_TIME_SECONDS,
-    MAX_SERVER_DOWNLOAD_MB, MetaserverHostConfig, RoomsConfig, RotationEntry, ServerPluginsConfig,
-    TableKeys, find_tfl_plugin,
+    DEFAULT_SPECTATOR_MAX_CLIENTS, DEFAULT_SPECTATOR_PORT, DEFAULT_TFL_DATA_WORDS, GameConfig,
+    MAX_ALLOWED_ROOMS, MAX_ALLOWED_SPECTATORS, MAX_PLANNING_TIME_SECONDS, MAX_SERVER_DOWNLOAD_MB,
+    MAX_SPECTATOR_DELAY_SECONDS, MetaserverHostConfig, RoomsConfig, RotationEntry,
+    ServerPluginsConfig, SpectatorConfig, TableKeys, find_tfl_plugin,
 };
 
 #[derive(Default)]
@@ -98,6 +99,61 @@ impl ServerPluginsConfig {
                 .max_download_mb
                 .unwrap_or(DEFAULT_SERVER_MAX_DOWNLOAD_MB),
             offered_plugins: parsed.offered_plugins,
+        })
+    }
+}
+
+impl SpectatorConfig {
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<Self> {
+        let mut keys = TableKeys::new(t);
+        let enabled = match keys.get("enabled") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[spectator] enabled: not true or false"))?,
+        };
+        let bind = match string(keys.get("bind"), "[spectator] bind")? {
+            None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_SPECTATOR_PORT)),
+            Some(raw) => raw
+                .trim()
+                .parse::<SocketAddr>()
+                .map_err(|e| anyhow!("[spectator] bind {raw:?}: {e}"))?,
+        };
+        let password = string(keys.get("password"), "[spectator] password")?.unwrap_or_default();
+        ensure!(
+            password.len() <= mandrake_net::spectator::MAX_PASSWORD_LEN,
+            "[spectator] password length {} exceeds maximum {}",
+            password.len(),
+            mandrake_net::spectator::MAX_PASSWORD_LEN
+        );
+        let delay_seconds = match integer(keys.get("delay_seconds"), "[spectator] delay_seconds")? {
+            None => 0,
+            Some(s) => {
+                ensure!(
+                    (0..=i64::from(MAX_SPECTATOR_DELAY_SECONDS)).contains(&s),
+                    "[spectator] delay_seconds {s}: must be 0..={MAX_SPECTATOR_DELAY_SECONDS}"
+                );
+                s as u32
+            }
+        };
+        let max_spectators =
+            match integer(keys.get("max_spectators"), "[spectator] max_spectators")? {
+                None => DEFAULT_SPECTATOR_MAX_CLIENTS,
+                Some(n) => {
+                    ensure!(
+                        (1..=MAX_ALLOWED_SPECTATORS as i64).contains(&n),
+                        "[spectator] max_spectators {n}: must be 1..={MAX_ALLOWED_SPECTATORS}"
+                    );
+                    n as usize
+                }
+            };
+        keys.finish("[spectator]")?;
+        Ok(Self {
+            enabled,
+            bind,
+            password,
+            delay_seconds,
+            max_spectators,
         })
     }
 }
@@ -442,6 +498,15 @@ impl Config {
                 ServerPluginsConfig::parse(t)?
             }
         };
+        let spectator = match root.get("spectator") {
+            None => SpectatorConfig::default(),
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[spectator] is not a table"))?;
+                SpectatorConfig::parse(t)?
+            }
+        };
         let control = match root.get("control") {
             None => None,
             Some(item) => {
@@ -492,6 +557,7 @@ impl Config {
             metaserver,
             rooms,
             plugins,
+            spectator,
             control,
         })
     }

@@ -17,6 +17,7 @@ pub mod proxy;
 pub mod rooms;
 pub mod server;
 pub mod site;
+pub mod spectator;
 pub mod stats;
 pub mod tfl_game;
 pub mod trades;

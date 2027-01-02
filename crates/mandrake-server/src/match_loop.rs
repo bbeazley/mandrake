@@ -4,6 +4,7 @@ use std::time::Instant;
 use mandrake_common::FourCC;
 use mandrake_net::endpoint::{Endpoint, Event, Host, HostEvent};
 use mandrake_net::ours::Ours;
+use mandrake_net::spectator::SpectatorCommand;
 use mandrake_rec::CommandPacket;
 use mandrake_session::net_game::{NetLoop, NetNews, NetSim, PollClock, log_host_event};
 use tracing::{info, warn};
@@ -15,6 +16,7 @@ use crate::server::{
     FRAME, GameResult, Next, Postgame, RoomSignal, Server, alone, boot, human_player_count,
     log_event, postgame_with_controller, run_postgame, should_skip_postgame_for_close,
 };
+use crate::spectator::SpectatorFeed;
 
 pub(crate) trait NetQueue {
     fn horizon(&self) -> u32;
@@ -63,14 +65,25 @@ pub(crate) struct MatchNet {
     pub(crate) core: NetLoop,
     pub(crate) host_events: Vec<HostEvent>,
     pub(crate) said: Vec<(u8, Vec<u8>)>,
+    pub(crate) spectator: Option<SpectatorFeed>,
 }
 
 impl MatchNet {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(endpoint: Endpoint, clock: Instant) -> Self {
+        Self::new_with_spectator(endpoint, clock, None)
+    }
+
+    pub(crate) fn new_with_spectator(
+        endpoint: Endpoint,
+        clock: Instant,
+        spectator: Option<SpectatorFeed>,
+    ) -> Self {
         Self {
             core: NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "game"),
             host_events: Vec::new(),
             said: Vec::new(),
+            spectator,
         }
     }
 
@@ -99,7 +112,21 @@ impl MatchNet {
     ) -> (NetNews, Vec<Event>) {
         let mut sim = Incoming { queue, tick };
         let said = &mut self.said;
+        let spectator = self.spectator.as_ref();
         let (news, events) = self.core.poll_events(Some(&mut sim), |c| {
+            if let Some(feed) = spectator {
+                let cmd_tick = c.tick.max(0) as u32;
+                if c.kind != 0 {
+                    feed.push_command(SpectatorCommand {
+                        kind: c.kind,
+                        player: c.player,
+                        tick: cmd_tick,
+                        payload: c.payload.clone(),
+                    });
+                } else {
+                    feed.advance_tick(cmd_tick);
+                }
+            }
             if c.kind == mandrake_rec::CommandType::Chat.to_u8()
                 && c.player != 0
                 && let [0, 0, text @ ..] = c.payload.as_slice()
@@ -111,6 +138,12 @@ impl MatchNet {
             self.host_events.extend(host.take_events());
         }
         self.core.end_poll(Some(&mut sim));
+        if let Some(feed) = self.spectator.as_ref() {
+            let horizon = sim.queue.horizon().max(tick);
+            if horizon > 0 {
+                feed.advance_tick(horizon);
+            }
+        }
         self.core.send_outgoing(&mut sim, Vec::new(), |_| {});
         (news, events)
     }
@@ -350,6 +383,9 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
                 );
             }
             film_path = driver.on_match_end(server, game_over && !force_stop);
+            if let Some(hub) = &server.spectator {
+                hub.end_match(driver.tick());
+            }
             net.core.map_over();
         }
         if abandon || (written && alone(&net.core.endpoint) && !net.core.ended) {

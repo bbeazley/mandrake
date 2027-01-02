@@ -7,7 +7,9 @@ use mandrake_host::HostBotDriver;
 use mandrake_m3_sim::net_game::NetGame;
 use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim};
 use mandrake_net::endpoint::{Endpoint, Event};
+use mandrake_net::game_kind::GameKind;
 use mandrake_net::player_data::PlayerData;
+use mandrake_net::spectator::SpectatorPluginRef;
 use mandrake_rec::CommandPacket;
 use mandrake_rec::m3::M3RecordingHeader;
 use mandrake_session::net_game::NetNews;
@@ -206,7 +208,11 @@ impl Server {
         lobby_players: Vec<PlayerData>,
         owner: &mut Owner,
     ) -> anyhow::Result<(GameResult, Next)> {
-        let mut net = MatchNet::new(endpoint, clock);
+        let mut net = MatchNet::new_with_spectator(
+            endpoint,
+            clock,
+            self.spectator.as_ref().map(|h| h.feed()),
+        );
         self.record_last_players(&net.core.endpoint);
         net.core.begin_map();
         let names: Vec<String> = game.players.iter().map(|p| p.name.clone()).collect();
@@ -255,6 +261,19 @@ impl Server {
         );
         if let Some(meta) = &mut self.metaserver {
             meta.on_m3_sim_loaded(&sim, &game, &lobby_players);
+        }
+        if let Some(hub) = &self.spectator {
+            let new_game_data = film(&game, "", 0, &[]).unwrap_or_default();
+            let plugins = game
+                .active_plugins
+                .iter()
+                .map(|p| SpectatorPluginRef {
+                    checksum: p.checksum,
+                    name: p.name.clone(),
+                    url: p.url.clone(),
+                })
+                .collect();
+            hub.begin_match(GameKind::Myth3, new_game_data, Vec::new(), plugins);
         }
         let bot_ids = net.host().bot_ids();
         let bot_driver = HostBotDriver::from_m3(

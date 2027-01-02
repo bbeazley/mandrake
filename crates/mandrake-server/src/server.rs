@@ -29,6 +29,7 @@ use crate::control::{self, Command, Control};
 use crate::lobby::{lobby_chat, parse_bot_chat_command};
 use crate::metaserver_host::DedicatedMetaserver;
 use crate::owner::{Owner, Policy, PolicyKind};
+use crate::spectator::SpectatorHub;
 
 pub(crate) const INITIAL_METASERVER_LOGIN_WAIT: Duration = Duration::from_secs(2);
 
@@ -67,6 +68,7 @@ pub struct Server {
     pub(crate) m3_veterans: Vec<mandrake_rec::m3::M3MonsterInitializer>,
     pub m3_in_m2_catalog: Option<Arc<M3MapsetCatalog>>,
     pub metaserver: Option<DedicatedMetaserver>,
+    pub spectator: Option<SpectatorHub>,
     pub film_prefix: Option<String>,
     pub room_signal: Option<Arc<RoomSignal>>,
     pub room_invite: Option<RoomInviteInfo>,
@@ -326,6 +328,14 @@ impl Server {
             .metaserver
             .clone()
             .map(|meta_cfg| DedicatedMetaserver::new(meta_cfg, &config.name, config.kind));
+        let spectator = if config.spectator.enabled {
+            Some(
+                SpectatorHub::start(config.spectator.clone(), config.kind, config.name.clone())
+                    .context("starting spectator relay")?,
+            )
+        } else {
+            None
+        };
         Ok(Server {
             config,
             game_dir,
@@ -344,6 +354,7 @@ impl Server {
             m3_veterans: Vec::new(),
             m3_in_m2_catalog,
             metaserver,
+            spectator,
             film_prefix: None,
             room_signal: None,
             room_invite: None,
@@ -378,6 +389,7 @@ impl Server {
             m3_veterans: Vec::new(),
             m3_in_m2_catalog: None,
             metaserver: None,
+            spectator: None,
             film_prefix: None,
             room_signal: None,
             room_invite: None,
@@ -395,6 +407,53 @@ impl Server {
             let count = human_player_count(endpoint);
             signal.active_players.store(count, Ordering::Release);
         }
+    }
+
+    pub(crate) fn sync_spectator_lobby(&self, endpoint: &Endpoint) {
+        let Some(hub) = &self.spectator else {
+            return;
+        };
+        let Some(host) = endpoint.as_host() else {
+            return;
+        };
+        let desc = host.lobby().description();
+        let decoded_map = crate::stats::decode_myth2_text(&desc.map_name);
+        let map_name = if decoded_map.is_empty() {
+            String::from_utf8_lossy(&desc.parameters.mesh).into_owned()
+        } else {
+            decoded_map
+        };
+        let kind = self.config.kind;
+        let players: Vec<mandrake_net::spectator::SpectatorLobbyPlayer> = host
+            .topology()
+            .joined()
+            .filter(|p| p.id != 0)
+            .map(|p| {
+                let name = crate::stats::decode_myth2_text(mandrake_net::player_data::until_nul(
+                    &p.data.appearance.name,
+                ));
+                let team_name = crate::stats::decode_myth2_text(
+                    mandrake_net::player_data::until_nul(&p.data.appearance.team_name),
+                );
+                let c = p.data.appearance.colors;
+                let is_bot =
+                    host.is_bot(p.id as u8) || mandrake_net::ours::is_any_bot_record(&p.data);
+                mandrake_net::spectator::SpectatorLobbyPlayer {
+                    name,
+                    team_name,
+                    primary_color: [c[0], c[1], c[2]],
+                    secondary_color: [c[4], c[5], c[6]],
+                    is_bot,
+                    ready: autohost::counts_ready(kind, p.data.ready),
+                }
+            })
+            .collect();
+        let waiting_reason = if players.iter().all(|p| p.is_bot) {
+            "Waiting for players...".to_owned()
+        } else {
+            "Waiting for match start...".to_owned()
+        };
+        hub.update_lobby(map_name, desc.parameters.game_type, players, waiting_reason);
     }
 
     pub(crate) fn sync_host_plugins(&self, endpoint: &Endpoint, description: &GameDescription) {
