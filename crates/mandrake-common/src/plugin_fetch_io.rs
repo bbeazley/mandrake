@@ -2,8 +2,9 @@
 use std::fs::{self, File};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
+use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,49 +61,20 @@ pub fn resolve_existing_ci_vfs_path(
     file_name: &str,
 ) -> String {
     let dir_clean = dir.trim_end_matches(['/', '\\']);
-    let exact = if dir_clean.is_empty() {
+    if let Some(found) = crate::fs_ci::vfs_find_ci_child_file(vfs, Path::new(dir_clean), file_name)
+    {
+        return found.to_string_lossy().into_owned();
+    }
+    if dir_clean.is_empty() {
         file_name.to_owned()
     } else {
         format!("{dir_clean}/{file_name}")
-    };
-    let mut matches: Vec<String> = Vec::new();
-    for entry in vfs.list_dir(dir_clean) {
-        if !vfs.is_file(&entry) {
-            continue;
-        }
-        let Some(base) = entry.rsplit(['/', '\\']).next() else {
-            continue;
-        };
-        if base == file_name {
-            return entry;
-        }
-        if base.eq_ignore_ascii_case(file_name) {
-            matches.push(entry);
-        }
     }
-    matches.sort();
-    matches.into_iter().next().unwrap_or(exact)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_existing_ci_path(dir: &Path, file_name: &str) -> PathBuf {
-    let exact = dir.join(file_name);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return exact;
-    };
-    let target = std::ffi::OsStr::new(file_name);
-    let mut matches: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
-        let os_name = entry.file_name();
-        if os_name == target {
-            return dir.join(os_name);
-        }
-        if os_name.to_string_lossy().eq_ignore_ascii_case(file_name) {
-            matches.push(dir.join(os_name));
-        }
-    }
-    matches.sort();
-    matches.into_iter().next().unwrap_or(exact)
+    crate::fs_ci::find_ci_child(dir, file_name).unwrap_or_else(|| dir.join(file_name))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

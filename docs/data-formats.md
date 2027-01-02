@@ -119,16 +119,18 @@ JSON response parsing for room-resolution endpoints (`RoomControlJson`, `parse_r
 
 - `data_dirs`, `user_dirs`, `fs_ci`, and `legacy_config`: cross-platform game-folder discovery
   (Myth II, TFL, Myth III), case-insensitive filesystem and VFS path resolvers
-  (`resolve_ci_dir_or_join`, `find_ci_child`, `vfs_resolve_ci_dir`, `vfs_resolve_ci_file`), portable
-  vs OS configuration directory resolution, and one-time migration from the legacy
-  `myth2-sourceport` config folder.
+  (`resolve_ci_dir_or_join`, `find_ci_child`, `find_ci_child_dir`, `find_ci_child_file`,
+  `vfs_find_ci_child`, `vfs_find_ci_child_dir`, `vfs_find_ci_child_file`,
+  `vfs_resolve_ci_dir_or_join`), portable vs OS configuration directory resolution, and one-time
+  migration from the legacy `myth2-sourceport` config folder.
 - `game_options`, `game_types`, `world` (`WorldPoint`, `ObjectPlace`, `ChannelObject`, client-only
   `LocalRandom`), and `stop` (`Stop`): deterministic option bitflags, multiplayer game-type IDs and
   names, and pure value types shared below the sims.
-- `desktop` (non-`wasm32`): OS file/folder/confirmation dialogs, `open_in_os` (reaping helper child
-  processes without zombies), `open_url` (validated with `parse_http_url`), atomic file replacement
-  (`write_replacing`), process launching (`LaunchCommand`, `run_mandrake_blocking`), and bounded
-  output capture (`BoundedTailBuffer`).
+- `desktop/{atomic_write,launch,dialogs}` (non-`wasm32`): OS file/folder/confirmation dialogs,
+  `open_in_os` (reaping helper child processes without zombies), `open_url` (validated with
+  `parse_http_url`), atomic file replacement (`write_replacing`, `write_replacing_private`), binary
+  discovery and process launching (`LaunchCommand`, `run_mandrake_blocking`,
+  `spawn_detached_command`), and bounded output capture (`BoundedTailBuffer`).
 - `report`: opt-in bug/crash report envelope, deterministic PII redaction (usernames, home paths, IP
   addresses), SHA-256 (`Sha256`), and Proof-of-Work helpers shared by `mandrake-client`,
   `mandrake-launcher`, `mandrake-web`, and `mandrake-reports`.
@@ -279,8 +281,9 @@ Groups read outside `mandrake-tag`, by the simulation or client, straight from t
 
 Modules in `mandrake-tag` that are not a tag group:
 `archive_writer` (writing monolithic `mth2`/`dng2` tag archives), `crc` (Myth II CRC-32 checksums),
-`plugin_catalog` (verified plugin download staging, ZIP extraction, checksum validation, and atomic
-installation), `sequence_anim` (per-object sprite frame playback, the per-tick rule the simulation
+`plugin_catalog/{verify,install,scan}` (verified plugin download staging with `PluginInstallOptions`,
+ZIP extraction with multi-plugin rollback, checksum validation, atomic installation, and three-title
+plugin scanners), `sequence_anim` (per-object sprite frame playback, the per-tick rule the simulation
 and client share), `model_hit` (integer model transforms and the segment-vs-model test used by both
 the line of fire and the renderer), `hud` (layout rules of the status bar, control bar and minimap),
 `tag_files` and `tagset` (section 4), `mesh_links` (what the menus need from tag files), `pix0r1`

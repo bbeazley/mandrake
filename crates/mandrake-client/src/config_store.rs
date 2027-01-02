@@ -29,93 +29,26 @@ pub fn write(path: &Path, text: &str) -> io::Result<()> {
 }
 
 pub fn write_replacing(path: &Path, temp: &str, text: &str) -> io::Result<()> {
+    let _ = temp;
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = temp;
         write(path, text)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let temp = path.with_extension(temp);
-        write(&temp, text)?;
-        imp::rename(&temp, path)
+        mandrake_common::desktop::write_replacing(path, text)
     }
 }
 
 pub fn write_replacing_private(path: &Path, temp: &str, text: &str) -> io::Result<()> {
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    let _ = temp;
+    #[cfg(target_arch = "wasm32")]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-        let _ = temp;
-        let dir = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if dir != Path::new(".") {
-            imp::create_dir_all(dir)?;
-        }
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or(std::borrow::Cow::Borrowed("profile"));
-        let pid = std::process::id();
-
-        let (temp_path, mut file) = {
-            let mut opened = None;
-            let mut last_err = None;
-            for _ in 0..1024 {
-                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let candidate = dir.join(format!(".{file_name}.{pid}.{seq}.tmp"));
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&candidate)
-                {
-                    Ok(file) => {
-                        opened = Some((candidate, file));
-                        break;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        last_err = Some(e);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            match opened {
-                Some(pair) => pair,
-                None => {
-                    return Err(last_err.unwrap_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "could not allocate unique temp file",
-                        )
-                    }));
-                }
-            }
-        };
-
-        let result = (|| -> io::Result<()> {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(text.as_bytes())?;
-            file.flush()?;
-            drop(file);
-            imp::rename(&temp_path, path)
-        })();
-
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        result
+        write(path, text)
     }
-    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        write_replacing(path, temp, text)
+        mandrake_common::desktop::write_replacing_private(path, text)
     }
 }
 
@@ -145,18 +78,14 @@ pub fn write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 pub fn write_bytes_replacing(path: &Path, temp: &str, data: &[u8]) -> io::Result<()> {
+    let _ = temp;
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = temp;
         write_bytes(path, data)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut name = path.as_os_str().to_owned();
-        name.push(temp);
-        let temp = std::path::PathBuf::from(name);
-        write_bytes(&temp, data)?;
-        imp::rename(&temp, path)
+        mandrake_common::desktop::write_replacing(path, data)
     }
 }
 
@@ -195,10 +124,6 @@ mod imp {
 
     pub fn write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
         std::fs::write(path, data)
-    }
-
-    pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::rename(from, to)
     }
 
     pub fn remove_file(path: &Path) -> io::Result<()> {

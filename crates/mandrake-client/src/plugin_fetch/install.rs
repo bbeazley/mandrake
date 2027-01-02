@@ -101,14 +101,16 @@ pub(crate) fn download_and_install_m2pt_item(
     }
 
     let (installed, _) = mandrake_tag::plugin_catalog::install_staged_myth2_download_with_options(
-        part_guard.path(),
-        &plugins_dir,
-        ArchiveKind::Raw,
-        &item.sha256,
-        Some(item.plugin_checksum),
-        &clean_target,
-        max_bytes,
-        false,
+        &mandrake_tag::plugin_catalog::PluginInstallOptions {
+            staged_path: part_guard.path(),
+            plugins_dir: &plugins_dir,
+            archive_kind: ArchiveKind::Raw,
+            expected_sha256: &item.sha256,
+            expected_checksum: Some(item.plugin_checksum),
+            target_filename: &clean_target,
+            max_bytes,
+            allow_overwrite: false,
+        },
     )?;
     Ok(installed)
 }
@@ -220,14 +222,16 @@ pub(crate) fn download_and_install_item_with_policy(
 
     let expected_checksum = (item.plugin_checksum != 0).then_some(item.plugin_checksum);
     let (installed, _) = mandrake_tag::plugin_catalog::install_staged_myth2_download_with_options(
-        part_guard.path(),
-        &plugins_dir,
-        archive_kind,
-        &expected_sha256,
-        expected_checksum,
-        &target_filename,
-        max_bytes,
-        false,
+        &mandrake_tag::plugin_catalog::PluginInstallOptions {
+            staged_path: part_guard.path(),
+            plugins_dir: &plugins_dir,
+            archive_kind,
+            expected_sha256: &expected_sha256,
+            expected_checksum,
+            target_filename: &target_filename,
+            max_bytes,
+            allow_overwrite: false,
+        },
     )?;
     Ok(installed)
 }

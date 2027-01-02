@@ -108,12 +108,15 @@ The graph keeps some boundaries, so keep them when you change code:
 **mandrake-common**: shared error type `M2Error`, four-character tag ids `FourCC`, simulation `Stop`
 and `world` types (including the presentation `LocalRandom`), `game_options`, multiplayer game-type
 IDs and names (`game_types`), Mac Roman conversion (`mac_roman`), the game-folder file system
-`VirtualFileSystem` with `NativeVfs` (disk) and `MemoryVfs` (the browser; accessed via `game_vfs()`
-/ `set_game_vfs()`), case-insensitive filesystem and VFS path helpers (`fs_ci`:
-`resolve_ci_dir_or_join`, `find_ci_child`, `vfs_resolve_ci_dir`, `vfs_resolve_ci_file`), data/user
-folder discovery (`data_dirs`, `user_dirs`, `legacy_config`), native desktop helpers (`desktop`: OS
-file/folder/message dialogs, `open_in_os`, `open_url`, atomic `write_replacing`, `LaunchCommand`,
-`run_mandrake_blocking`, `spawn_detached_command`, `resolve_ballistic_binary`, `BoundedTailBuffer`),
+`VirtualFileSystem` with `NativeVfs` (disk) and `MemoryVfs` (the browser; accessed via `game_vfs()` / `set_game_vfs()`), case-insensitive
+filesystem and VFS path helpers (`fs_ci`: `resolve_ci_dir_or_join`, `find_ci_child`,
+`find_ci_child_dir`, `find_ci_child_file`, `vfs_find_ci_child`, `vfs_find_ci_child_dir`,
+`vfs_find_ci_child_file`, `vfs_resolve_ci_dir_or_join`), data/user folder discovery (`data_dirs`,
+`user_dirs`, `legacy_config`), native desktop helpers (`desktop/{atomic_write,launch,dialogs}`: OS
+file/folder/message dialogs, `open_in_os`, `open_url`, atomic `write_replacing` and
+`write_replacing_private`, `LaunchCommand`, `run_mandrake_blocking`, `spawn_detached_command`,
+`resolve_mandrake_binary`, `resolve_mandrake_launcher_binary`, `resolve_ballistic_binary`,
+`resolve_server_binary`, `BoundedTailBuffer`),
 the versioned curated plugin registry schema, stock-archive filename guards, HTTPS/allowlist/SSRF
 validators, and shared sidecar/cache/redirect/staging helpers (`plugin_registry`,
 `plugin_fetch_io`), bounded ZIP extraction with traversal/symlink/bomb checks (`zip`:
@@ -134,10 +137,12 @@ the tag types:
   `ProjectileDefinition`, `SceneryTag`;
 - dialogs (`DialogDefinition`), fonts, string lists, HUD layouts, detail maps (`DetailMap`, `DetailTexture`).
 
-`tag_files`, `tagset`, and `plugin_catalog` reproduce the original search order and checksums over
-`tags/` and `plugins/` (`engine_tag_files`, `TagLookup`, `scan_myth2_plugins`) and verify/stage-install
-downloaded Myth II plugin archives (`verify_myth2_plugin_reader`, `install_staged_myth2_download`,
-`install_staged_myth2_download_with_options`, rejecting protected stock/patch archives).
+`tag_files`, `tagset`, and `plugin_catalog/{verify,install,scan}` reproduce the original search
+order and checksums over `tags/` and `plugins/` (`engine_tag_files`, `TagLookup`,
+`scan_myth2_plugins`) and verify/stage-install downloaded Myth II plugin archives
+(`verify_myth2_plugin_reader`, `install_staged_myth2_download`,
+`install_staged_myth2_download_with_options` with `PluginInstallOptions`, multi-plugin ZIP rollback,
+and protected stock/patch archive rejection).
 `mandrake_tag::tfl` reads and writes The Fallen Lords' `.gor` archives, `text` tags, dual-plane
 landscape `.256` textures, overhead `.256` bitmaps, and version 7 `mesh` patches, and
 `mandrake_tag::m3` reads and writes Myth III's `dng2` tag archives, runtime plugins (`m3::plugins`),
@@ -156,7 +161,8 @@ redacted credential `Debug` output), `[plugins]` settings and TOML/JSON registry
 invite URL and room-code helpers (`invite_url`: `InviteTarget`, `validate_room_code`), typed
 preset/preference state (`preferences`), the unified `*.preset.toml` sidecar and embedded
 `"mandrake.preset.toml"` schema, layered parser, normal/strict validator, swap-in `.256`
-`landscape_tag`/`landscape_file` checks, and format-preserving sidecar patcher (`preset_sidecar`),
+`landscape_tag`/`landscape_file` checks, and format-preserving sidecar patcher
+(`preset_sidecar/{types,parse,lighting,fog,water,projectile,patch,validate}`),
 and format-preserving TOML slicing and patching (`toml_patch`: `PRESET_KEYS`, `SOUND_PRESET_KEYS`,
 `M3_DISPLAY_PRESET_KEYS`, `ExperimentalConfig`, `with_values`, `with_new_look_keys`). See
 [configuration.md](configuration.md).

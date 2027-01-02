@@ -188,10 +188,7 @@ pub(super) fn write_cache_in(dir: &std::path::Path, key: u64, changes: &[(u32, u
         data.push(v);
     }
     data.extend_from_slice(&key.to_le_bytes());
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let result = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&tmp, &data))
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let result = mandrake_common::desktop::write_replacing(&path, &data);
     if let Err(e) = result {
         tracing::warn!(
             "--water enhanced: river bed not cached at {}: {e}",
