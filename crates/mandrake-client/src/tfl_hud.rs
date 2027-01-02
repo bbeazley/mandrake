@@ -1174,6 +1174,18 @@ impl TflHud {
         self.scores_revision += 1;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_scores_toggled(&mut self, toggled: bool) {
+        if self.scores_toggled != toggled {
+            self.scores_toggled = toggled;
+            self.scores_revision += 1;
+        }
+    }
+
+    pub(crate) fn scores_toggled(&self) -> bool {
+        self.scores_toggled
+    }
+
     pub(crate) fn update_scores(&mut self, sim: &mandrake_tfl_sim::TflSim) {
         let Some(sc) = self.setup.scores.as_ref() else {
             return;
@@ -1232,11 +1244,23 @@ impl TflHud {
         keys: &crate::controls::HeldKeys,
         caps_lock: bool,
     ) {
+        self.set_held_keys_with_spectator(controls, keys, caps_lock, false);
+    }
+
+    pub(crate) fn set_held_keys_with_spectator(
+        &mut self,
+        controls: &crate::controls::Controls,
+        keys: &crate::controls::HeldKeys,
+        caps_lock: bool,
+        spectator: bool,
+    ) {
         use crate::controls::{CapsLock, ControlAction};
         let caps = caps_lock.then_some(controls.options.caps_lock);
         let held = |a| controls.is_held(a, keys);
         self.set_key_bindings(held(ControlAction::ShowKeyBindings).then_some(controls));
-        self.set_f7(held(ControlAction::ShowScores) || caps == Some(CapsLock::PlayerStats));
+        self.set_f7(
+            (!spectator && held(ControlAction::ShowScores)) || caps == Some(CapsLock::PlayerStats),
+        );
         self.display_chat_action(
             held(ControlAction::DisplayChat),
             false,

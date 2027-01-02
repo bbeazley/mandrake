@@ -1203,9 +1203,10 @@ impl M3WindowApp {
                         audio_link,
                         ui_filter,
                     );
-                    next.broadcast_hud = Some(
-                        crate::replay_hud::BroadcastSessionData::from_previous(prev_broadcast_hud),
-                    );
+                    let broadcast =
+                        crate::replay_hud::BroadcastSessionData::from_previous(prev_broadcast_hud);
+                    next.hud_sync.hud_state.hints_open = broadcast.state.scores_toggled;
+                    next.broadcast_hud = Some(broadcast);
                     next.reseed_m3_alive_monsters();
                     next.sync_broadcast_hud_for_render();
                     next.render_host.window = window;

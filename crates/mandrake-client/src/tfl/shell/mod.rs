@@ -135,7 +135,11 @@ pub(crate) fn run_tfl_spectator_window(
         if let Some(game) = app.game.as_mut() {
             game.film.end_tick = None;
             game.spectator = Some(spectator);
-            game.broadcast_hud = Some(crate::replay_hud::BroadcastSessionData::new());
+            let broadcast = crate::replay_hud::BroadcastSessionData::new();
+            if let Some(hud) = game.hud.as_mut() {
+                hud.set_scores_toggled(broadcast.state.scores_toggled);
+            }
+            game.broadcast_hud = Some(broadcast);
             game.reseed_tfl_alive_monsters();
             game.sync_broadcast_hud_for_render();
         }

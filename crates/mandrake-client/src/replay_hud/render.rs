@@ -473,6 +473,59 @@ pub(super) fn draw_label(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_label_scaled(
+    bmp: &mut Bitmap32,
+    rel: UiRect,
+    text: &str,
+    font: &FontFamily,
+    color: RgbColor,
+    flags: u32,
+    scale: i32,
+    locale: &TextLocale,
+) {
+    if scale <= 1 {
+        draw_label(bmp, rel, text, font, color, flags, locale);
+        return;
+    }
+    let sub_w = (rel.w / scale).max(1);
+    let sub_h = (rel.h / scale).max(1);
+    let mut sub = Bitmap32::new(sub_w, sub_h, 0);
+    draw_label(
+        &mut sub,
+        UiRect::new(0, 0, sub_w, sub_h),
+        text,
+        font,
+        color,
+        flags,
+        locale,
+    );
+    let ox = (rel.w - sub_w * scale) / 2;
+    let oy = (rel.h - sub_h * scale) / 2;
+    for sy in 0..sub_h {
+        for sx in 0..sub_w {
+            let px = sub.get(sx, sy);
+            if px == 0 {
+                continue;
+            }
+            let bx = rel.x + ox + sx * scale;
+            let by = rel.y + oy + sy * scale;
+            for dy in 0..scale {
+                let py = by + dy;
+                if py < 0 || py >= bmp.height {
+                    continue;
+                }
+                for dx in 0..scale {
+                    let px_x = bx + dx;
+                    if px_x >= 0 && px_x < bmp.width {
+                        bmp.set(px_x, py, px);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn rasterize_bar_text(
     layout: &ReplayHudLayout,
     key: &BarTextKey,

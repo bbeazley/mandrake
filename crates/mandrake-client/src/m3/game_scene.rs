@@ -796,6 +796,8 @@ impl M3WindowApp {
         );
         hud_state.status_bar_visible = iface.status_bar_visible;
         hud_state.bottom_bar_visible = iface.control_bar;
+        let broadcast = crate::replay_hud::BroadcastSessionData::new();
+        hud_state.hints_open = broadcast.state.scores_toggled;
         let audio = M3AudioPlayer::new_with_config(
             audio_link.as_ref().map(|l| l.audio.clone()),
             &map.archive,
@@ -819,7 +821,7 @@ impl M3WindowApp {
             is_replay: true,
             replay_theater: None,
             replay_tracker: super::replay_theater::M3ReplayTracker::default(),
-            broadcast_hud: Some(crate::replay_hud::BroadcastSessionData::new()),
+            broadcast_hud: Some(broadcast),
             pending_scene_jump_reset: None,
             recording: None,
             managed_by_menus: false,

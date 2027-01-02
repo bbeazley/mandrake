@@ -255,8 +255,14 @@ impl TflApp {
                 hud.show_volume_popup(feedback, game.speed.polls());
             }
         }
+        let is_spectator = game.spectator_status().is_some();
         if let Some(hud) = game.hud.as_mut() {
-            hud.set_held_keys(&self.controls, &self.keys, self.caps_lock_key.is_down());
+            hud.set_held_keys_with_spectator(
+                &self.controls,
+                &self.keys,
+                self.caps_lock_key.is_down(),
+                is_spectator,
+            );
             hud.update_speed_popup(game.speed.polls());
         }
     }

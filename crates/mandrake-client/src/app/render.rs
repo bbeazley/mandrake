@@ -251,9 +251,10 @@ impl ClientApp {
         hud.set_paused(self.sim_paused && self.hints_open != Some(true));
         hud.update_console(media::local_time(self.sim.current_tick));
         let keyed = self.scores.toggled
-            || self
-                .controls
-                .is_held(crate::controls::ControlAction::ShowScores, &self.held_keys)
+            || (spectator_status.is_none()
+                && self
+                    .controls
+                    .is_held(crate::controls::ControlAction::ShowScores, &self.held_keys))
             || (self.caps_lock_key.is_down()
                 && self.controls.options.caps_lock == crate::controls::CapsLock::PlayerStats);
         hud.update_scores(&self.sim, &self.film_names, keyed);

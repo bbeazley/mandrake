@@ -653,9 +653,12 @@ impl TflApp {
                     player_names,
                     game_dir,
                 ));
-                next.broadcast_hud = Some(crate::replay_hud::BroadcastSessionData::from_previous(
-                    prev_broadcast_hud,
-                ));
+                let broadcast =
+                    crate::replay_hud::BroadcastSessionData::from_previous(prev_broadcast_hud);
+                if let Some(hud) = next.hud.as_mut() {
+                    hud.set_scores_toggled(broadcast.state.scores_toggled);
+                }
+                next.broadcast_hud = Some(broadcast);
                 next.reseed_tfl_alive_monsters();
                 next.sync_broadcast_hud_for_render();
                 self.game = Some(next);

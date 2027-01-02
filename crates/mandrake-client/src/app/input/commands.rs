@@ -215,6 +215,12 @@ impl ClientApp {
                     .cycle_zoom_preset(action == ControlAction::ZoomIn);
             }
             ControlAction::ZoomIn | ControlAction::ZoomOut => {}
+            ControlAction::ShowScores if self.is_spectator() => {
+                self.scores.toggle();
+                if let Some(b) = self.broadcast_hud.as_mut() {
+                    b.state.scores_toggled = self.scores.toggled;
+                }
+            }
             _ if action.is_held_only() => {}
             ControlAction::Quit | ControlAction::ToggleFullscreen => {}
             ControlAction::Screenshot => self.screenshot_requested = true,
@@ -232,7 +238,12 @@ impl ClientApp {
             ControlAction::Quicksave => {}
             ControlAction::ToggleStatusBar => self.toggle_status_bar(),
             ControlAction::ToggleControlBar => self.toggle_control_bar(),
-            ControlAction::ToggleScores => self.scores.toggle(),
+            ControlAction::ToggleScores => {
+                self.scores.toggle();
+                if let Some(b) = self.broadcast_hud.as_mut() {
+                    b.state.scores_toggled = self.scores.toggled;
+                }
+            }
             ControlAction::ToggleReplayHud => {
                 if self.is_spectator() {
                     let clean_obs = shift || self.held_keys.modifiers().shift;

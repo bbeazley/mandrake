@@ -130,9 +130,11 @@ impl Myth2Scene {
         if let Some(session) = self.pending_spectator.take() {
             app.net_strings = crate::net_game::networking_strings(&host.args.archive);
             app.spectator = Some(session);
-            app.broadcast_hud = Some(crate::replay_hud::BroadcastSessionData::from_previous(
+            let broadcast = crate::replay_hud::BroadcastSessionData::from_previous(
                 self.pending_broadcast_hud.take(),
-            ));
+            );
+            app.scores.toggled = broadcast.state.scores_toggled;
+            app.broadcast_hud = Some(broadcast);
             app.reseed_replay_alive_monsters();
             app.sync_broadcast_hud_for_render();
         }

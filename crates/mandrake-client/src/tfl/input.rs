@@ -533,9 +533,20 @@ pub(super) fn press_now(game: &mut GameView, action: ControlAction, shift: bool)
                 hud.fps.toggle();
             }
         }
+        ControlAction::ShowScores if game.spectator_status().is_some() => {
+            if let Some(hud) = game.hud.as_mut() {
+                hud.toggle_scores();
+                if let Some(b) = game.broadcast_hud.as_mut() {
+                    b.state.scores_toggled = hud.scores_toggled();
+                }
+            }
+        }
         ControlAction::ToggleScores => {
             if let Some(hud) = game.hud.as_mut() {
                 hud.toggle_scores();
+                if let Some(b) = game.broadcast_hud.as_mut() {
+                    b.state.scores_toggled = hud.scores_toggled();
+                }
             }
         }
         _ => return false,

@@ -1293,9 +1293,21 @@ impl M3WindowApp {
             }
             return;
         }
-        if state == ElementState::Pressed && code == Some(KeyCode::F7) && self.managed_by_menus {
-            self.pending_menu_overlay = Some(M3OverlayRequest::Hints);
-            return;
+        if state == ElementState::Pressed && !repeat && code == Some(KeyCode::F7) {
+            if self.managed_by_menus {
+                self.pending_menu_overlay = Some(M3OverlayRequest::Hints);
+                return;
+            }
+            if self.spectator_status().is_some() {
+                self.hud_sync.hud_state.hints_open = !self.hud_sync.hud_state.hints_open;
+                if self.hud_sync.hud_state.hints_open {
+                    self.hud_sync.hud_state.paused = false;
+                }
+                if let Some(b) = self.broadcast_hud.as_mut() {
+                    b.state.scores_toggled = self.hud_sync.hud_state.hints_open;
+                }
+                return;
+            }
         }
         if let Some(key) = myth_key {
             match state {
@@ -1364,6 +1376,17 @@ impl M3WindowApp {
                 }
                 ControlAction::ToggleFpsDisplay => {
                     self.toggle_fps_display();
+                }
+                ControlAction::ShowScores | ControlAction::ToggleScores
+                    if self.spectator_status().is_some() =>
+                {
+                    self.hud_sync.hud_state.hints_open = !self.hud_sync.hud_state.hints_open;
+                    if self.hud_sync.hud_state.hints_open {
+                        self.hud_sync.hud_state.paused = false;
+                    }
+                    if let Some(b) = self.broadcast_hud.as_mut() {
+                        b.state.scores_toggled = self.hud_sync.hud_state.hints_open;
+                    }
                 }
                 ControlAction::ToggleReplayHud => {
                     if self.spectator_status().is_some() {
