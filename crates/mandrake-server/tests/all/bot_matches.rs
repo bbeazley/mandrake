@@ -674,6 +674,14 @@ fn wait_owner_ready_in_lobby(ep: &mut Endpoint, clock: Instant) {
 }
 
 fn replay_film_from_disk(film_path: &Path, game_dir: &Path) -> (Recording, Simulation) {
+    replay_film_from_disk_observing(film_path, game_dir, |_| {})
+}
+
+fn replay_film_from_disk_observing(
+    film_path: &Path,
+    game_dir: &Path,
+    mut on_tick: impl FnMut(&Simulation),
+) -> (Recording, Simulation) {
     let film_bytes = std::fs::read(film_path).expect("read written .m2rec film");
     let recording = Recording::from_bytes(&film_bytes).expect("parse .m2rec recording");
     let plugins: Vec<&str> = recording
@@ -741,6 +749,7 @@ fn replay_film_from_disk(film_path: &Path, game_dir: &Path) -> (Recording, Simul
             sim.engine_stop
         );
         sim.step();
+        on_tick(&sim);
         safety_steps += 1;
     }
 
@@ -754,6 +763,7 @@ struct MatchOutcome {
     client_sim: Simulation,
     recording: Recording,
     replay_sim: Simulation,
+    hill_ring_teams: BTreeSet<i16>,
 }
 
 fn run_end_to_end_bot_match(
@@ -1033,7 +1043,18 @@ fn run_end_to_end_bot_match(
         .expect("server must write .m2rec film");
     assert!(film_path.is_file(), "film file must exist on disk");
 
-    let (recording, replay_sim) = replay_film_from_disk(film_path, &dir.root);
+    let mut hill_ring_teams = BTreeSet::new();
+    let (recording, replay_sim) = replay_film_from_disk_observing(film_path, &dir.root, |sim| {
+        for m in &sim.engine.monsters {
+            if m.identifier != 0 && m.mode != 14 {
+                let dx = (m.position.0 - 16 * WORLD_UNITS_PER_CELL).abs();
+                let dy = (m.position.1 - 16 * WORLD_UNITS_PER_CELL).abs();
+                if dx <= 5 * WORLD_UNITS_PER_CELL && dy <= 5 * WORLD_UNITS_PER_CELL {
+                    hill_ring_teams.insert(m.team);
+                }
+            }
+        }
+    });
     assert_eq!(recording.header.end_tick, game_res.end_tick);
     assert_eq!(replay_sim.current_tick, game_res.end_tick);
     assert!(replay_sim.game_over(), "replayed film must reach game_over");
@@ -1063,6 +1084,7 @@ fn run_end_to_end_bot_match(
         client_sim,
         recording,
         replay_sim,
+        hill_ring_teams,
     }
 }
 
@@ -1191,18 +1213,18 @@ fn end_to_end_king_of_the_hill_two_bots_contest_hill_and_replay_cleanly() {
         .flatten()
         .collect();
     assert_eq!(hill_flags.len(), 1, "KOTH map must have 1 active hill flag");
-    let near_hill = outcome
-        .replay_sim
-        .engine
-        .monsters
-        .iter()
-        .filter(|m| m.identifier != 0)
-        .any(|m| {
-            let dx = (m.position.0 - 16 * WORLD_UNITS_PER_CELL).abs();
-            let dy = (m.position.1 - 16 * WORLD_UNITS_PER_CELL).abs();
-            dx <= 5 * WORLD_UNITS_PER_CELL && dy <= 5 * WORLD_UNITS_PER_CELL
-        });
-    assert!(near_hill, "armies must converge onto the KOTH hill ring");
+    let hill_captured = hill_flags[0].team >= 0 || hill_flags[0].previous_team >= 0;
+    assert!(
+        !outcome.hill_ring_teams.is_empty(),
+        "armies must converge onto the KOTH hill ring during the match"
+    );
+    assert!(
+        hill_captured || outcome.hill_ring_teams.len() >= 2,
+        "KOTH hill must be captured or contested by multiple armies (flag team={}, prev={}, ring teams={:?})",
+        hill_flags[0].team,
+        hill_flags[0].previous_team,
+        outcome.hill_ring_teams
+    );
 }
 
 #[test]

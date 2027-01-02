@@ -1,5 +1,7 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -13,10 +15,9 @@ use super::dialogs::{
     applescript_alert_script, applescript_open_files_script, clean_extensions,
     escape_applescript_string, kdialog_file_filter, parse_stdout_paths_str, zenity_file_filters,
 };
-use super::launch::{
-    MAX_STDERR_TAIL_BYTES, ballistic_binary_name, binary_name, launcher_binary_name,
-    server_binary_name,
-};
+#[cfg(unix)]
+use super::launch::MAX_STDERR_TAIL_BYTES;
+use super::launch::{ballistic_binary_name, binary_name, launcher_binary_name, server_binary_name};
 use super::*;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -577,14 +578,16 @@ fn spawn_detached_command_returns_immediately_and_reports_missing_binary() {
             program: PathBuf::from("sh"),
             args: vec![
                 OsString::from("-c"),
-                OsString::from("printf ok > \"$1\""),
+                OsString::from("printf ok > \"$1.tmp\" && mv \"$1.tmp\" \"$1\""),
                 OsString::from("sh"),
                 marker.clone().into_os_string(),
             ],
         };
         spawn_detached_command(&cmd).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !marker.is_file() && std::time::Instant::now() < deadline {
+        while fs::read_to_string(&marker).ok().as_deref() != Some("ok")
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(fs::read_to_string(&marker).unwrap(), "ok");
@@ -667,12 +670,14 @@ fn spawn_and_reap_reaps_short_lived_child_and_reports_spawn_failure() {
     let marker = dir.join("reaped.txt");
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg("printf done > \"$1\"")
+        .arg("printf done > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"")
         .arg("sh")
         .arg(&marker);
     spawn_and_reap(cmd, "test-sh").unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !marker.is_file() && std::time::Instant::now() < deadline {
+    while fs::read_to_string(&marker).ok().as_deref() != Some("done")
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(fs::read_to_string(&marker).unwrap(), "done");
