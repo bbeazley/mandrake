@@ -755,7 +755,7 @@ Without `medium install` or `large install` the lists simply skip them, but the 
 textures of many maps are in `large install`. Which folders the client writes into and how
 films and saves are stored is in [films.md](films.md) and [session.md](session.md).
 
-## 6. TFL formats (brief)
+## 6. TFL and Myth III formats (brief)
 
 `mandrake_tag::tfl` reads Myth: The Fallen Lords 1.5 data beside Myth II's, chosen by the data's
 format, never by a flag inside a Myth II parser: `.gor` archives (a 64-byte header at the start,
@@ -766,7 +766,13 @@ fixed-size definitions (`tfl::defs`), the menus' tags (`tfl::menus`) and the lan
 (`tfl::shading`). `TagArchive::open` recognises a `.gor` by its directory tiling the file's end and
 presents it with the same API; `tag_files::open_tfl_tags(game_dir)` merges every data-holding
 `.gor` in `tags/` (by file name) with `tags/Local` on top. `mandrake_tag::tfl::Game::detect` tells the
-two games' folders apart. Details are in [tfl.md](tfl.md).
+games' folders apart. Details are in [tfl.md](tfl.md).
+
+`mandrake_tag::m3` (`crates/mandrake-tag/src/m3/`) reads and writes Myth III: The Wolf Age 1.3.1
+`dng2` monolith archives, case-insensitive `plugins/` and `local/` overrides (`m3::plugins`),
+loose/plugin writers and dependency collection (`m3::writer`), and Myth III-specific tag groups
+(`skmd`, `skan`, `txst`, `spri`, `grsp`, `jpeg`, `glli`/`loli`/`meef`, and editable gameplay/mesh
+tags). Full format details are in [myth3.md](myth3.md).
 
 ## 7. Inspecting data: `tools/m2-tag-dump`
 

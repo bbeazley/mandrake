@@ -54,15 +54,15 @@ cp scripts/web/client.html OUT/index.html && cp scripts/web/client.js OUT/
 - `film_replay.rs` and `film_bench.rs` hold a headless film replay (`film_replay::replay`,
   `film_plugins`, `order_tag_files`) shared by the native example and a wasm `FilmBench`. Use them
   to compare sim speed between native code and wasm.
-- `lib.rs` has `init_web_client()` and `WebClient`. This is an older demo API (`WebEntity`
-  stand-ins, its own `SharedAudio`) that **the game doesn't use**. Its method names
-  `set_audio_sample_rate` and `mix_audio` are what `mandrake-web-audio.js` calls, and the page bridges
-  them to the free functions with a small shim object.
+- `lib.rs` wires the crate modules (`client`, `film_bench`, `film_replay`, `report`) and owns the
+  shared `memory_vfs()` singleton that installs `mandrake_common::MemoryVfs` as the global game
+  file system. The page bridges `set_audio_rate` and `mix_audio` to `mandrake-web-audio.js`
+  (`set_audio_sample_rate` / `mix_audio`) with a small shim object.
 
 `crates/mandrake-client/src/web.rs` is the client's browser module (`#[cfg(target_arch = "wasm32")]`):
 `start`, `console` (the client's `println!`/`eprintln!` are redefined in `lib.rs` to log to the
 console), `net_player`, `set_net_player`, `tfl_net_player`, `set_tfl_net_player`, `site_origin`,
-`Connecting` (standard and metaserver WebSocket joins for Myth II and TFL), `net_ws::Socket`
+`Connecting` (standard and metaserver WebSocket joins for Myth II, TFL, and Myth III), `net_ws::Socket`
 (chunking WebSocket writes at `MAX_WS_WRITE_CHUNK = 16_384` bytes), and the return to the landing
 page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the client:
 
@@ -134,12 +134,15 @@ A browser can't open raw TCP sockets. Instead:
   `mandrake_net::transport::ByteStream`, polled once a frame, and hands it to
   `mandrake_net::endpoint::Endpoint::join_over_as`. When launched from `/join/<room>` (`/?room=<room>`
   → `--room <room>`), `web_direct_server_for_room` connects via WebSocket (`/?room=<room>` or
-  `/myth2-ws?room=<room>`) and automatically enters the room lobby after loading. From there the
-  protocol code is identical to native for both Myth II and TFL.
-- **Myth II and TFL metaserver client:** browsers connect to a metaserver through
+  `/myth2-ws?room=<room>`) and automatically enters the room lobby after loading. Direct TFL joins
+  target `/myth2-ws/tfl` (`tfl_net_menu::WEB_TFL_PATH`), and direct Myth III joins target
+  `/myth2-ws/m3` (`m3::menu_net::WEB_M3_PATH`, `m3_web_direct_server`). From there the
+  protocol code is identical to native for Myth II, TFL, and Myth III.
+- **Myth II, TFL, and Myth III metaserver client:** browsers connect to a metaserver through
   `mandrake-ws-proxy`'s allowlist-only metaserver bridge (`[metaserver]` in `proxy.toml`, default
   path `DEFAULT_WEB_METASERVER_PATH = "/metaserver-ws"`). `crates/mandrake-client/src/net/metaserver/`
-  maps login, room, and game targets from `WebOrigin` (`web::site_origin`) into WebSocket URLs:
+  (and `m3/menu_net.rs::m3_web_join_url` for Myth III) maps login, room, and game targets from
+  `WebOrigin` (`web::site_origin`) into WebSocket URLs:
   - `web_bridge_login_url` → `<ws-origin>/metaserver-ws/login`
   - `web_bridge_room_url` → `<ws-origin>/metaserver-ws/room/<id>`
   - `web_bridge_game_url` → `<ws-origin>/metaserver-ws/game?target=<id>` (the proxy also accepts

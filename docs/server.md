@@ -46,6 +46,7 @@ parameter trainer, and film diagnostic tracer).
 | `mandrake_server::match_loop` (private) | shared headless lockstep match runner (`DedicatedGameDriver`, `run_match_loop`, including `step_bots` and `control` state notifications) reused across Myth II, TFL, and Myth III |
 | `mandrake_server::drivers` (`drivers/{mod,myth2,tfl,m3}.rs`), `tfl_game`, `m3_game` | per-title match setup, map/plugin validation, army-slot parsing, `Myth2WorldView` / `TflWorldView` / `M3WorldView` bot driving, veteran carry-over, film writing, and campaign progression |
 | `mandrake_server::stats` | `.stats.json` match summary sidecars (`MatchSummary`, `TeamSummary`, `PlayerSummary`, `build_match_summary`, `write_match_summary`) written atomically beside finished Myth II films, plus offline film replay extraction (`replay_film_stats`, `mandrake-server --film-stats`) |
+| `mandrake_server::map_details` | offline map metadata, preview image, and team-army export (`write_all`, `mandrake-server --map-details OUT_DIR --data-dir DIR`) |
 | `mandrake_server::metaserver_host` (`metaserver_host/{mod,connection,proxy_dial,scoring}.rs`) | dedicated-host Myth II, TFL, and Myth III metaserver auto-registration (`DedicatedMetaserver`), `RoomMove` tracking, reverse-connect proxy dialing, scoring, and Myth II film uploads |
 | `mandrake_server::metaserver` (`metaserver/{mod,config,state,handlers,commands,scoring,transport}.rs`) | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`, `max_bots_for_lobby`, `map_army_slots`) |
@@ -87,6 +88,7 @@ films, and `mandrake-tag` for game data.
 ```
 mandrake-server [CONFIG.toml] [--games N] [--lobby-timeout SECONDS] [--bot-params PATH] [--bot-policy PATH]
 mandrake-server --film-stats FILM.m2rec --data-dir DIR [--plugins-dir DIR] [--out JSON]
+mandrake-server --map-details OUT_DIR --data-dir DIR
 ```
 
 In server mode it hosts lobbies one after another (`Server::host_one` in a loop) until `--games N`
@@ -96,7 +98,9 @@ out-of-sync count and its film (plus an atomic `<stem>.stats.json` match summary
 II games). The exit code is non-zero if any game went out of sync, stopped (the server's sim hit
 something it can't run) or had its start refused (the map didn't load). `--film-stats` replays a
 saved `.m2rec` film headlessly (`stats::replay_film_stats`, resolving plugins including `m3_in_m2`
-virtual plugins) and prints or writes (`--out`) its `MatchSummary` JSON, then exits.
+virtual plugins) and prints or writes (`--out`) its `MatchSummary` JSON, then exits. `--map-details`
+exports map metadata, preview artwork, and starting/tradable team armies for every map in
+`--data-dir` into `OUT_DIR` (`map_details::write_all`), then exits.
 
 When `CONFIG.toml` is omitted, `mandrake-server` (`Config::resolve_default`):
 
@@ -183,8 +187,11 @@ name it joined by, so one config works for any address.
 ### The owner (`mandrake_server::owner`)
 
 The **first of our clients to join a lobby** owns it. Our clients recognise the server by the mark
-in player 0's record (`mandrake_net::ours::SERVER_MARK`) and say `Ours::Hello`; `Owner::hello` makes the
-first one in a lobby that hasn't started the owner and tells it with `Ours::Owner`. When
+in player 0's record (`mandrake_net::ours::SERVER_MARK`) and say `Ours::Hello`; `Owner::hello`
+ignores both server-hosted bots (`host.is_bot`) and standalone remote bots
+(`mandrake_net::ours::is_any_bot_record`, matching `BOT_MARK` and `REMOTE_BOT_MARK`) so bots can
+never claim ownership, makes the first non-bot client in a lobby that hasn't started the owner, and
+tells it with `Ours::Owner`. When
 `[plugins] allow_downloads = true` (or when `download_url` is explicitly set to a custom external
 URL rather than the server's default self-hosted `/plugins/` endpoint), each Hello sender also gets
 `Ours::Downloads` (`Config::effective_download_url`).
@@ -862,7 +869,7 @@ in both `mandrake-bot` and `mandrake-server` are consolidated into single `tests
 binaries):
 
 ```sh
-cargo test -p mandrake-bot               # unit + tests/all/{bot_brain,bot_specials,bot_trading,bot_arena}
+cargo test -p mandrake-bot               # unit + tests/all/{bot_brain,bot_specials,bot_trading,bot_arena,bot_human_gauntlet}
 cargo test -p mandrake-server --lib      # config parsing and errors, autohost rule and countdown,
                                          # owner (first Hello owns, empty password, max players,
                                          # plugin check by checksum, Boot), lobby dot-commands,

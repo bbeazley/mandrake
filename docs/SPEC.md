@@ -156,7 +156,8 @@ compiled-in shipped templates (`DEFAULT_CONF_TOML`, `ORIGINAL_TEMPLATE_TOML`,
 `MODERNRETRO_TEMPLATE_TOML`, `LEFT_HANDED_TOML`), key bindings and mouse options (`controls`,
 `controls_tfl`), read-only Myth II binary preference parsers (`myth2_input_prefs` for
 `preferences/input`, `myth2_net_prefs` for `preferences/networking` and metaserver preferences with
-redacted credential `Debug` output), `[plugins]` settings and TOML/JSON registry manifest parsing
+redacted credential `Debug` output), plugin profile/catalog persistence (`plugins`), per-map visual
+overrides (`per_map`), `[plugins]` settings and TOML/JSON registry manifest parsing
 (`plugin_settings`: `PluginsSettings`, `parse_plugin_registry_manifest`), re-exported `mandrake://`
 invite URL and room-code helpers (`invite_url`: `InviteTarget`, `validate_room_code`), typed
 preset/preference state (`preferences`), the unified `*.preset.toml` sidecar and embedded
@@ -196,8 +197,9 @@ movement, pathfinding, formations, combat, projectiles, fire, map actions, and S
 and exports frame snapshots (`M3SimSnapshot`) to the client. See [myth3.md](myth3.md).
 
 **mandrake-m3-in-m2**: pure-headless support crate for the opt-in experimental
-`[experimental] m3_maps_in_myth2 = false` option (`discovery`, `catalog`, `patch`, `balance`,
-`virtual_plugin`, `importer`, `authoring`). Translates Myth III multiplayer map tags into
+`[experimental] m3_maps_in_myth2 = false` option (`authoring`, `balance`, `catalog`,
+`demo_packager`, `discovery`, `error`, `importer`, `manifest`, `map`, `patch`, `preview`, `units`,
+`virtual_plugin`, plus crate root `lib.rs`). Translates Myth III multiplayer map tags into
 deterministic Myth II mesh/marker state without touching `mandrake-sim`; inactive unless explicitly
 enabled.
 
@@ -382,15 +384,16 @@ for tuning sun/shadows, night ambience, swap-in `.256` landscape colormaps (`lan
 validation and staged `mandrake --play` preview launch. See [myth3.md](myth3.md).
 
 **mandrake-web**: the browser build, a `cdylib` with `wasm-bindgen` exports. `add_game_file` loads files,
-`start_game` starts the game, and `set_audio_rate`/`mix_audio` run audio. Supports Myth II and TFL
-(including WebSocket metaserver rooms and game join). JS glue lives in `js/`.
+`start_game` starts the game, and `set_audio_rate`/`mix_audio` run audio. Supports Myth II, TFL,
+and Myth III web networking (including WebSocket metaserver rooms and game join). JS glue lives in `js/`.
 It runs `mandrake-client` unchanged. See [web.md](web.md).
 
 **mandrake-server**: the dedicated server, WebSocket proxy, and standalone metaserver.
 - `mandrake-server` binary: a headless host for Myth II, TFL, or Myth III (`server`, `lobby/`,
   `match_loop`, `drivers/{myth2,tfl,m3}`) built on `mandrake-host` whose own player only observes. Runs its own sim from
   stamped commands, writes one film per game (plus `.stats.json` match summary sidecars for Myth II
-  and offline `--film-stats` extraction in `stats`), supports `mandrake-bot` tactical bot seats across
+  and offline `--film-stats` extraction in `stats`, and offline `--map-details` map metadata/preview
+  export in `map_details`), supports `mandrake-bot` tactical bot seats across
   all 13 non-co-op multiplayer modes controlled from the lobby with `.bot`/`.bots`, supports lobby
   `.help`, `.mode`/`.modes`, `.map`/`.maps`, `.next`, and `[[game.rotation]]` map rotations, offers a
   loopback JSON `control` socket (including anonymous alias games), can auto-register Myth II, TFL,

@@ -90,7 +90,7 @@ Rules of the boundary:
   floats over a running game (the unit trading dialog), so input outside it reaches the game.
 
 `FrontEnd` is in `mandrake_session::front_end` and names no wgpu type. Drawing is a separate trait,
-`mandrake_render::DrawInterface`; the client combines both (`crates/mandrake-client/src/app/shell_menu.rs`).
+`mandrake_render::DrawInterface`; the client combines both (`crates/mandrake-client/src/app/shell_menu/front_end.rs`).
 `crates/mandrake-session/tests/all/second_front_end.rs` is a minimal non-drawing front end that
 walks a whole campaign path through the trait; use it as the template for a new interface.
 

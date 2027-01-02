@@ -142,8 +142,9 @@ records:
 - **Solo game:** `M3Sim::new_solo(archive, mesh_id, difficulty, random_seed)`,
   `M3Sim::new_solo_with_veterans(...)`, and `M3Sim::new_solo_from_dir(game_dir, mesh_id, difficulty,
   random_seed)`.
-- **Stepping:** `M3Sim::step() -> Result<(), Stop>`, `M3Sim::run_to_tick(target_tick)`, and
-  `M3Sim::run_to_end()`.
+- **Stepping:** `M3Sim::step() -> Result<(), Stop>`, `M3Sim::step_with_commands(&[CommandPacket]) -> Result<(), Stop>`
+  (for live/network ticks supplying stamped commands externally), `M3Sim::run_to_tick(target_tick)`,
+  and `M3Sim::run_to_end()`.
 - **Local player orders:** `M3Sim::push_player_command(M3PlayerCommand)` (`Move`, `Attack`,
   `AttackLocation`, `Stop`, `Scatter`, `Guard`, `Formation`, `Retreat`, `Special`, `PickUp`,
   `ObjectActivation`, `Rotate`, `Taunt`).
@@ -225,7 +226,7 @@ arithmetic or integer/fixed-point math.
 
 | Module | What it holds |
 |---|---|
-| `lib.rs` | `M3Sim`, `SYNC_SNAPSHOT_MASK`, setup (`from_data`), tick loop (`step`), `run_to_tick`, `run_to_end` |
+| `lib.rs` | `M3Sim`, `SYNC_SNAPSHOT_MASK`, setup (`from_data`), tick loop (`step`, `step_with_commands`), `run_to_tick`, `run_to_end` |
 | `ctx` | `M3SimCtx`: borrowed per-stage simulation context passed to subsystems |
 | `data` | `M3Data`: loaded tag archive, film, `M3MeshTag`, cached `skmd`/`skan`/unit/projectile/wind/formation definitions, `m3_dir`, `m3_films_dir`, `resolve_monster_group_sound` |
 | `rng` | `M3Rng`, `Draw` |
@@ -398,10 +399,12 @@ map, preset, and tag editor (`mandrake-ballistic [--game myth3|myth2] [--m3-data
 
 Two experimental crates let Myth II's simulation and renderer host Myth III multiplayer maps
 (`--m3-map` / `--m3-balance` in the client, `experimental_m3_maps` in `mandrake-server`, and
-`mandrake_session::m3_in_m2` in lobbies): `mandrake-m3-in-m2` translates Myth III `mesh` terrain,
+`mandrake_session::m3_in_m2` in lobbies): `mandrake-m3-in-m2` (`authoring`, `balance`, `catalog`,
+`demo_packager`, `discovery`, `error`, `importer`, `manifest`, `map`, `patch`, `preview`, `units`,
+`virtual_plugin`) translates Myth III `mesh` terrain,
 heightfields, markers, and balance/unit mappings into Myth II simulation structures, while
-`mandrake-m3-in-m2-render` layers Myth III's `txst` detail splatting, `skmd` scenery, and lighting
-onto the Myth II renderer.
+`mandrake-m3-in-m2-render` (`gpu`, `visuals`) layers Myth III's `txst` detail splatting, `skmd`
+scenery, and lighting onto the Myth II renderer.
 
 ## Verifying changes
 

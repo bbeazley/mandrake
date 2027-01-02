@@ -106,7 +106,7 @@ files. Its own settings live in the user's config folder.
   | File | Job |
   |---|---|
   | `app/tick.rs` | ticks |
-  | `app/input.rs` | input |
+  | `app/input/` | input (`mod.rs`, `commands.rs`, `keymap.rs`, `selection.rs`, `window_events.rs`) |
   | `app/orders.rs` | commands to units |
   | `app/camera.rs` | camera |
   | `app/sound.rs` | sound |
@@ -190,7 +190,7 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
   Left-Click` in classic mouse controls, plus `Shift` to queue waypoints), and **Shift+drag** on
   the overhead minimap dynamically resizes it (`minimap.rs`: `begin_resize`, `resize_drag`),
   matching the original 1.8.5 engine.
-- **Window input** (`app/input.rs`): turns winit events into key presses, held keys, mouse moves and
+- **Window input** (`app/input/`): turns winit events into key presses, held keys, mouse moves and
   wheel notches. It routes the pointer to the HUD, dialogs or map. Keys that open dialogs become
   `DialogAsk` values for the session. At the main menu, Shift+click New Game unlocks all campaign
   missions and **Shift+Ctrl+click New Game** unlocks all missions including secret missions across
@@ -438,8 +438,8 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Area | Files |
 |---|---|
 | Start | `lib.rs`, `main.rs`, `args/` (`mod.rs`, `types.rs`, `parsers.rs`, `policy.rs`), `startup.rs`, `map_load.rs`, `game_files.rs`, `tfl_game.rs`, `folder_picker.rs` |
-| Window, scenes, menus | `app/shell.rs`, `app/guard.rs`, `app/bar_reservation.rs`, `app/game_scene.rs`, `app/myth2_scene.rs`, `app/shell_menu.rs`, `app/shell_game.rs`, `app/shell_net.rs`, `app/dev_console_host.rs`, `app/replay_theater.rs`, `app/window.rs`, `app/view_settings.rs` |
-| One map | `app/mod.rs` (`ClientApp`), `app/tick.rs`, `app/input.rs`, `app/orders.rs`, `app/camera.rs`, `app/render.rs`, `app/gpu.rs`, `app/recording.rs`, `app/save_game.rs`, `app/detach.rs`, `myth2_rig/` (`mod.rs`, `frame.rs`, `landscape.rs`, `streaming.rs`: `Myth2RenderRig`) |
+| Window, scenes, menus | `app/shell.rs`, `app/guard.rs`, `app/bar_reservation.rs`, `app/game_scene.rs`, `app/myth2_scene.rs`, `app/shell_menu/` (`mod.rs`, `front_end.rs`, `console_script.rs`, `walk.rs`), `app/shell_game.rs`, `app/shell_net.rs`, `app/dev_console_host.rs`, `app/replay_theater.rs`, `app/window.rs`, `app/view_settings.rs` |
+| One map | `app/mod.rs` (`ClientApp`), `app/tick.rs`, `app/input/` (`mod.rs`, `commands.rs`, `keymap.rs`, `selection.rs`, `window_events.rs`), `app/orders.rs`, `app/camera.rs`, `app/render.rs`, `app/gpu.rs`, `app/recording.rs`, `app/save_game.rs`, `app/detach.rs`, `myth2_rig/` (`mod.rs`, `frame.rs`, `landscape.rs`, `streaming.rs`: `Myth2RenderRig`) |
 | Input | `controls.rs`, `controls_tfl.rs`, `local_input.rs`, `selection_input.rs`, `selection_rules.rs`, `picking.rs`, `attack_click.rs`, `game_speed.rs`, `key_bindings.rs` |
 | Camera | `camera_control.rs`, `start_camera.rs` |
 | What is drawn | `world_view/` (`mod.rs`, `myth2.rs`, `tfl.rs`, `pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local/` (`mod.rs`, `definition.rs`, `map_catalog.rs`, `physics.rs`, `sprites.rs`, `system.rs`), `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx/` (`mod.rs`, `blasts.rs`, `classify.rs`, `collect.rs`, `embers.rs`), `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager/` (`mod.rs`, `archetype_scan.rs`, `atlas_builder.rs`, `build.rs`, `hd_subst.rs`, `team_colors.rs`, `visuals.rs`), `sprite_interp.rs`, `asset_stream/` (`mod.rs`, `detail.rs`, `hd_sprites.rs`, `m3.rs`), `team_colours.rs`, `landscape_override.rs`, `fast_hash.rs`, `media.rs` (water drawing, not audio or video) |

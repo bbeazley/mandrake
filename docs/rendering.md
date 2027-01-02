@@ -87,7 +87,9 @@ It is built with `SceneUniforms::from_camera(..)` followed by the `with_*` build
 Myth III's skeletal 3D models, directional shadow maps, multi-layer detail terrain, water, and 3D
 selection rings live in the sibling crate `mandrake-m3-render` (with shaders in
 `crates/mandrake-m3-render/shaders/m3_*.wgsl`), built on `mandrake-render` and `mandrake-view::m3`.
-See [myth3.md](myth3.md).
+The opt-in experimental bridge for rendering Myth III multiplayer maps inside Myth II lives in
+`mandrake-m3-in-m2-render` (built on `mandrake-m3-in-m2`, `mandrake-m3-render`, `mandrake-render`,
+and `mandrake-view`). See [myth3.md](myth3.md).
 
 ### Shaders (`crates/mandrake-render/shaders/`)
 
@@ -143,7 +145,7 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
    `Myth2RenderRig::refresh_static_scenery`), dynamic scenery, units, projectiles and effects.
    `world_view::myth2::drawn_world` maintains a persistent `Arc<WorldView>` in `DrawnWorldCache`
    (using `FxHashMap`/`FxHashSet`) from the sim through the interpolated object history.
-   `world_assembly::myth2_sprites` turns it into `WorldSprites { billboards, order, shadows }`, in
+   `world_assembly::myth2_sprites` turns it into `(WorldLists, Vec<ObjectShadow>)`, in
    the original's draw order.
 7. **Uploads**: changed landscape rectangles (stains, footprints) upload through `LandscapeUpload`
    into a `GrowableGpuBuffer` staging buffer. Billboard instances, category-2/reflection batches,

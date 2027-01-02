@@ -62,7 +62,7 @@ result as data: `EngineDialogs::picture(size)` returns an `InterfacePicture`, de
 The GPU side is `mandrake_render::DrawInterface` (`fn draw(&mut self, frame: &mut InterfaceFrame<'_>)`)
 and `mandrake_render::InterfacePresenter`. These upload the picture and scale it to the window with the
 menu filter (`sharp` or `lanczos2`). The client glues the two halves together in `DialogsWindow`
-(`crates/mandrake-client/src/app/shell_menu.rs`), which implements both traits. The client holds it as
+(`crates/mandrake-client/src/app/shell_menu/front_end.rs`), which implements both traits. The client holds it as
 `Box<dyn WindowFrontEnd>`, where `WindowFrontEnd` is `FrontEnd + DrawInterface`.
 
 ### Coordinates
@@ -76,7 +76,7 @@ menu filter (`sharp` or `lanczos2`). The client glues the two halves together in
 ## How a replacement interface plugs in
 
 Implement `mandrake_session::FrontEnd` and `mandrake_render::DrawInterface` on one type, then return it from
-`engine_front_end` in `crates/mandrake-client/src/app/shell_menu.rs` instead of
+`engine_front_end` in `crates/mandrake-client/src/app/shell_menu/front_end.rs` instead of
 `DialogsWindow::new(EngineDialogs::new(..))`. That function is the only place the client names
 `EngineDialogs`, and both `Menu::new` and `OwnPauseDialog::new` take what it returns.
 
@@ -94,12 +94,12 @@ whole flow. Read it first.
 A replacement does **not** cover these, which stay in the client:
 
 - the in-game bars, overhead map, console and chat line (below);
-- the key that opens the pause dialog (`app/input.rs` turns it into a `DialogAsk`);
+- the key that opens the pause dialog (`app/input/` turns it into a `DialogAsk`);
 - **The Fallen Lords' menus.** They run inside `mandrake_session::Session` (via
   `Session::new_tfl`), but drive a TFL-specific front end: `mandrake_dialogs::tfl::TflDialogs`,
   whose `frame(&Session, &MenuInput) -> MenuOutput` returns `Action`s rather than going through
   `FrontEnd`. Replacing them means changing `crates/mandrake-dialogs/src/tfl/` and
-  `crates/mandrake-client/src/tfl/shell.rs` too.
+  `crates/mandrake-client/src/tfl/shell/` too.
 
 ## mandrake-dialogs internals
 
@@ -143,11 +143,15 @@ interface)`. Each dialog comes from these tags:
 - Every control implements `ControlProc`, which has `draw`, `click`, `key`, `text`, `focus`, `idle`
   and `wheel`.
 - `Control::new` picks a `Behaviour` from the item's four-character type.
-- The control types are: buttons, check boxes and radio buttons (`button.rs`); static text; bitmaps
-  with crossfade; lists (`list/{mod,payload,scrollbar,render}.rs`); edit and password fields; the scrolling briefing text
-  (`prol.rs`); tabs; the postgame report (`repo.rs`); the carnage graph and tables (`carnage.rs`);
-  snapshots; progress bars; the colour picker; the icon pop-up; number fields (`numb.rs`); lobby
-  rows; and missing-plugin rows.
+- The control types are: buttons, check boxes and radio buttons (`button.rs`); static text
+  (`static_text.rs`); bitmaps with crossfade (`bitmap.rs`); banners (`banner.rs`); lists
+  (`list/{mod,payload,scrollbar,render}.rs`); edit and password fields (`edit.rs`); the scrolling
+  briefing text (`prol.rs`); tabs (`tab.rs`); the postgame report (`repo.rs`); the carnage graph and
+  tables (`carnage.rs`); snapshots (`snapshot.rs`); progress bars (`progress.rs`); sliders
+  (`slider.rs`); stat bars (`stat_bar.rs`); the colour picker (`color_picker.rs`); the icon pop-up
+  (`icon_popup.rs`); metaserver room pop-ups (`room_popup.rs`); metaserver game cards and game lists
+  (`game.rs`, `game_list.rs`); number fields (`numb.rs`); lobby rows (`lobby_rows.rs`); and
+  missing-plugin rows (`mpll.rs`).
 
 **Screens** (`src/screens/`). Each file has an `open` function:
 
@@ -194,10 +198,10 @@ The window side has three layers:
 - **The shell** (`app/shell.rs`): `Shell` and `ShellHost` own the window, the GPU, the audio
   device, fullscreen, the frame cap and screenshots.
 - **The scene** (`app/game_scene.rs`): the game inside the window is a `GameScene`. That is
-  `Myth2Scene` (`app/myth2_scene.rs`), `TflApp` (`tfl/shell.rs`), or `M3WindowApp`
+  `Myth2Scene` (`app/myth2_scene.rs`), `TflApp` (`tfl/shell/`), or `M3WindowApp`
   (`m3/game_scene.rs`).
 - **Each frame**, `Myth2Scene::session_frame` (`app/shell_game.rs`) runs:
-  1. `Menu::step` (`app/shell_menu.rs`) builds the `FrameInput` from the queued `UiEvent`s. It
+  1. `Menu::step` (`app/shell_menu/`) builds the `FrameInput` from the queued `UiEvent`s. It
      calls `front_end.frame(&session.screen(), &input)`, applies the actions with `Session::act`,
      sends the sound cues to `MenuSound`, and returns `session.take_requests()`.
   2. `Myth2Scene::perform` carries out each `Request`:
@@ -225,7 +229,7 @@ then shows the postgame, the campaign end or the film report.
 - `app::input::modeless_route` splits the pointer between the unit-trading dialog and the map.
 
 **Network windows without a session.** The direct `--net-host` and `--net-join` windows have no
-session. They use `OwnPauseDialog` (`app/shell_menu.rs`), which feeds a `Screen::Playing` with a
+session. They use `OwnPauseDialog` (`app/shell_menu/`), which feeds a `Screen::Playing` with a
 pause overlay itself.
 
 **`Action` and `ControlAction`.** `mandrake_session::Action` is a front-end choice.

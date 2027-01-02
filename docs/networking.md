@@ -206,7 +206,7 @@ same bytes, in the same order, are a player entry of the new-game data and so of
 | 0x1d | u8 | `field_1d` | |
 | 0x1e | u16 | `version` | gameplay version, `GAMEPLAY_VERSION` (0x889 for 1.8.5) |
 | 0x20 | u16 | `build` | `BUILD_NUMBER` (0x1d7) |
-| 0x22 | 6 bytes | `field_22` | never swapped or read by the original engine; carries our markers (`ours::SERVER_MARK`, `ours::CLIENT_MARK`, `ours::BOT_MARK`; `ours::is_bot_record`) |
+| 0x22 | 6 bytes | `field_22` | never swapped or read by the original engine; carries our markers (`ours::SERVER_MARK`, `ours::CLIENT_MARK`, `ours::BOT_MARK`, `ours::REMOTE_BOT_MARK`; `ours::is_bot_record`, `ours::is_remote_bot_record`, `ours::is_any_bot_record`, `ours::is_mandrake_joiner_record`) |
 | 0x28 | 0x54 | `appearance` | `Appearance` |
 
 `Appearance` (0x54 bytes): `+0x00` u16 icon (0), `+0x02` s16 `rank` (-1; the first sort key),
@@ -597,13 +597,19 @@ receives one. Types `0x40..=0x48` (`ours::kind`, `ours::is_ours`):
 
 The handshake: the server marks its own record's `field_22` with `ours::SERVER_MARK`
 (`"m2sv\0\x01"`); Mandrake clients mark theirs with `ours::CLIENT_MARK` (`"m2cl\0\x01"`, tested
-with `ours::is_client_record`), and hosted virtual bots use `ours::BOT_MARK` (`"m2bt\0\x01"`,
-tested with `ours::is_bot_record`). `ours::is_mandrake_host_record` matches either `SERVER_MARK` or
-`CLIENT_MARK`. To the original game each of those records is an ordinary player or
+with `ours::is_client_record`), hosted virtual bots use `ours::BOT_MARK` (`"m2bt\0\x01"`, tested
+with `ours::is_bot_record`), and standalone remote `mandrake-bot` joiners use
+`ours::REMOTE_BOT_MARK` (`"m2rb\0\x01"`, tested with `ours::is_remote_bot_record`).
+`ours::is_any_bot_record` matches either `BOT_MARK` or `REMOTE_BOT_MARK` (used by `Owner::hello`,
+autohost, and server status to keep remote bots from claiming lobby ownership or counting as human
+players), `ours::is_mandrake_joiner_record` matches `CLIENT_MARK` or `REMOTE_BOT_MARK`, and
+`ours::is_mandrake_host_record` matches either `SERVER_MARK` or `CLIENT_MARK`. To the original game
+each of those records is an ordinary player or
 observer record. A joiner that sees `SERVER_MARK` on player 0 (`Joiner::server_is_ours`) sends
 `Ours::Game { kind }` followed by `Ours::Hello`
-once it has an id. The server checks that `kind` matches its hosted `GameKind` and makes the
-first matching client in the lobby the owner (`Event::Owner`, `Joiner::is_owner`); only the owner may send the
+once it has an id. The server checks that `kind` matches its hosted `GameKind`, ignores bot records
+(`is_any_bot_record`) in `Owner::hello`, and makes the
+first matching non-bot client in the lobby the owner (`Event::Owner`, `Joiner::is_owner`); only the owner may send the
 rest (`Joiner::send_ours`) and configuration code 100 to 0xfe (`Joiner::owner_configure`: Start in
 the lobby, Restart Game in the postgame). `Ours::Downloads` gives the base URL for plugin downloads:
 each plugin at `<base><checksum as 8 lowercase hex digits>`, `{host}` standing for the host name
