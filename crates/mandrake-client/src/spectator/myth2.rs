@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant};
 
-use mandrake_rec::CommandPacket;
 use tracing::{info, warn};
 
 use crate::args::Args;
@@ -70,8 +69,7 @@ fn run_headless(args: &Args, start: Startup, mut session: SpectatorSession) -> a
     let mut last_poll = Instant::now();
     loop {
         session.poll();
-        for cmd in session.drain_commands() {
-            let pkt = CommandPacket::parse(cmd.tick, cmd.player, cmd.kind, &cmd.payload);
+        for pkt in session.drain_sim_packets() {
             sim.queue_incoming_command(pkt);
         }
 

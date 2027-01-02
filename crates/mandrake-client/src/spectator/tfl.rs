@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mandrake_rec::CommandPacket;
 use mandrake_tfl_sim::TflSim;
 use mandrake_tfl_sim::net_game::NetGame;
 use tracing::{info, warn};
@@ -41,9 +40,10 @@ impl TflSpectatorState {
 
     pub(crate) fn poll_and_queue(&mut self) {
         self.session.poll();
-        for cmd in self.session.drain_commands() {
-            let pkt = CommandPacket::parse(cmd.tick, cmd.player, cmd.kind, &cmd.payload);
-            self.net.queue_incoming_command(pkt);
+        if !self.session.has_pending_match_start() {
+            for pkt in self.session.drain_sim_packets() {
+                self.net.queue_incoming_command(pkt);
+            }
         }
         while self.oos_reported < self.net.out_of_sync.len() {
             let oos = &self.net.out_of_sync[self.oos_reported];
@@ -131,8 +131,7 @@ fn run_headless(
 
     loop {
         session.poll();
-        for cmd in session.drain_commands() {
-            let pkt = CommandPacket::parse(cmd.tick, cmd.player, cmd.kind, &cmd.payload);
+        for pkt in session.drain_sim_packets() {
             net.queue_incoming_command(pkt);
         }
 

@@ -54,6 +54,7 @@ pub(crate) struct SpectatorSession {
     delay_ticks: u32,
     phase: SpectatorPhase,
     horizon_tick: u32,
+    forwarded_horizon: u32,
     horizon_received: bool,
     current_tick: u32,
     active_match_id: Option<u32>,
@@ -116,6 +117,7 @@ impl SpectatorSession {
             delay_ticks: welcome.delay_ticks,
             phase: SpectatorPhase::WaitingForMatch,
             horizon_tick: 0,
+            forwarded_horizon: 0,
             horizon_received: false,
             current_tick: 0,
             active_match_id: None,
@@ -158,8 +160,30 @@ impl SpectatorSession {
         self.pending_match_start.take()
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_commands(&mut self) -> Vec<SpectatorCommand> {
         std::mem::take(&mut self.pending_commands)
+    }
+
+    pub(crate) fn drain_sim_packets(&mut self) -> Vec<mandrake_rec::CommandPacket> {
+        let mut packets: Vec<mandrake_rec::CommandPacket> =
+            std::mem::take(&mut self.pending_commands)
+                .into_iter()
+                .map(|cmd| {
+                    self.forwarded_horizon = self.forwarded_horizon.max(cmd.tick);
+                    mandrake_rec::CommandPacket::parse(cmd.tick, cmd.player, cmd.kind, &cmd.payload)
+                })
+                .collect();
+        if self.horizon_received && self.horizon_tick > self.forwarded_horizon {
+            packets.push(mandrake_rec::CommandPacket::parse(
+                self.horizon_tick,
+                0xff,
+                0,
+                &[],
+            ));
+            self.forwarded_horizon = self.horizon_tick;
+        }
+        packets
     }
 
     pub(crate) fn note_sim_tick(&mut self, tick: u32) {
@@ -281,6 +305,7 @@ impl SpectatorSession {
                 self.delay_ticks = delay_ticks;
                 self.active_match_id = Some(match_id);
                 self.horizon_tick = 0;
+                self.forwarded_horizon = 0;
                 self.horizon_received = false;
                 self.current_tick = 0;
                 self.match_started_at = Some(now);

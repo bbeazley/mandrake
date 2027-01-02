@@ -425,4 +425,167 @@ mod loopback_tests {
         ));
         srv.join().unwrap();
     }
+
+    #[test]
+    fn drain_sim_packets_emits_horizon_heartbeats_dedups_and_resets_across_matches() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_step, rx_step) = std::sync::mpsc::channel::<&'static str>();
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_client_hello(&mut stream, Duration::from_secs(2)).unwrap();
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::Welcome {
+                    game_kind: GameKind::Myth2,
+                    delay_ticks: 0,
+                    server_name: "Horizon Test".to_owned(),
+                    match_active: true,
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::MatchStart {
+                    game_kind: GameKind::Myth2,
+                    match_id: 1,
+                    new_game_data: vec![1],
+                    vets: Vec::new(),
+                    plugins: Vec::new(),
+                    delay_ticks: 0,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rx_step.recv().unwrap(), "hb1");
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::Heartbeat {
+                    match_id: 1,
+                    horizon_tick: 12,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rx_step.recv().unwrap(), "hb1_dup");
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::Heartbeat {
+                    match_id: 1,
+                    horizon_tick: 12,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rx_step.recv().unwrap(), "batch_ahead");
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::CommandBatch {
+                    match_id: 1,
+                    commands: vec![SpectatorCommand {
+                        kind: 5,
+                        player: 0,
+                        tick: 20,
+                        payload: vec![1, 2],
+                    }],
+                    horizon_tick: 30,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rx_step.recv().unwrap(), "batch_exact");
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::CommandBatch {
+                    match_id: 1,
+                    commands: vec![SpectatorCommand {
+                        kind: 5,
+                        player: 0,
+                        tick: 40,
+                        payload: vec![3, 4],
+                    }],
+                    horizon_tick: 40,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rx_step.recv().unwrap(), "match2");
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::MatchStart {
+                    game_kind: GameKind::Myth2,
+                    match_id: 2,
+                    new_game_data: vec![2],
+                    vets: Vec::new(),
+                    plugins: Vec::new(),
+                    delay_ticks: 0,
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::Heartbeat {
+                    match_id: 2,
+                    horizon_tick: 5,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rx_step.recv().unwrap(), "close");
+            drop(stream);
+        });
+
+        let mut session =
+            SpectatorSession::connect_with_timeout(&addr.to_string(), "", Duration::from_secs(2))
+                .unwrap();
+        poll_until(&mut session, SpectatorSession::has_pending_match_start);
+        assert_eq!(session.take_match_start().unwrap().match_id, 1);
+        assert!(session.drain_sim_packets().is_empty());
+
+        tx_step.send("hb1").unwrap();
+        poll_until(&mut session, |s| s.status().horizon_tick == 12);
+        let pkts = session.drain_sim_packets();
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].tick, 12);
+        assert_eq!(pkts[0].player_index, 0xff);
+        assert_eq!(pkts[0].command_type, mandrake_rec::CommandType::Null);
+
+        assert!(session.drain_sim_packets().is_empty());
+        tx_step.send("hb1_dup").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        session.poll();
+        assert!(session.drain_sim_packets().is_empty());
+
+        tx_step.send("batch_ahead").unwrap();
+        poll_until(&mut session, |s| s.status().horizon_tick == 30);
+        let pkts = session.drain_sim_packets();
+        assert_eq!(pkts.len(), 2);
+        assert_eq!(pkts[0].tick, 20);
+        assert_eq!(pkts[0].command_type.to_u8(), 5);
+        assert_eq!(pkts[1].tick, 30);
+        assert_eq!(pkts[1].player_index, 0xff);
+        assert_eq!(pkts[1].command_type, mandrake_rec::CommandType::Null);
+
+        tx_step.send("batch_exact").unwrap();
+        poll_until(&mut session, |s| s.status().horizon_tick == 40);
+        let pkts = session.drain_sim_packets();
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].tick, 40);
+        assert_eq!(pkts[0].command_type.to_u8(), 5);
+
+        tx_step.send("match2").unwrap();
+        poll_until(&mut session, |s| {
+            s.has_pending_match_start() && s.status().horizon_tick == 5
+        });
+        assert_eq!(session.take_match_start().unwrap().match_id, 2);
+        let pkts = session.drain_sim_packets();
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].tick, 5);
+        assert_eq!(pkts[0].player_index, 0xff);
+        assert_eq!(pkts[0].command_type, mandrake_rec::CommandType::Null);
+
+        tx_step.send("close").unwrap();
+        srv.join().unwrap();
+    }
 }

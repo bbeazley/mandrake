@@ -402,13 +402,7 @@ impl ClientApp {
         if let Some(spectator) = self.spectator.as_mut() {
             spectator.poll();
             if !spectator.has_pending_match_start() {
-                for cmd in spectator.drain_commands() {
-                    let pkt = mandrake_rec::CommandPacket::parse(
-                        cmd.tick,
-                        cmd.player,
-                        cmd.kind,
-                        &cmd.payload,
-                    );
+                for pkt in spectator.drain_sim_packets() {
                     self.sim.queue_incoming_command(pkt);
                 }
             }
