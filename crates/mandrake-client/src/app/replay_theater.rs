@@ -587,6 +587,7 @@ impl ClientApp {
         if !self.is_spectator() || self.freecam.active || self.camera_control.user_camera_locked() {
             return;
         }
+        self.disengage_auto_camera();
         let mut units: Vec<(u32, [f32; 3])> = self
             .sim
             .engine
@@ -634,6 +635,9 @@ impl ClientApp {
         match action {
             crate::replay_hud::BroadcastHudAction::FocusTeam { slot, team_index } => {
                 self.focus_spectator_team(slot, team_index);
+            }
+            crate::replay_hud::BroadcastHudAction::ToggleAutoCamera => {
+                self.toggle_auto_camera();
             }
         }
     }

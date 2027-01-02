@@ -122,6 +122,8 @@ pub(super) struct GameView {
     pub(super) map: TflMap,
     pub(super) camera: Camera,
     pub(super) observer: ObserverController,
+    pub(super) director: crate::director_bridge::DirectorBridge,
+    pub(super) last_director_frame: Instant,
     pub(super) replay: Option<TflReplay>,
     pub(super) speed: GameSpeed,
     pub(super) volume_adjust: crate::audio_out::VolumeAdjuster,
@@ -591,6 +593,8 @@ impl GameView {
             },
             camera,
             observer,
+            director: crate::director_bridge::DirectorBridge::new(),
+            last_director_frame: Instant::now(),
             replay,
             speed,
             volume_adjust: crate::audio_out::VolumeAdjuster::default(),
@@ -609,6 +613,9 @@ impl GameView {
             world: 0,
         };
         view.reseed_tfl_alive_monsters();
+        if args.auto_camera && view.film.theater.is_some() {
+            view.engage_auto_camera();
+        }
         view
     }
 
@@ -692,6 +699,12 @@ impl GameView {
         axes: mandrake_view::camera::myth_observer::ObserverAxes,
         shift: bool,
     ) {
+        if crate::director_bridge::axes_nonzero(axes) {
+            self.disengage_auto_camera();
+        }
+        if self.director.is_active() && !self.camera_control.user_camera_locked() {
+            return;
+        }
         self.observer.zoom_locked = shift;
         self.interp.camera_before = self.camera.current_state();
         crate::camera_control::step_free_observer(
@@ -700,6 +713,87 @@ impl GameView {
             axes,
             None,
         );
+    }
+
+    pub(super) fn auto_camera_allowed(&self) -> bool {
+        self.spectator_status().is_some() || (self.live.is_none() && self.replay.is_some())
+    }
+
+    fn sync_broadcast_auto_camera(&mut self) {
+        if let Some(b) = self.broadcast_hud.as_mut() {
+            b.state.auto_camera_enabled = self.director.is_enabled();
+        }
+    }
+
+    pub(super) fn engage_auto_camera(&mut self) {
+        if !self.auto_camera_allowed() || self.camera_control.user_camera_locked() {
+            return;
+        }
+        self.director.engage(&self.observer);
+        self.last_director_frame = Instant::now();
+        self.sync_broadcast_auto_camera();
+    }
+
+    pub(super) fn disengage_auto_camera(&mut self) {
+        if self.director.is_active() {
+            self.director.disengage();
+            self.sync_broadcast_auto_camera();
+        }
+    }
+
+    pub(super) fn toggle_auto_camera(&mut self) {
+        if !self.auto_camera_allowed() || self.camera_control.user_camera_locked() {
+            return;
+        }
+        let on = self.director.toggle(&self.observer);
+        self.last_director_frame = Instant::now();
+        self.sync_broadcast_auto_camera();
+        info!("TFL Auto-Camera {}", if on { "ON" } else { "OFF" });
+    }
+
+    pub(super) fn direct_or_glide_minimap(&mut self, point: (i32, i32)) {
+        if self.camera_control.user_camera_locked() {
+            return;
+        }
+        let half_w = self.map.tfl_mesh.cell_width as f32 * TFL_CELL_SIZE * 0.5;
+        let half_d = self.map.tfl_mesh.cell_height as f32 * TFL_CELL_SIZE * 0.5;
+        let wx = half_w - point.0 as f32 / crate::tfl_objects::WORLD_PER_RENDER_UNIT;
+        let wz = point.1 as f32 / crate::tfl_objects::WORLD_PER_RENDER_UNIT - half_d;
+        let tick = self.replay.as_ref().map_or(0, TflReplay::tick);
+        self.director.direct_or_glide(wx, wz, tick, &self.observer);
+        self.last_director_frame = Instant::now();
+        self.sync_broadcast_auto_camera();
+    }
+
+    pub(super) fn step_auto_camera(&mut self, now: Instant) {
+        let dt = now
+            .duration_since(self.last_director_frame)
+            .as_secs_f32()
+            .min(0.25);
+        self.last_director_frame = now;
+        if !self.director.is_active() || self.camera_control.user_camera_locked() {
+            return;
+        }
+        let Some(sim) = self.replay.as_ref().and_then(TflReplay::sim) else {
+            return;
+        };
+        let kill_feed = self
+            .broadcast_hud
+            .as_ref()
+            .map(|b| &b.kill_feed)
+            .or_else(|| self.film.theater.as_ref().map(|t| &t.kill_feed));
+        let limits = self.camera_control.limits.as_ref();
+        if self.director.step_tfl(
+            sim,
+            (self.map.tfl_mesh.cell_width, self.map.tfl_mesh.cell_height),
+            kill_feed,
+            dt,
+            &mut self.observer,
+            limits,
+        ) {
+            self.place_camera();
+            self.interp.camera_before = self.camera.current_state();
+        }
     }
 
     pub(super) fn place_camera(&mut self) {

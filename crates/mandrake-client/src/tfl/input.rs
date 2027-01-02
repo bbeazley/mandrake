@@ -514,6 +514,9 @@ pub(super) fn press_now(game: &mut GameView, action: ControlAction, shift: bool)
                 game.sync_replay_theater_playback();
             }
         }
+        ControlAction::ToggleAutoCamera => {
+            game.toggle_auto_camera();
+        }
         ControlAction::ToggleReplayHud => {
             if game.spectator_status().is_some() {
                 game.toggle_broadcast_hud(shift);
@@ -759,6 +762,7 @@ impl TflApp {
         {
             WheelEffect::ZoomPreset(zoom_in) => {
                 if let Some(game) = self.game.as_mut() {
+                    game.disengage_auto_camera();
                     game.observer.cycle_zoom_preset(zoom_in);
                 }
             }
@@ -1663,14 +1667,15 @@ impl TflApp {
             (centre, center)
         };
         if let Some(point) = centre {
-            center_observer(&mut game.observer, &game.map, point);
             if action.left_pressed {
+                game.direct_or_glide_minimap(point);
                 println!(
                     "TFL film: overhead map: press ({lx}, {ly}) -> world {point:?}: observer origin {:?}",
                     game.observer.origin
                 );
             }
         } else if let Some((in_view_test, selected)) = center {
+            game.disengage_auto_camera();
             Self::center_on_selection(game, &selected, size, in_view_test);
         }
         if action.left_pressed

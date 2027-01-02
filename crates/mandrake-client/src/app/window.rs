@@ -438,6 +438,9 @@ impl ClientApp {
         if args.console_open {
             app.dev_console.open();
         }
+        if args.auto_camera && app.replay.is_some() {
+            app.engage_auto_camera();
+        }
         app
     }
 

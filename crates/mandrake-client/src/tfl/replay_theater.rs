@@ -583,6 +583,7 @@ impl GameView {
         if self.spectator_status().is_none() || self.camera_control.user_camera_locked() {
             return;
         }
+        self.disengage_auto_camera();
         let Some(sim) = self.replay.as_ref().and_then(TflReplay::sim) else {
             return;
         };
@@ -621,6 +622,9 @@ impl GameView {
         match action {
             crate::replay_hud::BroadcastHudAction::FocusTeam { slot, team_index } => {
                 self.focus_spectator_team(slot, team_index);
+            }
+            crate::replay_hud::BroadcastHudAction::ToggleAutoCamera => {
+                self.toggle_auto_camera();
             }
         }
     }

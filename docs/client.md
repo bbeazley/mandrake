@@ -414,11 +414,30 @@ seamlessly across consecutive matches on the same server.
 - **Live Broadcast HUD (`BroadcastHudRenderer`, `BroadcastHudState`, `BroadcastSessionData`):**
   rendered via `OverlayRenderer` using the game's own fonts (cached per text-key change to stay
   within the 4 ms frame budget), showing:
-  - Top broadcast bar with status badge (`LIVE`, `LIVE -Ns DELAY`, `CATCHING UP`, `BUFFERING DELAY`,
-    `WAITING FOR MATCH`, `MATCH ENDED`, `DISCONNECTED`), server name, and `MM:SS` match clock.
+  - Bottom broadcast bar with status badge (`LIVE`, `LIVE -Ns DELAY`, `CATCHING UP`, `BUFFERING DELAY`,
+    `WAITING FOR MATCH`, `MATCH ENDED`, `DISCONNECTED`), server name, clickable `AUTO CAM` toggle
+    pill, and `MM:SS` match clock.
   - Team Rosters & Army Strength panel (`[1]`..`[9]`, team color swatches, alive/total counts,
     kills, and losses).
   - Live Kill Feed driven by `AliveUnitTracker` across Myth II, TFL, and Myth III.
+- **Cinematic Director Auto-Cam (`mandrake_view::director`, `director_bridge.rs`):**
+  smooth, critically-damped broadcast camera across Myth II, TFL, and Myth III that automatically
+  clusters engagements, tracks active combat, broadside-frames clashes, executes drone-arc pulls on
+  long transitions, and rotates through team vanguards during lulls—strictly read-only over the
+  simulation with zero RNG draws:
+  - **Default ON in spectator mode** (preserving enabled/disabled state across consecutive match
+    reloads); **opt-in in saved film replays** via `--auto-camera` or pressing `F9`.
+  - **Toggle:** press `F9` (`toggle_auto_camera`) or click the `AUTO CAM` pill on the Broadcast
+    HUD.
+  - **Instant manual override:** any manual camera input (keyboard pan/orbit/zoom, edge scroll,
+    mouse orbit/wheel zoom, freecam, `1`..`9` team POV snap, or clicking a team roster row)
+    immediately disengages Auto-Cam and cancels any active glide; pressing `F9` or clicking
+    `AUTO CAM` re-engages smoothly with zero jump.
+  - **Overhead minimap click direction:** in both spectator mode and saved film replays, left-clicking
+    the overhead minimap smoothly directs the camera without dispatching unit orders—when Auto-Cam
+    is ON it queues a high-priority commentator cue (~7 s dwell, softly framing nearby action before
+    resuming automatic scanning), and when Auto-Cam is OFF it smoothly glides the observer camera to
+    the clicked world coordinate.
 - **Quick team POV focus:** pressing `1`..`9` (when console/chat is closed) or clicking a team
   roster row snaps the observer camera to that team's live army centroid; repeated presses of the
   same team key cycle through that team's alive units. Free camera movement works normally anytime.

@@ -898,6 +898,7 @@ impl M3WindowApp {
         let camera_locked = self.camera_rig.camera_control.user_camera_locked();
         if !camera_locked && axes_nonzero(axes) {
             self.camera_rig.scripted_camera_pan = None;
+            self.disengage_auto_camera();
         }
         self.camera_rig.observer.zoom_locked = self.input.keys.modifiers().shift;
         self.camera_rig.camera_before = self.camera_rig.camera.current_state();
@@ -915,7 +916,7 @@ impl M3WindowApp {
                 Default::default(),
                 None,
             );
-        } else {
+        } else if !self.camera_rig.director.is_active() {
             crate::camera_control::step_free_observer(
                 &self.camera_rig.camera_control,
                 &mut self.camera_rig.observer,
@@ -1157,6 +1158,7 @@ impl M3WindowApp {
                 alpha
             }
         };
+        self.step_auto_camera(now);
         self.camera_rig.render_camera = if alpha < 1.0 {
             self.camera_rig
                 .camera
@@ -1165,6 +1167,101 @@ impl M3WindowApp {
             self.camera_rig.camera.clone()
         };
         self.apply_camera_shake();
+    }
+
+    pub(super) fn auto_camera_allowed(&self) -> bool {
+        self.spectator_status().is_some() || self.is_replay
+    }
+
+    fn sync_broadcast_auto_camera(&mut self) {
+        if let Some(b) = self.broadcast_hud.as_mut() {
+            b.state.auto_camera_enabled = self.camera_rig.director.is_enabled();
+        }
+    }
+
+    pub(super) fn engage_auto_camera(&mut self) {
+        if !self.auto_camera_allowed() || self.camera_rig.camera_control.user_camera_locked() {
+            return;
+        }
+        self.camera_rig.scripted_camera_pan = None;
+        self.camera_rig.director.engage(&self.camera_rig.observer);
+        self.camera_rig.last_director_frame = Instant::now();
+        self.sync_broadcast_auto_camera();
+    }
+
+    pub(super) fn disengage_auto_camera(&mut self) {
+        if self.camera_rig.director.is_active() {
+            self.camera_rig.director.disengage();
+            self.sync_broadcast_auto_camera();
+        }
+    }
+
+    pub(super) fn toggle_auto_camera(&mut self) {
+        if !self.auto_camera_allowed() || self.camera_rig.camera_control.user_camera_locked() {
+            return;
+        }
+        self.camera_rig.scripted_camera_pan = None;
+        let on = self.camera_rig.director.toggle(&self.camera_rig.observer);
+        self.camera_rig.last_director_frame = Instant::now();
+        self.sync_broadcast_auto_camera();
+        tracing::info!("Myth III Auto-Camera {}", if on { "ON" } else { "OFF" });
+    }
+
+    pub(super) fn direct_or_glide_minimap(&mut self, cell_x: f32, cell_y: f32) {
+        if self.camera_rig.camera_control.user_camera_locked() {
+            return;
+        }
+        self.camera_rig.scripted_camera_pan = None;
+        let half_w = f32::from(self.map.mesh.mesh.cell_width) * 0.5;
+        let half_d = f32::from(self.map.mesh.mesh.cell_height) * 0.5;
+        let wx = half_w - cell_x;
+        let wz = cell_y - half_d;
+        self.camera_rig
+            .director
+            .direct_or_glide(wx, wz, self.sim_tick, &self.camera_rig.observer);
+        self.camera_rig.last_director_frame = Instant::now();
+        self.sync_broadcast_auto_camera();
+    }
+
+    pub(super) fn step_auto_camera(&mut self, now: Instant) {
+        let dt = now
+            .saturating_duration_since(self.camera_rig.last_director_frame)
+            .as_secs_f32()
+            .min(0.25);
+        self.camera_rig.last_director_frame = now;
+        if !self.camera_rig.director.is_active()
+            || self.camera_rig.camera_control.user_camera_locked()
+            || self.camera_rig.scripted_camera_pan.is_some()
+        {
+            return;
+        }
+        let Some(sim) = self.sim.as_ref() else {
+            return;
+        };
+        let kill_feed = self
+            .broadcast_hud
+            .as_ref()
+            .map(|b| &b.kill_feed)
+            .or_else(|| self.replay_theater.as_ref().map(|t| &t.kill_feed));
+        let limits = self.camera_rig.camera_control.limits.as_ref();
+        if self.camera_rig.director.step_m3(
+            sim,
+            (
+                self.map.mesh.mesh.cell_width,
+                self.map.mesh.mesh.cell_height,
+            ),
+            kill_feed,
+            dt,
+            &mut self.camera_rig.observer,
+            limits,
+        ) {
+            place_camera_at(
+                &self.map.mesh.mesh,
+                &self.camera_rig.observer,
+                &mut self.camera_rig.camera,
+            );
+            self.camera_rig.camera_before = self.camera_rig.camera.current_state();
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1205,8 +1302,14 @@ impl M3WindowApp {
                     );
                     let broadcast =
                         crate::replay_hud::BroadcastSessionData::from_previous(prev_broadcast_hud);
+                    let auto_cam = broadcast.state.auto_camera_enabled;
                     next.hud_sync.hud_state.hints_open = broadcast.state.scores_toggled;
                     next.broadcast_hud = Some(broadcast);
+                    if auto_cam {
+                        next.engage_auto_camera();
+                    } else {
+                        next.disengage_auto_camera();
+                    }
                     next.reseed_m3_alive_monsters();
                     next.sync_broadcast_hud_for_render();
                     next.render_host.window = window;

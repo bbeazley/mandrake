@@ -495,10 +495,10 @@ mod tests {
             );
         }
         assert_eq!(ControlAction::Quicksave.engine_id(), None);
-        let (c, diags) = Controls::with_override("[bindings]\nquicksave = \"F9\"\n", "user.toml");
+        let (c, diags) = Controls::with_override("[bindings]\nquicksave = \"F14\"\n", "user.toml");
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(
-            c.actions_for_press(key("F9"), &held(&["F9"])),
+            c.actions_for_press(key("F14"), &held(&["F14"])),
             vec![ControlAction::Quicksave]
         );
         assert!(c.actions_for_press(key("F5"), &held(&["F5"])).is_empty());
@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(ControlAction::ToggleStatusBar.engine_id(), None);
         assert_eq!(ControlAction::ToggleControlBar.engine_id(), None);
         let (c, diags) = Controls::with_override(
-            "[bindings]\ntoggle_status_bar = \"F4\"\ntoggle_control_bar = \"F9\"\n",
+            "[bindings]\ntoggle_status_bar = \"F4\"\ntoggle_control_bar = \"F14\"\n",
             "user.toml",
         );
         assert!(diags.is_empty(), "{diags:?}");
@@ -542,7 +542,7 @@ mod tests {
             vec![ControlAction::ToggleStatusBar]
         );
         assert_eq!(
-            c.actions_for_press(key("F9"), &held(&["F9"])),
+            c.actions_for_press(key("F14"), &held(&["F14"])),
             vec![ControlAction::ToggleControlBar]
         );
         assert!(c.actions_for_press(key("F6"), &held(&["F6"])).is_empty());
@@ -575,14 +575,14 @@ mod tests {
         assert_eq!(ControlAction::ShowScores.engine_id(), None);
         assert_eq!(ControlAction::ToggleScores.engine_id(), None);
         let (c, diags) = Controls::with_override(
-            "[bindings]\nshow_scores = \"F9\"\ntoggle_scores = \"Ctrl+F9\"\n",
+            "[bindings]\nshow_scores = \"F14\"\ntoggle_scores = \"Ctrl+F14\"\n",
             "user.toml",
         );
         assert!(diags.is_empty(), "{diags:?}");
-        assert!(c.is_held(ControlAction::ShowScores, &held(&["F9"])));
+        assert!(c.is_held(ControlAction::ShowScores, &held(&["F14"])));
         assert!(!c.is_held(ControlAction::ShowScores, &held(&["F7"])));
         assert_eq!(
-            c.actions_for_press(key("F9"), &held(&["Control", "F9"])),
+            c.actions_for_press(key("F14"), &held(&["Control", "F14"])),
             vec![ControlAction::ToggleScores]
         );
     }
@@ -599,10 +599,45 @@ mod tests {
         }
         assert!(ControlAction::ShowKeyBindings.is_held_only());
         let (c, diags) =
-            Controls::with_override("[bindings]\nshow_key_bindings = \"F9\"\n", "user.toml");
+            Controls::with_override("[bindings]\nshow_key_bindings = \"F14\"\n", "user.toml");
         assert!(diags.is_empty(), "{diags:?}");
-        assert!(c.is_held(ControlAction::ShowKeyBindings, &held(&["F9"])));
+        assert!(c.is_held(ControlAction::ShowKeyBindings, &held(&["F14"])));
         assert!(!c.is_held(ControlAction::ShowKeyBindings, &held(&["F8"])));
+    }
+
+    #[test]
+    fn test_auto_camera_toggle_is_bound_to_f9_and_rebinds() {
+        let key = |name| MythKey::from_name(name).unwrap();
+        for c in [
+            Controls::defaults(),
+            Controls::preset("left_handed").unwrap(),
+            Controls::preset("tfl_right_handed").unwrap(),
+            Controls::preset("tfl_left_handed").unwrap(),
+        ] {
+            assert_eq!(
+                c.bindings(ControlAction::ToggleAutoCamera)[0].to_string(),
+                "F9"
+            );
+            assert_eq!(
+                c.actions_for_press(key("F9"), &held(&["F9"])),
+                vec![ControlAction::ToggleAutoCamera]
+            );
+            assert!(
+                !c.actions_for_press(key("F10"), &held(&["F10"]))
+                    .contains(&ControlAction::ToggleAutoCamera)
+            );
+        }
+        assert!(!ControlAction::ToggleAutoCamera.is_held_only());
+        assert_eq!(ControlAction::ToggleAutoCamera.engine_id(), None);
+
+        let (c, diags) =
+            Controls::with_override("[bindings]\ntoggle_auto_camera = \"F14\"\n", "user.toml");
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            c.actions_for_press(key("F14"), &held(&["F14"])),
+            vec![ControlAction::ToggleAutoCamera]
+        );
+        assert!(c.actions_for_press(key("F9"), &held(&["F9"])).is_empty());
     }
 
     #[test]

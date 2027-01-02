@@ -582,6 +582,7 @@ impl M3WindowApp {
         {
             return;
         }
+        self.disengage_auto_camera();
         let Some(sim) = self.sim.as_ref() else {
             return;
         };
@@ -637,6 +638,9 @@ impl M3WindowApp {
         match action {
             crate::replay_hud::BroadcastHudAction::FocusTeam { slot, team_index } => {
                 self.focus_spectator_team(slot, team_index);
+            }
+            crate::replay_hud::BroadcastHudAction::ToggleAutoCamera => {
+                self.toggle_auto_camera();
             }
         }
     }

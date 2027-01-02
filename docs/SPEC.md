@@ -256,7 +256,8 @@ map/plugin resolution and `M2PT` peer plugin sync (`plugins`), and metaserver op
 excluding virtual bots (`metaserver`). See [server.md](server.md) and [client.md](client.md).
 
 **mandrake-view**: the GPU-free half of drawing. It holds the camera and the original observer motion
-(`camera`, `ObserverController`), the CPU-shaded landscape texels (`landscape`), sprite quads, view
+(`camera`, `ObserverController`), the Cinematic Director Auto-Cam (`director`, `CinematicDirector`),
+the CPU-shaded landscape texels (`landscape`), sprite quads, view
 selection and the original draw order (`billboard`), selection frames and bars (`selection`), view
 regions, water behaviour (`media`), model surface rules, the `InterfacePicture` data that
 dialogs produce, and Myth III's GPU-free skeletal skinning, lighting, terrain, water, ground

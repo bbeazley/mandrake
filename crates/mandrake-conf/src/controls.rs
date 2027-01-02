@@ -479,6 +479,7 @@ control_actions! {
     ShowScores => ("show_scores", None, "Show Scores (Held)", GameAndClient);
     ToggleScores => ("toggle_scores", None, "Toggle Scores", GameAndClient);
     ShowKeyBindings => ("show_key_bindings", None, "Show Key Bindings (Held)", GameAndClient);
+    ToggleAutoCamera => ("toggle_auto_camera", None, "Toggle Auto-Camera", GameAndClient);
     ToggleReplayHud => ("toggle_replay_hud", None, "Toggle Replay HUD", GameAndClient);
     DarkenLighting => ("darken_lighting", None, "Darken Night Lighting", GameAndClient);
     BrightenLighting => ("brighten_lighting", None, "Brighten Night Lighting", GameAndClient);

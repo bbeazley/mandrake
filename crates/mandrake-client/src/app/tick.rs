@@ -565,6 +565,7 @@ impl ClientApp {
             ticks
         };
         self.update_frame_effects(game_ticks);
+        self.step_auto_camera(dt);
         self.update_render_camera(TICK_INTERVAL);
         if !was_seeking && !self.is_replay_seeking() {
             self.update_frame_sound(polls);

@@ -23,6 +23,7 @@ without a GPU. Callers import these modules directly from `mandrake_view::*`.
 | Module | Contents |
 |---|---|
 | `camera` | `Mat4`, `Camera` (`view_proj_matrix`, `screen_ray`, `interpolate`, `engine_view`), `CameraState`, `ObserverController` and `ObserverPhysics` (the original game's observer motion: move, turn, orbit, zoom presets), `myth_observer` (its constants, `ZOOM_PRESETS`, `ObserverAxes`) |
+| `director` | `CinematicDirector`, `DirectorSnapshot`, `DirectorUnit`, `DirectorProjectile`, `DirectorKill`, `DirectorObjective`: GPU-free spectator and replay Auto-Cam controller (engagement clustering, hysteresis/interrupt switching, broadside framing, drone-arc zoom transitions, commentator minimap cues, and smooth one-shot manual minimap glides) |
 | `landscape` (`landscape/{mod,raster,grid,texels}.rs`) | `LandscapeTexels`: the landscape colour map shaded on the CPU, with no lights or normals (texel = shading table[shade, colour index]). Also stains (blood, footprints, scorch: `apply_stain`), shadow overlays, and `rebuild_regions`/`PixelRect` for partial re-uploads |
 | `billboard` | `BillboardInstance` (one sprite quad), `select_sprite_view` (choosing the sprite of the 8 or more directions), atlas packing (`atlas_layout`, `pack_shelves`), and the original draw order (`order_for_sprite_pass`, `category4_steps`, `sprite_category_steps`, `place_sprites_in_engine_view`) |
 | `selection` | Selection frames, health and mana bars, and the band rectangle, in screen pixels (`selection_frame_rect`, `vitality_bar`, `selection::state`, `selection::band`) |

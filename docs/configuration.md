@@ -166,7 +166,8 @@ key bound twice.
 | `show_scores` | `F7` (held) | the score table while held |
 | `toggle_scores` | `Shift+F7` | keep the score table on or off |
 | `show_key_bindings` | `F8` (held) | every key binding while held (TFL 1.5's F8 list; when `F8` is unbound from this action, `F8` also toggles the in-game settings console alongside `Shift+Backquote`) |
-| `toggle_replay_hud` | `F10` | toggle the Film Theater replay HUD during film playback |
+| `toggle_auto_camera` | `F9` | toggle the Cinematic Director Auto-Cam in live spectator mode (ON by default) and saved film replays (also `--auto-camera`) |
+| `toggle_replay_hud` | `F10` | toggle the Film Theater replay HUD during film playback (or Broadcast HUD in spectator mode; `Shift+F10` toggles Clean OBS Feed) |
 | `darken_lighting` / `brighten_lighting` | `Left Brace` (`[`) / `Right Brace` (`]`) | adjust `[display] night_brightness` in 10% steps (`-50%` to `+100%`) |
 
 The fixed keys at the end of the table are hard-wired in the original game. Here they can be

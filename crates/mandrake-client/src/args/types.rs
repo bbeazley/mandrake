@@ -1544,6 +1544,13 @@ pub struct Args {
     pub(crate) replay: Option<PathBuf>,
 
     #[arg(
+        long = "auto-camera",
+        help = "Enable the Cinematic Director Auto-Cam at the start of a saved film replay \
+                (in live spectator mode, Auto-Cam is enabled by default; press F9 to toggle)"
+    )]
+    pub(crate) auto_camera: bool,
+
+    #[arg(
         long,
         value_name = "SECONDS",
         value_parser = parse_positive_finite_f32,

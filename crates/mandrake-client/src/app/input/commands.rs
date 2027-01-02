@@ -211,6 +211,7 @@ impl ClientApp {
             ControlAction::ZoomIn | ControlAction::ZoomOut
                 if shift && !self.freecam.active && !self.camera_control.user_camera_locked() =>
             {
+                self.disengage_auto_camera();
                 self.observer
                     .cycle_zoom_preset(action == ControlAction::ZoomIn);
             }
@@ -243,6 +244,9 @@ impl ClientApp {
                 if let Some(b) = self.broadcast_hud.as_mut() {
                     b.state.scores_toggled = self.scores.toggled;
                 }
+            }
+            ControlAction::ToggleAutoCamera => {
+                self.toggle_auto_camera();
             }
             ControlAction::ToggleReplayHud => {
                 if self.is_spectator() {

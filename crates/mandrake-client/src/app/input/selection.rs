@@ -462,10 +462,17 @@ impl ClientApp {
             self.minimap_order_drag = point.is_some();
             return point.is_none();
         }
+        let director_mode = self.is_spectator() || self.replay.is_some();
         let Some(mm) = self.minimap.as_mut() else {
             return false;
         };
         let target = mm.map.click(fx, fy, true);
+        if director_mode {
+            if let Some(p) = target {
+                self.direct_or_glide_minimap(p);
+            }
+            return true;
+        }
         mm.dragging = true;
         if let Some(p) = target {
             self.set_observer_location(p);
@@ -569,6 +576,7 @@ impl ClientApp {
         if self.freecam.active || self.camera_control.user_camera_locked() {
             return;
         }
+        self.disengage_auto_camera();
         let frame = self.camera_frame();
         let observer = self.camera_control.observer(&self.observer, frame);
         let point = {

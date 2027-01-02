@@ -590,6 +590,7 @@ impl M3WindowApp {
         let Some((cx, cy)) = self.selection_centroid() else {
             return;
         };
+        self.disengage_auto_camera();
         self.camera_rig.scripted_camera_pan = None;
         let half_w = f32::from(self.map.mesh.mesh.cell_width) * 0.5;
         let half_d = f32::from(self.map.mesh.mesh.cell_height) * 0.5;
@@ -752,6 +753,7 @@ impl M3WindowApp {
         if self.camera_rig.camera_control.user_camera_locked() {
             return;
         }
+        self.disengage_auto_camera();
         self.camera_rig.scripted_camera_pan = None;
         let delta_orbit = -dx * 0.005;
         let delta_zoom = if self.camera_rig.observer.zoom_locked {
@@ -1185,6 +1187,10 @@ impl M3WindowApp {
                 if self.camera_rig.camera_control.user_camera_locked() {
                     return;
                 }
+                if self.auto_camera_allowed() {
+                    self.direct_or_glide_minimap(cell_x, cell_y);
+                    return;
+                }
                 self.camera_rig.scripted_camera_pan = None;
                 let frame = WorldFrame {
                     half_width: f32::from(self.map.mesh.mesh.cell_width) * 0.5,
@@ -1387,6 +1393,9 @@ impl M3WindowApp {
                     if let Some(b) = self.broadcast_hud.as_mut() {
                         b.state.scores_toggled = self.hud_sync.hud_state.hints_open;
                     }
+                }
+                ControlAction::ToggleAutoCamera => {
+                    self.toggle_auto_camera();
                 }
                 ControlAction::ToggleReplayHud => {
                     if self.spectator_status().is_some() {
@@ -1650,6 +1659,7 @@ impl M3WindowApp {
                 if self.camera_rig.camera_control.user_camera_locked() {
                     return;
                 }
+                self.disengage_auto_camera();
                 self.camera_rig.scripted_camera_pan = None;
                 let flag = if zoom_in {
                     ACTION_ZOOM_IN

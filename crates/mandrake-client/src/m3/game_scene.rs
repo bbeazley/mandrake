@@ -154,6 +154,8 @@ pub(super) struct M3CameraRig {
     pub(super) camera_before: CameraState,
     pub(super) render_camera: Camera,
     pub(super) observer: ObserverController,
+    pub(super) director: crate::director_bridge::DirectorBridge,
+    pub(super) last_director_frame: Instant,
     pub(super) camera_control: CameraControl,
     pub(super) scripted_camera_pan: Option<M3ScriptedCameraPan>,
     pub(super) saved_camera_pose: Option<M3SavedCameraPose>,
@@ -427,6 +429,8 @@ impl M3WindowApp {
                 camera_before,
                 render_camera,
                 observer,
+                director: crate::director_bridge::DirectorBridge::new(),
+                last_director_frame: Instant::now(),
                 camera_control,
                 scripted_camera_pan: None,
                 saved_camera_pose: None,
@@ -489,6 +493,9 @@ impl M3WindowApp {
             app.sync_camera_hint();
         }
         app.reseed_m3_alive_monsters();
+        if app.args.auto_camera && app.is_replay {
+            app.engage_auto_camera();
+        }
         app.sync_dev_console_initial();
         if app.args.console_open {
             app.render_host.dev_console.open();
@@ -646,6 +653,8 @@ impl M3WindowApp {
                 camera_before,
                 render_camera,
                 observer,
+                director: crate::director_bridge::DirectorBridge::new(),
+                last_director_frame: Instant::now(),
                 camera_control,
                 scripted_camera_pan: None,
                 saved_camera_pose: None,
@@ -849,6 +858,8 @@ impl M3WindowApp {
                 camera_before,
                 render_camera,
                 observer,
+                director: crate::director_bridge::DirectorBridge::new(),
+                last_director_frame: Instant::now(),
                 camera_control,
                 scripted_camera_pan: None,
                 saved_camera_pose: None,
@@ -911,6 +922,13 @@ impl M3WindowApp {
             app.sync_camera_hint();
         }
         app.reseed_m3_alive_monsters();
+        if app
+            .broadcast_hud
+            .as_ref()
+            .is_none_or(|b| b.state.auto_camera_enabled)
+        {
+            app.engage_auto_camera();
+        }
         app.sync_dev_console_initial();
         if app.args.console_open {
             app.render_host.dev_console.open();

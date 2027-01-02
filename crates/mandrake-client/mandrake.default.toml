@@ -378,6 +378,9 @@ toggle_scores = "Shift+F7"
 # TFL 1.5's fixed key: every key binding, while F8 is held.
 show_key_bindings = "F8"  # held
 
+# Toggle the Cinematic Director Auto-Cam in spectator mode and film replays.
+toggle_auto_camera = "F9"
+
 # Opt-in Film Theater overlay during replays (hidden by default).
 toggle_replay_hud = "F10"
 
@@ -1600,6 +1603,7 @@ toggle_control_bar = "Shift+F6"
 show_scores = "F7"        # held
 toggle_scores = "Shift+F7"
 show_key_bindings = "F8"  # held
+toggle_auto_camera = "F9"
 toggle_replay_hud = "F10"
 darken_lighting = "Left Brace"
 brighten_lighting = "Right Brace"

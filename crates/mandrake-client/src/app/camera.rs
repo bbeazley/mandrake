@@ -85,6 +85,7 @@ impl ClientApp {
 
     pub(crate) fn toggle_freecam_mode(&mut self) {
         if !self.freecam.active {
+            self.disengage_auto_camera();
             self.freecam.saved_normal = Some(self.observer.clone());
             if let Some(saved) = self.freecam.saved_freecam.take() {
                 self.observer = saved;
@@ -217,6 +218,13 @@ impl ClientApp {
             Default::default()
         };
         let wheel = self.wheel.tick(self.controls.options.mouse_wheel);
+        let axes = controls::sum_axes(&[keys, edge, wheel]);
+        if crate::director_bridge::axes_nonzero(axes) {
+            self.disengage_auto_camera();
+        }
+        if self.director.is_active() && !self.camera_control.user_camera_locked() {
+            return;
+        }
         self.observer.zoom_locked = self.held_keys.modifiers().shift;
         let visibility = self.minimap.as_ref().map(|m| &m.vis);
         if self.camera_control.explored_only && visibility.is_none() {
@@ -226,13 +234,92 @@ impl ClientApp {
         camera_control::step_user_observer(
             &self.camera_control,
             &mut self.observer,
-            controls::sum_axes(&[keys, edge, wheel]),
+            axes,
             visibility,
         );
         if !self.camera_control.user_camera_locked() {
             self.step_touch_follow();
         }
         self.place_camera_at_observer();
+    }
+
+    pub(crate) fn auto_camera_allowed(&self) -> bool {
+        self.is_spectator() || self.replay.is_some()
+    }
+
+    fn sync_broadcast_auto_camera(&mut self) {
+        if let Some(b) = self.broadcast_hud.as_mut() {
+            b.state.auto_camera_enabled = self.director.is_enabled();
+        }
+    }
+
+    pub(crate) fn engage_auto_camera(&mut self) {
+        if !self.auto_camera_allowed()
+            || self.freecam.active
+            || self.camera_control.user_camera_locked()
+        {
+            return;
+        }
+        self.director.engage(&self.observer);
+        self.sync_broadcast_auto_camera();
+    }
+
+    pub(crate) fn disengage_auto_camera(&mut self) {
+        if self.director.is_active() {
+            self.director.disengage();
+            self.sync_broadcast_auto_camera();
+        }
+    }
+
+    pub(crate) fn toggle_auto_camera(&mut self) {
+        if !self.auto_camera_allowed() || self.camera_control.user_camera_locked() {
+            return;
+        }
+        if self.freecam.active {
+            self.toggle_freecam_mode();
+        }
+        let on = self.director.toggle(&self.observer);
+        self.sync_broadcast_auto_camera();
+        info!("Auto-Camera {}", if on { "ON" } else { "OFF" });
+    }
+
+    pub(crate) fn direct_or_glide_minimap(&mut self, point: (i32, i32)) {
+        if self.freecam.active || self.camera_control.user_camera_locked() {
+            return;
+        }
+        let pos = self
+            .camera_frame()
+            .from_engine([point.0 as f32, point.1 as f32, 0.0]);
+        self.director
+            .direct_or_glide(pos[0], pos[2], self.sim.current_tick, &self.observer);
+        self.sync_broadcast_auto_camera();
+    }
+
+    pub(crate) fn step_auto_camera(&mut self, dt_secs: f32) {
+        if !self.director.is_active()
+            || self.freecam.active
+            || self.camera_control.user_camera_locked()
+            || self.following()
+        {
+            return;
+        }
+        let kill_feed = self
+            .broadcast_hud
+            .as_ref()
+            .map(|b| &b.kill_feed)
+            .or_else(|| self.replay_theater.as_ref().map(|t| &t.kill_feed));
+        let limits = self.camera_control.limits.as_ref();
+        if self.director.step_myth2(
+            &self.sim,
+            &self.mesh_tag,
+            kill_feed,
+            dt_secs,
+            &mut self.observer,
+            limits,
+        ) {
+            self.place_camera_at_observer();
+            self.prev_camera_state = self.camera.current_state();
+        }
     }
 
     pub(crate) fn camera_frame(&self) -> mandrake_view::model_surfaces::WorldFrame {

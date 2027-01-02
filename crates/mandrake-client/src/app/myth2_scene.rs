@@ -133,8 +133,12 @@ impl Myth2Scene {
             let broadcast = crate::replay_hud::BroadcastSessionData::from_previous(
                 self.pending_broadcast_hud.take(),
             );
+            let auto_cam = broadcast.state.auto_camera_enabled;
             app.scores.toggled = broadcast.state.scores_toggled;
             app.broadcast_hud = Some(broadcast);
+            if auto_cam {
+                app.engage_auto_camera();
+            }
             app.reseed_replay_alive_monsters();
             app.sync_broadcast_hud_for_render();
         }

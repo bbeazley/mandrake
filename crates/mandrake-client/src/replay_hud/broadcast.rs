@@ -43,10 +43,17 @@ const ROSTER_RIGHT_PAD: i32 = 12;
 const ROW_FOCUS_TINT: [u8; 3] = [84, 72, 42];
 const LIVE_DOT_COLOR: [u8; 3] = [255, 245, 230];
 const BADGE_TEXT_COLOR: [u16; 3] = rgb8(255, 250, 240);
+pub const AUTO_CAM_PILL_LABEL: &str = "AUTO CAM";
+const AUTO_CAM_ON_COLOR: [u8; 3] = [36, 138, 92];
+const AUTO_CAM_ON_HOVER: [u8; 3] = [48, 166, 112];
+const AUTO_CAM_ON_BORDER: [u8; 3] = [110, 224, 168];
+const AUTO_CAM_OFF_COLOR: [u8; 3] = [48, 52, 62];
+const AUTO_CAM_OFF_HOVER: [u8; 3] = [68, 74, 88];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BroadcastHudAction {
     FocusTeam { slot: usize, team_index: i16 },
+    ToggleAutoCamera,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,6 +205,15 @@ pub fn badge_pill_width(
     desired.clamp(76, max_w.max(76))
 }
 
+pub fn auto_camera_pill_width(
+    max_w: i32,
+    font: Option<&FontFamily>,
+    locale: Option<&TextLocale>,
+) -> i32 {
+    let desired = text_box_width(AUTO_CAM_PILL_LABEL, font, locale) + 12;
+    desired.clamp(68, max_w.max(68))
+}
+
 pub fn kill_strip_width(
     entry: &KillFeedEntry,
     max_w: i32,
@@ -236,6 +252,7 @@ pub struct BroadcastHudLayout {
     pub bar: UiRect,
     pub badge: UiRect,
     pub server_box: UiRect,
+    pub auto_camera_pill: UiRect,
     pub clock_box: UiRect,
     pub status_banner: Option<UiRect>,
     pub roster_panel: Option<UiRect>,
@@ -303,13 +320,14 @@ impl BroadcastHudLayout {
         let vh = viewport_h.max(240);
 
         let pad = 8;
-        let gap = 12;
-        let max_bar_w = (vw - 32).clamp(280, 760);
+        let gap = 8;
+        let max_bar_w = (vw - 32).clamp(280, (vw - 700).clamp(588, 820));
 
         let clock_w = (text_box_width(clock_label, font, locale) + 8)
             .max(64)
             .min((max_bar_w / 3).max(64));
-        let max_badge_w = (max_bar_w - pad * 2 - clock_w - gap).max(76);
+        let auto_cam_w = auto_camera_pill_width((max_bar_w / 3).max(68), font, locale);
+        let max_badge_w = (max_bar_w - pad * 2 - clock_w - auto_cam_w - gap * 2).max(76);
         let badge_w = badge_pill_width(badge_label, max_badge_w, font, locale);
         let desired_server_w = if server_name.is_empty() {
             0
@@ -317,11 +335,11 @@ impl BroadcastHudLayout {
             text_box_width(server_name, font, locale) + 8
         };
         let desired_bar_w = if desired_server_w > 0 {
-            pad + badge_w + gap + desired_server_w + gap + clock_w + pad
+            pad + badge_w + gap + desired_server_w + gap + auto_cam_w + gap + clock_w + pad
         } else {
-            pad + badge_w + gap + clock_w + pad
+            pad + badge_w + gap + auto_cam_w + gap + clock_w + pad
         };
-        let min_bar_w = (pad + badge_w + gap + clock_w + pad).min(max_bar_w);
+        let min_bar_w = (pad + badge_w + gap + auto_cam_w + gap + clock_w + pad).min(max_bar_w);
         let bar_w = desired_bar_w.clamp(min_bar_w, max_bar_w);
         let bar_h = BAR_H;
         let bar_x = (vw - bar_w) / 2;
@@ -332,9 +350,11 @@ impl BroadcastHudLayout {
         let inner_h = bar_h - 10;
 
         let clock_box = UiRect::new(bar_x + bar_w - pad - clock_w, inner_y, clock_w, inner_h);
+        let auto_camera_pill =
+            UiRect::new(clock_box.x - gap - auto_cam_w, inner_y, auto_cam_w, inner_h);
         let badge = UiRect::new(bar_x + pad, inner_y, badge_w, inner_h);
         let server_x = badge.x + badge.w + gap;
-        let server_w = (clock_box.x - gap - server_x).max(0);
+        let server_w = (auto_camera_pill.x - gap - server_x).max(0);
         let server_box = UiRect::new(server_x, inner_y, server_w, inner_h);
 
         let status_banner = if has_status_banner {
@@ -461,6 +481,7 @@ impl BroadcastHudLayout {
             bar,
             badge,
             server_box,
+            auto_camera_pill,
             clock_box,
             status_banner,
             roster_panel,
@@ -485,6 +506,7 @@ pub struct BroadcastHudState {
     pub visible: bool,
     pub clean_obs: bool,
     pub scores_toggled: bool,
+    pub auto_camera_enabled: bool,
     saved_visible_before_clean_obs: bool,
     pub cursor_pos: Option<(f32, f32)>,
     pub focused_team: Option<i16>,
@@ -505,6 +527,7 @@ impl BroadcastHudState {
             visible: true,
             clean_obs: false,
             scores_toggled: true,
+            auto_camera_enabled: true,
             saved_visible_before_clean_obs: true,
             cursor_pos: None,
             focused_team: None,
@@ -718,6 +741,9 @@ impl BroadcastHudState {
         self.cursor_pos = Some((px, py));
         let layout =
             self.resolved_layout(viewport_w, viewport_h, stats, kill_count, has_status_banner);
+        if layout.auto_camera_pill.contains(px, py) {
+            return (true, Some(BroadcastHudAction::ToggleAutoCamera));
+        }
         for &(slot, team_index, rect) in &layout.team_rows {
             if rect.contains(px, py) {
                 return (
@@ -789,6 +815,8 @@ struct BarTextKey {
     bar: UiRect,
     badge: UiRect,
     server_box: UiRect,
+    auto_camera_pill: UiRect,
+    auto_camera_enabled: bool,
     clock_box: UiRect,
     badge_label: String,
     server_name: String,
@@ -908,6 +936,8 @@ impl BroadcastHudRenderer {
             bar: layout.bar,
             badge: layout.badge,
             server_box: layout.server_box,
+            auto_camera_pill: layout.auto_camera_pill,
+            auto_camera_enabled: state.auto_camera_enabled,
             clock_box: layout.clock_box,
             badge_label,
             server_name,
@@ -1081,6 +1111,45 @@ impl BroadcastHudRenderer {
                 250,
             ));
         }
+        let auto_cam_hovered = state
+            .cursor_pos
+            .is_some_and(|(px, py)| layout.auto_camera_pill.contains(px, py));
+        let (pill_fill, pill_border, pill_alpha) = if state.auto_camera_enabled {
+            (
+                if auto_cam_hovered {
+                    AUTO_CAM_ON_HOVER
+                } else {
+                    AUTO_CAM_ON_COLOR
+                },
+                AUTO_CAM_ON_BORDER,
+                240,
+            )
+        } else {
+            (
+                if auto_cam_hovered {
+                    AUTO_CAM_OFF_HOVER
+                } else {
+                    AUTO_CAM_OFF_COLOR
+                },
+                BORDER_TINT,
+                200,
+            )
+        };
+        draws.push(OverlayDraw::fill(
+            layer,
+            white,
+            layout.auto_camera_pill.to_dst(),
+            pill_fill,
+            pill_alpha,
+        ));
+        push_rect_border(
+            &mut draws,
+            layer,
+            white,
+            layout.auto_camera_pill,
+            pill_border,
+            if state.auto_camera_enabled { 235 } else { 150 },
+        );
         if let Some((rect, img)) = self.bar_image.as_ref() {
             draws.push(OverlayDraw::at(layer, img, rect.x, rect.y, 255));
         }
@@ -1255,6 +1324,26 @@ fn rasterize_bottom_bar(key: &BarTextKey, font: &FontFamily, locale: &TextLocale
             locale,
         );
     }
+
+    let auto_cam_rel = rel(key.auto_camera_pill);
+    draw_label(
+        &mut bmp,
+        UiRect::new(
+            auto_cam_rel.x + 4,
+            auto_cam_rel.y,
+            (auto_cam_rel.w - 8).max(1),
+            auto_cam_rel.h,
+        ),
+        AUTO_CAM_PILL_LABEL,
+        font,
+        if key.auto_camera_enabled {
+            BADGE_TEXT_COLOR
+        } else {
+            TEXT_MUTED
+        },
+        center,
+        locale,
+    );
 
     draw_label(
         &mut bmp,
@@ -1850,7 +1939,7 @@ mod tests {
         assert_eq!(roster.x, SIDE_MARGIN);
         assert!(roster.y > minimap_bottom, "roster must stay in bottom half");
         assert!(
-            roster.x + roster.w < layout.bar.x,
+            roster.x + roster.w < layout.bar.x || roster.y + roster.h <= layout.bar.y,
             "roster must not overlap bottom-center bar at 1280x720"
         );
         assert!(roster.x + roster.w < minimap_left);
@@ -2059,5 +2148,57 @@ mod tests {
         );
         assert_eq!(bmp.width, strip_w);
         assert!(bmp.pixels.iter().any(|&p| (p >> 24) != 0));
+    }
+
+    #[test]
+    fn auto_camera_pill_sizes_without_truncation_and_hit_tests_cleanly() {
+        let font = synthetic_proportional_font();
+        let locale = TextLocale::from_stli_bytes(&[]);
+        let stats = sample_stats();
+        let layout = BroadcastHudLayout::compute_measured(
+            1280,
+            720,
+            &stats.teams,
+            &[],
+            0,
+            false,
+            "LIVE -30s DELAY",
+            "Tournament Arena",
+            "12:34",
+            Some(&font),
+            Some(&locale),
+        );
+        let label_w = measure_text_width(AUTO_CAM_PILL_LABEL, Some(&font), Some(&locale));
+        assert!(
+            layout.auto_camera_pill.w >= label_w + 12,
+            "AUTO CAM pill ({}) must fit full measured label width ({})",
+            layout.auto_camera_pill.w,
+            label_w
+        );
+        assert!(
+            layout.auto_camera_pill.x >= layout.badge.x + layout.badge.w,
+            "AUTO CAM pill must not overlap status badge"
+        );
+        assert!(
+            layout.auto_camera_pill.x + layout.auto_camera_pill.w <= layout.clock_box.x,
+            "AUTO CAM pill must not overlap clock box"
+        );
+
+        let mut state = BroadcastHudState::new();
+        assert!(state.auto_camera_enabled);
+        state.cache_layout(1280, 720, stats.teams.len(), false, layout.clone());
+        let cx = (layout.auto_camera_pill.x + layout.auto_camera_pill.w / 2) as f32;
+        let cy = (layout.auto_camera_pill.y + layout.auto_camera_pill.h / 2) as f32;
+        assert_eq!(
+            state.on_pointer_down(cx, cy, 1280, 720, &stats, 0, false),
+            (true, Some(BroadcastHudAction::ToggleAutoCamera))
+        );
+
+        // Clean OBS feed hides the pill and ignores clicks.
+        state.toggle_clean_obs();
+        assert_eq!(
+            state.on_pointer_down(cx, cy, 1280, 720, &stats, 0, false),
+            (false, None)
+        );
     }
 }

@@ -507,7 +507,8 @@ impl ClientApp {
                             .notch(up, shift, self.controls.options.mouse_wheel)
                         {
                             WheelEffect::ZoomPreset(zoom_in) => {
-                                self.observer.cycle_zoom_preset(zoom_in)
+                                self.disengage_auto_camera();
+                                self.observer.cycle_zoom_preset(zoom_in);
                             }
                             WheelEffect::CyclePresets { up } => {
                                 self.selection_machine.presets.wheel_notch(up);

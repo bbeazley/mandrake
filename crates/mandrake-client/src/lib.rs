@@ -39,6 +39,7 @@ mod console;
 mod controls;
 pub mod crash_report;
 pub mod dev_console;
+mod director_bridge;
 mod effects;
 mod fast_hash;
 mod fire_fx;
