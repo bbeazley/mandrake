@@ -7,7 +7,7 @@ use crate::spectator::{SpectatorPhase, SpectatorStatus};
 
 use super::render::{
     BG_DARK, BORDER_TINT, BTN_HOVER, TEXT_ACCENT, TEXT_MUTED, TEXT_PRIMARY, bitmap_to_rgba,
-    draw_label, push_rect_border, rgb8, truncate_ascii,
+    draw_label, push_rect_border, rgb8, truncate_chars,
 };
 use super::{
     KillFeedEntry, KillFeedLog, ReplayHudState, ReplayStatsSnapshot, TICKS_PER_SECOND, UiRect,
@@ -169,7 +169,8 @@ pub fn measure_text_width(
                 &default_locale
             }
         };
-        let w = string_width(font, STYLE_PLAIN, text.as_bytes(), loc);
+        let encoded = mandrake_common::mac_roman::encode(text);
+        let w = string_width(font, STYLE_PLAIN, &encoded, loc);
         if w > 0 {
             return w;
         }
@@ -206,9 +207,9 @@ pub fn kill_strip_width(
     let margin = font_margin(font);
     let left_pad = 10.max(margin + 4);
     let right_pad = 12.max(margin + 6);
-    let victim = truncate_ascii(&entry.victim_name, MAX_KILL_UNIT_NAME_CHARS);
+    let victim = truncate_chars(&entry.victim_name, MAX_KILL_UNIT_NAME_CHARS);
     let total_text_w = if let Some(killer) = entry.killer_name.as_deref() {
-        let killer = truncate_ascii(killer, MAX_KILL_UNIT_NAME_CHARS);
+        let killer = truncate_chars(killer, MAX_KILL_UNIT_NAME_CHARS);
         measure_text_width(&killer, font, locale).max(1)
             + measure_text_width(" > ", font, locale).max(1)
             + measure_text_width(&victim, font, locale).max(1)
@@ -357,7 +358,7 @@ impl BroadcastHudLayout {
                 let name_label = format!(
                     "[{}] {}",
                     slot + 1,
-                    truncate_ascii(&team.team_name, MAX_TEAM_NAME_CHARS)
+                    truncate_chars(&team.team_name, MAX_TEAM_NAME_CHARS)
                 );
                 let units_label = format!("{}/{}", team.alive_units, team.total_units);
                 let kl_label = format!("K:{} L:{}", team.kills, team.losses);
@@ -365,7 +366,7 @@ impl BroadcastHudLayout {
                 max_units_w = max_units_w.max(text_box_width(&units_label, font, locale));
                 max_kl_w = max_kl_w.max(text_box_width(&kl_label, font, locale));
             }
-            let header_w = text_box_width("TEAMS (1-9)", font, locale) + 16;
+            let header_w = text_box_width("Teams (1-9)", font, locale) + 16;
             let desired_panel_w = (name_x
                 + max_name_w
                 + ROSTER_NAME_UNITS_GAP
@@ -878,8 +879,8 @@ impl BroadcastHudRenderer {
 
         let badge = format_phase_badge(status);
         let active_kills = active_kill_entries(kill_feed, status.current_tick);
-        let badge_label = truncate_ascii(&badge.label, 32);
-        let server_name = truncate_ascii(&status.server_name, 48);
+        let badge_label = truncate_chars(&badge.label, 32);
+        let server_name = truncate_chars(&status.server_name, 48);
         let clock_label = ReplayHudState::format_time(status.current_tick);
         let layout = BroadcastHudLayout::compute_measured(
             viewport_w,
@@ -928,7 +929,7 @@ impl BroadcastHudRenderer {
         if let (Some(banner_rect), Some(detail)) = (layout.status_banner, badge.detail.as_deref()) {
             let bkey = BannerTextKey {
                 rect: banner_rect,
-                text: truncate_ascii(detail, 80),
+                text: truncate_chars(detail, 80),
             };
             if self.banner_key.as_ref() != Some(&bkey) {
                 let bmp = rasterize_banner(&bkey, font, locale);
@@ -957,7 +958,7 @@ impl BroadcastHudRenderer {
                     let name = format!(
                         "[{}] {}",
                         idx + 1,
-                        truncate_ascii(&t.team_name, MAX_TEAM_NAME_CHARS)
+                        truncate_chars(&t.team_name, MAX_TEAM_NAME_CHARS)
                     );
                     let units = format!("{}/{}", t.alive_units, t.total_units);
                     let kl = format!("K:{} L:{}", t.kills, t.losses);
@@ -1198,9 +1199,9 @@ fn kill_strip_key(entry: &KillFeedEntry, max_w: i32) -> KillStripKey {
         killer_name: entry
             .killer_name
             .as_deref()
-            .map(|k| truncate_ascii(k, MAX_KILL_UNIT_NAME_CHARS)),
+            .map(|k| truncate_chars(k, MAX_KILL_UNIT_NAME_CHARS)),
         killer_color: entry.killer_color,
-        victim_name: truncate_ascii(&entry.victim_name, MAX_KILL_UNIT_NAME_CHARS),
+        victim_name: truncate_chars(&entry.victim_name, MAX_KILL_UNIT_NAME_CHARS),
         victim_color: entry.victim_color,
     }
 }
@@ -1298,7 +1299,7 @@ fn rasterize_roster_panel(
         draw_label(
             &mut bmp,
             UiRect::new(8, 4, w - 16, 18),
-            "TEAMS (1-9)",
+            "Teams (1-9)",
             font,
             TEXT_ACCENT,
             left_mid,
@@ -1356,9 +1357,9 @@ fn rasterize_kill_strip(
 
     if let Some(killer) = key.killer_name.as_deref() {
         let sep = " > ";
-        let w_k = string_width(font, STYLE_PLAIN, killer.as_bytes(), locale).max(1);
-        let w_s = string_width(font, STYLE_PLAIN, sep.as_bytes(), locale).max(1);
-        let w_v = string_width(font, STYLE_PLAIN, key.victim_name.as_bytes(), locale).max(1);
+        let w_k = measure_text_width(killer, Some(font), Some(locale)).max(1);
+        let w_s = measure_text_width(sep, Some(font), Some(locale)).max(1);
+        let w_v = measure_text_width(&key.victim_name, Some(font), Some(locale)).max(1);
         let total_text_w = w_k + w_s + w_v;
         let strip_w = (total_text_w + left_pad + right_pad + 4).clamp(96, key.max_w.max(96));
         let mut bmp = Bitmap32::new(strip_w, KILL_STRIP_H, 0);
@@ -1406,8 +1407,8 @@ fn rasterize_kill_strip(
         (bmp, strip_w)
     } else {
         let suffix = " slain";
-        let w_v = string_width(font, STYLE_PLAIN, key.victim_name.as_bytes(), locale).max(1);
-        let w_s = string_width(font, STYLE_PLAIN, suffix.as_bytes(), locale).max(1);
+        let w_v = measure_text_width(&key.victim_name, Some(font), Some(locale)).max(1);
+        let w_s = measure_text_width(suffix, Some(font), Some(locale)).max(1);
         let total_text_w = w_v + w_s;
         let strip_w = (total_text_w + left_pad + right_pad + 4).clamp(96, key.max_w.max(96));
         let mut bmp = Bitmap32::new(strip_w, KILL_STRIP_H, 0);
@@ -1579,7 +1580,7 @@ mod tests {
 
         let mut data = Vec::new();
         let mut count = 0u32;
-        for ch in 32u8..=126u8 {
+        for ch in (32u8..=126u8).chain(std::iter::once(0x99u8)) {
             let adv: i16 = match ch {
                 b' ' => 6,
                 b'i' | b'l' | b'!' | b'.' | b':' | b'1' => 6,
@@ -1594,7 +1595,7 @@ mod tests {
                 data.extend_from_slice(&v.to_be_bytes());
             }
             let n = (w * h) as usize;
-            data.extend(std::iter::repeat_n(0xffu8, n));
+            data.extend(std::iter::repeat_n(0x00u8, n));
             if n & 1 == 1 {
                 data.push(0);
             }
@@ -2016,5 +2017,47 @@ mod tests {
                 .draws(1280, 720, &state, &status, &stats, &kill_feed)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn mac_roman_accented_names_round_trip_and_measure_without_question_marks() {
+        let font = synthetic_proportional_font();
+        let locale = TextLocale::from_stli_bytes(&[]);
+
+        assert_eq!(truncate_chars("Ghôl", MAX_KILL_UNIT_NAME_CHARS), "Ghôl");
+        assert_eq!(truncate_chars("Ghôl", 3), "Ghô");
+
+        let encoded = mandrake_common::mac_roman::encode("Ghôl");
+        assert_eq!(encoded, b"Gh\x99l");
+        assert!(!encoded.contains(&b'?'));
+
+        let expected_w = string_width(&font, STYLE_PLAIN, b"Gh\x99l", &locale);
+        assert!(expected_w > 0);
+        assert_eq!(
+            measure_text_width("Ghôl", Some(&font), Some(&locale)),
+            expected_w
+        );
+
+        let kill = KillFeedEntry {
+            tick: 900,
+            victim_id: 7,
+            victim_name: std::sync::Arc::from("Ghôl"),
+            victim_team: 1,
+            victim_color: [220, 60, 60],
+            killer_name: Some(std::sync::Arc::from("Ghôl")),
+            killer_team: Some(0),
+            killer_color: Some([60, 120, 220]),
+            world_pos: None,
+        };
+        let kkey = kill_strip_key(&kill, 420);
+        assert_eq!(kkey.victim_name, "Ghôl");
+        assert_eq!(kkey.killer_name.as_deref(), Some("Ghôl"));
+        let (bmp, strip_w) = rasterize_kill_strip(&kkey, &font, &locale);
+        assert_eq!(
+            strip_w,
+            kill_strip_width(&kill, 420, Some(&font), Some(&locale))
+        );
+        assert_eq!(bmp.width, strip_w);
+        assert!(bmp.pixels.iter().any(|&p| (p >> 24) != 0));
     }
 }

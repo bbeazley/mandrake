@@ -127,7 +127,7 @@ impl ReplayHudRenderer {
                 .teams
                 .iter()
                 .map(|t| {
-                    let left = truncate_ascii(&t.team_name, 14);
+                    let left = truncate_chars(&t.team_name, 14);
                     let right = format!(
                         "{}/{}  K:{} L:{}  D:{}",
                         t.alive_units, t.total_units, t.kills, t.losses, t.damage_dealt
@@ -143,10 +143,10 @@ impl ReplayHudRenderer {
                     match &e.killer_name {
                         Some(killer) => format!(
                             "{ts} {} -> {}",
-                            truncate_ascii(killer, 14),
-                            truncate_ascii(&e.victim_name, 14)
+                            truncate_chars(killer, 14),
+                            truncate_chars(&e.victim_name, 14)
                         ),
-                        None => format!("{ts} {} slain", truncate_ascii(&e.victim_name, 20)),
+                        None => format!("{ts} {} slain", truncate_chars(&e.victim_name, 20)),
                     }
                 })
                 .collect();
@@ -438,15 +438,8 @@ fn format_time_readout(state: &ReplayHudState) -> String {
     }
 }
 
-pub(super) fn truncate_ascii(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (i, ch) in text.chars().enumerate() {
-        if i >= max_chars {
-            break;
-        }
-        out.push(if ch.is_ascii() { ch } else { '?' });
-    }
-    out
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
 }
 
 pub(super) fn draw_label(
@@ -459,13 +452,14 @@ pub(super) fn draw_label(
     locale: &TextLocale,
 ) {
     let rect = Rect::new(rel.y, rel.x, rel.y + rel.h, rel.x + rel.w);
+    let encoded = mandrake_common::mac_roman::encode(text);
     draw_string(
         bmp,
         rect,
         TextClip::SameAsRect,
         font,
         STYLE_PLAIN,
-        text.as_bytes(),
+        &encoded,
         color,
         flags,
         0,
