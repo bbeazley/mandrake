@@ -515,7 +515,11 @@ pub(super) fn press_now(game: &mut GameView, action: ControlAction, shift: bool)
             }
         }
         ControlAction::ToggleReplayHud => {
-            game.toggle_replay_hud();
+            if game.spectator_status().is_some() {
+                game.toggle_broadcast_hud(shift);
+            } else {
+                game.toggle_replay_hud();
+            }
         }
         ControlAction::ToggleStatusBar => {
             if let Some(hud) = game.hud.as_mut() {
@@ -555,7 +559,12 @@ pub(super) fn press_actions(game: &mut GameView, presses: Vec<(ControlAction, bo
                     None => game.film.mouse.overhead_map = true,
                 },
                 a if a.preset_index().is_some() => {
-                    if let (Some(live), Some(sim), Some(number)) = (
+                    if let Some(number) = a.preset_index()
+                        && game.spectator_status().is_some()
+                        && number < 9
+                    {
+                        game.focus_spectator_team_slot(number);
+                    } else if let (Some(live), Some(sim), Some(number)) = (
                         game.live.as_mut(),
                         game.replay.as_ref().and_then(TflReplay::sim),
                         a.preset_index(),
@@ -785,11 +794,31 @@ impl TflApp {
         let (Some(game), Some((x, y))) = (self.game.as_mut(), self.mouse) else {
             return false;
         };
-        if game.modal() || !game.replay_theater_visible() {
+        if game.modal() {
             return false;
         }
         let (lx, ly) = ui.to_logical(x as f32, y as f32);
         let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        if game.broadcast_hud_visible()
+            && let Some(status) = game.spectator_status()
+        {
+            let badge = crate::replay_hud::format_phase_badge(&status);
+            if let Some(broadcast) = game.broadcast_hud.as_mut() {
+                let kills = broadcast.kill_feed.count_up_to(status.current_tick);
+                return broadcast.state.on_pointer_move(
+                    lx as f32,
+                    ly as f32,
+                    vw,
+                    vh,
+                    &broadcast.stats,
+                    kills,
+                    badge.detail.is_some(),
+                );
+            }
+        }
+        if !game.replay_theater_visible() {
+            return false;
+        }
         let (action, consumed) = {
             let Some(theater) = game.film.theater.as_mut() else {
                 return false;
@@ -810,11 +839,37 @@ impl TflApp {
         let (Some(game), Some((x, y))) = (self.game.as_mut(), self.mouse) else {
             return false;
         };
-        if game.modal() || !game.replay_theater_visible() {
+        if game.modal() {
             return false;
         }
         let (lx, ly) = ui.to_logical(x as f32, y as f32);
         let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        if game.broadcast_hud_visible()
+            && let Some(status) = game.spectator_status()
+        {
+            let badge = crate::replay_hud::format_phase_badge(&status);
+            let (consumed, action) = game.broadcast_hud.as_mut().map_or((false, None), |b| {
+                let kills = b.kill_feed.count_up_to(status.current_tick);
+                b.state.on_pointer_down(
+                    lx as f32,
+                    ly as f32,
+                    vw,
+                    vh,
+                    &b.stats,
+                    kills,
+                    badge.detail.is_some(),
+                )
+            });
+            if let Some(action) = action {
+                game.handle_broadcast_hud_action(action);
+            }
+            if consumed {
+                return true;
+            }
+        }
+        if !game.replay_theater_visible() {
+            return false;
+        }
         let (consumed, action) = {
             let Some(theater) = game.film.theater.as_mut() else {
                 return false;
@@ -845,11 +900,32 @@ impl TflApp {
         let (Some(game), Some((x, y))) = (self.game.as_ref(), self.mouse) else {
             return false;
         };
-        if game.modal() || !game.replay_theater_visible() {
+        if game.modal() {
             return false;
         }
         let (lx, ly) = ui.to_logical(x as f32, y as f32);
         let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        if game.broadcast_hud_visible()
+            && let Some(status) = game.spectator_status()
+            && game.broadcast_hud.as_ref().is_some_and(|b| {
+                let badge = crate::replay_hud::format_phase_badge(&status);
+                let kills = b.kill_feed.count_up_to(status.current_tick);
+                b.state.contains_point(
+                    lx as f32,
+                    ly as f32,
+                    vw,
+                    vh,
+                    &b.stats,
+                    kills,
+                    badge.detail.is_some(),
+                )
+            })
+        {
+            return true;
+        }
+        if !game.replay_theater_visible() {
+            return false;
+        }
         game.film
             .theater
             .as_ref()

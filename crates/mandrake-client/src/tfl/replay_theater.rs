@@ -457,7 +457,7 @@ impl GameView {
     }
 
     pub(super) fn reseed_tfl_alive_monsters(&mut self) {
-        if self.live.is_some() || self.film.theater.is_none() {
+        if self.live.is_some() || (self.film.theater.is_none() && self.broadcast_hud.is_none()) {
             return;
         }
         let Some(sim) = self.replay.as_ref().and_then(TflReplay::sim) else {
@@ -477,9 +477,6 @@ impl GameView {
         if self.live.is_some() {
             return;
         }
-        let Some(theater) = self.film.theater.as_mut() else {
-            return;
-        };
         let Some(replay) = self.replay.as_ref() else {
             return;
         };
@@ -490,15 +487,142 @@ impl GameView {
         self.film.tracker.sync_untracked_defs(sim);
         let map = &self.map;
         let untracked = &self.film.tracker.untracked_defs;
+        let kill_feed = if let Some(theater) = self.film.theater.as_mut() {
+            &mut theater.kill_feed
+        } else if let Some(broadcast) = self.broadcast_hud.as_mut() {
+            &mut broadcast.kill_feed
+        } else {
+            return;
+        };
         let tracker = &mut self.film.tracker.alive;
         tracker.begin_tick(|out| fill_tfl_alive_monsters(map, sim, untracked, out));
         tracker.record_disappeared(
             current_tick,
-            &mut theater.kill_feed,
+            kill_feed,
             |_| false,
             |id| id as u16 as u32,
             |def| resolve_tfl_monster_name(sim, def),
         );
+    }
+
+    pub(super) fn broadcast_hud_visible(&self) -> bool {
+        self.spectator_status().is_some()
+            && self
+                .broadcast_hud
+                .as_ref()
+                .is_some_and(|b| b.state.is_hud_drawn())
+    }
+
+    pub(super) fn broadcast_clean_obs(&self) -> bool {
+        self.spectator_status().is_some()
+            && self
+                .broadcast_hud
+                .as_ref()
+                .is_some_and(|b| b.state.hide_game_hud())
+    }
+
+    pub(super) fn toggle_broadcast_hud(&mut self, shift: bool) {
+        if self.spectator_status().is_none() {
+            return;
+        }
+        let Some(broadcast) = self.broadcast_hud.as_mut() else {
+            return;
+        };
+        if shift {
+            let clean = broadcast.state.toggle_clean_obs();
+            tracing::info!(
+                "TFL Spectator Clean OBS Feed {}",
+                if clean { "enabled" } else { "disabled" }
+            );
+        } else {
+            let visible = broadcast.state.toggle_visible();
+            tracing::info!(
+                "TFL Spectator Broadcast HUD {}",
+                if visible { "shown" } else { "hidden" }
+            );
+        }
+        self.sync_broadcast_hud_for_render();
+    }
+
+    pub(super) fn sync_broadcast_hud_for_render(&mut self) {
+        if self.spectator_status().is_none() {
+            return;
+        }
+        let Some(sim) = self.replay.as_ref().and_then(TflReplay::sim) else {
+            return;
+        };
+        let needs_refresh = self
+            .broadcast_hud
+            .as_ref()
+            .is_some_and(|b| b.stats.current_tick != sim.tick || b.stats.teams.is_empty());
+        if needs_refresh {
+            let snapshot = build_tfl_stats_snapshot(&self.map, sim);
+            if let Some(broadcast) = self.broadcast_hud.as_mut() {
+                broadcast.stats = snapshot;
+            }
+        }
+    }
+
+    pub(super) fn focus_spectator_team_slot(&mut self, slot: usize) {
+        if self.spectator_status().is_none() {
+            return;
+        }
+        self.sync_broadcast_hud_for_render();
+        let Some(team_index) = self
+            .broadcast_hud
+            .as_ref()
+            .and_then(|b| b.stats.teams.get(slot))
+            .map(|t| t.team_index)
+        else {
+            return;
+        };
+        self.focus_spectator_team(slot, team_index);
+    }
+
+    pub(super) fn focus_spectator_team(&mut self, slot: usize, team_index: i16) {
+        if self.spectator_status().is_none() || self.camera_control.user_camera_locked() {
+            return;
+        }
+        let Some(sim) = self.replay.as_ref().and_then(TflReplay::sim) else {
+            return;
+        };
+        let untracked = untracked_defs_of(sim);
+        let mut units: Vec<(i16, [f32; 3])> = sim
+            .monsters
+            .iter()
+            .filter(|m| is_tracked_tfl_monster(&untracked, m) && m.team == team_index)
+            .filter_map(|m| {
+                let o = sim.objects.get(m.object)?;
+                Some((m.identifier, [o.x as f32, o.y as f32, o.z as f32]))
+            })
+            .collect();
+        units.sort_unstable_by_key(|&(id, _)| id);
+        let positions: Vec<[f32; 3]> = units.into_iter().map(|(_, p)| p).collect();
+        let Some(target) = self.broadcast_hud.as_mut().and_then(|b| {
+            b.state
+                .select_team_focus_target(slot, team_index, &positions)
+        }) else {
+            return;
+        };
+        super::input::center_observer(
+            &mut self.observer,
+            &self.map,
+            (target[0].round() as i32, target[1].round() as i32),
+        );
+        super::input::place_camera_at(&self.map, &self.observer, &mut self.camera);
+        self.interp.camera_before = self.camera.current_state();
+        self.interp.render_camera = self.camera.clone();
+    }
+
+    pub(super) fn handle_broadcast_hud_action(
+        &mut self,
+        action: crate::replay_hud::BroadcastHudAction,
+    ) {
+        match action {
+            crate::replay_hud::BroadcastHudAction::FocusTeam { slot, team_index } => {
+                self.focus_spectator_team(slot, team_index);
+            }
+        }
     }
 
     fn reset_speed_buffer(&mut self) {

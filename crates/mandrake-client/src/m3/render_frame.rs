@@ -473,6 +473,9 @@ impl FrameScene for M3WindowApp {
 
         self.sync_hud_cursor();
         self.sync_replay_theater_for_render();
+        self.sync_broadcast_hud_for_render();
+        let spectator_status = self.spectator_status();
+        let hide_game_hud = self.broadcast_clean_obs();
         let target_object_ring = self.active_target_object_ring();
         let show_all_status_bars = self.show_all_status_bars();
         let _render_phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
@@ -607,6 +610,12 @@ impl FrameScene for M3WindowApp {
         scene.set_target_object_highlight(target_object_ring);
         scene.set_show_all_status_bars(show_all_status_bars);
         scene.set_ao_config(self.render_host.ao_config);
+        let broadcast_hud = spectator_status.as_ref().and_then(|status| {
+            self.broadcast_hud
+                .as_ref()
+                .filter(|b| b.state.is_hud_drawn())
+                .map(|b| (&b.state, status, &b.stats, &b.kill_feed))
+        });
         let replay_hud = self
             .is_replay
             .then(|| {
@@ -654,6 +663,8 @@ impl FrameScene for M3WindowApp {
             sim_tick: self.sim_tick,
             ragdolls: self.render_host.ragdolls.as_mut(),
             replay_hud,
+            broadcast_hud,
+            hide_game_hud,
             dev_console,
         });
         self.hud_sync.hud_state.fade = saved_fade;

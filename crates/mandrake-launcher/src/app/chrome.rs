@@ -828,6 +828,21 @@ impl LauncherApp {
                 this.open_join_invite_modal();
             }
 
+            let spectate_resp = ui
+                .add_enabled(
+                    join_disabled_reason.is_none(),
+                    egui::Button::new("Spectate...").min_size(Vec2::new(82.0, join_min.y)),
+                )
+                .on_hover_text(
+                    "Connect to a live match spectator relay (HOST[:PORT] or mandrake://spectate/...)",
+                );
+            if let Some(reason) = join_disabled_reason {
+                spectate_resp.clone().on_disabled_hover_text(reason);
+            }
+            if spectate_resp.clicked() {
+                this.open_spectate_modal();
+            }
+
             let replay_enabled = play_check.is_ok() && this.film_replay_picker_rx.is_none();
             let replay_resp = ui
                 .add_enabled(

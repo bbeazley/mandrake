@@ -35,10 +35,12 @@ panic hook (`crash_report::install_panic_hook()`), then calls `mandrake_client::
    `--join-lobby HOST:PORT` is given, the client enters the windowed session menus and connects
    straight into the multiplayer lobby at `HOST:PORT` (returning cleanly to the menus after leaving
    or finishing a match).
-4. **A direct network game.** `--net-host PORT` or `--net-join HOST:PORT`. `net::host_and_wait`
-   or `join_and_wait` runs the pregame before any window opens. Then
-   `startup::start_network_level` and `app::window::run_network_window`. With `--headless`,
-   `net::run_headless_host`/`run_headless_join` play with no window.
+4. **A direct network game or live spectator stream.** `--net-host PORT` or `--net-join HOST:PORT`
+   runs the pregame before any window opens, then enters `app::window::run_network_window` (or
+   headless with `--headless`). `--spectate HOST[:PORT]` (with optional `--spectate-password`)
+   connects to a `mandrake-server` M2SP v1 spectator relay (`spectator/`), detects `GameKind` from
+   the server's `Welcome`, and launches into Myth II, TFL, or Myth III spectator mode (windowed or
+   `--headless`).
 5. **A direct map or film.** `--mesh`, `--play MESH` or `--replay FILM`. `startup::start_game` loads
    it (`Startup`), then:
    - `headless::run::run_headless` if `--headless` or `--screenshot` was given;
@@ -393,9 +395,36 @@ without modifying the original game's files:
   mode `0600` on Unix), bounded room chat and whispers, and companion-mode direct Myth II, TFL, and
   Myth III room/game launching.
 - **Local Dedicated Server tab (`server_host.rs`, `app/server_tab.rs`):** configures and persists
-  `<config_dir>/server.toml`, starts and stops a local `mandrake-server` process (`Starting` ->
-  `Running` with a bounded log ring and graceful `SIGTERM` stop), checks/repairs missing
-  `mandrake-server` binaries, and launches `mandrake --join-lobby 127.0.0.1:<port>` into the lobby.
+  `<config_dir>/server.toml` (including `[spectator]` relay settings: enabled, port, broadcast
+  delay `0..=300` s, and optional password), starts and stops a local `mandrake-server` process
+  (`Starting` -> `Running` with a bounded log ring and graceful `SIGTERM` stop), checks/repairs
+  missing `mandrake-server` binaries, and launches `mandrake --join-lobby 127.0.0.1:<port>` (or
+  `mandrake --spectate 127.0.0.1:<spectator_port>` when the spectator relay is enabled).
+- **Quick-launch Spectate (`Spectate...` modal & `mandrake://spectate/`):** opens from the launcher
+  footer or Advanced tab, accepting `HOST[:PORT]` (default port `3454`) or
+  `mandrake://spectate/<host>[:<port>]` plus an optional spectator password.
+
+## Live spectator mode & Broadcast HUD (`spectator/`, `replay_hud/broadcast.rs`)
+
+Connecting with `--spectate HOST[:PORT]` (and optional `--spectate-password`) or via a
+`mandrake://spectate/` link enters live read-only spectator mode across Myth II, TFL, and Myth III.
+The client fast-forwards mid-match joins deterministically to the delayed horizon and transitions
+seamlessly across consecutive matches on the same server.
+
+- **Live Broadcast HUD (`BroadcastHudRenderer`, `BroadcastHudState`, `BroadcastSessionData`):**
+  rendered via `OverlayRenderer` using the game's own fonts (cached per text-key change to stay
+  within the 4 ms frame budget), showing:
+  - Top broadcast bar with status badge (`LIVE`, `LIVE -Ns DELAY`, `CATCHING UP`, `BUFFERING DELAY`,
+    `WAITING FOR MATCH`, `MATCH ENDED`, `DISCONNECTED`), server name, and `MM:SS` match clock.
+  - Team Rosters & Army Strength panel (`[1]`..`[9]`, team color swatches, alive/total counts,
+    kills, and losses).
+  - Live Kill Feed driven by `AliveUnitTracker` across Myth II, TFL, and Myth III.
+- **Quick team POV focus:** pressing `1`..`9` (when console/chat is closed) or clicking a team
+  roster row snaps the observer camera to that team's live army centroid; repeated presses of the
+  same team key cycle through that team's alive units. Free camera movement works normally anytime.
+- **Clean OBS toggles:** `F10` (`toggle_replay_hud`) toggles the Broadcast HUD on/off (default ON
+  in spectator mode); `Shift+F10` toggles **Clean OBS Feed** mode, hiding both the Broadcast HUD and
+  the game's original HUD bars, minimap, and status bar across Myth II, TFL, and Myth III.
 - **TFL Sprite Cache Manager (`tfl_sprite_cache.rs`):** inspects, pre-builds, rebuilds, or clears
   the RIFE v4.6 TFL locomotion sprite interpolation cache before launching.
 - **Invite URI Scheme Registration (`uri_register.rs`):** per-user registration and status checks for
@@ -451,7 +480,8 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Camera | `camera_control.rs`, `start_camera.rs` |
 | What is drawn | `world_view/` (`mod.rs`, `myth2.rs`, `tfl.rs`, `pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local/` (`mod.rs`, `definition.rs`, `map_catalog.rs`, `physics.rs`, `sprites.rs`, `system.rs`), `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx/` (`mod.rs`, `blasts.rs`, `classify.rs`, `collect.rs`, `embers.rs`), `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager/` (`mod.rs`, `archetype_scan.rs`, `atlas_builder.rs`, `build.rs`, `hd_subst.rs`, `team_colors.rs`, `visuals.rs`), `sprite_interp.rs`, `asset_stream/` (`mod.rs`, `detail.rs`, `hd_sprites.rs`, `m3.rs`), `team_colours.rs`, `landscape_override.rs`, `fast_hash.rs`, `media.rs` (water drawing, not audio or video) |
 | Passes and looks | `render_passes.rs`, `region_view.rs`, `fog/` (`mod.rs`, `config.rs`), `lighting/` (`mod.rs`, `config.rs`, `reload.rs`, `collect.rs`, `projectiles.rs`, `tfl.rs`), `water/` (`mod.rs`, `bed.rs`, `config.rs`, `ripples_input.rs`), `ui_scale.rs`, `window_surface.rs`, `win_hdr.rs` |
-| Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `dev_console/` (`mod.rs`, `cvar.rs`, `host_common.rs`, `commands/`, `render.rs`), `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
+| Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `dev_console/` (`mod.rs`, `cvar.rs`, `host_common.rs`, `commands/`, `render.rs`), `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `broadcast.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
+| Live spectator | `spectator/` (`mod.rs`, `session.rs`, `myth2.rs`, `tfl.rs`, `m3.rs`) |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
 | Settings & presets | `conf/` (`mod.rs`, `legacy_migrate.rs`, `layered.rs`, `presets/{mod,embedded,watch}.rs`), `settings.rs`, `interface_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs`, `crash_report/` (`mod.rs`, `bundle.rs`, `digest_cache.rs`, `frame_time.rs`, `log_sink.rs`, `sentinel.rs`, `telemetry.rs`) |
 | Network & metaserver | `net/` (`mod.rs`, `connect.rs`, `host_runtime.rs`, `play.rs`, `lobby_cli.rs`, `headless.rs`, `menu_common.rs`, `orders.rs`, `save.rs`, `invite.rs`, `download/{mod,http}.rs`, `metaserver/{mod,native,wasm}.rs`), `plugin_fetch/` (`mod.rs`, `http.rs`, `resolve.rs`, `install.rs`, `wasm.rs`, `console.rs`) |

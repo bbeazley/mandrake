@@ -1004,8 +1004,8 @@ impl M3WindowApp {
                 }
                 self.pending_blood_marks.extend(sim.drain_blood_marks());
                 self.pending_ground_stains.extend(sim.drain_ground_stains());
+                let deaths = sim.drain_death_events();
                 if let Some(rm) = self.render_host.ragdolls.as_mut() {
-                    let deaths = sim.drain_death_events();
                     if !deaths.is_empty() {
                         rm.push_death_events(&deaths);
                     }
@@ -1014,9 +1014,9 @@ impl M3WindowApp {
                         rm.push_explosion_events(&explosions);
                     }
                 } else {
-                    let _ = sim.drain_death_events();
                     let _ = sim.drain_explosion_events();
                 }
+                let _ = deaths;
                 let snap = sim.snapshot();
                 self.sim_tick = snap.tick;
                 let trade_applied = sim
@@ -1186,6 +1186,7 @@ impl M3WindowApp {
                     let audio_link = self.audio_link.clone();
                     let ui_filter = self.render_host.ui_filter;
                     let args = self.args.clone();
+                    let prev_broadcast_hud = self.broadcast_hud.take();
                     self.audio.stop_all();
                     self.release_gpu();
                     let next_state = crate::spectator::m3::M3SpectatorState::new(
@@ -1202,6 +1203,11 @@ impl M3WindowApp {
                         audio_link,
                         ui_filter,
                     );
+                    next.broadcast_hud = Some(
+                        crate::replay_hud::BroadcastSessionData::from_previous(prev_broadcast_hud),
+                    );
+                    next.reseed_m3_alive_monsters();
+                    next.sync_broadcast_hud_for_render();
                     next.render_host.window = window;
                     next.render_host.size = size;
                     next.render_host.focused = focused;
@@ -1220,6 +1226,7 @@ impl M3WindowApp {
         let steps = spectator.session.ticks_to_advance(observer_polls);
         let listener = self.sound_listener();
         let mut sound_events = Vec::new();
+        let mut death_events = Vec::new();
         let mut stepped = 0u32;
         let mut penultimate = None;
         if let Some(sim) = self.sim.as_mut() {
@@ -1254,8 +1261,8 @@ impl M3WindowApp {
                 }
                 self.pending_blood_marks.extend(sim.drain_blood_marks());
                 self.pending_ground_stains.extend(sim.drain_ground_stains());
+                let deaths = sim.drain_death_events();
                 if let Some(rm) = self.render_host.ragdolls.as_mut() {
-                    let deaths = sim.drain_death_events();
                     if !deaths.is_empty() {
                         rm.push_death_events(&deaths);
                     }
@@ -1264,9 +1271,9 @@ impl M3WindowApp {
                         rm.push_explosion_events(&explosions);
                     }
                 } else {
-                    let _ = sim.drain_death_events();
                     let _ = sim.drain_explosion_events();
                 }
+                death_events = deaths;
                 let snap = sim.snapshot();
                 self.sim_tick = snap.tick;
                 self.prev_snapshot = penultimate
@@ -1290,6 +1297,9 @@ impl M3WindowApp {
         let _ = spectator.net.take_sketches();
 
         self.spectator = Some(spectator);
+        if stepped > 0 {
+            self.record_m3_kills(&death_events);
+        }
         if !sound_events.is_empty() {
             self.audio
                 .play_events(&self.map.archive, &sound_events, &listener);

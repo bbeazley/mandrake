@@ -251,6 +251,48 @@ impl ClientApp {
                         let (cx, cy) = self
                             .ui
                             .to_logical(self.current_cursor_pos.0, self.current_cursor_pos.1);
+                        if self.broadcast_hud_visible()
+                            && let Some(status) = self.spectator_status()
+                        {
+                            let (vw, vh) = (self.ui.logical.0 as i32, self.ui.logical.1 as i32);
+                            let badge = crate::replay_hud::format_phase_badge(&status);
+                            if pressed {
+                                let (consumed, action) =
+                                    self.broadcast_hud.as_mut().map_or((false, None), |b| {
+                                        let kills = b.kill_feed.count_up_to(status.current_tick);
+                                        b.state.on_pointer_down(
+                                            cx as f32,
+                                            cy as f32,
+                                            vw,
+                                            vh,
+                                            &b.stats,
+                                            kills,
+                                            badge.detail.is_some(),
+                                        )
+                                    });
+                                if let Some(action) = action {
+                                    self.handle_broadcast_hud_action(action);
+                                }
+                                if consumed {
+                                    return;
+                                }
+                            } else if !self.mouse_left_down
+                                && self.broadcast_hud.as_ref().is_some_and(|b| {
+                                    let kills = b.kill_feed.count_up_to(status.current_tick);
+                                    b.state.contains_point(
+                                        cx as f32,
+                                        cy as f32,
+                                        vw,
+                                        vh,
+                                        &b.stats,
+                                        kills,
+                                        badge.detail.is_some(),
+                                    )
+                                })
+                            {
+                                return;
+                            }
+                        }
                         if self.replay_theater_visible() {
                             let (vw, vh) = (self.ui.logical.0 as i32, self.ui.logical.1 as i32);
                             if pressed {
@@ -308,6 +350,25 @@ impl ClientApp {
                         let (cx, cy) = self
                             .ui
                             .to_logical(self.current_cursor_pos.0, self.current_cursor_pos.1);
+                        if pressed
+                            && self.broadcast_hud_visible()
+                            && let Some(status) = self.spectator_status()
+                            && self.broadcast_hud.as_ref().is_some_and(|b| {
+                                let badge = crate::replay_hud::format_phase_badge(&status);
+                                let kills = b.kill_feed.count_up_to(status.current_tick);
+                                b.state.contains_point(
+                                    cx as f32,
+                                    cy as f32,
+                                    self.ui.logical.0 as i32,
+                                    self.ui.logical.1 as i32,
+                                    &b.stats,
+                                    kills,
+                                    badge.detail.is_some(),
+                                )
+                            })
+                        {
+                            return;
+                        }
                         if pressed
                             && self.replay_theater_visible()
                             && self.replay_theater.as_ref().is_some_and(|t| {
@@ -372,6 +433,9 @@ impl ClientApp {
                     theater.state.hovered_tick = None;
                     theater.state.cursor_pos = None;
                 }
+                if let Some(broadcast) = self.broadcast_hud.as_mut() {
+                    broadcast.state.cursor_pos = None;
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.freecam_mouse_captured() {
@@ -383,6 +447,24 @@ impl ClientApp {
                     return;
                 }
                 let (ix, iy) = self.ui.to_logical(position.x as f32, position.y as f32);
+                if self.broadcast_hud_visible()
+                    && let Some(status) = self.spectator_status()
+                {
+                    let (vw, vh) = (self.ui.logical.0 as i32, self.ui.logical.1 as i32);
+                    let badge = crate::replay_hud::format_phase_badge(&status);
+                    if let Some(broadcast) = self.broadcast_hud.as_mut() {
+                        let kills = broadcast.kill_feed.count_up_to(status.current_tick);
+                        let _ = broadcast.state.on_pointer_move(
+                            ix as f32,
+                            iy as f32,
+                            vw,
+                            vh,
+                            &broadcast.stats,
+                            kills,
+                            badge.detail.is_some(),
+                        );
+                    }
+                }
                 if self.replay_theater_visible() {
                     let (vw, vh) = (self.ui.logical.0 as i32, self.ui.logical.1 as i32);
                     let (action, dragging) =

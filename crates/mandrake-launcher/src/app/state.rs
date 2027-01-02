@@ -662,6 +662,27 @@ impl LauncherApp {
         self.trigger_play_with_session_args(ctx, &session_args);
     }
 
+    pub(super) fn open_spectate_modal(&mut self) {
+        self.invite_resolve_rx = None;
+        self.modal = Some(ModalDialog::Spectate {
+            input: String::new(),
+            password: String::new(),
+            show_password: false,
+            game: self.state.game,
+            error: None,
+        });
+    }
+
+    pub(super) fn set_spectate_error(&mut self, msg: String) {
+        if let Some(ModalDialog::Spectate { error, .. }) = self.modal.as_mut() {
+            *error = Some(msg);
+        } else if let Some(ModalDialog::JoinInvite { error, .. }) = self.modal.as_mut() {
+            *error = Some(msg);
+        } else {
+            self.error_notice = Some(msg);
+        }
+    }
+
     pub(super) fn open_join_invite_modal(&mut self) {
         self.invite_resolve_rx = None;
         self.modal = Some(ModalDialog::JoinInvite {
@@ -701,9 +722,7 @@ impl LauncherApp {
             }
             mandrake_conf::InviteTarget::Spectate { host, port } => {
                 let addr = mandrake_conf::format_host_port(&host, port);
-                self.set_join_invite_error(format!(
-                    "Spectating {addr} from the launcher is not yet enabled."
-                ));
+                self.complete_spectate_launch(ctx, direct_game, &addr, "");
             }
             room_target @ mandrake_conf::InviteTarget::Room { .. } => {
                 if self.invite_resolve_rx.is_some() {
@@ -749,6 +768,32 @@ impl LauncherApp {
             OsString::from("--join-lobby"),
             OsString::from(resolved_addr),
         ];
+        self.trigger_play_with_session_args(ctx, &session_args);
+    }
+
+    pub(super) fn complete_spectate_launch(
+        &mut self,
+        ctx: &egui::Context,
+        target_game: Game,
+        resolved_addr: &str,
+        password: &str,
+    ) {
+        if let Err(reason) = self.can_play_game(target_game) {
+            self.set_spectate_error(reason);
+            return;
+        }
+        if self.state.game != target_game {
+            if self.state.preset.custom_name().is_some()
+                && self.per_map_is_dirty()
+                && !self.save_per_map_edits()
+            {
+                return;
+            }
+            self.select_game(target_game);
+        }
+        self.invite_resolve_rx = None;
+        self.modal = None;
+        let session_args = build_spectate_session_args(resolved_addr, password);
         self.trigger_play_with_session_args(ctx, &session_args);
     }
 

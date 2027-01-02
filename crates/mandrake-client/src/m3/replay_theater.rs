@@ -347,25 +347,56 @@ impl M3WindowApp {
     pub(super) fn replay_hud_on_move(&mut self, x: f32, y: f32, size: (u32, u32)) -> bool {
         let ui = self.ui_for_size(size);
         let (lx, ly) = ui.to_logical(x, y);
-        host::on_pointer_move(
-            self,
-            lx as f32,
-            ly as f32,
-            ui.logical.0 as i32,
-            ui.logical.1 as i32,
-        )
+        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        if self.broadcast_hud_visible()
+            && let Some(status) = self.spectator_status()
+            && let Some(broadcast) = self.broadcast_hud.as_mut()
+        {
+            let badge = crate::replay_hud::format_phase_badge(&status);
+            let kills = broadcast.kill_feed.count_up_to(status.current_tick);
+            if broadcast.state.on_pointer_move(
+                lx as f32,
+                ly as f32,
+                vw,
+                vh,
+                &broadcast.stats,
+                kills,
+                badge.detail.is_some(),
+            ) {
+                return true;
+            }
+        }
+        host::on_pointer_move(self, lx as f32, ly as f32, vw, vh)
     }
 
     pub(super) fn replay_hud_on_left_down(&mut self, x: f32, y: f32, size: (u32, u32)) -> bool {
         let ui = self.ui_for_size(size);
         let (lx, ly) = ui.to_logical(x, y);
-        host::on_pointer_down(
-            self,
-            lx as f32,
-            ly as f32,
-            ui.logical.0 as i32,
-            ui.logical.1 as i32,
-        )
+        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        if self.broadcast_hud_visible()
+            && let Some(status) = self.spectator_status()
+        {
+            let badge = crate::replay_hud::format_phase_badge(&status);
+            let (consumed, action) = self.broadcast_hud.as_mut().map_or((false, None), |b| {
+                let kills = b.kill_feed.count_up_to(status.current_tick);
+                b.state.on_pointer_down(
+                    lx as f32,
+                    ly as f32,
+                    vw,
+                    vh,
+                    &b.stats,
+                    kills,
+                    badge.detail.is_some(),
+                )
+            });
+            if let Some(action) = action {
+                self.handle_broadcast_hud_action(action);
+            }
+            if consumed {
+                return true;
+            }
+        }
+        host::on_pointer_down(self, lx as f32, ly as f32, vw, vh)
     }
 
     pub(super) fn replay_hud_on_left_up(&mut self) -> bool {
@@ -375,13 +406,26 @@ impl M3WindowApp {
     pub(super) fn replay_hud_contains(&self, x: f32, y: f32, size: (u32, u32)) -> bool {
         let ui = self.ui_for_size(size);
         let (lx, ly) = ui.to_logical(x, y);
-        host::contains_point(
-            self,
-            lx as f32,
-            ly as f32,
-            ui.logical.0 as i32,
-            ui.logical.1 as i32,
-        )
+        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
+        if self.broadcast_hud_visible()
+            && let Some(status) = self.spectator_status()
+            && self.broadcast_hud.as_ref().is_some_and(|b| {
+                let badge = crate::replay_hud::format_phase_badge(&status);
+                let kills = b.kill_feed.count_up_to(status.current_tick);
+                b.state.contains_point(
+                    lx as f32,
+                    ly as f32,
+                    vw,
+                    vh,
+                    &b.stats,
+                    kills,
+                    badge.detail.is_some(),
+                )
+            })
+        {
+            return true;
+        }
+        host::contains_point(self, lx as f32, ly as f32, vw, vh)
     }
 
     pub(super) fn sync_replay_theater_for_render(&mut self) {
@@ -397,7 +441,7 @@ impl M3WindowApp {
     }
 
     pub(super) fn reseed_m3_alive_monsters(&mut self) {
-        if !self.is_replay || self.net.is_some() || self.replay_theater.is_none() {
+        if self.net.is_some() || (self.replay_theater.is_none() && self.broadcast_hud.is_none()) {
             return;
         }
         let Some(sim) = self.sim.as_ref() else {
@@ -410,10 +454,16 @@ impl M3WindowApp {
     }
 
     pub(super) fn record_m3_kills(&mut self, deaths: &[M3DeathVisualEvent]) {
-        if !self.is_replay || self.net.is_some() {
+        if self.net.is_some() {
             return;
         }
-        let Some(theater) = self.replay_theater.as_mut() else {
+        let kill_feed = if self.is_replay
+            && let Some(theater) = self.replay_theater.as_mut()
+        {
+            &mut theater.kill_feed
+        } else if let Some(broadcast) = self.broadcast_hud.as_mut() {
+            &mut broadcast.kill_feed
+        } else {
             return;
         };
         let Some(sim) = self.sim.as_ref() else {
@@ -431,7 +481,7 @@ impl M3WindowApp {
             tracker.mark_recorded(victim_id);
             let victim_name =
                 tracker.resolve_name(info.def_key, |key| resolve_m3_monster_name(unit_names, key));
-            theater.kill_feed.record(KillFeedEntry {
+            kill_feed.record(KillFeedEntry {
                 tick: ev.tick,
                 victim_id: victim_id as u16 as u32,
                 victim_name,
@@ -446,11 +496,149 @@ impl M3WindowApp {
 
         tracker.record_disappeared(
             sim.tick,
-            &mut theater.kill_feed,
+            kill_feed,
             |_| false,
             |id| id as u16 as u32,
             |key| resolve_m3_monster_name(unit_names, key),
         );
+    }
+
+    pub(super) fn broadcast_hud_visible(&self) -> bool {
+        self.spectator_status().is_some()
+            && self
+                .broadcast_hud
+                .as_ref()
+                .is_some_and(|b| b.state.is_hud_drawn())
+    }
+
+    pub(super) fn broadcast_clean_obs(&self) -> bool {
+        self.spectator_status().is_some()
+            && self
+                .broadcast_hud
+                .as_ref()
+                .is_some_and(|b| b.state.hide_game_hud())
+    }
+
+    pub(super) fn toggle_broadcast_hud(&mut self, shift: bool) {
+        if self.spectator_status().is_none() {
+            return;
+        }
+        let Some(broadcast) = self.broadcast_hud.as_mut() else {
+            return;
+        };
+        if shift {
+            let clean = broadcast.state.toggle_clean_obs();
+            tracing::info!(
+                "Myth III Spectator Clean OBS Feed {}",
+                if clean { "enabled" } else { "disabled" }
+            );
+        } else {
+            let visible = broadcast.state.toggle_visible();
+            tracing::info!(
+                "Myth III Spectator Broadcast HUD {}",
+                if visible { "shown" } else { "hidden" }
+            );
+        }
+        self.sync_broadcast_hud_for_render();
+    }
+
+    pub(super) fn sync_broadcast_hud_for_render(&mut self) {
+        if self.spectator_status().is_none() {
+            return;
+        }
+        let Some(sim) = self.sim.as_ref() else {
+            return;
+        };
+        let needs_refresh = self
+            .broadcast_hud
+            .as_ref()
+            .is_some_and(|b| b.stats.current_tick != sim.tick || b.stats.teams.is_empty());
+        if needs_refresh {
+            let snapshot = build_m3_stats_snapshot(sim, self.latest_snapshot.as_ref());
+            if let Some(broadcast) = self.broadcast_hud.as_mut() {
+                broadcast.stats = snapshot;
+            }
+        }
+    }
+
+    pub(super) fn focus_spectator_team_slot(&mut self, slot: usize) {
+        if self.spectator_status().is_none() {
+            return;
+        }
+        self.sync_broadcast_hud_for_render();
+        let Some(team_index) = self
+            .broadcast_hud
+            .as_ref()
+            .and_then(|b| b.stats.teams.get(slot))
+            .map(|t| t.team_index)
+        else {
+            return;
+        };
+        self.focus_spectator_team(slot, team_index);
+    }
+
+    pub(super) fn focus_spectator_team(&mut self, slot: usize, team_index: i16) {
+        if self.spectator_status().is_none() || self.camera_rig.camera_control.user_camera_locked()
+        {
+            return;
+        }
+        let Some(sim) = self.sim.as_ref() else {
+            return;
+        };
+        let mut units: Vec<(i16, [f32; 3])> = sim
+            .monsters
+            .iter()
+            .filter(|m| is_tracked_m3_sim_monster(sim, m) && m.team == team_index)
+            .filter_map(|m| {
+                let o = sim.objects.get(m.object_index)?;
+                Some((m.identifier, [o.x as f32, o.y as f32, o.z as f32]))
+            })
+            .collect();
+        units.sort_unstable_by_key(|&(id, _)| id);
+        let positions: Vec<[f32; 3]> = units.into_iter().map(|(_, p)| p).collect();
+        let Some(target) = self.broadcast_hud.as_mut().and_then(|b| {
+            b.state
+                .select_team_focus_target(slot, team_index, &positions)
+        }) else {
+            return;
+        };
+        self.camera_rig.scripted_camera_pan = None;
+        let half_w = f32::from(self.map.mesh.mesh.cell_width) * 0.5;
+        let half_d = f32::from(self.map.mesh.mesh.cell_height) * 0.5;
+        let mut cell_x = target[0] / 512.0;
+        let mut cell_y = target[1] / 512.0;
+        if let Some(limits) = self.camera_rig.camera_control.limits.as_ref() {
+            let facing_rad = (self.camera_rig.observer.yaw - std::f32::consts::FRAC_PI_2)
+                .rem_euclid(std::f32::consts::TAU);
+            let [low_y, low_x, high_y, high_x] = limits.edges(facing_rad);
+            if low_x <= high_x {
+                cell_x = cell_x.clamp(low_x, high_x);
+            }
+            if low_y <= high_y {
+                cell_y = cell_y.clamp(low_y, high_y);
+            }
+        }
+        self.camera_rig.observer.origin[0] = half_w - cell_x;
+        self.camera_rig.observer.origin[2] = cell_y - half_d;
+        self.camera_rig.observer.velocity = [0.0; 5];
+        super::map::place_camera_at(
+            &self.map.mesh.mesh,
+            &self.camera_rig.observer,
+            &mut self.camera_rig.camera,
+        );
+        self.camera_rig.camera_before = self.camera_rig.camera.current_state();
+        self.camera_rig.render_camera = self.camera_rig.camera.clone();
+    }
+
+    pub(super) fn handle_broadcast_hud_action(
+        &mut self,
+        action: crate::replay_hud::BroadcastHudAction,
+    ) {
+        match action {
+            crate::replay_hud::BroadcastHudAction::FocusTeam { slot, team_index } => {
+                self.focus_spectator_team(slot, team_index);
+            }
+        }
     }
 
     fn resync_after_jump(&mut self, rewound: bool) {

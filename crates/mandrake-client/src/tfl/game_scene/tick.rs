@@ -555,6 +555,7 @@ impl TflApp {
             }
             let tick = r.tick();
             spectator.session.note_sim_tick(tick);
+            game.record_tfl_kills();
             stepped += 1;
         }
         if let Some(spectator) = game.spectator.as_mut() {
@@ -635,6 +636,7 @@ impl TflApp {
             return false;
         };
         let game_dir = spectator.game_dir.clone();
+        let prev_broadcast_hud = old_game.broadcast_hud.take();
         drop(old_game);
         match crate::spectator::tfl::load_match(&game_dir, &match_start) {
             Ok((map, replay, player_names)) => {
@@ -651,6 +653,11 @@ impl TflApp {
                     player_names,
                     game_dir,
                 ));
+                next.broadcast_hud = Some(crate::replay_hud::BroadcastSessionData::from_previous(
+                    prev_broadcast_hud,
+                ));
+                next.reseed_tfl_alive_monsters();
+                next.sync_broadcast_hud_for_render();
                 self.game = Some(next);
                 self.last_tick = Instant::now();
                 true

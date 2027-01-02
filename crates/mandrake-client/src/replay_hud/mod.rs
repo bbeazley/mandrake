@@ -1,7 +1,13 @@
+pub mod broadcast;
 pub mod cache;
 pub mod host;
 pub mod render;
 pub mod stats;
+
+pub use broadcast::{
+    BroadcastHudAction, BroadcastHudLayout, BroadcastHudRenderer, BroadcastHudState,
+    BroadcastPhaseBadge, BroadcastSessionData, format_phase_badge,
+};
 
 pub use cache::{CHECKPOINT_STRIDE_TICKS, MAX_CHECKPOINTS, ReplayCheckpointCache};
 pub use host::{

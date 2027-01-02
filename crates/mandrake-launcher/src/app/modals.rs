@@ -893,6 +893,219 @@ impl LauncherApp {
                     });
                 }
             }
+            ModalDialog::Spectate {
+                mut input,
+                mut password,
+                mut show_password,
+                mut game,
+                mut error,
+            } => {
+                let mut open = true;
+                let mut launch_clicked = false;
+                let trimmed_empty = input.trim().is_empty();
+                let parsed = (!trimmed_empty).then(|| parse_spectate_input(&input));
+
+                let modal_w = (ctx.content_rect().width() - 24.0).clamp(200.0, 520.0);
+                egui::Window::new("Spectate Live Match")
+                    .collapsible(false)
+                    .resizable(false)
+                    .min_width(modal_w)
+                    .max_width(modal_w)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        let palette = LauncherPalette::for_ui(ui);
+                        ui.label("Spectator relay address or mandrake://spectate/ link:");
+                        let input_w = ui.available_width().max(140.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut input)
+                                .desired_width(input_w)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("host:3454, host, or mandrake://spectate/host:3454"),
+                        );
+                        if resp.changed() {
+                            error = None;
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            launch_clicked = true;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Password (optional):")
+                                    .small()
+                                    .color(palette.secondary_text),
+                            );
+                            ui.add_sized(
+                                Vec2::new((input_w - 190.0).max(110.0), 24.0),
+                                egui::TextEdit::singleline(&mut password)
+                                    .password(!show_password)
+                                    .hint_text("Leave blank if none"),
+                            );
+                            let label = if show_password { "Hide" } else { "Show" };
+                            if ui.button(label).clicked() {
+                                show_password = !show_password;
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Game:")
+                                    .small()
+                                    .strong()
+                                    .color(palette.secondary_text),
+                            );
+                            for candidate in ALL_GAMES {
+                                let selected = game == candidate;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        RichText::new(game_short_label(candidate)).small(),
+                                    )
+                                    .clicked()
+                                    && !selected
+                                {
+                                    game = candidate;
+                                    error = None;
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        match &parsed {
+                            None => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Enter HOST[:PORT] (defaults to port 3454) or mandrake://spectate/<host>[:<port>].",
+                                        )
+                                        .small()
+                                        .color(palette.muted_text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            Some(Err(parse_err)) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(parse_err)
+                                            .small()
+                                            .color(palette.status_error_text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            Some(Ok(mandrake_conf::InviteTarget::Spectate { host, port })) => {
+                                let addr = mandrake_conf::format_host_port(host, *port);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Launches Mandrake connected to spectator relay {addr}."
+                                        ))
+                                        .small()
+                                        .color(palette.secondary_text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            Some(Ok(_)) => {}
+                        }
+
+                        let ready_check = self.can_play_game(game);
+                        if let Err(reason) = &ready_check {
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style())
+                                .fill(palette.warn_banner_bg)
+                                .stroke(Stroke::new(1.0, palette.warn_banner_border))
+                                .inner_margin(Margin::same(8))
+                                .corner_radius(CornerRadius::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(reason)
+                                                .small()
+                                                .color(palette.warn_banner_text),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+
+                        if let Some(err_msg) = &error {
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style())
+                                .fill(palette.error_banner_bg)
+                                .stroke(Stroke::new(1.0, palette.error_banner_border))
+                                .inner_margin(Margin::same(8))
+                                .corner_radius(CornerRadius::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(err_msg)
+                                                .small()
+                                                .color(palette.error_banner_text),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let can_confirm = matches!(
+                                &parsed,
+                                Some(Ok(mandrake_conf::InviteTarget::Spectate { .. }))
+                            ) && ready_check.is_ok();
+                            let (fill, text_color) = if can_confirm {
+                                (palette.play_enabled_bg, palette.play_enabled_text)
+                            } else {
+                                (palette.play_disabled_bg, palette.play_disabled_text)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new("Spectate").strong().color(text_color),
+                            )
+                            .fill(fill);
+                            let resp = ui.add_enabled(can_confirm, btn);
+                            if let Err(reason) = &ready_check {
+                                resp.clone().on_disabled_hover_text(reason);
+                            }
+                            if resp.clicked() {
+                                launch_clicked = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                open = false;
+                            }
+                        });
+                    });
+
+                if launch_clicked
+                    && let Ok(mandrake_conf::InviteTarget::Spectate { host, port }) =
+                        parse_spectate_input(&input)
+                {
+                    let addr = mandrake_conf::format_host_port(&host, port);
+                    self.modal = Some(ModalDialog::Spectate {
+                        input,
+                        password: password.clone(),
+                        show_password,
+                        game,
+                        error,
+                    });
+                    self.complete_spectate_launch(ctx, game, &addr, &password);
+                } else if !open {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(ModalDialog::Spectate {
+                        input,
+                        password,
+                        show_password,
+                        game,
+                        error,
+                    });
+                }
+            }
         }
     }
 

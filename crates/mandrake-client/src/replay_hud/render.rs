@@ -8,19 +8,19 @@ use super::{
     KillFeedLog, ReplayHudLayout, ReplayHudState, ReplayStatsSnapshot, SPEED_PRESETS, UiRect,
 };
 
-const BG_DARK: [u8; 3] = [14, 16, 20];
-const BORDER_TINT: [u8; 3] = [120, 114, 98];
+pub(super) const BG_DARK: [u8; 3] = [14, 16, 20];
+pub(super) const BORDER_TINT: [u8; 3] = [120, 114, 98];
 const BTN_IDLE: [u8; 3] = [36, 40, 48];
 const BTN_ACTIVE: [u8; 3] = [146, 112, 52];
-const BTN_HOVER: [u8; 3] = [66, 72, 84];
+pub(super) const BTN_HOVER: [u8; 3] = [66, 72, 84];
 const TRACK_BG: [u8; 3] = [44, 48, 56];
 const TRACK_FILL: [u8; 3] = [196, 152, 68];
 const TRACK_SEEK: [u8; 3] = [120, 176, 224];
 const HANDLE_TINT: [u8; 3] = [240, 226, 188];
 const HOVER_TICK_TINT: [u8; 3] = [190, 210, 232];
-const DIVIDER_TINT: [u8; 3] = [88, 84, 72];
+pub(super) const DIVIDER_TINT: [u8; 3] = [88, 84, 72];
 
-const fn rgb8(r: u8, g: u8, b: u8) -> RgbColor {
+pub(super) const fn rgb8(r: u8, g: u8, b: u8) -> RgbColor {
     [
         (r as u16) * 0x0101,
         (g as u16) * 0x0101,
@@ -28,10 +28,10 @@ const fn rgb8(r: u8, g: u8, b: u8) -> RgbColor {
     ]
 }
 
-const TEXT_PRIMARY: RgbColor = rgb8(236, 228, 208);
-const TEXT_MUTED: RgbColor = rgb8(176, 170, 156);
-const TEXT_ACCENT: RgbColor = rgb8(255, 220, 132);
-const TEXT_KILL: RgbColor = rgb8(236, 162, 148);
+pub(super) const TEXT_PRIMARY: RgbColor = rgb8(236, 228, 208);
+pub(super) const TEXT_MUTED: RgbColor = rgb8(176, 170, 156);
+pub(super) const TEXT_ACCENT: RgbColor = rgb8(255, 220, 132);
+pub(super) const TEXT_KILL: RgbColor = rgb8(236, 162, 148);
 
 const MAX_KILL_FEED_ROWS: usize = 10;
 
@@ -385,7 +385,7 @@ impl ReplayHudRenderer {
     }
 }
 
-fn push_rect_border<'a>(
+pub(super) fn push_rect_border<'a>(
     draws: &mut Vec<OverlayDraw<'a>>,
     layer: OverlayLayer,
     white: &'a OverlayImage,
@@ -438,7 +438,7 @@ fn format_time_readout(state: &ReplayHudState) -> String {
     }
 }
 
-fn truncate_ascii(text: &str, max_chars: usize) -> String {
+pub(super) fn truncate_ascii(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (i, ch) in text.chars().enumerate() {
         if i >= max_chars {
@@ -449,7 +449,7 @@ fn truncate_ascii(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn draw_label(
+pub(super) fn draw_label(
     bmp: &mut Bitmap32,
     rel: UiRect,
     text: &str,
@@ -642,7 +642,7 @@ fn rasterize_panel_text(key: &PanelTextKey, font: &FontFamily, locale: &TextLoca
     bmp
 }
 
-fn bitmap_to_rgba(bmp: &Bitmap32) -> Vec<u8> {
+pub(super) fn bitmap_to_rgba(bmp: &Bitmap32) -> Vec<u8> {
     bmp.pixels
         .iter()
         .flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8])

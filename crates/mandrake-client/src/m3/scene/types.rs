@@ -37,6 +37,13 @@ pub(in crate::m3) struct M3FrameRenderParams<'a, 'r> {
         &'a crate::replay_hud::ReplayStatsSnapshot,
         &'a crate::replay_hud::KillFeedLog,
     )>,
+    pub(in crate::m3) broadcast_hud: Option<(
+        &'a crate::replay_hud::BroadcastHudState,
+        &'a crate::spectator::SpectatorStatus,
+        &'a crate::replay_hud::ReplayStatsSnapshot,
+        &'a crate::replay_hud::KillFeedLog,
+    )>,
+    pub(in crate::m3) hide_game_hud: bool,
     pub(in crate::m3) dev_console: Option<(&'a crate::dev_console::DevConsole, bool)>,
 }
 

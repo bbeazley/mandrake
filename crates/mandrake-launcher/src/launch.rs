@@ -251,6 +251,14 @@ pub fn build_join_server_session_args(port: u16, password: &str) -> Vec<OsString
     args
 }
 
+pub fn build_spectate_session_args(addr: &str, password: &str) -> Vec<OsString> {
+    let mut args = vec![OsString::from("--spectate"), OsString::from(addr)];
+    if !password.is_empty() {
+        args.push(OsString::from(format!("--spectate-password={password}")));
+    }
+    args
+}
+
 pub fn run_mandrake_from_launcher(cmd: &LaunchCommand) -> LaunchOutcome {
     run_mandrake_blocking_with_env(cmd, &[(ENV_LAUNCHED_BY_LAUNCHER, "1")])
 }
@@ -520,6 +528,30 @@ mod tests {
                 ]
             );
         }
+
+        assert_eq!(
+            build_spectate_session_args("127.0.0.1:3454", ""),
+            vec![
+                OsString::from("--spectate"),
+                OsString::from("127.0.0.1:3454"),
+            ]
+        );
+        assert_eq!(
+            build_spectate_session_args("play.example.com:3454", "caster key"),
+            vec![
+                OsString::from("--spectate"),
+                OsString::from("play.example.com:3454"),
+                OsString::from("--spectate-password=caster key"),
+            ]
+        );
+        assert_eq!(
+            build_spectate_session_args("127.0.0.1:3454", "-leading-dash"),
+            vec![
+                OsString::from("--spectate"),
+                OsString::from("127.0.0.1:3454"),
+                OsString::from("--spectate-password=-leading-dash"),
+            ]
+        );
 
         let persistent_extra = "--vsync on";
         let cmd = build_launch_command(&LaunchSpec {

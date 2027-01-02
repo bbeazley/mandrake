@@ -436,7 +436,7 @@ impl ClientApp {
     }
 
     pub(crate) fn reseed_replay_alive_monsters(&mut self) {
-        if self.replay_theater.is_none() {
+        if self.replay_theater.is_none() && self.broadcast_hud.is_none() {
             return;
         }
         let sim = &self.sim;
@@ -446,7 +446,11 @@ impl ClientApp {
     }
 
     pub(crate) fn record_replay_kills(&mut self, events: &[CombatEvent]) {
-        let Some(theater) = self.replay_theater.as_mut() else {
+        let kill_feed = if let Some(theater) = self.replay_theater.as_mut() {
+            &mut theater.kill_feed
+        } else if let Some(broadcast) = self.broadcast_hud.as_mut() {
+            &mut broadcast.kill_feed
+        } else {
             return;
         };
         let sim = &self.sim;
@@ -486,7 +490,7 @@ impl ClientApp {
                 ),
                 None => (None, None, None),
             };
-            theater.kill_feed.record(KillFeedEntry {
+            kill_feed.record(KillFeedEntry {
                 tick,
                 victim_id: unit_id,
                 victim_name,
@@ -502,11 +506,136 @@ impl ClientApp {
         let renamed = self.unit_animator.renamed();
         tracker.record_disappeared(
             sim.current_tick,
-            &mut theater.kill_feed,
+            kill_feed,
             |id| renamed.iter().any(|&(old, _)| old == id),
             |id| id,
             |tag| resolve_monster_name(archive, large_archive, hud, tag),
         );
+    }
+
+    pub(crate) fn broadcast_hud_visible(&self) -> bool {
+        self.is_spectator()
+            && self
+                .broadcast_hud
+                .as_ref()
+                .is_some_and(|b| b.state.is_hud_drawn())
+    }
+
+    pub(crate) fn broadcast_clean_obs(&self) -> bool {
+        self.is_spectator()
+            && self
+                .broadcast_hud
+                .as_ref()
+                .is_some_and(|b| b.state.hide_game_hud())
+    }
+
+    pub(crate) fn toggle_broadcast_hud(&mut self, shift: bool) {
+        if !self.is_spectator() {
+            return;
+        }
+        let Some(broadcast) = self.broadcast_hud.as_mut() else {
+            return;
+        };
+        if shift {
+            let clean = broadcast.state.toggle_clean_obs();
+            tracing::info!(
+                "Spectator Clean OBS Feed {}",
+                if clean { "enabled" } else { "disabled" }
+            );
+        } else {
+            let visible = broadcast.state.toggle_visible();
+            tracing::info!(
+                "Spectator Broadcast HUD {}",
+                if visible { "shown" } else { "hidden" }
+            );
+        }
+        self.sync_broadcast_hud_for_render();
+    }
+
+    pub(crate) fn sync_broadcast_hud_for_render(&mut self) {
+        if !self.is_spectator() {
+            return;
+        }
+        let needs_refresh = self.broadcast_hud.as_ref().is_some_and(|b| {
+            b.stats.current_tick != self.sim.current_tick || b.stats.teams.is_empty()
+        });
+        if needs_refresh {
+            let snapshot = build_stats_snapshot(&self.sim, &self.film_names);
+            if let Some(broadcast) = self.broadcast_hud.as_mut() {
+                broadcast.stats = snapshot;
+            }
+        }
+    }
+
+    pub(crate) fn focus_spectator_team_slot(&mut self, slot: usize) {
+        if !self.is_spectator() {
+            return;
+        }
+        self.sync_broadcast_hud_for_render();
+        let Some(team_index) = self
+            .broadcast_hud
+            .as_ref()
+            .and_then(|b| b.stats.teams.get(slot))
+            .map(|t| t.team_index)
+        else {
+            return;
+        };
+        self.focus_spectator_team(slot, team_index);
+    }
+
+    pub(crate) fn focus_spectator_team(&mut self, slot: usize, team_index: i16) {
+        if !self.is_spectator() || self.freecam.active || self.camera_control.user_camera_locked() {
+            return;
+        }
+        let mut units: Vec<(u32, [f32; 3])> = self
+            .sim
+            .engine
+            .monsters
+            .iter()
+            .filter(|m| is_tracked_alive_monster(m) && m.team == team_index)
+            .filter_map(|m| {
+                let id = m.unit_key()?;
+                Some((
+                    id,
+                    [m.position.0 as f32, m.position.1 as f32, m.object.z as f32],
+                ))
+            })
+            .collect();
+        units.sort_unstable_by_key(|&(id, _)| id);
+        let positions: Vec<[f32; 3]> = units.into_iter().map(|(_, p)| p).collect();
+        let Some(target) = self.broadcast_hud.as_mut().and_then(|b| {
+            b.state
+                .select_team_focus_target(slot, team_index, &positions)
+        }) else {
+            return;
+        };
+        let point = (
+            target[0].round() as i32,
+            target[1].round() as i32,
+            target[2].round() as i32,
+        );
+        let frame = self.camera_frame();
+        let observer = self.camera_control.observer(&self.observer, frame);
+        let angle = observer.location().facing.wrapping_sub(0x8000);
+        self.camera_control.set_observer_focus(
+            point,
+            angle,
+            crate::camera_control::view_slope(self.width, self.height.max(1)),
+            self.sim.current_tick as i32,
+            &mut self.observer,
+            frame,
+        );
+    }
+
+    pub(crate) fn handle_broadcast_hud_action(
+        &mut self,
+        action: crate::replay_hud::BroadcastHudAction,
+    ) {
+        match action {
+            crate::replay_hud::BroadcastHudAction::FocusTeam { slot, team_index } => {
+                self.focus_spectator_team(slot, team_index);
+            }
+        }
     }
 
     fn reset_game_speed_buffer(&mut self) {

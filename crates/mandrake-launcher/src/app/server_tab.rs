@@ -49,12 +49,19 @@ impl LauncherApp {
         if !films.is_empty() {
             let _ = std::fs::create_dir_all(films);
         }
+        let spectator = self.server_config.spectator_enabled.then(|| {
+            (
+                self.server_config.spectator_port,
+                self.server_config.spectator_password.clone(),
+            )
+        });
         match self.server_process.start(
             &server_bin,
             &config_path,
             self.server_config.game,
             self.server_config.port,
             self.server_config.password.clone(),
+            spectator,
             Some(ctx),
         ) {
             Ok(()) => {
@@ -101,6 +108,18 @@ impl LauncherApp {
         self.trigger_play_with_session_args(ctx, &session_args);
     }
 
+    pub(super) fn spectate_running_server(&mut self, ctx: &egui::Context) {
+        let Some((game, spec_port, spec_password)) = self
+            .server_process
+            .running_spectator_info()
+            .map(|(g, p, pw)| (g, p, pw.to_owned()))
+        else {
+            return;
+        };
+        let addr = format!("127.0.0.1:{spec_port}");
+        self.complete_spectate_launch(ctx, game, &addr, &spec_password);
+    }
+
     pub(super) fn trigger_server_films_browse(&mut self, ctx: &egui::Context) {
         if self.server_films_picker_rx.is_some() {
             return;
@@ -129,6 +148,7 @@ impl LauncherApp {
         let mut start_clicked = false;
         let mut stop_clicked = false;
         let mut join_clicked = false;
+        let mut spectate_clicked = false;
         let mut goto_folders = false;
         let mut open_update = false;
 
@@ -251,6 +271,37 @@ impl LauncherApp {
                     if join_resp.clicked() {
                         join_clicked = true;
                     }
+
+                    if let ServerProcessState::Running {
+                        game,
+                        spectator: Some((spec_port, _)),
+                        ..
+                    } = self.server_process.state()
+                    {
+                        let spec_check = self.can_play_game(*game);
+                        let spec_enabled = spec_check.is_ok();
+                        let (spec_fill, spec_text) = if spec_enabled {
+                            (palette.selected_badge_bg, palette.selected_badge_text)
+                        } else {
+                            (palette.play_disabled_bg, palette.play_disabled_text)
+                        };
+                        let spec_btn = egui::Button::new(
+                            RichText::new("Spectate").strong().color(spec_text),
+                        )
+                        .fill(spec_fill)
+                        .min_size(Vec2::new(96.0, 30.0));
+                        let spec_resp = ui.add_enabled(spec_enabled, spec_btn);
+                        if let Err(reason) = &spec_check {
+                            spec_resp.clone().on_disabled_hover_text(reason);
+                        } else {
+                            spec_resp.clone().on_hover_text(format!(
+                                "Watch this local server live (--spectate 127.0.0.1:{spec_port})"
+                            ));
+                        }
+                        if spec_resp.clicked() {
+                            spectate_clicked = true;
+                        }
+                    }
                 });
 
                 if self.server_bin.is_none() {
@@ -323,6 +374,8 @@ impl LauncherApp {
             self.stop_managed_server();
         } else if join_clicked {
             self.join_running_server(&ctx);
+        } else if spectate_clicked {
+            self.spectate_running_server(&ctx);
         } else if goto_folders {
             self.active_tab = LauncherTab::GamesAndFolders;
         } else if open_update {
@@ -639,6 +692,74 @@ impl LauncherApp {
                             &mut self.server_config.allow_peer_uploads,
                             "Allow peer plugin uploads (allow_peer_uploads)",
                         );
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        ui.checkbox(
+                            &mut self.server_config.spectator_enabled,
+                            "Enable live spectator relay ([spectator])",
+                        );
+                        if self.server_config.spectator_enabled {
+                            ui.add_space(6.0);
+                            egui::Grid::new("server_spectator_grid")
+                                .num_columns(2)
+                                .spacing([14.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Spectator Port:")
+                                            .color(palette.secondary_text),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(
+                                                &mut self.server_config.spectator_port,
+                                            )
+                                            .range(1..=65535)
+                                            .speed(1),
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("Broadcast Delay (sec):")
+                                                .color(palette.secondary_text),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(
+                                                &mut self.server_config.spectator_delay_seconds,
+                                            )
+                                            .range(0..=crate::server_host::MAX_SPECTATOR_DELAY_SECONDS)
+                                            .speed(1),
+                                        );
+                                    });
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Spectator Password:")
+                                            .color(palette.secondary_text),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            Vec2::new(220.0, 24.0),
+                                            egui::TextEdit::singleline(
+                                                &mut self.server_config.spectator_password,
+                                            )
+                                            .password(!self.server_show_spectator_password)
+                                            .hint_text("Optional (leave blank for open relay)"),
+                                        );
+                                        let label = if self.server_show_spectator_password {
+                                            "Hide"
+                                        } else {
+                                            "Show"
+                                        };
+                                        if ui.button(label).clicked() {
+                                            self.server_show_spectator_password =
+                                                !self.server_show_spectator_password;
+                                        }
+                                    });
+                                    ui.end_row();
+                                });
+                        }
 
                         ui.add_space(6.0);
                         ui.separator();

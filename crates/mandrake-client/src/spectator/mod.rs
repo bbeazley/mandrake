@@ -17,7 +17,7 @@ use mandrake_net::spectator::SpectatorLobbyPlayer;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SpectatorPhase {
+pub enum SpectatorPhase {
     WaitingForMatch,
     BufferingDelay { remaining_ticks: u32 },
     CatchingUp { current_tick: u32, target_tick: u32 },
@@ -28,24 +28,24 @@ pub(crate) enum SpectatorPhase {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct SpectatorLobbySnapshot {
-    pub(crate) map_name: String,
-    pub(crate) game_type: i16,
-    pub(crate) players: Vec<SpectatorLobbyPlayer>,
-    pub(crate) waiting_reason: String,
+pub struct SpectatorLobbySnapshot {
+    pub map_name: String,
+    pub game_type: i16,
+    pub players: Vec<SpectatorLobbyPlayer>,
+    pub waiting_reason: String,
 }
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SpectatorStatus {
-    pub(crate) server_name: String,
-    pub(crate) game_kind: GameKind,
-    pub(crate) phase: SpectatorPhase,
-    pub(crate) delay_ticks: u32,
-    pub(crate) horizon_tick: u32,
-    pub(crate) current_tick: u32,
-    pub(crate) lobby_status: Option<SpectatorLobbySnapshot>,
-    pub(crate) match_id: Option<u32>,
+pub struct SpectatorStatus {
+    pub server_name: String,
+    pub game_kind: GameKind,
+    pub phase: SpectatorPhase,
+    pub delay_ticks: u32,
+    pub horizon_tick: u32,
+    pub current_tick: u32,
+    pub lobby_status: Option<SpectatorLobbySnapshot>,
+    pub match_id: Option<u32>,
 }
 
 #[allow(dead_code)]

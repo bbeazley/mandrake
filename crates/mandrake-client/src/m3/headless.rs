@@ -265,6 +265,8 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
         sim_tick,
         ragdolls: ragdolls.as_mut(),
         replay_hud: None,
+        broadcast_hud: None,
+        hide_game_hud: false,
         dev_console: None,
     });
     let pixels = offscreen.read(&device, &queue, encoder)?;
@@ -551,6 +553,8 @@ fn run_m3_video_capture(
                 sim_tick: current_tick,
                 ragdolls: ragdolls.as_mut(),
                 replay_hud: None,
+                broadcast_hud: None,
+                hide_game_hud: false,
                 dev_console: None,
             });
             offscreen.read_into(&device, &queue, encoder, &staging, &mut frame_buf)?;

@@ -218,6 +218,7 @@ impl TflApp {
             return;
         };
         game.sync_replay_theater_for_render();
+        game.sync_broadcast_hud_for_render();
         draw_hud(
             gpu,
             game,

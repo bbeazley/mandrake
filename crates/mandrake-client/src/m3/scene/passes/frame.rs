@@ -645,6 +645,8 @@ impl M3GpuScene {
             sim_tick,
             mut ragdolls,
             replay_hud,
+            broadcast_hud,
+            hide_game_hud,
             dev_console,
         } = params;
 
@@ -1191,6 +1193,8 @@ impl M3GpuScene {
             camera,
             hud_state,
             replay_hud,
+            broadcast_hud,
+            hide_game_hud,
             dev_console.map(|(console, cursor)| {
                 (
                     console,

@@ -43,12 +43,15 @@ use crate::controls::{
     format_binding_list, is_egui_modifier_key, load_myth2_input_prefs_file,
 };
 use crate::folders::{FolderValidation, GlobalGameFolders, game_label, game_short_label};
-use crate::invite_join::{parse_launcher_invite_input, resolve_invite_target};
+use crate::invite_join::{
+    parse_launcher_invite_input, parse_spectate_input, resolve_invite_target,
+};
 use crate::launch::{
     BallisticLaunchSpec, LaunchOutcome, LaunchSpec, build_ballistic_command,
     build_join_server_session_args, build_launch_command, build_replay_session_args,
-    default_recordings_start_dir, resolve_ballistic_binary, resolve_mandrake_binary,
-    resolve_server_binary, run_mandrake_from_launcher, spawn_detached_command, split_extra_args,
+    build_spectate_session_args, default_recordings_start_dir, resolve_ballistic_binary,
+    resolve_mandrake_binary, resolve_server_binary, run_mandrake_from_launcher,
+    spawn_detached_command, split_extra_args,
 };
 use crate::launcher_state::{
     LAUNCHER_SCALE_DEFAULT_PCT, LAUNCHER_SCALE_MAX_PCT, LAUNCHER_SCALE_MIN_PCT,
@@ -169,6 +172,13 @@ enum ModalDialog {
     JoinInvite {
         input: String,
         direct_game: Game,
+        error: Option<String>,
+    },
+    Spectate {
+        input: String,
+        password: String,
+        show_password: bool,
+        game: Game,
         error: Option<String>,
     },
 }
@@ -320,6 +330,7 @@ pub struct LauncherApp {
     server_process: ManagedServerProcess,
     server_map_search: String,
     server_show_password: bool,
+    server_show_spectator_password: bool,
     server_show_meta_password: bool,
     server_log_last_rev: u64,
     cached_server_logs: Vec<String>,
@@ -473,6 +484,7 @@ impl LauncherApp {
             server_process: ManagedServerProcess::new(),
             server_map_search: String::new(),
             server_show_password: false,
+            server_show_spectator_password: false,
             server_show_meta_password: false,
             server_log_last_rev: 0,
             cached_server_logs: Vec::new(),

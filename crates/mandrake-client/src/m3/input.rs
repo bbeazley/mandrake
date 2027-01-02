@@ -1366,7 +1366,11 @@ impl M3WindowApp {
                     self.toggle_fps_display();
                 }
                 ControlAction::ToggleReplayHud => {
-                    self.toggle_replay_hud();
+                    if self.spectator_status().is_some() {
+                        self.toggle_broadcast_hud(self.input.keys.modifiers().shift);
+                    } else {
+                        self.toggle_replay_hud();
+                    }
                 }
                 ControlAction::DisplayChat => {}
                 ControlAction::Quicksave
@@ -1510,6 +1514,10 @@ impl M3WindowApp {
                 }
                 a if a.preset_index().is_some() => {
                     let idx = a.preset_index().unwrap();
+                    if self.spectator_status().is_some() && idx < 9 {
+                        self.focus_spectator_team_slot(idx);
+                        continue;
+                    }
                     let recall_held = self
                         .input
                         .controls

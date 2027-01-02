@@ -3253,6 +3253,7 @@ fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_e
             3477,
             "--arena-pw".to_owned(),
             None,
+            None,
         )
         .expect("start fake server in Starting state");
     assert!(app.server_process.is_starting());
@@ -3306,6 +3307,7 @@ fn join_running_server_switches_game_and_passes_loopback_args_without_mutating_e
             Game::Myth2,
             3477,
             "--arena-pw".to_owned(),
+            Some((3454, "spec-pw".to_owned())),
             None,
         )
         .expect("start ready server");

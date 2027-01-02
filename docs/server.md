@@ -51,6 +51,7 @@ parameter trainer, and film diagnostic tracer).
 | `mandrake_server::metaserver` (`metaserver/{mod,config,state,handlers,commands,scoring,transport}.rs`) | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`, `max_bots_for_lobby`, `map_army_slots`) |
 | `mandrake_server::control` | loopback TCP JSON control connection (`[control] bind`) with periodic heartbeat eviction, new-connection preemption, and anonymous alias games |
+| `mandrake_server::spectator` | M2SP v1 live spectator relay (`SpectatorHub`, `SpectatorFeed`) with configurable anti-stream-sniping delay buffer, mid-match catch-up, and cross-match continuity |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
 | `mandrake_server::bot` | re-export of `mandrake_bot` |
 | `mandrake_server::http` | shared bounded HTTP request head reader/parser (`Request`, `parse_request`, `read_head_within`), reply writer (`plain_bytes`, `write_reply`), `percent_decode`, and `SemaphoreSlot` |
@@ -161,6 +162,7 @@ config file's folder.
 | `[[game.rotation]]` | `[]` | ordered list of map rotation entries (`map`, optional `game_type`, optional `time_limit_minutes`, and optional `plugins` override across Myth II, TFL, and Myth III: omit to inherit `[game] plugins` / `tfl_plugin`, or set `plugins = []` to switch back to stock maps; Myth II also auto-attaches `Patch 1.8.5 Maps` or `m3_in_m2` virtual plugins when required by the target map) |
 | `[metaserver]` | none | Myth II, TFL, and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
 | `[control]` | none | one server (not with `[rooms]`): `bind`, a loopback address and port where a controlling program connects (see *A controlling program*) |
+| `[spectator]` | `enabled = false`, `bind = "0.0.0.0:3454"`, `delay_seconds = 0`, `password = ""`, `max_spectators = 64` | opt-in M2SP v1 live spectator relay (`SpectatorConfig`): `enabled`, `bind` (`IP:PORT`), optional `password`, anti-stream-sniping `delay_seconds` (`0..=300`), and `max_spectators` (`1..=256`) |
 | `[rooms]` | `enabled = false` | on-demand multi-room mode (`RoomsConfig`): `enabled`, `max_rooms` (`8`, clamped `1..=64`), `port_start`..=`port_end` (`3453`..=`3460`), `bind_addr` (`0.0.0.0`), `control_bind` (`127.0.0.1:3452`), `allow_non_loopback_control` (`false`), `idle_timeout_secs` (`120`), `empty_reap_secs` (`30`), `create_rate_limit_per_ip` (`5` per 60 s), `public_host` |
 
 `Config::description` builds the first lobby's description: the base (the description file's,
@@ -861,6 +863,23 @@ the server, or `target/release/mandrake-ws-tunnel 127.0.0.1:4000 ws://127.0.0.1:
 the tunnel with `mandrake --net-join 127.0.0.1:4000` to exercise the proxy without a browser.
 At the end the server logs `game 1 ended at tick ..., 0 out of sync, film ...`; a non-zero count
 or exit code means the server's sim disagreed with the host's SYNCs.
+
+## Live spectator relay (`mandrake_server::spectator`)
+
+When `[spectator] enabled = true` is configured in `server.toml`, `Server` starts a background
+`SpectatorHub` listener (default `0.0.0.0:3454`) that streams live matches over M2SP v1
+([networking.md](networking.md)) across Myth II, TFL, and Myth III without using game player slots:
+
+- **Delay buffer:** commands and match-end events are held in a per-match ring until
+  `delay_seconds` (`0..=300`, converted to 30 Hz ticks) has elapsed, preventing stream sniping in
+  tournaments.
+- **Mid-match catch-up:** a spectator connecting mid-match receives `MatchStart` followed by the
+  complete stamped command history up to the current delayed horizon, fast-forwarding deterministically
+  from tick 0 to live play.
+- **Cross-match continuity:** `SpectatorHub` stays alive across map rotations and lobby waits,
+  broadcasting `LobbyStatus` between games and a fresh `MatchStart` as each new match begins.
+- **Backpressure:** each connected spectator has a bounded outbound write queue; slow or stalled
+  clients are dropped cleanly without ever blocking the authoritative match loop.
 
 ## Verifying changes
 

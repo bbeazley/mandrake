@@ -22,6 +22,8 @@ pub fn server_game_kind(game: Game) -> &'static str {
 
 pub const SERVER_TOML_NAME: &str = "server.toml";
 pub const DEFAULT_SERVER_PORT: u16 = 3453;
+pub const DEFAULT_SPECTATOR_PORT: u16 = 3454;
+pub const MAX_SPECTATOR_DELAY_SECONDS: u32 = 300;
 pub const DEFAULT_MYTH2_MAP: &str = "85gi";
 pub const DEFAULT_TFL_MAP: &str = "58cm";
 pub const DEFAULT_MYTH3_MAP: &str = "20ca";
@@ -75,6 +77,10 @@ pub struct ServerHostConfig {
     pub films_dir: String,
     pub allow_downloads: bool,
     pub allow_peer_uploads: bool,
+    pub spectator_enabled: bool,
+    pub spectator_port: u16,
+    pub spectator_delay_seconds: u32,
+    pub spectator_password: String,
     pub metaserver: MetaserverHostForm,
     remembered_maps: [Option<String>; 3],
 }
@@ -128,6 +134,10 @@ impl ServerHostConfig {
                 .into_owned(),
             allow_downloads: false,
             allow_peer_uploads: false,
+            spectator_enabled: false,
+            spectator_port: DEFAULT_SPECTATOR_PORT,
+            spectator_delay_seconds: 0,
+            spectator_password: String::new(),
             metaserver: MetaserverHostForm::default(),
             remembered_maps: Default::default(),
         }
@@ -164,6 +174,7 @@ impl ServerHostConfig {
 
     pub fn has_secret(&self) -> bool {
         !self.password.is_empty()
+            || (self.spectator_enabled && !self.spectator_password.is_empty())
             || (self.metaserver.enabled && !self.metaserver.password.is_empty())
     }
 
@@ -194,6 +205,21 @@ impl ServerHostConfig {
         }
         if !(0..=1440).contains(&self.time_limit_minutes) {
             return Err("Time limit must be between 0 and 1440 minutes.".to_owned());
+        }
+        if self.spectator_enabled {
+            if self.spectator_port == 0 {
+                return Err("Spectator port must be between 1 and 65535.".to_owned());
+            }
+            if self.spectator_port == self.port {
+                return Err(
+                    "Spectator port must differ from the server's game TCP port.".to_owned(),
+                );
+            }
+            if self.spectator_delay_seconds > MAX_SPECTATOR_DELAY_SECONDS {
+                return Err(format!(
+                    "Spectator delay must be between 0 and {MAX_SPECTATOR_DELAY_SECONDS} seconds."
+                ));
+            }
         }
         if self.metaserver.enabled {
             if self.game == Game::Tfl {
@@ -245,6 +271,27 @@ impl ServerHostConfig {
             "allow_peer_uploads = {}\n",
             self.allow_peer_uploads
         ));
+
+        if self.spectator_enabled
+            || self.spectator_port != DEFAULT_SPECTATOR_PORT
+            || self.spectator_delay_seconds != 0
+            || !self.spectator_password.is_empty()
+        {
+            out.push_str("\n[spectator]\n");
+            out.push_str(&format!("enabled = {}\n", self.spectator_enabled));
+            out.push_str(&format!(
+                "bind = {}\n",
+                toml_quote(&format!("0.0.0.0:{}", self.spectator_port))
+            ));
+            out.push_str(&format!(
+                "delay_seconds = {}\n",
+                self.spectator_delay_seconds
+            ));
+            out.push_str(&format!(
+                "password = {}\n",
+                toml_quote(&self.spectator_password)
+            ));
+        }
 
         if self.metaserver.enabled && self.game != Game::Tfl {
             out.push_str("\n[metaserver]\n");
@@ -362,6 +409,38 @@ impl ServerHostConfig {
             }
         }
 
+        if let Some(spec_tbl) = root
+            .get("spectator")
+            .and_then(toml_edit::Item::as_table_like)
+        {
+            if let Some(v) = spec_tbl.get("enabled").and_then(toml_edit::Item::as_bool) {
+                cfg.spectator_enabled = v;
+            }
+            if let Some(bind) = spec_tbl.get("bind").and_then(toml_edit::Item::as_str)
+                && let Ok(addr) = bind.trim().parse::<SocketAddr>()
+                && addr.port() > 0
+            {
+                cfg.spectator_port = addr.port();
+            } else if let Some(port) = spec_tbl
+                .get("port")
+                .and_then(toml_edit::Item::as_integer)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|&p| p > 0)
+            {
+                cfg.spectator_port = port;
+            }
+            if let Some(delay) = spec_tbl
+                .get("delay_seconds")
+                .and_then(toml_edit::Item::as_integer)
+                .and_then(|v| u32::try_from(v).ok())
+            {
+                cfg.spectator_delay_seconds = delay.min(MAX_SPECTATOR_DELAY_SECONDS);
+            }
+            if let Some(pw) = spec_tbl.get("password").and_then(toml_edit::Item::as_str) {
+                cfg.spectator_password = pw.to_owned();
+            }
+        }
+
         if let Some(meta_tbl) = root
             .get("metaserver")
             .and_then(toml_edit::Item::as_table_like)
@@ -444,6 +523,7 @@ pub enum ServerProcessState {
         game: Game,
         port: u16,
         password: String,
+        spectator: Option<(u16, String)>,
         started_at: Instant,
     },
     Running {
@@ -451,6 +531,7 @@ pub enum ServerProcessState {
         game: Game,
         port: u16,
         password: String,
+        spectator: Option<(u16, String)>,
         started_at: Instant,
     },
     Exited {
@@ -657,6 +738,17 @@ impl ManagedServerProcess {
         }
     }
 
+    pub fn running_spectator_info(&self) -> Option<(Game, u16, &str)> {
+        match &self.state {
+            ServerProcessState::Running {
+                game,
+                spectator: Some((port, password)),
+                ..
+            } => Some((*game, *port, password.as_str())),
+            _ => None,
+        }
+    }
+
     pub fn log_rev(&self) -> u64 {
         self.logs.revision()
     }
@@ -669,6 +761,7 @@ impl ManagedServerProcess {
         self.logs.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         server_bin: &Path,
@@ -676,6 +769,7 @@ impl ManagedServerProcess {
         game: Game,
         port: u16,
         password: String,
+        spectator: Option<(u16, String)>,
         ctx: Option<&egui::Context>,
     ) -> Result<(), String> {
         self.stop_quiet();
@@ -777,6 +871,7 @@ impl ManagedServerProcess {
             game,
             port,
             password,
+            spectator,
             started_at: Instant::now(),
         };
         Ok(())
@@ -819,6 +914,7 @@ impl ManagedServerProcess {
                         game,
                         port,
                         password,
+                        spectator,
                         started_at,
                     } = &self.state
                 {
@@ -827,6 +923,7 @@ impl ManagedServerProcess {
                         game: *game,
                         port: *port,
                         password: password.clone(),
+                        spectator: spectator.clone(),
                         started_at: *started_at,
                     };
                 }
@@ -925,6 +1022,10 @@ mod tests {
             films_dir: dir.join("custom-films").to_string_lossy().into_owned(),
             allow_downloads: true,
             allow_peer_uploads: true,
+            spectator_enabled: false,
+            spectator_port: DEFAULT_SPECTATOR_PORT,
+            spectator_delay_seconds: 0,
+            spectator_password: String::new(),
             metaserver: MetaserverHostForm {
                 enabled: true,
                 host: "meta.example.com:6321".to_owned(),
@@ -970,6 +1071,10 @@ mod tests {
             films_dir: dir.join("tfl-films").to_string_lossy().into_owned(),
             allow_downloads: false,
             allow_peer_uploads: false,
+            spectator_enabled: false,
+            spectator_port: DEFAULT_SPECTATOR_PORT,
+            spectator_delay_seconds: 0,
+            spectator_password: String::new(),
             metaserver: MetaserverHostForm {
                 enabled: true,
                 host: "ignored.example.com:6321".to_owned(),
@@ -998,6 +1103,10 @@ mod tests {
             films_dir: dir.join("m3-films").to_string_lossy().into_owned(),
             allow_downloads: true,
             allow_peer_uploads: false,
+            spectator_enabled: false,
+            spectator_port: DEFAULT_SPECTATOR_PORT,
+            spectator_delay_seconds: 0,
+            spectator_password: String::new(),
             metaserver: MetaserverHostForm {
                 enabled: true,
                 host: "meta.example.com:6321".to_owned(),
@@ -1109,6 +1218,47 @@ mod tests {
     }
 
     #[test]
+    fn spectator_config_round_trips_server_toml_and_validates() {
+        let dir = Path::new("/tmp/mandrake-test-cfg");
+        let data_dir = Path::new("/games/Myth II");
+        let mut cfg = ServerHostConfig::default_for(dir);
+        assert!(!cfg.spectator_enabled);
+        assert_eq!(cfg.spectator_port, DEFAULT_SPECTATOR_PORT);
+        assert_eq!(cfg.spectator_delay_seconds, 0);
+        assert!(cfg.spectator_password.is_empty());
+
+        cfg.spectator_enabled = true;
+        cfg.spectator_port = 4545;
+        cfg.spectator_delay_seconds = 45;
+        cfg.spectator_password = "obs-pass".to_owned();
+        assert!(cfg.has_secret());
+        assert!(cfg.validate(Some(data_dir), true).is_ok());
+
+        let toml = cfg.to_toml(data_dir);
+        assert!(toml.contains("[spectator]"));
+        assert!(toml.contains("enabled = true"));
+        assert!(toml.contains("bind = \"0.0.0.0:4545\""));
+        assert!(toml.contains("delay_seconds = 45"));
+        assert!(toml.contains("password = \"obs-pass\""));
+
+        let parsed = ServerHostConfig::parse_toml(&toml, dir).expect("parse server.toml");
+        assert!(parsed.spectator_enabled);
+        assert_eq!(parsed.spectator_port, 4545);
+        assert_eq!(parsed.spectator_delay_seconds, 45);
+        assert_eq!(parsed.spectator_password, "obs-pass");
+
+        // Port collision with game port must fail validation.
+        let mut collide = cfg.clone();
+        collide.spectator_port = collide.port;
+        assert!(collide.validate(Some(data_dir), true).is_err());
+
+        // Excess delay must fail validation.
+        let mut too_delayed = cfg;
+        too_delayed.spectator_delay_seconds = MAX_SPECTATOR_DELAY_SECONDS + 1;
+        assert!(too_delayed.validate(Some(data_dir), true).is_err());
+    }
+
+    #[test]
     fn bounded_line_reader_and_log_ring_cap_single_lines_and_total_bytes() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&[b'A'; MAX_LOG_LINE_BYTES + 2500]);
@@ -1168,6 +1318,7 @@ mod tests {
             unused_port,
             "pw".to_owned(),
             None,
+            None,
         )
         .expect("start fake server");
         assert!(proc.is_running());
@@ -1209,6 +1360,7 @@ mod tests {
             Game::Tfl,
             tcp_port,
             String::new(),
+            None,
             None,
         )
         .unwrap();

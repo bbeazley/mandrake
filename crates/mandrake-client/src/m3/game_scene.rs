@@ -218,6 +218,7 @@ pub(super) struct M3WindowApp {
     pub(super) replay_theater:
         Option<crate::replay_hud::ReplayTheater<mandrake_m3_sim::M3SimCheckpoint>>,
     pub(super) replay_tracker: super::replay_theater::M3ReplayTracker,
+    pub(super) broadcast_hud: Option<crate::replay_hud::BroadcastSessionData>,
     pub(super) pending_scene_jump_reset: Option<M3SceneJumpReset>,
     pub(super) recording: Option<M3LiveRecorder>,
     pub(super) managed_by_menus: bool,
@@ -398,6 +399,7 @@ impl M3WindowApp {
             is_replay,
             replay_theater,
             replay_tracker: super::replay_theater::M3ReplayTracker::default(),
+            broadcast_hud: None,
             pending_scene_jump_reset: None,
             recording,
             managed_by_menus: false,
@@ -616,6 +618,7 @@ impl M3WindowApp {
             is_replay: false,
             replay_theater: None,
             replay_tracker: super::replay_theater::M3ReplayTracker::default(),
+            broadcast_hud: None,
             pending_scene_jump_reset: None,
             recording: None,
             managed_by_menus: false,
@@ -816,6 +819,7 @@ impl M3WindowApp {
             is_replay: true,
             replay_theater: None,
             replay_tracker: super::replay_theater::M3ReplayTracker::default(),
+            broadcast_hud: Some(crate::replay_hud::BroadcastSessionData::new()),
             pending_scene_jump_reset: None,
             recording: None,
             managed_by_menus: false,
@@ -1183,6 +1187,8 @@ impl M3WindowApp {
                 sim_tick: self.sim_tick,
                 ragdolls: self.render_host.ragdolls.as_mut(),
                 replay_hud: None,
+                broadcast_hud: None,
+                hide_game_hud: false,
                 dev_console: None,
             });
         }

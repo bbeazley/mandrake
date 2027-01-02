@@ -233,7 +233,14 @@ impl ClientApp {
             ControlAction::ToggleStatusBar => self.toggle_status_bar(),
             ControlAction::ToggleControlBar => self.toggle_control_bar(),
             ControlAction::ToggleScores => self.scores.toggle(),
-            ControlAction::ToggleReplayHud => self.toggle_replay_hud(),
+            ControlAction::ToggleReplayHud => {
+                if self.is_spectator() {
+                    let clean_obs = shift || self.held_keys.modifiers().shift;
+                    self.toggle_broadcast_hud(clean_obs);
+                } else {
+                    self.toggle_replay_hud();
+                }
+            }
             ControlAction::DarkenLighting => {
                 self.adjust_night_brightness(-crate::lighting::NIGHT_BRIGHTNESS_STEP);
             }
@@ -328,7 +335,11 @@ impl ClientApp {
             ControlAction::Inventory => self.inventory_press(),
             other => {
                 if let Some(number) = other.preset_index() {
-                    self.number_press(number, shift);
+                    if self.is_spectator() && number < 9 {
+                        self.focus_spectator_team_slot(number);
+                    } else {
+                        self.number_press(number, shift);
+                    }
                 } else {
                     self.not_implemented
                         .report(&format!("action {}", other.config_name()));

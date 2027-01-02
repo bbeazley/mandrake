@@ -16,6 +16,7 @@ pub(in crate::tfl) struct HudGpu {
     pub(super) minimap: crate::minimap::MinimapImages,
     pub(super) minimap_revision: Option<u64>,
     pub(super) replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
+    pub(super) broadcast_hud_renderer: crate::replay_hud::BroadcastHudRenderer,
     pub(super) dev_console_renderer: crate::dev_console::DevConsoleRenderer,
 }
 
@@ -36,6 +37,8 @@ pub(in crate::tfl) fn draw_hud(
         Some(live) => u64::from(live.game.tick()),
         None => game.replay.as_ref().map_or(0, |r| u64::from(r.tick())),
     };
+    let spectator_status = game.spectator_status();
+    let clean_obs = game.broadcast_clean_obs();
     let map_id = game.map.mesh.mesh_id.as_str();
     let Some(hud) = game.hud.as_mut() else {
         return;
@@ -54,6 +57,7 @@ pub(in crate::tfl) fn draw_hud(
         minimap,
         minimap_revision,
         replay_hud_renderer,
+        broadcast_hud_renderer,
         dev_console_renderer,
     } = game.hud_gpu.get_or_insert_with(|| HudGpu {
         overlay: OverlayRenderer::new(gpu.device, gpu.interface_format),
@@ -64,6 +68,7 @@ pub(in crate::tfl) fn draw_hud(
         minimap: Default::default(),
         minimap_revision: None,
         replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
+        broadcast_hud_renderer: crate::replay_hud::BroadcastHudRenderer::new(),
         dev_console_renderer: crate::dev_console::DevConsoleRenderer::new(),
     });
     overlay.begin_frame();
@@ -96,20 +101,32 @@ pub(in crate::tfl) fn draw_hud(
     } else {
         Vec::new()
     };
+    let broadcast_hud = spectator_status.as_ref().and_then(|status| {
+        game.broadcast_hud
+            .as_ref()
+            .filter(|b| b.state.is_hud_drawn())
+            .map(|b| (b, status))
+    });
     let replay_theater = game
         .live
         .is_none()
         .then(|| game.film.theater.as_ref().filter(|t| t.state.visible))
         .flatten();
-    let replay_prompt_tags = (replay_theater.is_some() || dev_console.is_open())
-        .then(|| hud.prompt_tags())
-        .flatten();
+    let replay_prompt_tags =
+        (replay_theater.is_some() || broadcast_hud.is_some() || dev_console.is_open())
+            .then(|| hud.prompt_tags())
+            .flatten();
     let top_bar_height = if dev_console.is_open() {
         hud.bar_rect(logical).map_or(0, |r| r.bottom.max(0))
     } else {
         0
     };
-    let layers = hud.layers(logical, now);
+    let layers = if clean_obs {
+        Vec::new()
+    } else {
+        hud.layers(logical, now)
+    };
+    let map_draws = if clean_obs { Vec::new() } else { map_draws };
     lap(parts, Part::HudLayers);
     encode_hud_layers_and_overlays(
         gpu,
@@ -120,6 +137,7 @@ pub(in crate::tfl) fn draw_hud(
             scaled_content,
             fps,
             replay_hud_renderer,
+            broadcast_hud_renderer,
             dev_console_renderer,
         },
         encoder,
@@ -129,9 +147,11 @@ pub(in crate::tfl) fn draw_hud(
         now_ms,
         map_id,
         top_bar_height,
+        clean_obs,
         map_draws,
         &layers,
         replay_theater,
+        broadcast_hud,
         replay_prompt_tags.as_ref(),
         dev_console,
     );
@@ -145,6 +165,7 @@ struct HudEncodeState<'a> {
     scaled_content: &'a mut Vec<[i32; 4]>,
     fps: &'a crate::hud::FpsOverlay,
     replay_hud_renderer: &'a mut crate::replay_hud::ReplayHudRenderer,
+    broadcast_hud_renderer: &'a mut crate::replay_hud::BroadcastHudRenderer,
     dev_console_renderer: &'a mut crate::dev_console::DevConsoleRenderer,
 }
 
@@ -159,9 +180,14 @@ fn encode_hud_layers_and_overlays(
     now_ms: u32,
     map_id: &str,
     top_bar_height: i32,
+    clean_obs: bool,
     map_draws: Vec<OverlayDraw<'_>>,
     layers: &[crate::tfl_hud::TflHudLayer<'_>],
     replay_theater: Option<&crate::replay_hud::ReplayTheater<mandrake_tfl_sim::TflSimCheckpoint>>,
+    broadcast_hud: Option<(
+        &crate::replay_hud::BroadcastSessionData,
+        &crate::spectator::SpectatorStatus,
+    )>,
     replay_prompt_tags: Option<&crate::command_bar::PromptTags>,
     dev_console: &crate::dev_console::DevConsole,
 ) {
@@ -172,6 +198,7 @@ fn encode_hud_layers_and_overlays(
         scaled_content,
         fps,
         replay_hud_renderer,
+        broadcast_hud_renderer,
         dev_console_renderer,
     } = state;
     images.resize_with(layers.len().max(images.len()), Default::default);
@@ -210,6 +237,23 @@ fn encode_hud_layers_and_overlays(
             locale,
         );
     }
+    if let Some((broadcast, status)) = broadcast_hud {
+        let (font, locale) =
+            replay_prompt_tags.map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+        broadcast_hud_renderer.update(
+            overlay,
+            gpu.device,
+            gpu.queue,
+            logical.0,
+            logical.1,
+            &broadcast.state,
+            status,
+            &broadcast.stats,
+            &broadcast.kill_feed,
+            font,
+            locale,
+        );
+    }
     if dev_console.is_open() {
         let (font, locale) =
             replay_prompt_tags.map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
@@ -231,18 +275,32 @@ fn encode_hud_layers_and_overlays(
             replay_hud_renderer.draws(logical.0, logical.1, &theater.state, &theater.stats)
         })
         .unwrap_or_default();
+    let broadcast_draws = broadcast_hud
+        .map(|(broadcast, status)| {
+            broadcast_hud_renderer.draws(
+                logical.0,
+                logical.1,
+                &broadcast.state,
+                status,
+                &broadcast.stats,
+                &broadcast.kill_feed,
+            )
+        })
+        .unwrap_or_default();
     let console_draws = dev_console_renderer.draws(
         dev_console,
         crate::dev_console::DevConsole::cursor_blink_visible(u64::from(now_ms)),
     );
+    let fps_draw = (!clean_obs).then(|| fps.draw()).flatten();
     let draws: Vec<_> = map_draws
         .into_iter()
         .chain(images.iter().zip(layers).filter_map(|(slot, l)| {
             let image = slot.image()?;
             Some(OverlayDraw::at(l.layer, image, l.x, l.y, l.alpha))
         }))
-        .chain(fps.draw())
+        .chain(fps_draw)
         .chain(replay_draws)
+        .chain(broadcast_draws)
         .chain(console_draws)
         .collect();
     encode_hud_overlay(

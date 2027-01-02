@@ -38,6 +38,7 @@ game is in [tfl.md](tfl.md).
 | `mandrake_net::tfl` | what a TFL game changes on the same wire (`TflWireMode::Mandrake` / `Stock15`) | no |
 | `mandrake_net::m3` | Myth III game descriptions, data checksums, and new-game headers on the wire | no |
 | `mandrake_net::metaserver` | Myth II 1.8.5, TFL, and Myth III metaserver wire protocol (`wire`, `crypto`, `client`), plus shared SSRF guard `is_private_or_special_ip` | no |
+| `mandrake_net::spectator` | M2SP v1 read-only live spectator relay wire framing and non-blocking `SpectatorClient` (`DEFAULT_SPECTATOR_PORT` 3454) | `SpectatorClient` only |
 
 ### The sans-IO design
 
@@ -747,6 +748,31 @@ Myth III (`mandrake_net::m3`) carries `M3_HOST_OBSERVER` (`0x10000`), archive/pl
 (`m3::description`, `m3::check_data`), Myth III new-game headers (`m3::new_game`,
 `Joiner::m3_new_game`, `Host::m3_start_preview`), and player-index mapping (`m3::player_order`,
 `m3::player_index`).
+
+## Live spectator relay protocol (`mandrake_net::spectator`)
+
+`mandrake_net::spectator` implements the **M2SP v1** read-only TCP relay protocol used by
+`mandrake-server`'s `SpectatorHub` and `mandrake-client --spectate`. Spectators connect on a
+separate TCP port (`DEFAULT_SPECTATOR_PORT = 3454`) without occupying any of the 16 game player
+slots and never transmit simulation commands.
+
+- **Framing:** each message is prefixed with the 4-byte magic `b"M2SP"`, a big-endian `u16` protocol
+  version (`1`), a `u8` message kind, and a big-endian `u32` payload length (bounded by
+  `MAX_FRAME_PAYLOAD = 4 MiB`).
+- **Messages:**
+  - `Hello` (`protocol_version`, optional `password`) -> `Welcome` (`server_name`, `game_kind`,
+    `delay_ticks`, `match_active`) or `Denied` (`reason`).
+  - `LobbyStatus` (`map_name`, `game_type`, `players`, `waiting_reason`) sent while waiting between
+    matches.
+  - `MatchStart` (`game_kind`, `match_id`, `new_game_data`, `vets`, `plugins`, `delay_ticks`)
+    carries the exact match header needed to bootstrap a deterministic local simulation from tick 0.
+  - `CommandBatch` (`match_id`, stamped `SpectatorCommand` entries, `horizon_tick`) and `Heartbeat`
+    (`match_id`, `horizon_tick`) advance the spectator's simulation horizon.
+  - `MatchEnd` (`match_id`, `end_tick`) marks match completion while keeping the TCP stream open for
+    subsequent matches.
+  - `Ping` / `Pong` keepalive frames (`u32` sequence number).
+- **Deep links:** `mandrake://spectate/<host>[:<port>]` parses to `InviteTarget::Spectate`
+  (defaulting to port `3454` when omitted) and launches the client in live spectator mode.
 
 ## Test binaries (`host_peer`, `join_peer`)
 

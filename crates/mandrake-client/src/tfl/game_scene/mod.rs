@@ -134,6 +134,7 @@ pub(super) struct GameView {
     pub(super) live: Option<Live>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) spectator: Option<crate::spectator::tfl::TflSpectatorState>,
+    pub(super) broadcast_hud: Option<crate::replay_hud::BroadcastSessionData>,
     pub(super) hud: Option<TflHud>,
     pub(super) hud_gpu: Option<HudGpu>,
     pub(super) world: u64,
@@ -602,6 +603,7 @@ impl GameView {
             live: None,
             #[cfg(not(target_arch = "wasm32"))]
             spectator: None,
+            broadcast_hud: None,
             hud,
             hud_gpu: None,
             world: 0,

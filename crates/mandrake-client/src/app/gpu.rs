@@ -204,6 +204,7 @@ impl ClientApp {
             detach_menu_images: super::detach::MenuImages::default(),
             minimap_images: minimap::MinimapImages::default(),
             replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
+            broadcast_hud_renderer: crate::replay_hud::BroadcastHudRenderer::new(),
             dev_console_renderer: crate::dev_console::DevConsoleRenderer::new(),
             interface_scaler,
             dialog_scaler,

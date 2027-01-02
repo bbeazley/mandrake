@@ -364,6 +364,7 @@ pub struct M3HudGpu {
     pub(super) drawing_minimap: bool,
     pub(super) last_minimap_view: Option<MinimapView>,
     pub(super) replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
+    pub(super) broadcast_hud_renderer: crate::replay_hud::BroadcastHudRenderer,
     pub(super) dev_console_renderer: crate::dev_console::DevConsoleRenderer,
 }
 
@@ -555,6 +556,7 @@ impl M3HudGpu {
             drawing_minimap: false,
             last_minimap_view: None,
             replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
+            broadcast_hud_renderer: crate::replay_hud::BroadcastHudRenderer::new(),
             dev_console_renderer: crate::dev_console::DevConsoleRenderer::new(),
         }
     }
@@ -1096,7 +1098,7 @@ impl M3HudGpu {
         state: &M3HudState,
     ) {
         self.render_with_replay_hud(
-            device, queue, encoder, target, ui, ui_filter, camera, state, None, None,
+            device, queue, encoder, target, ui, ui_filter, camera, state, None, None, false, None,
         );
     }
 
@@ -1116,6 +1118,13 @@ impl M3HudGpu {
             &crate::replay_hud::ReplayStatsSnapshot,
             &crate::replay_hud::KillFeedLog,
         )>,
+        broadcast_hud: Option<(
+            &crate::replay_hud::BroadcastHudState,
+            &crate::spectator::SpectatorStatus,
+            &crate::replay_hud::ReplayStatsSnapshot,
+            &crate::replay_hud::KillFeedLog,
+        )>,
+        hide_game_hud: bool,
         dev_console: Option<(
             &crate::dev_console::DevConsole,
             bool,
@@ -1130,16 +1139,23 @@ impl M3HudGpu {
             cs.begin_frame();
         }
 
-        self.sync_cached_bars(device, queue, &layout, state);
-        let dialogue_panel_rect = self.sync_dialogue_and_subtitles(device, queue, &layout, state);
+        let (dialogue_panel_rect, minimap_view) = if hide_game_hud {
+            (None, None)
+        } else {
+            self.sync_cached_bars(device, queue, &layout, state);
+            let dialogue_panel_rect =
+                self.sync_dialogue_and_subtitles(device, queue, &layout, state);
 
-        let aspect = viewport.0 as f32 / viewport.1.max(1) as f32;
-        let minimap_view =
-            self.sync_minimap_and_overhead(device, queue, &layout, ui, camera, aspect, state);
-        let minimap_bottom = minimap_view.map(|v| v.base_bottom);
-        self.sync_fps_overlay(device, queue, &layout, ui, minimap_bottom, state);
+            let aspect = viewport.0 as f32 / viewport.1.max(1) as f32;
+            let minimap_view =
+                self.sync_minimap_and_overhead(device, queue, &layout, ui, camera, aspect, state);
+            let minimap_bottom = minimap_view.map(|v| v.base_bottom);
+            self.sync_fps_overlay(device, queue, &layout, ui, minimap_bottom, state);
+            (dialogue_panel_rect, minimap_view)
+        };
 
         let visible_replay_hud = replay_hud.filter(|(rstate, _, _)| rstate.visible);
+        let visible_broadcast_hud = broadcast_hud.filter(|(bstate, _, _, _)| bstate.is_hud_drawn());
         let visible_console = dev_console.filter(|(c, _, _)| c.is_open());
         let logical_vp = (ui.logical.0 as i32, ui.logical.1 as i32);
         self.sync_replay_and_console(
@@ -1148,6 +1164,7 @@ impl M3HudGpu {
             &layout,
             logical_vp,
             visible_replay_hud,
+            visible_broadcast_hud,
             visible_console,
         );
 
@@ -1164,6 +1181,8 @@ impl M3HudGpu {
             minimap_view,
             dialogue_panel_rect,
             visible_replay_hud,
+            visible_broadcast_hud,
+            hide_game_hud,
             visible_console,
             logical_vp,
         );
@@ -2009,6 +2028,7 @@ impl M3HudGpu {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_replay_and_console(
         &mut self,
         device: &wgpu::Device,
@@ -2017,6 +2037,12 @@ impl M3HudGpu {
         logical_vp: (i32, i32),
         visible_replay_hud: Option<(
             &crate::replay_hud::ReplayHudState,
+            &crate::replay_hud::ReplayStatsSnapshot,
+            &crate::replay_hud::KillFeedLog,
+        )>,
+        visible_broadcast_hud: Option<(
+            &crate::replay_hud::BroadcastHudState,
+            &crate::spectator::SpectatorStatus,
             &crate::replay_hud::ReplayStatsSnapshot,
             &crate::replay_hud::KillFeedLog,
         )>,
@@ -2037,6 +2063,22 @@ impl M3HudGpu {
                 rstate,
                 rstats,
                 rkill_feed,
+                font,
+                Some(&self.locale),
+            );
+        }
+        if let Some((bstate, bstatus, bstats, bkill_feed)) = visible_broadcast_hud {
+            let font = self.font_small.as_ref().or(self.font_title.as_ref());
+            self.broadcast_hud_renderer.update(
+                &self.overlay,
+                device,
+                queue,
+                logical_vp.0,
+                logical_vp.1,
+                bstate,
+                bstatus,
+                bstats,
+                bkill_feed,
                 font,
                 Some(&self.locale),
             );
@@ -2211,6 +2253,13 @@ impl M3HudGpu {
             &crate::replay_hud::ReplayStatsSnapshot,
             &crate::replay_hud::KillFeedLog,
         )>,
+        visible_broadcast_hud: Option<(
+            &crate::replay_hud::BroadcastHudState,
+            &crate::spectator::SpectatorStatus,
+            &crate::replay_hud::ReplayStatsSnapshot,
+            &crate::replay_hud::KillFeedLog,
+        )>,
+        hide_game_hud: bool,
         visible_console: Option<(
             &crate::dev_console::DevConsole,
             bool,
@@ -2416,12 +2465,25 @@ impl M3HudGpu {
                 tint: [255, 255, 255],
             });
         }
+        if hide_game_hud {
+            hud_draws.clear();
+        }
         if let Some((rstate, rstats, _)) = visible_replay_hud {
             hud_draws.extend(self.replay_hud_renderer.draws(
                 logical_vp.0,
                 logical_vp.1,
                 rstate,
                 rstats,
+            ));
+        }
+        if let Some((bstate, bstatus, bstats, bkill_feed)) = visible_broadcast_hud {
+            hud_draws.extend(self.broadcast_hud_renderer.draws(
+                logical_vp.0,
+                logical_vp.1,
+                bstate,
+                bstatus,
+                bstats,
+                bkill_feed,
             ));
         }
         if let Some((console, cursor_visible, _)) = visible_console {

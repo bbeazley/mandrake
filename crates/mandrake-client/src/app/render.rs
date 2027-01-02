@@ -150,6 +150,7 @@ impl ClientApp {
         self.frame_timing.record(crate::clock::Instant::now());
         self.update_physics_and_simulation();
         self.sync_replay_theater_for_render();
+        self.sync_broadcast_hud_for_render();
         lap(&mut clock, Lap::Sim);
         clock
     }
@@ -234,6 +235,8 @@ impl ClientApp {
         view_region: Option<&mandrake_view::view_region::ViewRegion>,
     ) {
         let skips = self.skip_passes;
+        let clean_obs = self.broadcast_clean_obs();
+        let spectator_status = self.spectator_status();
         let ingame_fade = (!skips.fade)
             .then(|| self.sim.engine.ingame_fade.overlay())
             .flatten();
@@ -354,6 +357,12 @@ impl ClientApp {
             None
         };
 
+        let broadcast_visible = spectator_status.is_some()
+            && self
+                .broadcast_hud
+                .as_ref()
+                .is_some_and(|b| b.state.is_hud_drawn());
+
         if let Some(theater) = self.replay_theater.as_ref().filter(|t| t.state.visible) {
             let (font, locale) = hud
                 .prompt_tags()
@@ -367,6 +376,27 @@ impl ClientApp {
                 &theater.state,
                 &theater.stats,
                 &theater.kill_feed,
+                font,
+                locale,
+            );
+        }
+        if broadcast_visible
+            && let (Some(broadcast), Some(status)) =
+                (self.broadcast_hud.as_ref(), spectator_status.as_ref())
+        {
+            let (font, locale) = hud
+                .prompt_tags()
+                .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+            gpu.broadcast_hud_renderer.update(
+                &gpu.overlay,
+                &gpu.rig.device,
+                &gpu.rig.queue,
+                ui.logical.0 as i32,
+                ui.logical.1 as i32,
+                &broadcast.state,
+                status,
+                &broadcast.stats,
+                &broadcast.kill_feed,
                 font,
                 locale,
             );
@@ -393,25 +423,44 @@ impl ClientApp {
         }
 
         let mut draws = recycle_overlay_draws(std::mem::take(&mut self.hud_draws_scratch));
-        if let Some(frame) = minimap_key.and_then(|k| gpu.minimap_images.cached_frame(k).flatten())
-        {
-            gpu.minimap_images.draws_into(frame, &mut draws);
-        }
-        let map_len = draws.len();
-        draws.extend(gpu.hud_images.console_draws());
-        if let Some((_, band, text)) = menu {
-            draws.extend(gpu.detach_menu_images.draws(band, text));
-        }
-        draws.extend(gpu.hud_images.score_draws());
-        draws.extend(gpu.hud_images.fps_draws());
-        draws.extend(gpu.hud_images.key_binding_draws());
-        draws.extend(gpu.hud_images.draws(hud, self.translucent_bars));
+        let map_len = if clean_obs {
+            0
+        } else {
+            if let Some(frame) =
+                minimap_key.and_then(|k| gpu.minimap_images.cached_frame(k).flatten())
+            {
+                gpu.minimap_images.draws_into(frame, &mut draws);
+            }
+            let len = draws.len();
+            draws.extend(gpu.hud_images.console_draws());
+            if let Some((_, band, text)) = menu {
+                draws.extend(gpu.detach_menu_images.draws(band, text));
+            }
+            draws.extend(gpu.hud_images.score_draws());
+            draws.extend(gpu.hud_images.fps_draws());
+            draws.extend(gpu.hud_images.key_binding_draws());
+            draws.extend(gpu.hud_images.draws(hud, self.translucent_bars));
+            len
+        };
         if let Some(theater) = self.replay_theater.as_ref().filter(|t| t.state.visible) {
             draws.extend(gpu.replay_hud_renderer.draws(
                 ui.logical.0 as i32,
                 ui.logical.1 as i32,
                 &theater.state,
                 &theater.stats,
+            ));
+        }
+        if broadcast_visible
+            && let (Some(broadcast), Some(status)) =
+                (self.broadcast_hud.as_ref(), spectator_status.as_ref())
+        {
+            draws.extend(gpu.broadcast_hud_renderer.draws(
+                ui.logical.0 as i32,
+                ui.logical.1 as i32,
+                &broadcast.state,
+                status,
+                &broadcast.stats,
+                &broadcast.kill_feed,
             ));
         }
         if self.dev_console.is_open() {

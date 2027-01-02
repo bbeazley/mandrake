@@ -24,7 +24,7 @@ Engine:
   projectiles, game end, the SYNC checksum.
 - [films.md](films.md): `mandrake-rec`. The film format, recording, replay.
 - [session.md](session.md): `mandrake-session`. Game setup, saves, campaign flow, the menu state machine, metaserver session & scoring core.
-- [networking.md](networking.md): `mandrake-net`. The wire protocol compatible with 1.8.5, metaserver wire protocol (Myth II, TFL, & Myth III), lobby, orders, drops, reverse-connect.
+- [networking.md](networking.md): `mandrake-net`. The wire protocol compatible with 1.8.5, metaserver wire protocol (Myth II, TFL, & Myth III), M2SP v1 live spectator relay, lobby, orders, drops, reverse-connect.
 - [server.md](server.md): `mandrake-server` and `mandrake-bot`. The dedicated server (Myth II, TFL, Myth III, including tactical bots across all 13 non-co-op modes), standalone `mandrake-bot` client and `mandrake-bot-arena` trainer, dedicated-host metaserver auto-registration, standalone `mandrake-metaserver`, the WebSocket proxy & metaserver bridge, Docker.
 - [tfl.md](tfl.md): `mandrake-tfl-sim`. *Myth: The Fallen Lords* and what it shares with Myth II.
 - [myth3.md](myth3.md): `mandrake-m3-sim`, `mandrake-m3-render`, and `mandrake-ballistic`. *Myth III: The
@@ -221,8 +221,8 @@ Myth III metaserver protocol (`metaserver/{wire,crypto,client}`). The protocol i
 - host: `server::Server` + `topology::HostTopology` = `endpoint::host::Host`.
 
 Sockets live only in `transport`, `endpoint::Endpoint` (including metaserver joins
-`join_over_metaserver_as` and reverse-connect proxy peers `accept_outbound_peer`), and the native
-TCP side of opt-in `M2PT` peer plugin transfer (`plugin_transfer/{wire,demux,host,client}`). `wire::Message`
+`join_over_metaserver_as` and reverse-connect proxy peers `accept_outbound_peer`), `spectator::SpectatorClient`
+(M2SP v1 live spectator relay), and the native TCP side of opt-in `M2PT` peer plugin transfer (`plugin_transfer/{wire,demux,host,client}`). `wire::Message`
 is the framing, `game_description::GameDescription` the game, `metaserver::is_private_or_special_ip`
 the strict metaserver IP guard (delegating to `mandrake-common`'s canonical classifier), and `lan` the LAN list. See [networking.md](networking.md).
 

@@ -23,6 +23,8 @@ pub(crate) struct Myth2Scene {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pending_spectator: Option<crate::spectator::SpectatorSession>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_broadcast_hud: Option<crate::replay_hud::BroadcastSessionData>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) connecting: Option<crate::net_game::Connecting>,
     #[cfg(target_arch = "wasm32")]
     pub(super) connecting: Option<crate::web::Connecting>,
@@ -71,6 +73,8 @@ impl Myth2Scene {
             pending_net: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_spectator: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_broadcast_hud: None,
             connecting: None,
             net_clock: Instant::now(),
             net_announced: false,
@@ -126,6 +130,11 @@ impl Myth2Scene {
         if let Some(session) = self.pending_spectator.take() {
             app.net_strings = crate::net_game::networking_strings(&host.args.archive);
             app.spectator = Some(session);
+            app.broadcast_hud = Some(crate::replay_hud::BroadcastSessionData::from_previous(
+                self.pending_broadcast_hud.take(),
+            ));
+            app.reseed_replay_alive_monsters();
+            app.sync_broadcast_hud_for_render();
         }
         if run == MapRun::Direct
             && args::records_direct_game(&host.args)
@@ -208,11 +217,13 @@ impl Myth2Scene {
             self.app = Some(old_app);
             return;
         };
+        let prev_broadcast_hud = old_app.broadcast_hud.take();
         old_app.release_window();
         drop(old_app);
         match crate::spectator::myth2::build_startup(&host.args, &match_start) {
             Ok(start) => {
                 self.pending_spectator = Some(session);
+                self.pending_broadcast_hud = prev_broadcast_hud;
                 self.start_map(host, start, MapRun::Direct);
                 self.attach_map(host);
             }

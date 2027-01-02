@@ -164,6 +164,48 @@ pub fn parse_launcher_invite_input(raw: &str) -> Result<InviteTarget, String> {
     Ok(InviteTarget::DirectTcp { host, port })
 }
 
+pub fn parse_spectate_input(raw: &str) -> Result<InviteTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(InviteUrlError::Empty.to_string());
+    }
+    if trimmed.len() > MAX_INVITE_URL_LEN {
+        return Err(InviteUrlError::TooLong.to_string());
+    }
+    if has_disallowed_invite_chars(trimmed) {
+        return Err(InviteUrlError::InvalidChars.to_string());
+    }
+    if trimmed.contains('@') {
+        return Err(InviteUrlError::ContainsCredentials.to_string());
+    }
+    if trimmed.contains("..") {
+        return Err(InviteUrlError::PathTraversal.to_string());
+    }
+
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("mandrake") {
+            let target = InviteTarget::parse(trimmed).map_err(|e| e.to_string())?;
+            return match target {
+                InviteTarget::Spectate { .. } => Ok(target),
+                _ => Err(
+                    "Expected a mandrake://spectate/<host>[:<port>] link or HOST[:PORT]."
+                        .to_owned(),
+                ),
+            };
+        }
+        return Err(
+            "Unsupported URL scheme; expected mandrake://spectate/... or HOST[:PORT].".to_owned(),
+        );
+    }
+
+    if trimmed.contains('/') || trimmed.contains('?') {
+        return Err("Spectator address must be HOST[:PORT] without a URL path.".to_owned());
+    }
+    let (host, port_opt) = parse_host_and_optional_port(trimmed).map_err(|e| e.to_string())?;
+    let port = port_opt.unwrap_or(crate::server_host::DEFAULT_SPECTATOR_PORT);
+    Ok(InviteTarget::Spectate { host, port })
+}
+
 pub fn build_room_resolve_url(
     host: &str,
     http_port: Option<u16>,
@@ -333,6 +375,35 @@ mod tests {
                 port: 3453,
             }
         );
+        assert_eq!(
+            parse_launcher_invite_input("mandrake://spectate/play.example.com:3454").unwrap(),
+            InviteTarget::Spectate {
+                host: "play.example.com".to_owned(),
+                port: 3454,
+            }
+        );
+        assert_eq!(
+            parse_spectate_input("play.example.com").unwrap(),
+            InviteTarget::Spectate {
+                host: "play.example.com".to_owned(),
+                port: 3454,
+            }
+        );
+        assert_eq!(
+            parse_spectate_input("127.0.0.1:4444").unwrap(),
+            InviteTarget::Spectate {
+                host: "127.0.0.1".to_owned(),
+                port: 4444,
+            }
+        );
+        assert_eq!(
+            parse_spectate_input("mandrake://spectate/play.example.com").unwrap(),
+            InviteTarget::Spectate {
+                host: "play.example.com".to_owned(),
+                port: 3454,
+            }
+        );
+        assert!(parse_spectate_input("mandrake://join/play.example.com/room1").is_err());
     }
 
     #[test]

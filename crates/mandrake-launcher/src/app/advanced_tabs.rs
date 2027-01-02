@@ -513,6 +513,15 @@ impl LauncherApp {
                     {
                         self.open_join_invite_modal();
                     }
+                    if ui
+                        .add_enabled(can_open_join, egui::Button::new("Spectate..."))
+                        .on_hover_text(
+                            "Connect to a live match spectator relay (HOST[:PORT] or mandrake://spectate/...)",
+                        )
+                        .clicked()
+                    {
+                        self.open_spectate_modal();
+                    }
                     if ui.button("Register mandrake:// Invite Links").clicked() {
                         match crate::uri_register::register_mandrake_uri_scheme(&self.mandrake_bin)
                         {
