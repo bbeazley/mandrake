@@ -137,8 +137,8 @@ impl M3ShellApp {
         self.args.hrtf = app.args.hrtf;
         self.args.async_streaming = app.args.async_streaming;
         self.args.stream_budget_mb = app.args.stream_budget_mb;
-        self.controls.options = app.controls.options;
-        self.saved_ao_config = Some(app.ao_config);
+        self.controls.options = app.input.controls.options;
+        self.saved_ao_config = Some(app.render_host.ao_config);
         self.saved_sound_config = Some((app.audio.sound_3d(), app.audio.reverb_mode()));
         self.args.sound_3d = Some(if app.audio.sound_3d() {
             crate::args::Sound3d::On
@@ -146,26 +146,27 @@ impl M3ShellApp {
             crate::args::Sound3d::Off
         });
         self.args.reverb = Some(app.audio.reverb_mode());
-        if let Some(zoom) = app.ui.zoom {
+        if let Some(zoom) = app.render_host.ui.zoom {
             self.args.ui_scale = Some(crate::ui_scale::UiScaleMode::from_zoom(zoom));
         }
         self.menu_console
             .registry
-            .carry_persistent_state_from(&app.dev_console.registry);
+            .carry_persistent_state_from(&app.render_host.dev_console.registry);
     }
 
     fn apply_saved_console_state(&mut self, app: &mut M3WindowApp) {
         self.menu_console.close();
-        app.dev_console.close();
-        app.window = self.window.clone();
-        app.focused = self.focused;
+        app.render_host.dev_console.close();
+        app.render_host.window = self.window.clone();
+        app.render_host.focused = self.focused;
         if let Some(ao) = self.saved_ao_config {
-            app.ao_config = ao;
+            app.render_host.ao_config = ao;
         }
         if let Some((sound_3d, reverb)) = self.saved_sound_config {
             app.audio.apply_sound_config(sound_3d, reverb);
         }
-        app.dev_console
+        app.render_host
+            .dev_console
             .registry
             .carry_persistent_state_from(&self.menu_console.registry);
     }
@@ -249,7 +250,7 @@ impl M3ShellApp {
         if let Some(paused) = step.paused
             && let M3Mode::Game(app) = &mut self.mode
         {
-            app.hud_state.paused = paused;
+            app.hud_sync.hud_state.paused = paused;
         }
         if step.take_snapshot {
             self.pending_snapshot = true;
@@ -321,7 +322,7 @@ impl M3ShellApp {
                     &veterans,
                 );
                 app.managed_by_menus = true;
-                app.size = self.size;
+                app.render_host.size = self.size;
                 self.apply_saved_console_state(&mut app);
                 app.set_last_recording_dir(self.menus.our_films_dir().map(Path::to_path_buf));
                 app.begin_entry_fade();
@@ -363,7 +364,7 @@ impl M3ShellApp {
                     self.ui_filter,
                 );
                 app.managed_by_menus = true;
-                app.size = self.size;
+                app.render_host.size = self.size;
                 self.apply_saved_console_state(&mut app);
                 if let Some(sim) = app.sim.as_ref() {
                     app.args.difficulty = sim.difficulty;
@@ -407,7 +408,7 @@ impl M3ShellApp {
                             failed = Some(stop.reason);
                             break;
                         }
-                        if let Some(rm) = app.ragdolls.as_mut() {
+                        if let Some(rm) = app.render_host.ragdolls.as_mut() {
                             let deaths = sim.drain_death_events();
                             if !deaths.is_empty() {
                                 rm.push_death_events(&deaths);
@@ -474,8 +475,8 @@ impl M3ShellApp {
             app.replay_theater = None;
             let iface =
                 crate::interface_config::load(app.args.conf.as_deref(), app.args.is_headless());
-            app.hud_state.status_bar_visible = iface.status_bar_visible;
-            app.hud_state.bottom_bar_visible = iface.control_bar;
+            app.hud_sync.hud_state.status_bar_visible = iface.status_bar_visible;
+            app.hud_sync.hud_state.bottom_bar_visible = iface.control_bar;
             app.restore_saved_camera(saved_observer);
             app.last_tick = Instant::now();
             app.sync_hud_from_snapshot();
@@ -507,7 +508,7 @@ impl M3ShellApp {
                     self.ui_filter,
                 );
                 app.managed_by_menus = true;
-                app.size = self.size;
+                app.render_host.size = self.size;
                 self.apply_saved_console_state(&mut app);
                 app.begin_entry_fade();
                 self.mode = M3Mode::NetGame(Box::new(app));
@@ -672,7 +673,7 @@ impl GameScene for M3ShellApp {
         }
         match &self.mode {
             M3Mode::Menu => self.menu_console.is_open(),
-            M3Mode::Game(app) | M3Mode::NetGame(app) => app.dev_console.is_open(),
+            M3Mode::Game(app) | M3Mode::NetGame(app) => app.render_host.dev_console.is_open(),
             M3Mode::Restoring { .. } => false,
         }
     }
@@ -681,7 +682,7 @@ impl GameScene for M3ShellApp {
         self.window = Some(std::sync::Arc::clone(window));
         match &mut self.mode {
             M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } => {
-                app.window = Some(std::sync::Arc::clone(window));
+                app.render_host.window = Some(std::sync::Arc::clone(window));
             }
             M3Mode::Menu => {}
         }
@@ -763,7 +764,7 @@ impl FrameScene for M3ShellApp {
             if let M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } =
                 &mut self.mode
             {
-                app.focused = *focused;
+                app.render_host.focused = *focused;
             }
         }
         if matches!(self.mode, M3Mode::Menu) && !self.menus.has_overlay() {
@@ -819,9 +820,9 @@ impl FrameScene for M3ShellApp {
             return;
         }
         if let M3Mode::Game(app) | M3Mode::NetGame(app) = &mut self.mode {
-            app.suppress_hud_cursor = false;
+            app.render_host.suppress_hud_cursor = false;
             app.window_event(event, size);
-            let confined_mouse = app.mouse;
+            let confined_mouse = app.input.mouse;
             self.apply_pending_overlay();
             let show_os_cursor = self.dev_console_open();
             match event {
@@ -986,7 +987,7 @@ impl FrameScene for M3ShellApp {
         } = frame;
 
         if let M3Mode::Game(app) | M3Mode::NetGame(app) = &mut self.mode {
-            app.suppress_hud_cursor = self.menus.has_overlay();
+            app.render_host.suppress_hud_cursor = self.menus.has_overlay();
             app.frame(SceneFrame {
                 device,
                 queue,
@@ -1360,18 +1361,20 @@ mod tests {
         );
         shell.apply_saved_console_state(&mut app);
         assert!(
-            app.dev_console
+            app.render_host
+                .dev_console
                 .registry
                 .get("audio.sound_3d")
                 .unwrap()
                 .modified
         );
 
-        app.dev_console
+        app.render_host
+            .dev_console
             .registry
             .set_from_str("camera.edge_scroll", "false")
             .unwrap();
-        app.controls.options.enable_mouse_movement = false;
+        app.input.controls.options.enable_mouse_movement = false;
         shell.capture_console_state_from(&app);
         assert!(!shell.controls.options.enable_mouse_movement);
         assert!(

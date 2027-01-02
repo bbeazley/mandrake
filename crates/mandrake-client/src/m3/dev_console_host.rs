@@ -19,18 +19,18 @@ use super::game_scene::M3WindowApp;
 impl M3WindowApp {
     pub(super) fn sync_dev_console_initial(&mut self) {
         let initial_fps_cap = crate::startup::fps_cap_wanted(&self.args).0;
-        let r = &mut self.dev_console.registry;
+        let r = &mut self.render_host.dev_console.registry;
         CommonCvarTargets {
-            ui_zoom_pct: self.ui.zoom.unwrap_or(100),
+            ui_zoom_pct: self.render_host.ui.zoom.unwrap_or(100),
             initial_fps_cap,
             frame_budget_enabled: self.args.frame_budget.is_some(),
-            ao_config: self.ao_config,
+            ao_config: self.render_host.ao_config,
             resolution_scale: self.args.resolution_scale,
             audio_link: self.audio_link.as_ref(),
             sound_3d: self.audio.sound_3d(),
             hrtf_fallback: self.args.hrtf_enabled(),
             reverb: self.audio.reverb_mode(),
-            control_options: &self.controls.options,
+            control_options: &self.input.controls.options,
             async_streaming: self.args.async_streaming_enabled(),
             stream_budget_mb: self.args.stream_budget_mb_value(),
         }
@@ -55,36 +55,36 @@ impl M3WindowApp {
     pub(super) fn handle_dev_console_key(&mut self, event: &KeyEvent) -> bool {
         let text_active = self.chat_input.is_some();
         let action = gameplay_console_key_action(
-            &mut self.dev_console,
+            &mut self.render_host.dev_console,
             event,
-            self.winit_modifiers,
-            self.keys.modifiers(),
-            &self.controls,
+            self.input.winit_modifiers,
+            self.input.keys.modifiers(),
+            &self.input.controls,
             text_active,
         );
         match action {
             DevConsoleAction::Ignored => false,
             DevConsoleAction::Opened => {
-                self.keys = crate::controls::HeldKeys::default();
-                self.wheel.clear();
-                self.wheel_notches.clear();
-                self.observer.stop();
+                self.input.keys = crate::controls::HeldKeys::default();
+                self.input.wheel.clear();
+                self.input.wheel_notches.clear();
+                self.camera_rig.observer.stop();
                 self.volume_adjust.reset();
                 self.cancel_active_mouse_input();
                 self.set_os_cursor_visible(true);
                 true
             }
             DevConsoleAction::Closed => {
-                if self.mouse.is_some() {
+                if self.input.mouse.is_some() {
                     self.set_os_cursor_visible(false);
                 }
                 true
             }
             DevConsoleAction::Consumed => true,
             DevConsoleAction::Submit(line) => {
-                let mut console = std::mem::take(&mut self.dev_console);
+                let mut console = std::mem::take(&mut self.render_host.dev_console);
                 console.execute(&line, self);
-                self.dev_console = console;
+                self.render_host.dev_console = console;
                 true
             }
         }
@@ -122,31 +122,31 @@ impl DevConsoleHost for M3WindowApp {
     fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String> {
         {
             let mut common = CommonConsoleContext {
-                fps_cap_override: &mut self.fps_cap_override,
+                fps_cap_override: &mut self.render_host.fps_cap_override,
                 resolution_scale: &mut self.args.resolution_scale,
-                ao_config: &mut self.ao_config,
+                ao_config: &mut self.render_host.ao_config,
                 audio_link: self.audio_link.as_ref(),
-                control_options: &mut self.controls.options,
+                control_options: &mut self.input.controls.options,
             };
             if let Some(res) = common.try_apply(name, value) {
                 let note = res?;
                 if name == "camera.modern_mouse" {
-                    self.selection_machine.modern_mouse_controls =
-                        self.controls.options.modern_mouse_controls;
+                    self.input.selection_machine.modern_mouse_controls =
+                        self.input.controls.options.modern_mouse_controls;
                 } else if matches!(
                     name,
                     "render.ao" | "render.ao_radius" | "render.ao_strength"
-                ) && let Some(scene) = self.scene.as_mut()
+                ) && let Some(scene) = self.render_host.scene.as_mut()
                 {
-                    scene.set_ao_config(self.ao_config);
+                    scene.set_ao_config(self.render_host.ao_config);
                 }
                 return Ok(note);
             }
         }
         match name {
             "display.ui_zoom" => {
-                let (level, note) = compute_snapped_ui_zoom(value, self.size)?;
-                self.ui_zoom_override = Some(level);
+                let (level, note) = compute_snapped_ui_zoom(value, self.render_host.size)?;
+                self.render_host.ui_zoom_override = Some(level);
                 return Ok(note);
             }
             "display.frame_budget" => {
@@ -161,7 +161,7 @@ impl DevConsoleHost for M3WindowApp {
                 } else {
                     crate::args::Lighting::Off
                 });
-                if let Some(scene) = self.scene.as_mut() {
+                if let Some(scene) = self.render_host.scene.as_mut() {
                     scene.set_point_light_shadows_enabled(on);
                 }
                 return Ok(None);
@@ -174,7 +174,7 @@ impl DevConsoleHost for M3WindowApp {
                     _ => return Err(format!("invalid fire mode '{mode}'")),
                 };
                 self.args.fire = Some(fire);
-                self.pending_enhanced_fire = Some(fire.is_enhanced());
+                self.render_host.pending_enhanced_fire = Some(fire.is_enhanced());
                 return Ok(None);
             }
             "audio.sound_3d" => {
@@ -206,7 +206,7 @@ impl DevConsoleHost for M3WindowApp {
                 } else {
                     crate::args::AsyncStreaming::Off
                 });
-                if let Some(scene) = self.scene.as_mut() {
+                if let Some(scene) = self.render_host.scene.as_mut() {
                     scene.streamer.set_enabled(on);
                 }
                 return Ok(None);
@@ -220,7 +220,7 @@ impl DevConsoleHost for M3WindowApp {
                         crate::args::MAX_STREAM_BUDGET_MB,
                     );
                 self.args.stream_budget_mb = Some(mb);
-                if let Some(scene) = self.scene.as_mut() {
+                if let Some(scene) = self.render_host.scene.as_mut() {
                     scene.streamer.set_budget_mb(mb);
                 }
                 return Ok(None);
@@ -246,12 +246,12 @@ impl DevConsoleHost for M3WindowApp {
     }
 
     fn stats(&self) -> ConsoleStats {
-        let scene_resolution = self
-            .scene_scale
-            .as_ref()
-            .map_or(self.size, mandrake_render::SceneScaleTarget::size);
+        let scene_resolution = self.render_host.scene_scale.as_ref().map_or(
+            self.render_host.size,
+            mandrake_render::SceneScaleTarget::size,
+        );
         let speed_ratio = f32::from(GAME_SPEEDS[self.speed_index]) / 256.0;
-        let game_speed = if self.hud_state.paused {
+        let game_speed = if self.hud_sync.hud_state.paused {
             format!("{speed_ratio:.2}x (paused)")
         } else {
             format!("{speed_ratio:.2}x")
@@ -259,7 +259,7 @@ impl DevConsoleHost for M3WindowApp {
         let fps = if self.fps.rate() > 0.0 {
             self.fps.rate()
         } else {
-            self.frame_timing.fps()
+            self.render_host.frame_timing.fps()
         };
         ConsoleStats {
             game: "Myth III",
@@ -268,8 +268,8 @@ impl DevConsoleHost for M3WindowApp {
             tick: self.sim_tick,
             game_speed,
             fps,
-            frame_ms: self.frame_timing.frame_ms(),
-            resolution: self.size,
+            frame_ms: self.render_host.frame_timing.frame_ms(),
+            resolution: self.render_host.size,
             scene_resolution,
             frame_budget_enabled: self.args.frame_budget.is_some(),
             frame_budget_detail: None,
@@ -430,7 +430,7 @@ impl DevConsoleHost for M3WindowApp {
     }
 
     fn stream_stats(&self) -> ConsoleStreamStats {
-        match self.scene.as_ref() {
+        match self.render_host.scene.as_ref() {
             Some(scene) => ConsoleStreamStats {
                 enabled: scene.streamer.is_enabled(),
                 budget_mb: scene.streamer.budget_mb(),

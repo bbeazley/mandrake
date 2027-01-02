@@ -327,7 +327,8 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
     (`stli inms` metaserver config discovery and `mandrake_session::metaserver_scoring` builders),
     `m3/replay_theater.rs` (`F10` Film Theater replay HUD), and `m3/headless.rs` (headless
     screenshots & video capture),
-  - `m3/scene.rs` (+ `scene/{assets,collect,passes,types}.rs`: map load, tick/interpolation loop,
+  - `m3/scene.rs` (+ `scene/assets.rs`, `scene/collect/{mod,scenery,monsters,projectiles}.rs`,
+    `scene/passes/{mod,effects,frame}.rs`, `scene/types.rs`: map load, tick/interpolation loop,
     camera, async streaming pump, render pass orchestration),
   - `m3/map.rs` (`M3Map`), `m3/skmd.rs` (skeletal mesh cache), `m3/textures.rs` (`txst`/`spri` GPU
     textures), `m3/effects.rs` (+ `effects/{dynamic,grsp,markers,projectiles,weather}.rs`),

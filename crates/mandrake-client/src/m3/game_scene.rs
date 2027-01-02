@@ -82,6 +82,129 @@ pub(super) enum M3SceneJumpReset {
     RewindAll,
 }
 
+pub(super) struct M3InputState {
+    pub(super) controls: Controls,
+    pub(super) keys: HeldKeys,
+    pub(super) caps_lock_key: crate::interface_state::CapsLockKey,
+    pub(super) wheel: WheelState,
+    pub(super) wheel_notches: crate::app::input::WheelNotches,
+    pub(super) mouse: Option<(f32, f32)>,
+    pub(super) mouse_input: M3MouseState,
+    pub(super) middle_drag_last: Option<(f32, f32)>,
+    pub(super) right_orbit_drag: Option<M3RightOrbitDrag>,
+    pub(super) minimap_click_location: Option<(i32, i32)>,
+    pub(super) minimap_order_drag: bool,
+    pub(super) pending_waypoints: Vec<(i32, i32)>,
+    pub(super) hud_left_down: bool,
+    pub(super) pending_clear_selection: bool,
+    pub(super) selection_machine: SelectionMachine,
+    pub(super) selected_unit_ids: Vec<i16>,
+    pub(super) selected_set_scratch: std::collections::HashSet<i16>,
+    pub(super) selectable_ids_scratch: std::collections::HashSet<i16>,
+    pub(super) hovered_monster_id: Option<i16>,
+    pub(super) control_groups: [Vec<i16>; 10],
+    pub(super) unit_set_recording: bool,
+    pub(super) active_formation: i16,
+    pub(super) last_formation_press: Option<(i16, u32)>,
+    pub(super) winit_modifiers: winit::keyboard::ModifiersState,
+}
+
+impl M3InputState {
+    fn new(controls: Controls, caps_lock: bool) -> Self {
+        let mut selection_machine = SelectionMachine::default();
+        selection_machine.modern_mouse_controls = controls.options.modern_mouse_controls;
+        selection_machine.left_drag_bands = controls.options.left_click_doesnt_gesture;
+        selection_machine.right_click =
+            crate::app::input::right_click_mode(controls.options.right_click);
+        let mut caps_lock_key = crate::interface_state::CapsLockKey::default();
+        if caps_lock {
+            caps_lock_key.press();
+        }
+        Self {
+            controls,
+            keys: HeldKeys::default(),
+            caps_lock_key,
+            wheel: WheelState::default(),
+            wheel_notches: crate::app::input::WheelNotches::default(),
+            mouse: None,
+            mouse_input: M3MouseState::default(),
+            middle_drag_last: None,
+            right_orbit_drag: None,
+            minimap_click_location: None,
+            minimap_order_drag: false,
+            pending_waypoints: Vec::new(),
+            hud_left_down: false,
+            pending_clear_selection: false,
+            selection_machine,
+            selected_unit_ids: Vec::new(),
+            selected_set_scratch: std::collections::HashSet::new(),
+            selectable_ids_scratch: std::collections::HashSet::new(),
+            hovered_monster_id: None,
+            control_groups: std::array::from_fn(|_| Vec::new()),
+            unit_set_recording: false,
+            active_formation: 0,
+            last_formation_press: None,
+            winit_modifiers: winit::keyboard::ModifiersState::empty(),
+        }
+    }
+}
+
+pub(super) struct M3CameraRig {
+    pub(super) camera: Camera,
+    pub(super) camera_before: CameraState,
+    pub(super) render_camera: Camera,
+    pub(super) observer: ObserverController,
+    pub(super) camera_control: CameraControl,
+    pub(super) scripted_camera_pan: Option<M3ScriptedCameraPan>,
+    pub(super) saved_camera_pose: Option<M3SavedCameraPose>,
+    pub(super) last_applied_camera_seq: Option<u32>,
+    pub(super) last_applied_camera_hint_tick: Option<u32>,
+}
+
+pub(super) struct M3HudSyncState {
+    pub(super) entry_fade: Option<M3EntryFade>,
+    pub(super) end_game: Option<M3EndGame>,
+    pub(super) subtitle_tracker: M3SubtitleTracker,
+    pub(super) display_chat: crate::hud::DisplayChat,
+    pub(super) dialogue_history_pinned: bool,
+    pub(super) popup_tracker: M3PopupTracker,
+    pub(super) notification_strings: M3NotificationStrings,
+    pub(super) selection_prompts: M3SelectionPrompts,
+    pub(super) casualty_tracker: M3CasualtyTracker,
+    pub(super) last_unit_trading_applied: bool,
+    pub(super) unit_names: HashMap<FourCC, M3UnitNameEntry>,
+    pub(super) pick_bounds: M3PickBoundsCache,
+    pub(super) hud_state: M3HudState,
+    pub(super) hud_units_cache: M3HudUnitsSyncCache,
+    pub(super) ground_markers: M3GroundMarkers,
+    pub(super) ground_markers_scratch: Vec<M3GroundMarkerDraw>,
+    pub(super) target_object_highlight: Option<M3TargetObjectHighlight>,
+    pub(super) marker_tick: u32,
+}
+
+pub(super) struct M3RenderHost {
+    pub(super) size: (u32, u32),
+    pub(super) ui: UiScale,
+    pub(super) ui_filter: Option<UiFilter>,
+    pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
+    pub(super) focused: bool,
+    pub(super) has_custom_cursor: bool,
+    pub(super) os_cursor_hidden: bool,
+    pub(super) suppress_hud_cursor: bool,
+    pub(super) scene: Option<M3GpuScene>,
+    pub(super) ragdolls: Option<M3RagdollManager>,
+    pub(super) last_ragdoll_frame: Instant,
+    pub(super) frame_budget: Option<M3FrameBudget>,
+    pub(super) depth: Option<((u32, u32), wgpu::TextureView)>,
+    pub(super) scene_scale: Option<mandrake_render::SceneScaleTarget>,
+    pub(super) dev_console: crate::dev_console::DevConsole,
+    pub(super) frame_timing: crate::dev_console::FrameTimingTracker,
+    pub(super) fps_cap_override: Option<crate::app::fps_cap::FpsCap>,
+    pub(super) ui_zoom_override: Option<u16>,
+    pub(super) ao_config: mandrake_render::GtaoConfig,
+    pub(super) pending_enhanced_fire: Option<bool>,
+}
+
 pub(super) struct M3WindowApp {
     pub(super) args: Args,
     pub(super) map: M3Map,
@@ -106,37 +229,6 @@ pub(super) struct M3WindowApp {
     pub(super) audio: M3AudioPlayer,
     pub(super) audio_link: Option<AudioLink>,
     pub(super) volume_adjust: crate::audio_out::VolumeAdjuster,
-    pub(super) controls: Controls,
-    pub(super) keys: HeldKeys,
-    pub(super) caps_lock_key: crate::interface_state::CapsLockKey,
-    pub(super) wheel: WheelState,
-    pub(super) wheel_notches: crate::app::input::WheelNotches,
-    pub(super) mouse: Option<(f32, f32)>,
-    pub(super) mouse_input: M3MouseState,
-    pub(super) middle_drag_last: Option<(f32, f32)>,
-    pub(super) right_orbit_drag: Option<M3RightOrbitDrag>,
-    pub(super) minimap_click_location: Option<(i32, i32)>,
-    pub(super) minimap_order_drag: bool,
-    pub(super) pending_waypoints: Vec<(i32, i32)>,
-    pub(super) hud_left_down: bool,
-    pub(super) pending_clear_selection: bool,
-    pub(super) selection_machine: SelectionMachine,
-    pub(super) size: (u32, u32),
-    pub(super) ui: UiScale,
-    pub(super) ui_filter: Option<UiFilter>,
-    pub(super) camera: Camera,
-    pub(super) camera_before: CameraState,
-    pub(super) render_camera: Camera,
-    pub(super) observer: ObserverController,
-    pub(super) camera_control: CameraControl,
-    pub(super) scripted_camera_pan: Option<M3ScriptedCameraPan>,
-    pub(super) saved_camera_pose: Option<M3SavedCameraPose>,
-    pub(super) last_applied_camera_seq: Option<u32>,
-    pub(super) last_applied_camera_hint_tick: Option<u32>,
-    pub(super) ground_markers: M3GroundMarkers,
-    pub(super) ground_markers_scratch: Vec<M3GroundMarkerDraw>,
-    pub(super) target_object_highlight: Option<M3TargetObjectHighlight>,
-    pub(super) marker_tick: u32,
     pub(super) last_voice_tick: Option<u32>,
     pub(super) last_tick: Instant,
     pub(super) machine_clock: Instant,
@@ -144,47 +236,11 @@ pub(super) struct M3WindowApp {
     pub(super) sim_tick: u32,
     pub(super) speed_index: usize,
     pub(super) speed_accum: i32,
-    pub(super) selected_unit_ids: Vec<i16>,
-    pub(super) selected_set_scratch: std::collections::HashSet<i16>,
-    pub(super) selectable_ids_scratch: std::collections::HashSet<i16>,
-    pub(super) hovered_monster_id: Option<i16>,
-    pub(super) control_groups: [Vec<i16>; 10],
-    pub(super) unit_set_recording: bool,
-    pub(super) active_formation: i16,
-    pub(super) last_formation_press: Option<(i16, u32)>,
-    pub(super) entry_fade: Option<M3EntryFade>,
-    pub(super) end_game: Option<M3EndGame>,
-    pub(super) subtitle_tracker: M3SubtitleTracker,
-    pub(super) display_chat: crate::hud::DisplayChat,
-    pub(super) dialogue_history_pinned: bool,
-    pub(super) popup_tracker: M3PopupTracker,
-    pub(super) notification_strings: M3NotificationStrings,
-    pub(super) selection_prompts: M3SelectionPrompts,
-    pub(super) casualty_tracker: M3CasualtyTracker,
-    pub(super) last_unit_trading_applied: bool,
-    pub(super) unit_names: HashMap<FourCC, M3UnitNameEntry>,
-    pub(super) pick_bounds: M3PickBoundsCache,
-    pub(super) hud_state: M3HudState,
-    pub(super) hud_units_cache: M3HudUnitsSyncCache,
-    pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
-    pub(super) focused: bool,
-    pub(super) has_custom_cursor: bool,
-    pub(super) os_cursor_hidden: bool,
-    pub(super) suppress_hud_cursor: bool,
-    pub(super) scene: Option<M3GpuScene>,
-    pub(super) ragdolls: Option<M3RagdollManager>,
-    pub(super) last_ragdoll_frame: Instant,
-    pub(super) frame_budget: Option<M3FrameBudget>,
-    pub(super) depth: Option<((u32, u32), wgpu::TextureView)>,
-    pub(super) scene_scale: Option<mandrake_render::SceneScaleTarget>,
     pub(super) exit: bool,
-    pub(super) dev_console: crate::dev_console::DevConsole,
-    pub(super) frame_timing: crate::dev_console::FrameTimingTracker,
-    pub(super) fps_cap_override: Option<crate::app::fps_cap::FpsCap>,
-    pub(super) ui_zoom_override: Option<u16>,
-    pub(super) ao_config: mandrake_render::GtaoConfig,
-    pub(super) pending_enhanced_fire: Option<bool>,
-    pub(super) winit_modifiers: winit::keyboard::ModifiersState,
+    pub(super) input: M3InputState,
+    pub(super) camera_rig: M3CameraRig,
+    pub(super) hud_sync: M3HudSyncState,
+    pub(super) render_host: M3RenderHost,
     #[cfg(test)]
     pub(super) dispatched_commands: Vec<M3PlayerCommand>,
     #[cfg(test)]
@@ -325,16 +381,8 @@ impl M3WindowApp {
             args.sound_3d_enabled(),
             args.reverb_mode(),
         );
-        let mut selection_machine = SelectionMachine::default();
-        selection_machine.modern_mouse_controls = controls.options.modern_mouse_controls;
-        selection_machine.left_drag_bands = controls.options.left_click_doesnt_gesture;
-        selection_machine.right_click =
-            crate::app::input::right_click_mode(controls.options.right_click);
+        let input = M3InputState::new(controls, args.caps_lock);
         let has_custom_cursor = CursorBitmap::m3_default_from_archive(&map.archive).is_some();
-        let mut caps_lock_key = crate::interface_state::CapsLockKey::default();
-        if args.caps_lock {
-            caps_lock_key.press();
-        }
         let ao_config = mandrake_render::GtaoConfig::with_quality(args.ao_quality());
         let mut app = Self {
             args,
@@ -359,37 +407,6 @@ impl M3WindowApp {
             audio,
             audio_link,
             volume_adjust: crate::audio_out::VolumeAdjuster::default(),
-            controls,
-            keys: HeldKeys::default(),
-            caps_lock_key,
-            wheel: WheelState::default(),
-            wheel_notches: crate::app::input::WheelNotches::default(),
-            mouse: None,
-            mouse_input: M3MouseState::default(),
-            middle_drag_last: None,
-            right_orbit_drag: None,
-            minimap_click_location: None,
-            minimap_order_drag: false,
-            pending_waypoints: Vec::new(),
-            hud_left_down: false,
-            pending_clear_selection: false,
-            selection_machine,
-            size,
-            ui,
-            ui_filter,
-            camera,
-            camera_before,
-            render_camera,
-            observer,
-            camera_control,
-            scripted_camera_pan: None,
-            saved_camera_pose: None,
-            last_applied_camera_seq: None,
-            last_applied_camera_hint_tick: None,
-            ground_markers: M3GroundMarkers::default(),
-            ground_markers_scratch: Vec::new(),
-            target_object_highlight: None,
-            marker_tick: 0,
             last_voice_tick: None,
             last_tick: Instant::now(),
             machine_clock: Instant::now(),
@@ -397,47 +414,61 @@ impl M3WindowApp {
             sim_tick,
             speed_index: DEFAULT_SPEED_INDEX,
             speed_accum: 0,
-            selected_unit_ids: Vec::new(),
-            selected_set_scratch: std::collections::HashSet::new(),
-            selectable_ids_scratch: std::collections::HashSet::new(),
-            hovered_monster_id: None,
-            control_groups: std::array::from_fn(|_| Vec::new()),
-            unit_set_recording: false,
-            active_formation: 0,
-            last_formation_press: None,
-            entry_fade: None,
-            end_game: None,
-            subtitle_tracker,
-            display_chat: crate::hud::DisplayChat::default(),
-            dialogue_history_pinned: false,
-            popup_tracker: M3PopupTracker::default(),
-            notification_strings,
-            selection_prompts,
-            casualty_tracker,
-            last_unit_trading_applied: false,
-            unit_names,
-            pick_bounds: M3PickBoundsCache::default(),
-            hud_state,
-            hud_units_cache: M3HudUnitsSyncCache::default(),
-            window: None,
-            focused: true,
-            has_custom_cursor,
-            os_cursor_hidden: false,
-            suppress_hud_cursor: false,
-            scene: None,
-            ragdolls,
-            last_ragdoll_frame: Instant::now(),
-            frame_budget,
-            depth: None,
-            scene_scale: None,
             exit: false,
-            dev_console: crate::dev_console::DevConsole::new(),
-            frame_timing: crate::dev_console::FrameTimingTracker::default(),
-            fps_cap_override: None,
-            ui_zoom_override: None,
-            ao_config,
-            pending_enhanced_fire: None,
-            winit_modifiers: winit::keyboard::ModifiersState::empty(),
+            input,
+            camera_rig: M3CameraRig {
+                camera,
+                camera_before,
+                render_camera,
+                observer,
+                camera_control,
+                scripted_camera_pan: None,
+                saved_camera_pose: None,
+                last_applied_camera_seq: None,
+                last_applied_camera_hint_tick: None,
+            },
+            hud_sync: M3HudSyncState {
+                entry_fade: None,
+                end_game: None,
+                subtitle_tracker,
+                display_chat: crate::hud::DisplayChat::default(),
+                dialogue_history_pinned: false,
+                popup_tracker: M3PopupTracker::default(),
+                notification_strings,
+                selection_prompts,
+                casualty_tracker,
+                last_unit_trading_applied: false,
+                unit_names,
+                pick_bounds: M3PickBoundsCache::default(),
+                hud_state,
+                hud_units_cache: M3HudUnitsSyncCache::default(),
+                ground_markers: M3GroundMarkers::default(),
+                ground_markers_scratch: Vec::new(),
+                target_object_highlight: None,
+                marker_tick: 0,
+            },
+            render_host: M3RenderHost {
+                size,
+                ui,
+                ui_filter,
+                window: None,
+                focused: true,
+                has_custom_cursor,
+                os_cursor_hidden: false,
+                suppress_hud_cursor: false,
+                scene: None,
+                ragdolls,
+                last_ragdoll_frame: Instant::now(),
+                frame_budget,
+                depth: None,
+                scene_scale: None,
+                dev_console: crate::dev_console::DevConsole::new(),
+                frame_timing: crate::dev_console::FrameTimingTracker::default(),
+                fps_cap_override: None,
+                ui_zoom_override: None,
+                ao_config,
+                pending_enhanced_fire: None,
+            },
             #[cfg(test)]
             dispatched_commands: Vec::new(),
             #[cfg(test)]
@@ -446,7 +477,7 @@ impl M3WindowApp {
             emitted_narrator_sounds: Vec::new(),
         };
         if let Some(sim) = app.sim.as_mut() {
-            sim.set_overhead_map_visible(app.hud_state.overhead_map_visible);
+            sim.set_overhead_map_visible(app.hud_sync.hud_state.overhead_map_visible);
         }
         if !cli_camera_override {
             app.sync_camera_hint();
@@ -454,7 +485,7 @@ impl M3WindowApp {
         app.reseed_m3_alive_monsters();
         app.sync_dev_console_initial();
         if app.args.console_open {
-            app.dev_console.open();
+            app.render_host.dev_console.open();
         }
         let difficulty = app.sim.as_ref().map(|s| s.difficulty);
         crate::crash_report::enter_map(
@@ -464,7 +495,7 @@ impl M3WindowApp {
             app.map.mesh.mesh.mesh_id.as_str(),
             difficulty,
             Some(f32::from(GAME_SPEEDS[app.speed_index]) / 256.0),
-            app.hud_state.paused,
+            app.hud_sync.hud_state.paused,
             &[],
         );
         app
@@ -565,16 +596,8 @@ impl M3WindowApp {
             args.sound_3d_enabled(),
             args.reverb_mode(),
         );
-        let mut selection_machine = SelectionMachine::default();
-        selection_machine.modern_mouse_controls = controls.options.modern_mouse_controls;
-        selection_machine.left_drag_bands = controls.options.left_click_doesnt_gesture;
-        selection_machine.right_click =
-            crate::app::input::right_click_mode(controls.options.right_click);
+        let input = M3InputState::new(controls, args.caps_lock);
         let has_custom_cursor = CursorBitmap::m3_default_from_archive(&map.archive).is_some();
-        let mut caps_lock_key = crate::interface_state::CapsLockKey::default();
-        if args.caps_lock {
-            caps_lock_key.press();
-        }
         let difficulty = sim.difficulty;
         let ao_config = mandrake_render::GtaoConfig::with_quality(args.ao_quality());
         let mut app = Self {
@@ -600,37 +623,6 @@ impl M3WindowApp {
             audio,
             audio_link,
             volume_adjust: crate::audio_out::VolumeAdjuster::default(),
-            controls,
-            keys: HeldKeys::default(),
-            caps_lock_key,
-            wheel: WheelState::default(),
-            wheel_notches: crate::app::input::WheelNotches::default(),
-            mouse: None,
-            mouse_input: M3MouseState::default(),
-            middle_drag_last: None,
-            right_orbit_drag: None,
-            minimap_click_location: None,
-            minimap_order_drag: false,
-            pending_waypoints: Vec::new(),
-            hud_left_down: false,
-            pending_clear_selection: false,
-            selection_machine,
-            size,
-            ui,
-            ui_filter,
-            camera,
-            camera_before,
-            render_camera,
-            observer,
-            camera_control,
-            scripted_camera_pan: None,
-            saved_camera_pose: None,
-            last_applied_camera_seq: None,
-            last_applied_camera_hint_tick: None,
-            ground_markers: M3GroundMarkers::default(),
-            ground_markers_scratch: Vec::new(),
-            target_object_highlight: None,
-            marker_tick: 0,
             last_voice_tick: None,
             last_tick: Instant::now(),
             machine_clock: Instant::now(),
@@ -638,47 +630,61 @@ impl M3WindowApp {
             sim_tick,
             speed_index: DEFAULT_SPEED_INDEX,
             speed_accum: 0,
-            selected_unit_ids: Vec::new(),
-            selected_set_scratch: std::collections::HashSet::new(),
-            selectable_ids_scratch: std::collections::HashSet::new(),
-            hovered_monster_id: None,
-            control_groups: std::array::from_fn(|_| Vec::new()),
-            unit_set_recording: false,
-            active_formation: 0,
-            last_formation_press: None,
-            entry_fade: None,
-            end_game: None,
-            subtitle_tracker,
-            display_chat: crate::hud::DisplayChat::default(),
-            dialogue_history_pinned: false,
-            popup_tracker: M3PopupTracker::default(),
-            notification_strings,
-            selection_prompts,
-            casualty_tracker,
-            last_unit_trading_applied: false,
-            unit_names,
-            pick_bounds: M3PickBoundsCache::default(),
-            hud_state,
-            hud_units_cache: M3HudUnitsSyncCache::default(),
-            window: None,
-            focused: true,
-            has_custom_cursor,
-            os_cursor_hidden: false,
-            suppress_hud_cursor: false,
-            scene: None,
-            ragdolls,
-            last_ragdoll_frame: Instant::now(),
-            frame_budget,
-            depth: None,
-            scene_scale: None,
             exit: false,
-            dev_console: crate::dev_console::DevConsole::new(),
-            frame_timing: crate::dev_console::FrameTimingTracker::default(),
-            fps_cap_override: None,
-            ui_zoom_override: None,
-            ao_config,
-            pending_enhanced_fire: None,
-            winit_modifiers: winit::keyboard::ModifiersState::empty(),
+            input,
+            camera_rig: M3CameraRig {
+                camera,
+                camera_before,
+                render_camera,
+                observer,
+                camera_control,
+                scripted_camera_pan: None,
+                saved_camera_pose: None,
+                last_applied_camera_seq: None,
+                last_applied_camera_hint_tick: None,
+            },
+            hud_sync: M3HudSyncState {
+                entry_fade: None,
+                end_game: None,
+                subtitle_tracker,
+                display_chat: crate::hud::DisplayChat::default(),
+                dialogue_history_pinned: false,
+                popup_tracker: M3PopupTracker::default(),
+                notification_strings,
+                selection_prompts,
+                casualty_tracker,
+                last_unit_trading_applied: false,
+                unit_names,
+                pick_bounds: M3PickBoundsCache::default(),
+                hud_state,
+                hud_units_cache: M3HudUnitsSyncCache::default(),
+                ground_markers: M3GroundMarkers::default(),
+                ground_markers_scratch: Vec::new(),
+                target_object_highlight: None,
+                marker_tick: 0,
+            },
+            render_host: M3RenderHost {
+                size,
+                ui,
+                ui_filter,
+                window: None,
+                focused: true,
+                has_custom_cursor,
+                os_cursor_hidden: false,
+                suppress_hud_cursor: false,
+                scene: None,
+                ragdolls,
+                last_ragdoll_frame: Instant::now(),
+                frame_budget,
+                depth: None,
+                scene_scale: None,
+                dev_console: crate::dev_console::DevConsole::new(),
+                frame_timing: crate::dev_console::FrameTimingTracker::default(),
+                fps_cap_override: None,
+                ui_zoom_override: None,
+                ao_config,
+                pending_enhanced_fire: None,
+            },
             #[cfg(test)]
             dispatched_commands: Vec::new(),
             #[cfg(test)]
@@ -687,7 +693,7 @@ impl M3WindowApp {
             emitted_narrator_sounds: Vec::new(),
         };
         if let Some(sim) = app.sim.as_mut() {
-            sim.set_overhead_map_visible(app.hud_state.overhead_map_visible);
+            sim.set_overhead_map_visible(app.hud_sync.hud_state.overhead_map_visible);
         }
         if !cli_camera_override {
             app.sync_camera_hint();
@@ -695,7 +701,7 @@ impl M3WindowApp {
         app.reseed_m3_alive_monsters();
         app.sync_dev_console_initial();
         if app.args.console_open {
-            app.dev_console.open();
+            app.render_host.dev_console.open();
         }
         crate::crash_report::enter_map(
             "myth3",
@@ -719,7 +725,8 @@ impl M3WindowApp {
                 .and_then(M3Sim::local_game_outcome)
                 .is_some_and(|o| o.kind == M3GameOutcomeKind::Victory)
         } else {
-            self.end_game
+            self.hud_sync
+                .end_game
                 .as_ref()
                 .is_some_and(|eg| eg.outcome.kind == M3GameOutcomeKind::Victory)
         };
@@ -758,6 +765,7 @@ impl M3WindowApp {
                 .map_or_else(Vec::new, M3Sim::build_veterans);
         }
         let won = self
+            .hud_sync
             .end_game
             .as_ref()
             .is_some_and(|eg| eg.outcome.kind == M3GameOutcomeKind::Victory);
@@ -788,8 +796,9 @@ impl M3WindowApp {
 
     pub(super) fn saved_observer(&self) -> M3SavedObserver {
         let observer = self
+            .camera_rig
             .camera_control
-            .observer(&self.observer, self.camera_frame());
+            .observer(&self.camera_rig.observer, self.camera_frame());
         let location = observer.location();
         M3SavedObserver {
             x: location.point.0,
@@ -800,15 +809,15 @@ impl M3WindowApp {
     }
 
     pub(super) fn restore_saved_camera(&mut self, saved: Option<M3SavedObserver>) {
-        self.scripted_camera_pan = None;
-        self.saved_camera_pose = None;
-        self.camera_control.flags = 0;
-        self.camera_control.keep_control = false;
+        self.camera_rig.scripted_camera_pan = None;
+        self.camera_rig.saved_camera_pose = None;
+        self.camera_rig.camera_control.flags = 0;
+        self.camera_rig.camera_control.keep_control = false;
         if let Some(snap) = self.latest_snapshot.as_ref() {
             if let Some(last) = snap.camera_actions.last() {
-                self.last_applied_camera_seq = Some(last.seq);
+                self.camera_rig.last_applied_camera_seq = Some(last.seq);
             }
-            self.last_applied_camera_hint_tick = snap
+            self.camera_rig.last_applied_camera_hint_tick = snap
                 .camera_hint
                 .map(|h| h.tick)
                 .or_else(|| snap.camera_actions.last().map(|a| a.tick));
@@ -820,19 +829,26 @@ impl M3WindowApp {
                 facing: saved.facing as u16,
             };
             let zoom = (saved.zoom as f32 / 65536.0)
-                .clamp(self.observer.min_zoom, myth_observer::MAX_ZOOM);
-            let interpolate = std::mem::replace(&mut self.camera_control.interpolate, false);
-            self.camera_control.set_actual_observer_location_and_zoom(
-                location,
-                zoom,
-                self.sim_tick as i32,
-                &mut self.observer,
-                frame,
+                .clamp(self.camera_rig.observer.min_zoom, myth_observer::MAX_ZOOM);
+            let interpolate =
+                std::mem::replace(&mut self.camera_rig.camera_control.interpolate, false);
+            self.camera_rig
+                .camera_control
+                .set_actual_observer_location_and_zoom(
+                    location,
+                    zoom,
+                    self.sim_tick as i32,
+                    &mut self.camera_rig.observer,
+                    frame,
+                );
+            self.camera_rig.camera_control.interpolate = interpolate;
+            place_camera_at(
+                &self.map.mesh.mesh,
+                &self.camera_rig.observer,
+                &mut self.camera_rig.camera,
             );
-            self.camera_control.interpolate = interpolate;
-            place_camera_at(&self.map.mesh.mesh, &self.observer, &mut self.camera);
-            self.camera_before = self.camera.current_state();
-            self.render_camera = self.camera.clone();
+            self.camera_rig.camera_before = self.camera_rig.camera.current_state();
+            self.camera_rig.render_camera = self.camera_rig.camera.clone();
         }
     }
 
@@ -862,7 +878,7 @@ impl M3WindowApp {
             u32::from(M3Thumbnail::EXPECTED_HEIGHT),
         );
         let live_sim = self.sim.is_some();
-        let scene = self.scene.get_or_insert_with(|| {
+        let scene = self.render_host.scene.get_or_insert_with(|| {
             let mut built = M3GpuScene::new(
                 device,
                 queue,
@@ -881,7 +897,7 @@ impl M3WindowApp {
             built.set_point_light_shadows_enabled(
                 self.args.lighting != Some(crate::args::Lighting::Off),
             );
-            built.set_ao_config(self.ao_config);
+            built.set_ao_config(self.render_host.ao_config);
             built
         });
         scene.drain_streaming_sync(device, queue);
@@ -914,7 +930,7 @@ impl M3WindowApp {
             label: Some("M3 Save Thumbnail Encoder"),
         });
         let ui = UiScale::new(UiScaleMode::Native, size.0, size.1);
-        let mut clean_hud = self.hud_state.clone();
+        let mut clean_hud = self.hud_sync.hud_state.clone();
         clean_hud.paused = false;
         clean_hud.hints_open = false;
         clean_hud.status_bar_visible = false;
@@ -927,26 +943,28 @@ impl M3WindowApp {
         scene.set_show_all_status_bars(false);
         {
             let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
-            scene.render_scaled(
+            scene.render_scaled(super::scene::M3FrameRenderParams {
                 device,
                 queue,
-                &mut encoder,
-                &color,
-                &interface,
-                &depth,
-                None,
+                encoder: &mut encoder,
+                color: &color,
+                interface: &interface,
+                depth: &depth,
+                scene_scale: None,
                 ui,
-                self.ui_filter,
-                &self.render_camera,
-                &self.map,
-                self.latest_snapshot.as_ref(),
-                self.prev_snapshot.as_ref(),
-                1.0,
-                &clean_hud,
-                &[],
-                self.sim_tick,
-                self.ragdolls.as_mut(),
-            );
+                ui_filter: self.render_host.ui_filter,
+                camera: &self.camera_rig.render_camera,
+                map: &self.map,
+                snapshot: self.latest_snapshot.as_ref(),
+                prev_snapshot: self.prev_snapshot.as_ref(),
+                alpha: 1.0,
+                hud_state: &clean_hud,
+                ground_markers: &[],
+                sim_tick: self.sim_tick,
+                ragdolls: self.render_host.ragdolls.as_mut(),
+                replay_hud: None,
+                dev_console: None,
+            });
         }
         scene.set_show_all_status_bars(prev_status_bars);
         let readback = crate::screenshot::Readback::encode(device, &mut encoder, &texture);

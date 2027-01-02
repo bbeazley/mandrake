@@ -52,7 +52,7 @@ impl M3WindowApp {
 
     pub(super) fn sync_fps_text(&mut self) {
         let mut buf = [0u8; 32];
-        self.hud_state.fps_text = self
+        self.hud_sync.hud_state.fps_text = self
             .fps
             .write_text(&mut buf)
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
@@ -64,18 +64,25 @@ impl M3WindowApp {
         value: Option<String>,
         hold_ticks: u32,
     ) {
-        self.popup_tracker
-            .push(self.marker_tick, title, value, hold_ticks);
-        self.hud_state.popup = self.popup_tracker.current(self.marker_tick);
+        self.hud_sync
+            .popup_tracker
+            .push(self.hud_sync.marker_tick, title, value, hold_ticks);
+        self.hud_sync.hud_state.popup = self
+            .hud_sync
+            .popup_tracker
+            .current(self.hud_sync.marker_tick);
     }
 
     pub(super) fn notify_quicksave(&mut self, succeeded: bool) {
-        let (title, value) = self.notification_strings.quicksave_notification(succeeded);
+        let (title, value) = self
+            .hud_sync
+            .notification_strings
+            .quicksave_notification(succeeded);
         self.show_popup(title, Some(value), M3_POPUP_ACTION_HOLD_TICKS);
     }
 
     pub(super) fn notify_screenshot_saved(&mut self) {
-        let (title, value) = self.notification_strings.screenshot_notification();
+        let (title, value) = self.hud_sync.notification_strings.screenshot_notification();
         self.show_popup(title, value, M3_POPUP_ACTION_HOLD_TICKS);
     }
 
@@ -83,42 +90,46 @@ impl M3WindowApp {
         self.fps.toggle();
         self.sync_fps_text();
         let (title, value) = self
+            .hud_sync
             .notification_strings
-            .fps_notification(self.hud_state.fps_text.is_some());
+            .fps_notification(self.hud_sync.hud_state.fps_text.is_some());
         self.show_popup(title, Some(value), M3_POPUP_ACTION_HOLD_TICKS);
     }
 
     pub(super) fn apply_camera_action(&mut self, action: M3CameraAction) {
         if !self.is_replay {
-            self.camera_control.flags = action.control_flags;
+            self.camera_rig.camera_control.flags = action.control_flags;
             if let Some(keep) = action.keep_control {
-                self.camera_control.keep_control = keep;
+                self.camera_rig.camera_control.keep_control = keep;
             }
             if action.control_flags == 0 {
-                self.camera_control.keep_control = false;
-                self.scripted_camera_pan = None;
+                self.camera_rig.camera_control.keep_control = false;
+                self.camera_rig.scripted_camera_pan = None;
             } else if (action.control_flags & FLAG_MOVE) == 0 {
-                self.scripted_camera_pan = None;
+                self.camera_rig.scripted_camera_pan = None;
             }
             if let Some(mv) = action.movement {
                 if mv.save_current {
-                    self.saved_camera_pose = Some(M3SavedCameraPose {
-                        origin_xz: [self.observer.origin[0], self.observer.origin[2]],
-                        yaw: self.observer.yaw,
-                        zoom: self.observer.zoom,
+                    self.camera_rig.saved_camera_pose = Some(M3SavedCameraPose {
+                        origin_xz: [
+                            self.camera_rig.observer.origin[0],
+                            self.camera_rig.observer.origin[2],
+                        ],
+                        yaw: self.camera_rig.observer.yaw,
+                        zoom: self.camera_rig.observer.zoom,
                     });
                 }
-                self.scripted_camera_pan = Some(M3ScriptedCameraPan::from_move(
+                self.camera_rig.scripted_camera_pan = Some(M3ScriptedCameraPan::from_move(
                     &self.map.mesh.mesh,
-                    &self.observer,
+                    &self.camera_rig.observer,
                     mv,
-                    self.saved_camera_pose,
-                    self.camera_control.limits.as_ref(),
+                    self.camera_rig.saved_camera_pose,
+                    self.camera_rig.camera_control.limits.as_ref(),
                 ));
             }
         }
         if let Some(shake) = action.shake {
-            self.camera_control.set_observer_shaking(
+            self.camera_rig.camera_control.set_observer_shaking(
                 -1,
                 shake.intensity,
                 shake.duration_ticks,
@@ -128,7 +139,7 @@ impl M3WindowApp {
     }
 
     pub(super) fn apply_camera_shake(&mut self) {
-        if !self.camera_control.shake.active {
+        if !self.camera_rig.camera_control.shake.active {
             return;
         }
         let frame = WorldFrame {
@@ -136,8 +147,8 @@ impl M3WindowApp {
             half_height: f32::from(self.map.mesh.mesh.cell_height) * 0.5,
         };
         crate::camera_control::shake_camera(
-            &mut self.camera_control,
-            &mut self.render_camera,
+            &mut self.camera_rig.camera_control,
+            &mut self.camera_rig.render_camera,
             frame,
             self.sim_tick as i32,
         );
@@ -151,7 +162,11 @@ impl M3WindowApp {
             .camera_actions
             .iter()
             .copied()
-            .filter(|a| self.last_applied_camera_seq.is_none_or(|last| a.seq > last))
+            .filter(|a| {
+                self.camera_rig
+                    .last_applied_camera_seq
+                    .is_none_or(|last| a.seq > last)
+            })
             .collect();
         let meef_shakes: Vec<(i16, u32)> = snapshot
             .mesh_effects
@@ -177,14 +192,15 @@ impl M3WindowApp {
         };
 
         for (mode, tick) in meef_shakes {
-            self.camera_control
+            self.camera_rig
+                .camera_control
                 .set_observer_shaking(mode, -1, -1, tick as i32);
         }
 
         if !actions.is_empty() {
             for action in actions {
-                self.last_applied_camera_seq = Some(action.seq);
-                self.last_applied_camera_hint_tick = Some(action.tick);
+                self.camera_rig.last_applied_camera_seq = Some(action.seq);
+                self.camera_rig.last_applied_camera_hint_tick = Some(action.tick);
                 self.apply_camera_action(action);
             }
             return;
@@ -193,15 +209,15 @@ impl M3WindowApp {
         let Some(hint) = fallback_hint else {
             return;
         };
-        if self.last_applied_camera_hint_tick == Some(hint.tick) {
+        if self.camera_rig.last_applied_camera_hint_tick == Some(hint.tick) {
             return;
         }
-        self.last_applied_camera_hint_tick = Some(hint.tick);
-        self.scripted_camera_pan = Some(M3ScriptedCameraPan::from_hint(
+        self.camera_rig.last_applied_camera_hint_tick = Some(hint.tick);
+        self.camera_rig.scripted_camera_pan = Some(M3ScriptedCameraPan::from_hint(
             &self.map.mesh.mesh,
-            &self.observer,
+            &self.camera_rig.observer,
             hint,
-            self.camera_control.limits.as_ref(),
+            self.camera_rig.camera_control.limits.as_ref(),
         ));
     }
 
@@ -217,7 +233,7 @@ impl M3WindowApp {
         object_index: i16,
         object_identifier: i16,
     ) {
-        self.target_object_highlight = Some(M3TargetObjectHighlight {
+        self.hud_sync.target_object_highlight = Some(M3TargetObjectHighlight {
             object_index,
             object_identifier,
             remaining_ticks: M3_TARGET_HIGHLIGHT_TICKS,
@@ -225,24 +241,24 @@ impl M3WindowApp {
     }
 
     pub(super) fn tick_target_object_highlight(&mut self) {
-        if let Some(hl) = self.target_object_highlight.as_mut() {
+        if let Some(hl) = self.hud_sync.target_object_highlight.as_mut() {
             hl.remaining_ticks = hl.remaining_ticks.saturating_sub(1);
             if hl.remaining_ticks == 0 {
-                self.target_object_highlight = None;
+                self.hud_sync.target_object_highlight = None;
             }
         }
     }
 
     pub(super) fn show_all_status_bars(&self) -> bool {
-        self.caps_lock_key.is_down()
+        self.input.caps_lock_key.is_down()
             && matches!(
-                self.controls.options.caps_lock,
+                self.input.controls.options.caps_lock,
                 controls::CapsLock::SelectionBoxes | controls::CapsLock::HealthBars
             )
     }
 
     pub(super) fn active_target_object_ring(&self) -> Option<M3SelectionUnitDraw> {
-        let hl = self.target_object_highlight?;
+        let hl = self.hud_sync.target_object_highlight?;
         if hl.remaining_ticks == 0 {
             return None;
         }
@@ -307,7 +323,7 @@ impl M3WindowApp {
             Some(sim) => (&sim.data.mesh.mesh, sim.selection_impassable_mask(unit_ids)),
             None => (&self.map.mesh.mesh, 0),
         };
-        self.ground_markers.clear_timed();
+        self.hud_sync.ground_markers.clear_timed();
         for ((sx, sy), _) in slots {
             let kind = m3_marker_kind_for_slot(
                 mesh,
@@ -316,45 +332,46 @@ impl M3WindowApp {
                 impassable_mask,
                 M3GroundMarkerKind::Destination,
             );
-            self.ground_markers
-                .spawn_timed(kind, [sx, sy], self.marker_tick);
+            self.hud_sync
+                .ground_markers
+                .spawn_timed(kind, [sx, sy], self.hud_sync.marker_tick);
         }
     }
 
     pub(super) fn spawn_attack_ground_marker(&mut self, fixed_pos: [i32; 3]) {
-        self.ground_markers.clear_timed();
-        self.ground_markers.spawn_timed(
+        self.hud_sync.ground_markers.clear_timed();
+        self.hud_sync.ground_markers.spawn_timed(
             M3GroundMarkerKind::Attack,
             [fixed_pos[0], fixed_pos[1]],
-            self.marker_tick,
+            self.hud_sync.marker_tick,
         );
     }
 
     pub(super) fn update_gesture_preview_markers(&mut self, unit_ids: &[i16]) {
-        let Some((p0, p1)) = self.selection_machine.held_gesture() else {
-            self.ground_markers.clear_preview();
+        let Some((p0, p1)) = self.input.selection_machine.held_gesture() else {
+            self.hud_sync.ground_markers.clear_preview();
             return;
         };
         if unit_ids.is_empty() {
-            self.ground_markers.clear_preview();
+            self.hud_sync.ground_markers.clear_preview();
             return;
         }
         let unproject_fixed = |p: (i16, i16)| -> Option<(i32, i32)> {
-            if self.minimap_order_drag {
+            if self.input.minimap_order_drag {
                 return self.minimap_drag_point_at(f32::from(p.0), f32::from(p.1));
             }
             let (origin, dir) = unproject_cursor(
                 f32::from(p.0),
                 f32::from(p.1),
-                self.size.0,
-                self.size.1,
-                &self.render_camera,
+                self.render_host.size.0,
+                self.render_host.size.1,
+                &self.camera_rig.render_camera,
             );
             let hit = ray_terrain_intersection(origin, dir, &self.map.mesh.mesh)?;
             Some(world_to_m3_fixed(&self.map.mesh.mesh, hit))
         };
         let Some(start_fixed) = unproject_fixed(p0) else {
-            self.ground_markers.clear_preview();
+            self.hud_sync.ground_markers.clear_preview();
             return;
         };
         let facing = unproject_fixed(p1)
@@ -363,7 +380,7 @@ impl M3WindowApp {
         let def = self.formation_def();
         let slots = build_formation(
             &def,
-            self.active_formation,
+            self.input.active_formation,
             start_fixed,
             facing,
             unit_ids.len() as i32,
@@ -385,20 +402,20 @@ impl M3WindowApp {
                 (kind, [sx, sy])
             })
             .collect();
-        self.ground_markers.set_preview(preview);
+        self.hud_sync.ground_markers.set_preview(preview);
     }
 
     pub(super) fn sound_listener(&self) -> mandrake_audio::sound_manager::SoundListener {
-        m3_listener(&self.map.mesh.mesh, &self.camera)
+        m3_listener(&self.map.mesh.mesh, &self.camera_rig.camera)
     }
 
     pub(super) fn emit_unit_voice(&mut self, unit_ids: &[i16], sound_type: i8) {
         const VOICE_COOLDOWN_TICKS: u32 = 15;
-        if unit_ids.is_empty() || self.is_replay || self.end_game.is_some() {
+        if unit_ids.is_empty() || self.is_replay || self.hud_sync.end_game.is_some() {
             return;
         }
         if let Some(last) = self.last_voice_tick
-            && self.marker_tick.wrapping_sub(last) < VOICE_COOLDOWN_TICKS
+            && self.hud_sync.marker_tick.wrapping_sub(last) < VOICE_COOLDOWN_TICKS
         {
             return;
         }
@@ -422,7 +439,7 @@ impl M3WindowApp {
         let Some((sound_tag, pos)) = resolved else {
             return;
         };
-        self.last_voice_tick = Some(self.marker_tick);
+        self.last_voice_tick = Some(self.hud_sync.marker_tick);
         let ev = mandrake_m3_sim::M3SoundEvent {
             tick: self.sim_tick,
             sound_tag,
@@ -451,39 +468,41 @@ impl M3WindowApp {
     }
 
     pub(super) fn ui_for_size(&self, size: (u32, u32)) -> UiScale {
-        if self.ui.window == size {
-            return self.ui;
+        if self.render_host.ui.window == size {
+            return self.render_host.ui;
         }
-        let mode = match self.ui.zoom {
+        let mode = match self.render_host.ui.zoom {
             Some(percent) => UiScaleMode::Zoom(percent),
-            None if self.ui.is_scaled() => UiScaleMode::Lines768,
+            None if self.render_host.ui.is_scaled() => UiScaleMode::Lines768,
             None => UiScaleMode::Native,
         };
         UiScale::new(mode, size.0, size.1)
     }
 
     pub(super) fn prune_selection(&mut self) {
-        if self.selected_unit_ids.is_empty() {
+        if self.input.selected_unit_ids.is_empty() {
             return;
         }
         let view_team = self.view_team_index();
         let Some(snap) = self.latest_snapshot.as_ref() else {
             return;
         };
-        let looking = self.selection_machine.looking();
-        self.selectable_ids_scratch.clear();
+        let looking = self.input.selection_machine.looking();
+        self.input.selectable_ids_scratch.clear();
         for m in &snap.monsters {
             if m.active
                 && !monster_is_hidden_submerged_enemy(m, view_team)
                 && (looking || (m.controllable && view_team >= 0 && m.team_index == view_team))
             {
-                self.selectable_ids_scratch.insert(m.monster_id);
+                self.input.selectable_ids_scratch.insert(m.monster_id);
             }
         }
-        let selectable = &self.selectable_ids_scratch;
-        self.selected_unit_ids.retain(|id| selectable.contains(id));
-        if self.selected_unit_ids.is_empty() {
-            self.selection_machine.stop_looking();
+        let selectable = &self.input.selectable_ids_scratch;
+        self.input
+            .selected_unit_ids
+            .retain(|id| selectable.contains(id));
+        if self.input.selected_unit_ids.is_empty() {
+            self.input.selection_machine.stop_looking();
             self.exit_formation_mode();
             self.exit_special_targeting_mode();
         }
@@ -491,14 +510,16 @@ impl M3WindowApp {
 
     pub(super) fn sync_hud_from_snapshot(&mut self) {
         self.prune_selection();
-        for (i, group) in self.control_groups.iter().enumerate() {
-            self.hud_state.populated_unit_sets[i] = !group.is_empty();
+        for (i, group) in self.input.control_groups.iter().enumerate() {
+            self.hud_sync.hud_state.populated_unit_sets[i] = !group.is_empty();
         }
-        if !self.selected_unit_ids.is_empty() && self.hud_state.active_bottom_button.is_none() {
-            self.hud_state.active_bottom_button =
-                Some(8 + self.active_formation.clamp(0, 9) as usize);
-        } else if self.selected_unit_ids.is_empty() && self.is_replay {
-            self.hud_state.active_bottom_button = None;
+        if !self.input.selected_unit_ids.is_empty()
+            && self.hud_sync.hud_state.active_bottom_button.is_none()
+        {
+            self.hud_sync.hud_state.active_bottom_button =
+                Some(8 + self.input.active_formation.clamp(0, 9) as usize);
+        } else if self.input.selected_unit_ids.is_empty() && self.is_replay {
+            self.hud_sync.hud_state.active_bottom_button = None;
         }
         self.sync_console_prompt();
         if let Some(snap) = self.latest_snapshot.as_ref() {
@@ -511,20 +532,21 @@ impl M3WindowApp {
             let observer_or_eliminated = self.is_replay || local_team < 0 || local_team_eliminated;
             let alliances = self.sim.as_ref().map_or([0; 16], |s| s.data.alliances);
             self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
-            self.hud_state.local_team = local_team;
-            self.hud_state.is_multiplayer = is_mp;
-            self.hud_state.alliances = alliances;
-            if self.marker_tick == 0 {
-                self.hud_state.minimap_blink_tick = snap.tick;
+            self.hud_sync.hud_state.local_team = local_team;
+            self.hud_sync.hud_state.is_multiplayer = is_mp;
+            self.hud_sync.hud_state.alliances = alliances;
+            if self.hud_sync.marker_tick == 0 {
+                self.hud_sync.hud_state.minimap_blink_tick = snap.tick;
             }
             sync_m3_observer_minimap(
-                &mut self.hud_state,
+                &mut self.hud_sync.hud_state,
                 self.sim.as_ref(),
                 self.net.as_ref().map(|n| n.play.header.players.as_slice()),
                 self.is_replay,
             );
-            sync_m3_hud_flags(&mut self.hud_state, self.sim.as_ref());
-            self.hud_state.team_vitality_pct = team_vitality_pct_from_snapshot(snap, local_team);
+            sync_m3_hud_flags(&mut self.hud_sync.hud_state, self.sim.as_ref());
+            self.hud_sync.hud_state.team_vitality_pct =
+                team_vitality_pct_from_snapshot(snap, local_team);
             let owner_context = if let Some(net) = self.net.as_ref() {
                 let hdr = &net.play.header;
                 let viewer = if observer_or_eliminated {
@@ -554,37 +576,38 @@ impl M3WindowApp {
             } else {
                 None
             };
-            self.hud_state.selected_summary = selected_summary_from_snapshot_with_players(
+            self.hud_sync.hud_state.selected_summary = selected_summary_from_snapshot_with_players(
                 snap,
-                &self.selected_unit_ids,
-                &self.unit_names,
+                &self.input.selected_unit_ids,
+                &self.hud_sync.unit_names,
                 local_team,
                 owner_context,
             );
-            self.hud_state.carried_artifact_text = self.selected_carried_artifact_text();
-            if let Some((text, alpha)) = self.subtitle_tracker.current(snap.tick) {
-                self.hud_state.subtitle = Some(text.to_owned());
-                self.hud_state.subtitle_alpha = alpha;
+            self.hud_sync.hud_state.carried_artifact_text = self.selected_carried_artifact_text();
+            if let Some((text, alpha)) = self.hud_sync.subtitle_tracker.current(snap.tick) {
+                self.hud_sync.hud_state.subtitle = Some(text.to_owned());
+                self.hud_sync.hud_state.subtitle_alpha = alpha;
             } else {
-                self.hud_state.subtitle = None;
-                self.hud_state.subtitle_alpha = 0;
+                self.hud_sync.hud_state.subtitle = None;
+                self.hud_sync.hud_state.subtitle_alpha = 0;
             }
-            let history = self.subtitle_tracker.history();
-            if self.hud_state.dialogue_history.len() != history.len()
-                || self.hud_state.dialogue_history.last() != history.last()
+            let history = self.hud_sync.subtitle_tracker.history();
+            if self.hud_sync.hud_state.dialogue_history.len() != history.len()
+                || self.hud_sync.hud_state.dialogue_history.last() != history.last()
             {
-                self.hud_state.dialogue_history = history.to_vec();
+                self.hud_sync.hud_state.dialogue_history = history.to_vec();
             }
-            self.hud_state.event_banner = self.casualty_tracker.current(snap.tick);
-            if let Some(fade) = self.end_game.and_then(|eg| eg.current_fade()) {
-                self.hud_state.fade = Some(fade);
+            self.hud_sync.hud_state.event_banner =
+                self.hud_sync.casualty_tracker.current(snap.tick);
+            if let Some(fade) = self.hud_sync.end_game.and_then(|eg| eg.current_fade()) {
+                self.hud_sync.hud_state.fade = Some(fade);
             } else if let Some(fade) = snap.fade {
-                self.hud_state.fade = compute_script_fade(fade, snap.tick);
+                self.hud_sync.hud_state.fade = compute_script_fade(fade, snap.tick);
             } else {
-                self.hud_state.fade = None;
+                self.hud_sync.hud_state.fade = None;
             }
-        } else if let Some(fade) = self.end_game.and_then(|eg| eg.current_fade()) {
-            self.hud_state.fade = Some(fade);
+        } else if let Some(fade) = self.hud_sync.end_game.and_then(|eg| eg.current_fade()) {
+            self.hud_sync.hud_state.fade = Some(fade);
         }
     }
 
@@ -596,17 +619,17 @@ impl M3WindowApp {
     }
 
     pub(super) fn begin_entry_fade(&mut self) {
-        self.entry_fade = Some(M3EntryFade::new());
+        self.hud_sync.entry_fade = Some(M3EntryFade::new());
     }
 
     #[cfg(all(test, feature = "slow-tests"))]
     pub(super) fn effective_fade(&self, now: Instant) -> Option<M3ScreenFade> {
-        let entry_alpha = self.entry_fade.map_or(0.0, |f| f.alpha(now));
-        super::hud_sync::compose_entry_fade(self.hud_state.fade, entry_alpha)
+        let entry_alpha = self.hud_sync.entry_fade.map_or(0.0, |f| f.alpha(now));
+        super::hud_sync::compose_entry_fade(self.hud_sync.hud_state.fade, entry_alpha)
     }
 
     pub(super) fn trigger_end_game_with_delay(&mut self, outcome: M3GameOutcome, delay_ticks: u32) {
-        if self.end_game.is_some() {
+        if self.hud_sync.end_game.is_some() {
             return;
         }
         let script_fade = self.current_script_fade();
@@ -623,13 +646,13 @@ impl M3WindowApp {
                 println!("{}", sim.carnage_report());
                 eg.printed_report = true;
             }
-            self.hud_state.fade = eg.current_fade();
+            self.hud_sync.hud_state.fade = eg.current_fade();
         }
-        self.end_game = Some(eg);
+        self.hud_sync.end_game = Some(eg);
     }
 
     pub(super) fn push_player_command(&mut self, cmd: M3PlayerCommand) -> bool {
-        if self.is_replay || self.end_game.is_some() {
+        if self.is_replay || self.hud_sync.end_game.is_some() {
             return false;
         }
         if let Some(sim) = self.sim.as_mut()
@@ -679,16 +702,20 @@ impl M3WindowApp {
     }
 
     pub(super) fn commandable_selection(&self) -> Vec<i16> {
-        if self.selection_machine.looking() {
+        if self.input.selection_machine.looking() {
             Vec::new()
         } else {
-            self.selected_unit_ids.clone()
+            self.input.selected_unit_ids.clone()
         }
     }
 
     pub(super) fn step_sim_once(&mut self) {
         let listener = self.sound_listener();
-        let was_waiting_end_game = self.end_game.as_ref().is_some_and(|eg| !eg.is_fading());
+        let was_waiting_end_game = self
+            .hud_sync
+            .end_game
+            .as_ref()
+            .is_some_and(|eg| !eg.is_fading());
         let mut outcome_to_trigger: Option<(M3GameOutcome, u32)> = None;
         let mut sound_events = Vec::new();
         let mut casualty_voice: Option<usize> = None;
@@ -720,14 +747,14 @@ impl M3WindowApp {
                                     ev.sound_tag,
                                 )
                             }) {
-                                self.subtitle_tracker.push(ev.tick, sub);
+                                self.hud_sync.subtitle_tracker.push(ev.tick, sub);
                             }
                         }
                         self.pending_blood_marks.extend(sim.drain_blood_marks());
                         self.pending_ground_stains.extend(sim.drain_ground_stains());
                         let deaths = sim.drain_death_events();
                         let explosions = sim.drain_explosion_events();
-                        if let Some(rm) = self.ragdolls.as_mut() {
+                        if let Some(rm) = self.render_host.ragdolls.as_mut() {
                             if !deaths.is_empty() {
                                 rm.push_death_events(&deaths);
                             }
@@ -739,11 +766,12 @@ impl M3WindowApp {
                         stepped_sim = true;
                         let snap = sim.snapshot();
                         self.sim_tick = snap.tick;
-                        self.casualty_tracker
+                        self.hud_sync
+                            .casualty_tracker
                             .observe_snapshot(&snap, sim.local_player_team());
-                        casualty_voice = self.casualty_tracker.poll_voice(snap.tick);
+                        casualty_voice = self.hud_sync.casualty_tracker.poll_voice(snap.tick);
                         if !self.is_replay
-                            && self.end_game.is_none()
+                            && self.hud_sync.end_game.is_none()
                             && let Some(outcome) = snap.game_over
                         {
                             outcome_to_trigger = Some((outcome, END_CELEBRATION_TICKS));
@@ -775,7 +803,7 @@ impl M3WindowApp {
             }
         } else {
             self.sim_tick = self.sim_tick.wrapping_add(1);
-            casualty_voice = self.casualty_tracker.poll_voice(self.sim_tick);
+            casualty_voice = self.hud_sync.casualty_tracker.poll_voice(self.sim_tick);
         }
 
         if stepped_sim {
@@ -793,7 +821,7 @@ impl M3WindowApp {
             self.trigger_end_game_with_delay(outcome, delay_ticks);
         } else if was_waiting_end_game {
             let script_fade = self.current_script_fade();
-            if let Some(eg) = self.end_game.as_mut() {
+            if let Some(eg) = self.hud_sync.end_game.as_mut() {
                 let transitioned = script_fade
                     .is_some_and(|fade| eg.finish_delay_if_opaque(fade.alpha))
                     || eg.step_delay();
@@ -807,7 +835,7 @@ impl M3WindowApp {
                         println!("{}", sim.carnage_report());
                         eg.printed_report = true;
                     }
-                    self.hud_state.fade = eg.current_fade();
+                    self.hud_sync.hud_state.fade = eg.current_fade();
                 }
             }
         }
@@ -816,34 +844,48 @@ impl M3WindowApp {
     }
 
     pub(super) fn step_observer(&mut self) {
-        self.marker_tick = self.marker_tick.wrapping_add(1);
-        self.hud_state.minimap_blink_tick = self.marker_tick;
-        self.ground_markers.prune_expired(self.marker_tick);
+        self.hud_sync.marker_tick = self.hud_sync.marker_tick.wrapping_add(1);
+        self.hud_sync.hud_state.minimap_blink_tick = self.hud_sync.marker_tick;
+        self.hud_sync
+            .ground_markers
+            .prune_expired(self.hud_sync.marker_tick);
         self.tick_target_object_highlight();
-        self.hud_state.popup = self.popup_tracker.current(self.marker_tick);
-        let orbit_dragging = self.middle_drag_last.is_some()
-            || matches!(self.right_orbit_drag, Some(M3RightOrbitDrag::Active { .. }));
-        let edge = match self.mouse {
+        self.hud_sync.hud_state.popup = self
+            .hud_sync
+            .popup_tracker
+            .current(self.hud_sync.marker_tick);
+        let orbit_dragging = self.input.middle_drag_last.is_some()
+            || matches!(
+                self.input.right_orbit_drag,
+                Some(M3RightOrbitDrag::Active { .. })
+            );
+        let edge = match self.input.mouse {
             Some((x, y))
-                if !self.dev_console.is_open()
+                if !self.render_host.dev_console.is_open()
                     && !orbit_dragging
-                    && self.size.0 > 0
-                    && self.size.1 > 0 =>
+                    && self.render_host.size.0 > 0
+                    && self.render_host.size.1 > 0 =>
             {
                 controls::edge_scroll_axes(
                     x,
                     y,
-                    self.size.0 as f32,
-                    self.size.1 as f32,
-                    &self.controls.options,
+                    self.render_host.size.0 as f32,
+                    self.render_host.size.1 as f32,
+                    &self.input.controls.options,
                 )
             }
             _ => Default::default(),
         };
-        let wheel_axes = self.wheel.tick(self.controls.options.mouse_wheel);
-        let mut axes =
-            controls::sum_axes(&[self.controls.keyboard_axes(&self.keys), edge, wheel_axes]);
-        if !self.is_replay && !self.hud_state.paused && self.end_game.is_none() {
+        let wheel_axes = self
+            .input
+            .wheel
+            .tick(self.input.controls.options.mouse_wheel);
+        let mut axes = controls::sum_axes(&[
+            self.input.controls.keyboard_axes(&self.input.keys),
+            edge,
+            wheel_axes,
+        ]);
+        if !self.is_replay && !self.hud_sync.hud_state.paused && self.hud_sync.end_game.is_none() {
             let input_action = input_action_from_axes(axes);
             if let Some(sim) = self.sim.as_mut()
                 && !sim.handle_action_sniffing(&input_action).survives()
@@ -851,68 +893,77 @@ impl M3WindowApp {
                 axes = Default::default();
             }
         }
-        let camera_locked = self.camera_control.user_camera_locked();
+        let camera_locked = self.camera_rig.camera_control.user_camera_locked();
         if !camera_locked && axes_nonzero(axes) {
-            self.scripted_camera_pan = None;
+            self.camera_rig.scripted_camera_pan = None;
         }
-        self.observer.zoom_locked = self.keys.modifiers().shift;
-        self.camera_before = self.camera.current_state();
-        if let Some(pan) = self.scripted_camera_pan.as_mut() {
-            if pan.advance(&mut self.observer) {
-                self.scripted_camera_pan = None;
-                if camera_locked && !self.camera_control.keep_control {
-                    self.camera_control.flags = 0;
+        self.camera_rig.observer.zoom_locked = self.input.keys.modifiers().shift;
+        self.camera_rig.camera_before = self.camera_rig.camera.current_state();
+        if let Some(pan) = self.camera_rig.scripted_camera_pan.as_mut() {
+            if pan.advance(&mut self.camera_rig.observer) {
+                self.camera_rig.scripted_camera_pan = None;
+                if camera_locked && !self.camera_rig.camera_control.keep_control {
+                    self.camera_rig.camera_control.flags = 0;
                 }
             }
         } else if camera_locked {
             crate::camera_control::step_user_observer(
-                &self.camera_control,
-                &mut self.observer,
+                &self.camera_rig.camera_control,
+                &mut self.camera_rig.observer,
                 Default::default(),
                 None,
             );
         } else {
             crate::camera_control::step_free_observer(
-                &self.camera_control,
-                &mut self.observer,
+                &self.camera_rig.camera_control,
+                &mut self.camera_rig.observer,
                 axes,
                 None,
             );
         }
-        place_camera_at(&self.map.mesh.mesh, &self.observer, &mut self.camera);
-        if !self.mouse_input.left
-            && !self.mouse_input.right
-            && self.middle_drag_last.is_none()
-            && self.right_orbit_drag.is_none()
+        place_camera_at(
+            &self.map.mesh.mesh,
+            &self.camera_rig.observer,
+            &mut self.camera_rig.camera,
+        );
+        if !self.input.mouse_input.left
+            && !self.input.mouse_input.right
+            && self.input.middle_drag_last.is_none()
+            && self.input.right_orbit_drag.is_none()
             && self
+                .input
                 .controls
-                .is_held(ControlAction::CenterSelection, &self.keys)
+                .is_held(ControlAction::CenterSelection, &self.input.keys)
         {
             self.center_selection();
         }
-        self.render_camera = self.camera.clone();
+        self.camera_rig.render_camera = self.camera_rig.camera.clone();
         self.apply_camera_shake();
         self.poll_selection();
 
         let listener = self.sound_listener();
         self.audio.update(1, &listener);
 
-        if let Some(eg) = self.end_game.as_mut()
+        if let Some(eg) = self.hud_sync.end_game.as_mut()
             && eg.is_fading()
         {
             let (fade, done) = eg.step();
-            self.hud_state.fade = Some(fade);
+            self.hud_sync.hud_state.fade = Some(fade);
             if done {
                 self.exit = true;
             }
             return;
         }
 
-        if !self.hud_state.paused && self.net.is_none() && !self.is_replay_seeking() {
+        if !self.hud_sync.hud_state.paused && self.net.is_none() && !self.is_replay_seeking() {
             let speed = i32::from(GAME_SPEEDS[self.speed_index]);
             self.speed_accum += speed;
             while self.speed_accum >= 0x100
-                && !self.end_game.as_ref().is_some_and(M3EndGame::is_fading)
+                && !self
+                    .hud_sync
+                    .end_game
+                    .as_ref()
+                    .is_some_and(M3EndGame::is_fading)
             {
                 self.speed_accum -= 0x100;
                 self.step_sim_once();
@@ -942,12 +993,12 @@ impl M3WindowApp {
                             ev.sound_tag,
                         )
                     }) {
-                        self.subtitle_tracker.push(ev.tick, sub);
+                        self.hud_sync.subtitle_tracker.push(ev.tick, sub);
                     }
                 }
                 self.pending_blood_marks.extend(sim.drain_blood_marks());
                 self.pending_ground_stains.extend(sim.drain_ground_stains());
-                if let Some(rm) = self.ragdolls.as_mut() {
+                if let Some(rm) = self.render_host.ragdolls.as_mut() {
                     let deaths = sim.drain_death_events();
                     if !deaths.is_empty() {
                         rm.push_death_events(&deaths);
@@ -965,14 +1016,17 @@ impl M3WindowApp {
                 let trade_applied = sim
                     .local_unit_trading_state()
                     .is_some_and(|st| st.unit_trading_applied);
-                if trade_applied && !self.last_unit_trading_applied {
-                    self.last_unit_trading_applied = true;
-                    self.casualty_tracker
+                if trade_applied && !self.hud_sync.last_unit_trading_applied {
+                    self.hud_sync.last_unit_trading_applied = true;
+                    self.hud_sync
+                        .casualty_tracker
                         .sync_baseline_snapshot(&snap, local_team);
                 } else {
-                    self.casualty_tracker.observe_snapshot(&snap, local_team);
+                    self.hud_sync
+                        .casualty_tracker
+                        .observe_snapshot(&snap, local_team);
                 }
-                casualty_voice = self.casualty_tracker.poll_voice(snap.tick);
+                casualty_voice = self.hud_sync.casualty_tracker.poll_voice(snap.tick);
                 self.prev_snapshot = frame
                     .penultimate_snapshot
                     .take()
@@ -982,7 +1036,7 @@ impl M3WindowApp {
                 self.net_sim_step_at = Some(self.last_tick);
                 self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
             }
-            if sim.game_over() && self.end_game.is_none() {
+            if sim.game_over() && self.hud_sync.end_game.is_none() {
                 outcome_to_trigger = Some(sim.local_game_outcome().unwrap_or(M3GameOutcome {
                     kind: M3GameOutcomeKind::Defeat,
                     end_tick: sim.tick,
@@ -1002,22 +1056,28 @@ impl M3WindowApp {
                 } else {
                     format!("{sender}: {}", chat.message)
                 };
-                self.subtitle_tracker.push(self.sim_tick, line);
+                self.hud_sync.subtitle_tracker.push(self.sim_tick, line);
             }
         }
         for (_, name) in net_frame.dropped {
             let line = net.left_line(&name);
-            self.subtitle_tracker.push(self.sim_tick, line.clone());
+            self.hud_sync
+                .subtitle_tracker
+                .push(self.sim_tick, line.clone());
             self.show_popup(line, None, M3_POPUP_ACTION_HOLD_TICKS);
         }
         for oos in net_frame.out_of_sync {
             let line = oos.line_text();
-            self.subtitle_tracker.push(self.sim_tick, line.clone());
+            self.hud_sync
+                .subtitle_tracker
+                .push(self.sim_tick, line.clone());
             self.show_popup("Out of Sync", Some(line), M3_POPUP_ACTION_HOLD_TICKS);
         }
         if net_frame.host_lost {
             let line = net.host_lost_line();
-            self.subtitle_tracker.push(self.sim_tick, line.clone());
+            self.hud_sync
+                .subtitle_tracker
+                .push(self.sim_tick, line.clone());
             self.show_popup(line, None, M3_POPUP_ACTION_HOLD_TICKS);
             self.exit = true;
         }
@@ -1059,14 +1119,24 @@ impl M3WindowApp {
         }
         let alpha = camera_alpha(now.saturating_duration_since(self.last_tick));
         self.render_alpha = if self.net.is_some() {
-            if self.end_game.as_ref().is_some_and(M3EndGame::is_fading) {
+            if self
+                .hud_sync
+                .end_game
+                .as_ref()
+                .is_some_and(M3EndGame::is_fading)
+            {
                 1.0
             } else if let Some(step_at) = self.net_sim_step_at {
                 camera_alpha(now.saturating_duration_since(step_at))
             } else {
                 1.0
             }
-        } else if self.hud_state.paused || self.end_game.as_ref().is_some_and(M3EndGame::is_fading)
+        } else if self.hud_sync.hud_state.paused
+            || self
+                .hud_sync
+                .end_game
+                .as_ref()
+                .is_some_and(M3EndGame::is_fading)
         {
             1.0
         } else {
@@ -1077,10 +1147,12 @@ impl M3WindowApp {
                 alpha
             }
         };
-        self.render_camera = if alpha < 1.0 {
-            self.camera.interpolate(&self.camera_before, alpha)
+        self.camera_rig.render_camera = if alpha < 1.0 {
+            self.camera_rig
+                .camera
+                .interpolate(&self.camera_rig.camera_before, alpha)
         } else {
-            self.camera.clone()
+            self.camera_rig.camera.clone()
         };
         self.apply_camera_shake();
     }

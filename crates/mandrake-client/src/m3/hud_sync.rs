@@ -1348,13 +1348,19 @@ mod tests {
             },
             0,
         );
-        assert_eq!(app.hud_state.fade, Some(M3ScreenFade::to_black(0.0)));
+        assert_eq!(
+            app.hud_sync.hud_state.fade,
+            Some(M3ScreenFade::to_black(0.0))
+        );
         assert!(!app.wants_exit());
         for _ in 0..END_FADE_TICKS {
             app.step_observer();
         }
         assert!(app.wants_exit());
-        assert_eq!(app.hud_state.fade, Some(M3ScreenFade::to_black(1.0)));
+        assert_eq!(
+            app.hud_sync.hud_state.fade,
+            Some(M3ScreenFade::to_black(1.0))
+        );
     }
 
     #[test]
@@ -1370,7 +1376,7 @@ mod tests {
             },
             END_CELEBRATION_TICKS,
         );
-        assert_eq!(app.hud_state.fade, None);
+        assert_eq!(app.hud_sync.hud_state.fade, None);
         assert!(!app.wants_exit());
         assert!(
             !app.emitted_narrator_sounds.iter().any(|&(_, idx, tag)| {
@@ -1383,12 +1389,15 @@ mod tests {
             app.step_observer();
         }
         assert_eq!(app.sim_tick, start_tick + END_CELEBRATION_TICKS - 1);
-        assert_eq!(app.hud_state.fade, None);
+        assert_eq!(app.hud_sync.hud_state.fade, None);
         assert!(!app.wants_exit());
 
         app.step_observer();
         assert_eq!(app.sim_tick, start_tick + END_CELEBRATION_TICKS);
-        assert_eq!(app.hud_state.fade, Some(M3ScreenFade::to_white(0.0)));
+        assert_eq!(
+            app.hud_sync.hud_state.fade,
+            Some(M3ScreenFade::to_white(0.0))
+        );
         assert!(!app.wants_exit());
 
         for _ in 0..END_FADE_TICKS {
@@ -1396,7 +1405,10 @@ mod tests {
         }
         assert_eq!(app.sim_tick, start_tick + END_CELEBRATION_TICKS);
         assert!(app.wants_exit());
-        assert_eq!(app.hud_state.fade, Some(M3ScreenFade::to_white(1.0)));
+        assert_eq!(
+            app.hud_sync.hud_state.fade,
+            Some(M3ScreenFade::to_white(1.0))
+        );
     }
 
     #[test]
@@ -1430,7 +1442,7 @@ mod tests {
             }
             app.step_observer();
             steps += 1;
-            let alpha = app.hud_state.fade.map_or(0.0, |f| f.alpha);
+            let alpha = app.hud_sync.hud_state.fade.map_or(0.0, |f| f.alpha);
             assert!(
                 alpha >= prev_alpha - 1e-6,
                 "fade alpha dropped from {prev_alpha} to {alpha} at step {steps}"
@@ -1442,7 +1454,10 @@ mod tests {
             steps <= 65,
             "should exit promptly once scripted fade reaches full white, took {steps} steps"
         );
-        assert_eq!(app.hud_state.fade, Some(M3ScreenFade::to_white(1.0)));
+        assert_eq!(
+            app.hud_sync.hud_state.fade,
+            Some(M3ScreenFade::to_white(1.0))
+        );
 
         let args = Args::parse_from(["mandrake", "--game", "myth3"]);
         let mut partial_app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
@@ -1466,7 +1481,7 @@ mod tests {
         );
 
         partial_app.step_observer();
-        let handoff_alpha = partial_app.hud_state.fade.expect("fading").alpha;
+        let handoff_alpha = partial_app.hud_sync.hud_state.fade.expect("fading").alpha;
         assert!(
             handoff_alpha >= 0.5 - 1e-6,
             "handoff alpha should carry forward scripted fade (0.5), got {handoff_alpha}"
@@ -1476,7 +1491,7 @@ mod tests {
         while !partial_app.wants_exit() && fade_steps < END_FADE_TICKS {
             partial_app.step_observer();
             fade_steps += 1;
-            let alpha = partial_app.hud_state.fade.expect("fading").alpha;
+            let alpha = partial_app.hud_sync.hud_state.fade.expect("fading").alpha;
             assert!(
                 alpha >= prev - 1e-6,
                 "partial handoff alpha dropped from {prev} to {alpha} at step {fade_steps}"
@@ -1486,7 +1501,7 @@ mod tests {
         assert!(partial_app.wants_exit());
         assert_eq!(fade_steps, 30);
         assert_eq!(
-            partial_app.hud_state.fade,
+            partial_app.hud_sync.hud_state.fade,
             Some(M3ScreenFade::to_white(1.0))
         );
     }
@@ -1578,9 +1593,11 @@ mod tests {
 
         let args = Args::parse_from(["mandrake", "--game", "myth3"]);
         let mut app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
-        app.casualty_tracker
+        app.hud_sync
+            .casualty_tracker
             .observe_team_units(0, [(1, true), (2, true)].into_iter());
-        app.casualty_tracker
+        app.hud_sync
+            .casualty_tracker
             .observe_team_units(1, [(1, false), (2, true)].into_iter());
         for _ in 0..=M3_CASUALTY_COALESCE_TICKS {
             app.step_sim_once();

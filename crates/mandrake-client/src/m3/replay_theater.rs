@@ -229,13 +229,13 @@ impl ReplayTheaterHost for M3WindowApp {
     }
 
     fn is_paused(&self) -> bool {
-        self.hud_state.paused
+        self.hud_sync.hud_state.paused
     }
 
     fn set_paused(&mut self, paused: bool) {
-        self.hud_state.paused = paused;
+        self.hud_sync.hud_state.paused = paused;
         if paused {
-            self.hud_state.hints_open = false;
+            self.hud_sync.hud_state.hints_open = false;
         }
     }
 
@@ -316,7 +316,7 @@ impl ReplayTheaterHost for M3WindowApp {
         {
             let snap = sim.snapshot();
             self.sim_tick = snap.tick;
-            self.casualty_tracker.observe_snapshot(&snap, 0);
+            self.hud_sync.casualty_tracker.observe_snapshot(&snap, 0);
             self.prev_snapshot = None;
             self.latest_snapshot = Some(snap);
             self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
@@ -419,7 +419,7 @@ impl M3WindowApp {
         let Some(sim) = self.sim.as_ref() else {
             return;
         };
-        let unit_names = &self.unit_names;
+        let unit_names = &self.hud_sync.unit_names;
         let tracker = &mut self.replay_tracker.alive;
         tracker.begin_tick(|out| fill_m3_alive_monsters(sim, out));
 
@@ -456,22 +456,23 @@ impl M3WindowApp {
     fn resync_after_jump(&mut self, rewound: bool) {
         self.pending_blood_marks.clear();
         self.pending_ground_stains.clear();
-        if let Some(rm) = self.ragdolls.as_mut() {
+        if let Some(rm) = self.render_host.ragdolls.as_mut() {
             rm.clear();
         }
-        self.ground_markers.clear_timed();
-        self.ground_markers.clear_preview();
-        self.end_game = None;
+        self.hud_sync.ground_markers.clear_timed();
+        self.hud_sync.ground_markers.clear_preview();
+        self.hud_sync.end_game = None;
         self.exit = false;
         self.speed_accum = 0;
-        self.selected_unit_ids.clear();
-        self.hovered_monster_id = None;
+        self.input.selected_unit_ids.clear();
+        self.input.hovered_monster_id = None;
         if let Some(sim) = self.sim.as_ref() {
             self.sim_tick = sim.tick;
             let snap = sim.snapshot();
-            self.subtitle_tracker = subtitle_tracker_from_snapshot(&self.map.archive, &snap);
-            self.casualty_tracker = M3CasualtyTracker::default();
-            self.casualty_tracker.observe_snapshot(&snap, 0);
+            self.hud_sync.subtitle_tracker =
+                subtitle_tracker_from_snapshot(&self.map.archive, &snap);
+            self.hud_sync.casualty_tracker = M3CasualtyTracker::default();
+            self.hud_sync.casualty_tracker.observe_snapshot(&snap, 0);
             self.prev_snapshot = None;
             self.latest_snapshot = Some(snap);
             self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);

@@ -22,24 +22,24 @@ fn m3_window_app_steps_camera_and_handles_focus_and_wheel() {
     let args = Args::parse_from(["mandrake", "--game", "myth3"]);
     let controls = Controls::default();
     let app = M3WindowApp::new(args, test_map(), controls, None, None);
-    assert_eq!(app.camera.principal_offset_y, 0.0);
-    assert_eq!(app.camera.near, 1.0);
+    assert_eq!(app.camera_rig.camera.principal_offset_y, 0.0);
+    assert_eq!(app.camera_rig.camera.near, 1.0);
     let mut app = app;
     assert_eq!(app.title(), "Myth III — Test Map (01yu)");
     assert!(!app.wants_exit());
 
-    let initial_origin = app.observer.origin;
+    let initial_origin = app.camera_rig.observer.origin;
     if let Some(key) = crate::app::input::myth_key(KeyCode::KeyW) {
-        app.keys.press(key);
+        app.input.keys.press(key);
     }
     let start = app.last_tick;
     app.tick_to(start + OBSERVER_TICK * 5);
-    assert_ne!(app.observer.origin, initial_origin);
+    assert_ne!(app.camera_rig.observer.origin, initial_origin);
 
     app.wheel_notch(1.0);
     app.window_event(&WindowEvent::Focused(false), (1280, 720));
-    assert!(app.mouse.is_none());
-    assert_eq!(app.observer.velocity, [0.0; 5]);
+    assert!(app.input.mouse.is_none());
+    assert_eq!(app.camera_rig.observer.velocity, [0.0; 5]);
     assert!(app.release_gpu());
 }
 
@@ -60,23 +60,30 @@ fn toggle_fps_display_action_toggles_hud_fps_text() {
     let args = Args::parse_from(["mandrake", "--game", "myth3"]);
     let controls = Controls::default();
     let mut app = M3WindowApp::new(args, test_map(), controls, None, None);
-    assert_eq!(app.hud_state.fps_text, None);
+    assert_eq!(app.hud_sync.hud_state.fps_text, None);
 
     let delete_key = crate::app::input::myth_key(KeyCode::Delete).expect("Delete key");
-    let actions = app.controls.actions_for_press(delete_key, &app.keys);
+    let actions = app
+        .input
+        .controls
+        .actions_for_press(delete_key, &app.input.keys);
     assert!(
         actions.contains(&ControlAction::ToggleFpsDisplay),
         "expected ForwardDelete to trigger ToggleFpsDisplay, got {actions:?}"
     );
 
     app.toggle_fps_display();
-    assert_eq!(app.hud_state.fps_text.as_deref(), Some("fps: --\r"));
+    assert_eq!(
+        app.hud_sync.hud_state.fps_text.as_deref(),
+        Some("fps: --\r")
+    );
 
     for f in 0..240u32 {
         app.fps.frame_presented(f * 4);
     }
     app.sync_fps_text();
     let text = app
+        .hud_sync
         .hud_state
         .fps_text
         .as_deref()
@@ -87,7 +94,7 @@ fn toggle_fps_display_action_toggles_hud_fps_text() {
     );
 
     app.toggle_fps_display();
-    assert_eq!(app.hud_state.fps_text, None);
+    assert_eq!(app.hud_sync.hud_state.fps_text, None);
 }
 
 #[test]
@@ -114,7 +121,7 @@ fn opens_m3_menus_matches_direct_launch_and_menu_rules() {
 fn m3_direct_window_app_has_no_entry_fade() {
     let args = Args::parse_from(["mandrake", "--game", "myth3", "--mute"]);
     let app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
-    assert_eq!(app.entry_fade, None);
+    assert_eq!(app.hud_sync.entry_fade, None);
     assert_eq!(app.effective_fade(Instant::now()), None);
 }
 
@@ -122,26 +129,35 @@ fn m3_direct_window_app_has_no_entry_fade() {
 fn hud_notifications_fire_for_speed_pause_quicksave_screenshot_and_toggles() {
     let args = Args::parse_from(["mandrake", "--game", "myth3"]);
     let mut app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
-    assert_eq!(app.hud_state.popup, None);
+    assert_eq!(app.hud_sync.hud_state.popup, None);
 
-    app.hud_state.subtitle = Some("Hold the line!".to_owned());
-    app.hud_state.subtitle_alpha = 255;
+    app.hud_sync.hud_state.subtitle = Some("Hold the line!".to_owned());
+    app.hud_sync.hud_state.subtitle_alpha = 255;
 
     app.adjust_speed(1);
-    let p = app.hud_state.popup.as_ref().expect("speed up popup");
+    let p = app
+        .hud_sync
+        .hud_state
+        .popup
+        .as_ref()
+        .expect("speed up popup");
     assert_eq!(p.title, "Game Speed");
     assert_eq!(p.value.as_deref(), Some("Double"));
     assert_eq!(p.text_alpha, 255);
-    assert_eq!(app.hud_state.subtitle.as_deref(), Some("Hold the line!"));
+    assert_eq!(
+        app.hud_sync.hud_state.subtitle.as_deref(),
+        Some("Hold the line!")
+    );
 
     for _ in 0..(M3_POPUP_SPEED_HOLD_TICKS + crate::m3_hud::M3_POPUP_FADE_TICKS) {
         app.step_observer();
     }
-    assert_eq!(app.hud_state.popup, None);
+    assert_eq!(app.hud_sync.hud_state.popup, None);
 
     app.adjust_speed(-1);
     assert_eq!(
-        app.hud_state
+        app.hud_sync
+            .hud_state
             .popup
             .as_ref()
             .and_then(|p| p.value.as_deref()),
@@ -149,7 +165,8 @@ fn hud_notifications_fire_for_speed_pause_quicksave_screenshot_and_toggles() {
     );
     app.adjust_speed(-1);
     assert_eq!(
-        app.hud_state
+        app.hud_sync
+            .hud_state
             .popup
             .as_ref()
             .and_then(|p| p.value.as_deref()),
@@ -157,61 +174,94 @@ fn hud_notifications_fire_for_speed_pause_quicksave_screenshot_and_toggles() {
     );
 
     app.apply_hud_action(M3HudAction::TogglePause);
-    assert!(app.hud_state.paused);
+    assert!(app.hud_sync.hud_state.paused);
     assert_eq!(
-        app.hud_state.popup.as_ref().map(|p| p.title.as_str()),
+        app.hud_sync
+            .hud_state
+            .popup
+            .as_ref()
+            .map(|p| p.title.as_str()),
         Some("GAME PAUSED")
     );
     for _ in 0..(M3_POPUP_ACTION_HOLD_TICKS + crate::m3_hud::M3_POPUP_FADE_TICKS) {
         app.step_observer();
     }
-    assert!(app.hud_state.paused);
+    assert!(app.hud_sync.hud_state.paused);
     assert_eq!(
-        app.hud_state.popup, None,
+        app.hud_sync.hud_state.popup, None,
         "pause popup must still expire while paused"
     );
 
     app.apply_hud_action(M3HudAction::TogglePause);
-    assert!(!app.hud_state.paused);
+    assert!(!app.hud_sync.hud_state.paused);
     assert_eq!(
-        app.hud_state.popup.as_ref().map(|p| p.title.as_str()),
+        app.hud_sync
+            .hud_state
+            .popup
+            .as_ref()
+            .map(|p| p.title.as_str()),
         Some("Resume")
     );
 
     app.apply_hud_action(M3HudAction::ToggleOverheadMap);
-    let p = app.hud_state.popup.as_ref().expect("overhead map popup");
+    let p = app
+        .hud_sync
+        .hud_state
+        .popup
+        .as_ref()
+        .expect("overhead map popup");
     assert_eq!(p.title, "Overhead Map");
     assert_eq!(p.value.as_deref(), Some("OFF"));
 
-    app.hud_state.status_bar_visible = false;
+    app.hud_sync.hud_state.status_bar_visible = false;
     app.apply_hud_action(M3HudAction::ToggleStatusBar);
-    let p = app.hud_state.popup.as_ref().expect("status bar popup");
+    let p = app
+        .hud_sync
+        .hud_state
+        .popup
+        .as_ref()
+        .expect("status bar popup");
     assert_eq!(p.title, "Status Bar");
     assert_eq!(p.value.as_deref(), Some("ON"));
 
     app.toggle_fps_display();
-    let p = app.hud_state.popup.as_ref().expect("fps popup");
+    let p = app.hud_sync.hud_state.popup.as_ref().expect("fps popup");
     assert_eq!(p.title, "Frame Rate Debug");
     assert_eq!(p.value.as_deref(), Some("ON"));
 
     app.notify_quicksave(true);
-    let p = app.hud_state.popup.as_ref().expect("quicksave ok popup");
+    let p = app
+        .hud_sync
+        .hud_state
+        .popup
+        .as_ref()
+        .expect("quicksave ok popup");
     assert_eq!(p.title, "Quicksave");
     assert_eq!(p.value.as_deref(), Some("Saved"));
 
     app.notify_quicksave(false);
-    let p = app.hud_state.popup.as_ref().expect("quicksave fail popup");
+    let p = app
+        .hud_sync
+        .hud_state
+        .popup
+        .as_ref()
+        .expect("quicksave fail popup");
     assert_eq!(p.title, "Quicksave");
     assert_eq!(p.value.as_deref(), Some("Failed"));
 
     app.notify_screenshot_saved();
-    let p = app.hud_state.popup.as_ref().expect("screenshot popup");
+    let p = app
+        .hud_sync
+        .hud_state
+        .popup
+        .as_ref()
+        .expect("screenshot popup");
     assert_eq!(p.title, "Screenshot Saved");
     assert_eq!(p.value, None);
 
-    app.selected_unit_ids = vec![101, 102, 103];
+    app.input.selected_unit_ids = vec![101, 102, 103];
     app.handle_control_group(0, true);
-    let p = app.hud_state.popup.as_ref().expect("preset popup");
+    let p = app.hud_sync.hud_state.popup.as_ref().expect("preset popup");
     assert_eq!(p.title, "Created Preset 1");
     assert_eq!(p.value.as_deref(), Some("3 Units"));
 }
@@ -225,7 +275,7 @@ fn m3_escape_opens_pause_on_first_press_and_cancels_targeting_modes() {
     let unit_b = make_monster(2, 32 * 512, 30 * 512, 0, true, *b"warr");
     app.latest_snapshot = Some(test_snapshot(vec![unit_a, unit_b]));
 
-    app.selected_unit_ids.clear();
+    app.input.selected_unit_ids.clear();
     app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
     app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
     assert_eq!(
@@ -234,7 +284,7 @@ fn m3_escape_opens_pause_on_first_press_and_cancels_targeting_modes() {
         "first ESC with no units selected must open Pause"
     );
 
-    app.selected_unit_ids = vec![1, 2];
+    app.input.selected_unit_ids = vec![1, 2];
     app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
     app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
     assert_eq!(
@@ -243,20 +293,20 @@ fn m3_escape_opens_pause_on_first_press_and_cancels_targeting_modes() {
         "first ESC with units selected in normal mode must open Pause"
     );
     assert_eq!(
-        app.selected_unit_ids,
+        app.input.selected_unit_ids,
         vec![1, 2],
         "ESC must not clear unit selection"
     );
 
-    app.selection_machine.context.selection_mode = SELECTION_MODE_ATTACK_GROUND;
+    app.input.selection_machine.context.selection_mode = SELECTION_MODE_ATTACK_GROUND;
     app.sync_console_prompt();
-    assert!(app.hud_state.console_prompt.is_some());
+    assert!(app.hud_sync.hud_state.console_prompt.is_some());
     app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
     assert_eq!(
-        app.selection_machine.context.selection_mode, SELECTION_MODE_NORMAL,
+        app.input.selection_machine.context.selection_mode, SELECTION_MODE_NORMAL,
         "first ESC in attack-ground mode must cancel targeting"
     );
-    assert_eq!(app.hud_state.console_prompt, None);
+    assert_eq!(app.hud_sync.hud_state.console_prompt, None);
     assert_eq!(app.take_pending_menu_overlay(), None);
     app.handle_key_input(KeyCode::Escape, ElementState::Pressed, true);
     assert_eq!(
@@ -273,13 +323,13 @@ fn m3_escape_opens_pause_on_first_press_and_cancels_targeting_modes() {
         "subsequent ESC after cancelling attack-ground must open Pause"
     );
 
-    app.selection_machine.context.selection_mode = SELECTION_MODE_SPECIAL;
-    app.hud_state.active_bottom_button = Some(7);
+    app.input.selection_machine.context.selection_mode = SELECTION_MODE_SPECIAL;
+    app.hud_sync.hud_state.active_bottom_button = Some(7);
     app.sync_console_prompt();
     app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
     app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
     assert_eq!(
-        app.selection_machine.context.selection_mode, SELECTION_MODE_NORMAL,
+        app.input.selection_machine.context.selection_mode, SELECTION_MODE_NORMAL,
         "first ESC in special targeting mode must cancel targeting"
     );
     assert_eq!(app.take_pending_menu_overlay(), None);
@@ -304,11 +354,11 @@ fn caps_lock_toggles_status_bars_and_ignores_repeats_and_options() {
     let args = Args::parse_from(["mandrake", "--game", "myth3"]);
     let mut app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
     assert!(!app.show_all_status_bars());
-    assert!(!app.shot_info(app.size).caps_lock);
+    assert!(!app.shot_info(app.render_host.size).caps_lock);
 
     app.handle_key_input(KeyCode::CapsLock, ElementState::Pressed, false);
     assert!(app.show_all_status_bars());
-    assert!(app.shot_info(app.size).caps_lock);
+    assert!(app.shot_info(app.render_host.size).caps_lock);
 
     app.handle_key_input(KeyCode::CapsLock, ElementState::Pressed, true);
     assert!(
@@ -322,16 +372,16 @@ fn caps_lock_toggles_status_bars_and_ignores_repeats_and_options() {
         "releasing CapsLock must keep status bars latched on"
     );
 
-    app.controls.options.caps_lock = controls::CapsLock::HealthBars;
+    app.input.controls.options.caps_lock = controls::CapsLock::HealthBars;
     assert!(app.show_all_status_bars());
 
-    app.controls.options.caps_lock = controls::CapsLock::Ignored;
+    app.input.controls.options.caps_lock = controls::CapsLock::Ignored;
     assert!(!app.show_all_status_bars());
 
-    app.controls.options.caps_lock = controls::CapsLock::SelectionBoxes;
+    app.input.controls.options.caps_lock = controls::CapsLock::SelectionBoxes;
     app.handle_key_input(KeyCode::CapsLock, ElementState::Pressed, false);
     assert!(!app.show_all_status_bars());
-    assert!(!app.shot_info(app.size).caps_lock);
+    assert!(!app.shot_info(app.render_host.size).caps_lock);
 
     let cli_args = Args::parse_from(["mandrake", "--game", "myth3", "--caps-lock"]);
     let cli_app = M3WindowApp::new(cli_args, test_map(), Controls::default(), None, None);
@@ -647,29 +697,29 @@ fn m3_confined_cursor_on_leave_gates_fullscreen_focus_console_and_overlays() {
     let mut controls = Controls::default();
     controls.options.confine_cursor = true;
     let mut app = M3WindowApp::new(args, test_map(), controls, None, None);
-    app.size = (1920, 1080);
-    app.mouse = Some((3.0, 500.0));
+    app.render_host.size = (1920, 1080);
+    app.input.mouse = Some((3.0, 500.0));
 
     assert_eq!(app.confined_cursor_on_leave(true), Some((0.0, 500.0)));
     assert_eq!(app.confined_cursor_on_leave(false), None);
 
-    app.controls.options.confine_cursor = false;
+    app.input.controls.options.confine_cursor = false;
     assert_eq!(app.confined_cursor_on_leave(true), None);
-    app.controls.options.confine_cursor = true;
+    app.input.controls.options.confine_cursor = true;
 
     app.window_event(&WindowEvent::Focused(false), (1920, 1080));
-    app.mouse = Some((3.0, 500.0));
+    app.input.mouse = Some((3.0, 500.0));
     assert_eq!(app.confined_cursor_on_leave(true), None);
     app.window_event(&WindowEvent::Focused(true), (1920, 1080));
     assert_eq!(app.confined_cursor_on_leave(true), Some((0.0, 500.0)));
 
-    app.dev_console.open();
+    app.render_host.dev_console.open();
     assert_eq!(app.confined_cursor_on_leave(true), None);
-    app.dev_console.close();
+    app.render_host.dev_console.close();
 
-    app.suppress_hud_cursor = true;
+    app.render_host.suppress_hud_cursor = true;
     assert_eq!(app.confined_cursor_on_leave(true), None);
-    app.suppress_hud_cursor = false;
+    app.render_host.suppress_hud_cursor = false;
 
     app.pending_menu_overlay = Some(M3OverlayRequest::Pause);
     assert_eq!(app.confined_cursor_on_leave(true), None);
@@ -684,13 +734,13 @@ fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
     let mut controls = Controls::default();
     controls.options.modern_mouse_controls = true;
     let mut app = M3WindowApp::new(args, test_map(), controls, None, None);
-    app.size = (1280, 720);
-    app.hud_state.overhead_map_visible = true;
+    app.render_host.size = (1280, 720);
+    app.hud_sync.hud_state.overhead_map_visible = true;
     let unit = make_monster(1, 512 * 8, 512 * 8, 0, true, *b"warr");
     app.latest_snapshot = Some(test_snapshot(vec![unit]));
-    app.hud_state.local_team = 0;
+    app.hud_sync.hud_state.local_team = 0;
 
-    let ui = app.ui_for_size(app.size);
+    let ui = app.ui_for_size(app.render_host.size);
     let layout = app.fallback_hud_layout(ui);
     let mm_x = ((layout.minimap.left + layout.minimap.right) / 2) as f32;
     let mm_y = ((layout.minimap.top + layout.minimap.bottom) / 2) as f32;
@@ -698,13 +748,13 @@ fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
         .minimap_order_point_at(mm_x, mm_y)
         .expect("minimap center resolves to fixed order point");
 
-    app.mouse = Some((mm_x, mm_y));
-    app.mouse_input.cursor = (mm_x as i32, mm_y as i32);
+    app.input.mouse = Some((mm_x, mm_y));
+    app.input.mouse_input.cursor = (mm_x as i32, mm_y as i32);
     app.handle_right_mouse_press();
-    assert!(app.right_orbit_drag.is_none());
-    assert!(!app.mouse_input.right);
+    assert!(app.input.right_orbit_drag.is_none());
+    assert!(!app.input.mouse_input.right);
 
-    app.selected_unit_ids = vec![1];
+    app.input.selected_unit_ids = vec![1];
     app.handle_right_mouse_press();
     app.poll_selection();
     app.handle_right_mouse_release();
@@ -721,12 +771,12 @@ fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
 
     app.dispatched_commands.clear();
     let drag_x = (mm_x + 12.0).min((layout.minimap.right - 2) as f32);
-    app.mouse = Some((mm_x, mm_y));
-    app.mouse_input.cursor = (mm_x as i32, mm_y as i32);
+    app.input.mouse = Some((mm_x, mm_y));
+    app.input.mouse_input.cursor = (mm_x as i32, mm_y as i32);
     app.handle_right_mouse_press();
     app.poll_selection();
-    app.mouse = Some((drag_x, mm_y));
-    app.mouse_input.cursor = (drag_x as i32, mm_y as i32);
+    app.input.mouse = Some((drag_x, mm_y));
+    app.input.mouse_input.cursor = (drag_x as i32, mm_y as i32);
     app.poll_selection();
     app.handle_right_mouse_release();
     app.poll_selection();
@@ -741,10 +791,10 @@ fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
     );
 
     app.dispatched_commands.clear();
-    app.keys.press(crate::controls::MythKey::OPTION);
-    let cam_before = app.observer.origin;
-    app.mouse = Some((mm_x + 20.0, mm_y - 15.0));
-    app.mouse_input.cursor = ((mm_x + 20.0) as i32, (mm_y - 15.0) as i32);
+    app.input.keys.press(crate::controls::MythKey::OPTION);
+    let cam_before = app.camera_rig.observer.origin;
+    app.input.mouse = Some((mm_x + 20.0, mm_y - 15.0));
+    app.input.mouse_input.cursor = ((mm_x + 20.0) as i32, (mm_y - 15.0) as i32);
     app.window_event(
         &WindowEvent::MouseInput {
             device_id: winit::event::DeviceId::dummy(),
@@ -764,12 +814,12 @@ fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
     );
     app.poll_selection();
     assert!(app.dispatched_commands.is_empty());
-    assert_ne!(app.observer.origin, cam_before);
+    assert_ne!(app.camera_rig.observer.origin, cam_before);
 
-    app.controls.options.modern_mouse_controls = false;
-    let cam_before = app.observer.origin;
-    app.mouse = Some((mm_x, mm_y));
-    app.mouse_input.cursor = (mm_x as i32, mm_y as i32);
+    app.input.controls.options.modern_mouse_controls = false;
+    let cam_before = app.camera_rig.observer.origin;
+    app.input.mouse = Some((mm_x, mm_y));
+    app.input.mouse_input.cursor = (mm_x as i32, mm_y as i32);
     app.window_event(
         &WindowEvent::MouseInput {
             device_id: winit::event::DeviceId::dummy(),
@@ -788,8 +838,8 @@ fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
         (1280, 720),
     );
     app.poll_selection();
-    app.keys.release(crate::controls::MythKey::OPTION);
-    assert_eq!(app.observer.origin, cam_before);
+    app.input.keys.release(crate::controls::MythKey::OPTION);
+    assert_eq!(app.camera_rig.observer.origin, cam_before);
     assert!(matches!(
         app.dispatched_commands.last(),
         Some(M3PlayerCommand::Move { waypoints, .. }) if waypoints.as_slice() == [expected_point]
@@ -799,7 +849,7 @@ fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
     for _ in 0..12 {
         app.poll_selection();
     }
-    app.selection_machine.context.selection_mode = SELECTION_MODE_ATTACK_GROUND;
+    app.input.selection_machine.context.selection_mode = SELECTION_MODE_ATTACK_GROUND;
     app.window_event(
         &WindowEvent::MouseInput {
             device_id: winit::event::DeviceId::dummy(),
@@ -831,7 +881,7 @@ fn m3_minimap_orders_right_click_option_left_targeting_and_replay_guards() {
 
     app.dispatched_commands.clear();
     app.is_replay = true;
-    app.controls.options.modern_mouse_controls = true;
+    app.input.controls.options.modern_mouse_controls = true;
     app.handle_right_mouse_press();
     app.poll_selection();
     assert!(app.dispatched_commands.is_empty());
@@ -843,23 +893,23 @@ fn m3_toggle_status_bar_and_toggle_control_bar_are_independent() {
 
     let args = Args::parse_from(["mandrake", "--game", "myth3"]);
     let mut app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
-    app.hud_state.status_bar_visible = false;
-    app.hud_state.bottom_bar_visible = true;
+    app.hud_sync.hud_state.status_bar_visible = false;
+    app.hud_sync.hud_state.bottom_bar_visible = true;
 
     app.handle_key_input(KeyCode::F6, ElementState::Pressed, false);
     app.handle_key_input(KeyCode::F6, ElementState::Released, false);
-    assert!(app.hud_state.status_bar_visible);
-    assert!(app.hud_state.bottom_bar_visible);
+    assert!(app.hud_sync.hud_state.status_bar_visible);
+    assert!(app.hud_sync.hud_state.bottom_bar_visible);
 
     app.handle_key_input(KeyCode::ShiftLeft, ElementState::Pressed, false);
     app.handle_key_input(KeyCode::F6, ElementState::Pressed, false);
     app.handle_key_input(KeyCode::F6, ElementState::Released, false);
-    assert!(app.hud_state.status_bar_visible);
-    assert!(!app.hud_state.bottom_bar_visible);
+    assert!(app.hud_sync.hud_state.status_bar_visible);
+    assert!(!app.hud_sync.hud_state.bottom_bar_visible);
 
     app.handle_key_input(KeyCode::F6, ElementState::Pressed, false);
     app.handle_key_input(KeyCode::F6, ElementState::Released, false);
     app.handle_key_input(KeyCode::ShiftLeft, ElementState::Released, false);
-    assert!(app.hud_state.status_bar_visible);
-    assert!(app.hud_state.bottom_bar_visible);
+    assert!(app.hud_sync.hud_state.status_bar_visible);
+    assert!(app.hud_sync.hud_state.bottom_bar_visible);
 }

@@ -245,26 +245,28 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
         label: Some("Myth III First Look Encoder"),
     });
     let ui = UiScale::new(args.ui_scale.unwrap_or_default(), width, height);
-    let draw_count = scene.render_scaled(
-        &device,
-        &queue,
-        &mut encoder,
-        &offscreen.color,
-        &offscreen.interface,
-        &offscreen.depth,
-        scaled,
+    let draw_count = scene.render_scaled(super::scene::M3FrameRenderParams {
+        device: &device,
+        queue: &queue,
+        encoder: &mut encoder,
+        color: &offscreen.color,
+        interface: &offscreen.interface,
+        depth: &offscreen.depth,
+        scene_scale: scaled,
         ui,
-        args.ui_filter,
-        &camera,
+        ui_filter: args.ui_filter,
+        camera: &camera,
         map,
-        snapshot.as_ref(),
-        None,
-        1.0,
-        &hud_state,
-        &[],
+        snapshot: snapshot.as_ref(),
+        prev_snapshot: None,
+        alpha: 1.0,
+        hud_state: &hud_state,
+        ground_markers: &[],
         sim_tick,
-        ragdolls.as_mut(),
-    );
+        ragdolls: ragdolls.as_mut(),
+        replay_hud: None,
+        dev_console: None,
+    });
     let pixels = offscreen.read(&device, &queue, encoder)?;
     let elapsed_ms = render_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -529,26 +531,28 @@ fn run_m3_video_capture(
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Myth III Video Frame Encoder"),
             });
-            scene.render_scaled(
-                &device,
-                &queue,
-                &mut encoder,
-                &offscreen.color,
-                &offscreen.interface,
-                &offscreen.depth,
-                scaled,
+            scene.render_scaled(super::scene::M3FrameRenderParams {
+                device: &device,
+                queue: &queue,
+                encoder: &mut encoder,
+                color: &offscreen.color,
+                interface: &offscreen.interface,
+                depth: &offscreen.depth,
+                scene_scale: scaled,
                 ui,
-                args.ui_filter,
-                &camera,
+                ui_filter: args.ui_filter,
+                camera: &camera,
                 map,
-                latest_snapshot.as_ref(),
-                prev_snapshot.as_ref(),
+                snapshot: latest_snapshot.as_ref(),
+                prev_snapshot: prev_snapshot.as_ref(),
                 alpha,
-                &hud_state,
-                &[],
-                current_tick,
-                ragdolls.as_mut(),
-            );
+                hud_state: &hud_state,
+                ground_markers: &[],
+                sim_tick: current_tick,
+                ragdolls: ragdolls.as_mut(),
+                replay_hud: None,
+                dev_console: None,
+            });
             offscreen.read_into(&device, &queue, encoder, &staging, &mut frame_buf)?;
             ffmpeg.write_frame(&frame_buf)?;
         }

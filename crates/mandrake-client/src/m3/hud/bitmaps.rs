@@ -8,33 +8,60 @@ use super::gpu::MapButtonsKey;
 use super::strings::*;
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_top_bar_bitmap_with_history(
-    bar_width: i32,
-    defs: &M3HudDialogDefs,
-    art: Option<&InterfaceArt>,
-    scroll_up_art: Option<&InterfaceArt>,
-    scroll_down_art: Option<&InterfaceArt>,
-    portrait_art: Option<&InterfaceArt>,
-    ammo_icon_art: Option<&InterfaceArt>,
-    font_large: Option<&FontFamily>,
-    font_title: Option<&FontFamily>,
-    font_small: Option<&FontFamily>,
-    locale: &TextLocale,
-    strings: &M3HudStrings,
-    title_lines: &[String],
-    selected_summary: Option<&M3SelectedUnitSummary>,
-    pause_hovered: bool,
-    pause_pressed: bool,
-    hints_hovered: bool,
-    hints_pressed: bool,
-    history_hovered: bool,
-    history_pressed: bool,
-    paused: bool,
-    hints_open: bool,
-    dialogue_history_open: bool,
-    inventory_text: Option<&str>,
-) -> Bitmap32 {
+pub(super) struct TopBarRenderParams<'a> {
+    pub(super) bar_width: i32,
+    pub(super) defs: &'a M3HudDialogDefs,
+    pub(super) art: Option<&'a InterfaceArt>,
+    pub(super) scroll_up_art: Option<&'a InterfaceArt>,
+    pub(super) scroll_down_art: Option<&'a InterfaceArt>,
+    pub(super) portrait_art: Option<&'a InterfaceArt>,
+    pub(super) ammo_icon_art: Option<&'a InterfaceArt>,
+    pub(super) font_large: Option<&'a FontFamily>,
+    pub(super) font_title: Option<&'a FontFamily>,
+    pub(super) font_small: Option<&'a FontFamily>,
+    pub(super) locale: &'a TextLocale,
+    pub(super) strings: &'a M3HudStrings,
+    pub(super) title_lines: &'a [String],
+    pub(super) selected_summary: Option<&'a M3SelectedUnitSummary>,
+    pub(super) pause_hovered: bool,
+    pub(super) pause_pressed: bool,
+    pub(super) hints_hovered: bool,
+    pub(super) hints_pressed: bool,
+    pub(super) history_hovered: bool,
+    pub(super) history_pressed: bool,
+    pub(super) paused: bool,
+    pub(super) hints_open: bool,
+    pub(super) dialogue_history_open: bool,
+    pub(super) inventory_text: Option<&'a str>,
+}
+
+pub(super) fn render_top_bar_bitmap_with_history(params: TopBarRenderParams<'_>) -> Bitmap32 {
+    let TopBarRenderParams {
+        bar_width,
+        defs,
+        art,
+        scroll_up_art,
+        scroll_down_art,
+        portrait_art,
+        ammo_icon_art,
+        font_large,
+        font_title,
+        font_small,
+        locale,
+        strings,
+        title_lines,
+        selected_summary,
+        pause_hovered,
+        pause_pressed,
+        hints_hovered,
+        hints_pressed,
+        history_hovered,
+        history_pressed,
+        paused,
+        hints_open,
+        dialogue_history_open,
+        inventory_text,
+    } = params;
     let w = bar_width.max(defs.left_cap_width + defs.right_bar_width + 1);
     let h = defs.top_bar_height;
     let mut bmp = Bitmap32::new(w, h, 0x0000_0000);
@@ -595,26 +622,48 @@ pub(super) fn wrap_dialogue_history_lines(
     wrapped
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct DialogueHistoryRenderParams<'a> {
+    pub(super) width: i32,
+    pub(super) height: i32,
+    pub(super) scale: f32,
+    pub(super) viewport_width: i32,
+    pub(super) art: Option<&'a InterfaceArt>,
+    pub(super) scroll_up_art: Option<&'a InterfaceArt>,
+    pub(super) scroll_down_art: Option<&'a InterfaceArt>,
+    pub(super) font_large: Option<&'a FontFamily>,
+    pub(super) font_title: Option<&'a FontFamily>,
+    pub(super) font_small: Option<&'a FontFamily>,
+    pub(super) locale: &'a TextLocale,
+    pub(super) history: &'a [String],
+    pub(super) scroll_offset: usize,
+    pub(super) up_hovered: bool,
+    pub(super) up_pressed: bool,
+    pub(super) down_hovered: bool,
+    pub(super) down_pressed: bool,
+}
+
 pub(super) fn render_dialogue_history_bitmap(
-    width: i32,
-    height: i32,
-    scale: f32,
-    viewport_width: i32,
-    art: Option<&InterfaceArt>,
-    scroll_up_art: Option<&InterfaceArt>,
-    scroll_down_art: Option<&InterfaceArt>,
-    font_large: Option<&FontFamily>,
-    font_title: Option<&FontFamily>,
-    font_small: Option<&FontFamily>,
-    locale: &TextLocale,
-    history: &[String],
-    scroll_offset: usize,
-    up_hovered: bool,
-    up_pressed: bool,
-    down_hovered: bool,
-    down_pressed: bool,
+    params: DialogueHistoryRenderParams<'_>,
 ) -> (Bitmap32, usize) {
+    let DialogueHistoryRenderParams {
+        width,
+        height,
+        scale,
+        viewport_width,
+        art,
+        scroll_up_art,
+        scroll_down_art,
+        font_large,
+        font_title,
+        font_small,
+        locale,
+        history,
+        scroll_offset,
+        up_hovered,
+        up_pressed,
+        down_hovered,
+        down_pressed,
+    } = params;
     const HEADER_H: i32 = 29;
     const BODY_SRC_TOP: i32 = 29;
     const BODY_SRC_H: i32 = 60;

@@ -9,7 +9,36 @@ use mandrake_view::m3::tree_sway::TreeSwayInstance;
 use mandrake_view::m3::{M3GlobalLight, m3_bone_matrix_yup, m3_mat4_mul};
 
 use super::super::effects::{DynamicBoneEffect, DynamicEffectOwner, LpgrChainInfo};
+use super::super::map::M3Map;
+use super::super::ragdoll::M3RagdollManager;
 use super::super::skmd::SkmdPoseKey;
+
+pub(in crate::m3) struct M3FrameRenderParams<'a, 'r> {
+    pub(in crate::m3) device: &'a wgpu::Device,
+    pub(in crate::m3) queue: &'a wgpu::Queue,
+    pub(in crate::m3) encoder: &'a mut wgpu::CommandEncoder,
+    pub(in crate::m3) color: &'a wgpu::TextureView,
+    pub(in crate::m3) interface: &'a wgpu::TextureView,
+    pub(in crate::m3) depth: &'a wgpu::TextureView,
+    pub(in crate::m3) scene_scale: Option<&'a mandrake_render::SceneScaleTarget>,
+    pub(in crate::m3) ui: crate::ui_scale::UiScale,
+    pub(in crate::m3) ui_filter: Option<crate::ui_scale::UiFilter>,
+    pub(in crate::m3) camera: &'a mandrake_view::camera::Camera,
+    pub(in crate::m3) map: &'a M3Map,
+    pub(in crate::m3) snapshot: Option<&'a mandrake_m3_sim::M3SimSnapshot>,
+    pub(in crate::m3) prev_snapshot: Option<&'a mandrake_m3_sim::M3SimSnapshot>,
+    pub(in crate::m3) alpha: f32,
+    pub(in crate::m3) hud_state: &'a crate::m3_hud::M3HudState,
+    pub(in crate::m3) ground_markers: &'a [mandrake_m3_render::M3GroundMarkerDraw],
+    pub(in crate::m3) sim_tick: u32,
+    pub(in crate::m3) ragdolls: Option<&'r mut M3RagdollManager>,
+    pub(in crate::m3) replay_hud: Option<(
+        &'a crate::replay_hud::ReplayHudState,
+        &'a crate::replay_hud::ReplayStatsSnapshot,
+        &'a crate::replay_hud::KillFeedLog,
+    )>,
+    pub(in crate::m3) dev_console: Option<(&'a crate::dev_console::DevConsole, bool)>,
+}
 
 pub(in crate::m3) const BASE_MODEL_CULL_RADIUS: f32 = 40.0;
 pub(in crate::m3) const TINY_PROJECTILE_SHADOW_MIN_RADIUS: f32 = 0.05;

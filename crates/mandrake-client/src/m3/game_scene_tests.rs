@@ -52,9 +52,9 @@ fn wheel_notches_accumulates_pixel_delta_and_cycles_presets() {
     let mut controls = Controls::default();
     controls.options.mouse_wheel = crate::controls::MouseWheel::CyclePresets;
     let mut app = M3WindowApp::new(args, synthetic_m3_map(2, 1), controls, None, None);
-    app.control_groups[0] = vec![10];
-    app.control_groups[2] = vec![20];
-    app.control_groups[4] = vec![30];
+    app.input.control_groups[0] = vec![10];
+    app.input.control_groups[2] = vec![20];
+    app.input.control_groups[4] = vec![30];
 
     let send_pixels = |app: &mut M3WindowApp, y: f64| {
         app.window_event(
@@ -68,21 +68,21 @@ fn wheel_notches_accumulates_pixel_delta_and_cycles_presets() {
     };
 
     send_pixels(&mut app, 20.0);
-    assert_eq!(app.hud_state.active_unit_set, None);
+    assert_eq!(app.hud_sync.hud_state.active_unit_set, None);
 
     send_pixels(&mut app, 20.0);
-    assert_eq!(app.hud_state.active_unit_set, Some(1));
+    assert_eq!(app.hud_sync.hud_state.active_unit_set, Some(1));
 
     send_pixels(&mut app, 40.0);
-    assert_eq!(app.hud_state.active_unit_set, Some(3));
+    assert_eq!(app.hud_sync.hud_state.active_unit_set, Some(3));
 
     send_pixels(&mut app, -40.0);
-    assert_eq!(app.hud_state.active_unit_set, Some(1));
+    assert_eq!(app.hud_sync.hud_state.active_unit_set, Some(1));
 
     send_pixels(&mut app, 25.0);
     app.window_event(&WindowEvent::Focused(false), (1280, 960));
     send_pixels(&mut app, 25.0);
-    assert_eq!(app.hud_state.active_unit_set, Some(1));
+    assert_eq!(app.hud_sync.hud_state.active_unit_set, Some(1));
 }
 
 #[test]
@@ -97,14 +97,14 @@ fn screenshot_notice_comes_from_print_line_not_keypress() {
     );
 
     app.handle_key_input(winit::keyboard::KeyCode::F13, ElementState::Pressed, false);
-    assert!(app.hud_state.popup.is_none());
+    assert!(app.hud_sync.hud_state.popup.is_none());
 
     app.print_line("Screenshot saved: test.png");
-    let saved = app.hud_state.popup.as_ref().expect("saved popup");
+    let saved = app.hud_sync.hud_state.popup.as_ref().expect("saved popup");
     assert_eq!(saved.title, "Screenshot Saved");
 
     app.print_line("Screenshot failed: disk full");
-    let failed = app.hud_state.popup.as_ref().expect("failed popup");
+    let failed = app.hud_sync.hud_state.popup.as_ref().expect("failed popup");
     assert_eq!(failed.title, "Screenshot Failed");
     assert_eq!(failed.value.as_deref(), Some("disk full"));
 }
@@ -119,7 +119,7 @@ fn shot_info_uses_cli_sampling_name_and_ui_scale() {
         None,
         None,
     );
-    app.ui = UiScale::new(UiScaleMode::Zoom(150), 1920, 1080);
+    app.render_host.ui = UiScale::new(UiScaleMode::Zoom(150), 1920, 1080);
 
     let info = app.shot_info((1920, 1080));
     assert_eq!(info.sampling, "sharp");
@@ -157,14 +157,14 @@ fn key_input_uses_mapped_myth_key_over_physical_code() {
         None,
     );
     let mapped_i = crate::app::input::myth_key(winit::keyboard::KeyCode::KeyI);
-    assert!(!app.hud_state.inventory_open);
+    assert!(!app.hud_sync.hud_state.inventory_open);
     app.handle_key_input_with(
         Some(winit::keyboard::KeyCode::KeyQ),
         mapped_i,
         ElementState::Pressed,
         false,
     );
-    assert!(app.hud_state.inventory_open);
+    assert!(app.hud_sync.hud_state.inventory_open);
 }
 
 #[test]
@@ -173,27 +173,27 @@ fn dev_console_open_suppresses_edge_scroll_hud_cursor_and_active_drags() {
     controls.options.enable_mouse_movement = true;
     let args = Args::parse_from(["mandrake", "--game", "myth3"]);
     let mut app = M3WindowApp::new(args, synthetic_m3_map(2, 1), controls, None, None);
-    app.size = (1280, 720);
-    app.mouse = Some((0.0, 360.0));
-    app.middle_drag_last = Some((100.0, 100.0));
-    app.hud_left_down = true;
-    app.hud_state.selection_box = Some([10.0, 10.0, 50.0, 50.0]);
+    app.render_host.size = (1280, 720);
+    app.input.mouse = Some((0.0, 360.0));
+    app.input.middle_drag_last = Some((100.0, 100.0));
+    app.input.hud_left_down = true;
+    app.hud_sync.hud_state.selection_box = Some([10.0, 10.0, 50.0, 50.0]);
 
-    app.dev_console.open();
+    app.render_host.dev_console.open();
     app.cancel_active_mouse_input();
     app.sync_hud_cursor();
 
-    assert!(app.middle_drag_last.is_none());
-    assert!(!app.hud_left_down);
-    assert!(app.hud_state.selection_box.is_none());
-    assert!(app.hud_state.cursor.is_none());
+    assert!(app.input.middle_drag_last.is_none());
+    assert!(!app.input.hud_left_down);
+    assert!(app.hud_sync.hud_state.selection_box.is_none());
+    assert!(app.hud_sync.hud_state.cursor.is_none());
     assert!(!app.hides_system_cursor());
 
-    let cam_before = app.camera.current_state();
+    let cam_before = app.camera_rig.camera.current_state();
     for _ in 0..8 {
         app.step_observer();
     }
-    let cam_after = app.camera.current_state();
+    let cam_after = app.camera_rig.camera.current_state();
     assert_eq!(cam_before.target, cam_after.target);
     assert_eq!(cam_before.yaw, cam_after.yaw);
 }

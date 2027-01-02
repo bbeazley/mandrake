@@ -337,22 +337,31 @@ impl M3WindowApp {
             } else {
                 "Chat".to_owned()
             };
-            self.hud_state.console_prompt = Some((heading, format!("{text}_")));
+            self.hud_sync.hud_state.console_prompt = Some((heading, format!("{text}_")));
             return;
         }
-        if self.is_replay || self.end_game.is_some() || self.commandable_selection().is_empty() {
-            self.hud_state.console_prompt = None;
+        if self.is_replay
+            || self.hud_sync.end_game.is_some()
+            || self.commandable_selection().is_empty()
+        {
+            self.hud_sync.hud_state.console_prompt = None;
             return;
         }
-        self.hud_state.console_prompt = match self.selection_machine.context.selection_mode {
-            SELECTION_MODE_FORMATION => Some(
-                self.selection_prompts
-                    .formation_prompts(self.active_formation),
-            ),
-            SELECTION_MODE_ATTACK_GROUND => Some(self.selection_prompts.attack_ground_prompts()),
-            SELECTION_MODE_SPECIAL => Some(self.selection_prompts.special_ability_prompts()),
-            _ => None,
-        };
+        self.hud_sync.hud_state.console_prompt =
+            match self.input.selection_machine.context.selection_mode {
+                SELECTION_MODE_FORMATION => Some(
+                    self.hud_sync
+                        .selection_prompts
+                        .formation_prompts(self.input.active_formation),
+                ),
+                SELECTION_MODE_ATTACK_GROUND => {
+                    Some(self.hud_sync.selection_prompts.attack_ground_prompts())
+                }
+                SELECTION_MODE_SPECIAL => {
+                    Some(self.hud_sync.selection_prompts.special_ability_prompts())
+                }
+                _ => None,
+            };
     }
 
     pub(super) fn handle_chat_key(
@@ -400,15 +409,15 @@ impl M3WindowApp {
     }
 
     pub(super) fn exit_formation_mode(&mut self) {
-        if self.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION {
-            self.selection_machine.context.selection_mode = SELECTION_MODE_NORMAL;
+        if self.input.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION {
+            self.input.selection_machine.context.selection_mode = SELECTION_MODE_NORMAL;
         }
         self.sync_console_prompt();
     }
 
     pub(super) fn exit_attack_ground_mode(&mut self) {
-        if self.selection_machine.context.selection_mode == SELECTION_MODE_ATTACK_GROUND {
-            self.selection_machine.context.selection_mode = SELECTION_MODE_NORMAL;
+        if self.input.selection_machine.context.selection_mode == SELECTION_MODE_ATTACK_GROUND {
+            self.input.selection_machine.context.selection_mode = SELECTION_MODE_NORMAL;
         }
         self.sync_console_prompt();
     }
@@ -416,11 +425,11 @@ impl M3WindowApp {
     pub(super) fn select_formation(&mut self, formation: i16, in_place: bool) {
         let formation = formation.clamp(0, 9);
         self.exit_special_targeting_mode();
-        self.active_formation = formation;
-        self.hud_state.active_bottom_button = Some(8 + formation as usize);
-        self.pending_waypoints.clear();
-        self.ground_markers.clear_preview();
-        if self.is_replay || self.end_game.is_some() {
+        self.input.active_formation = formation;
+        self.hud_sync.hud_state.active_bottom_button = Some(8 + formation as usize);
+        self.input.pending_waypoints.clear();
+        self.hud_sync.ground_markers.clear_preview();
+        if self.is_replay || self.hud_sync.end_game.is_some() {
             return;
         }
         let unit_ids = self.commandable_selection();
@@ -438,44 +447,46 @@ impl M3WindowApp {
                 self.spawn_move_ground_markers(&unit_ids, center, formation, facing);
             }
         } else {
-            self.selection_machine.context.selection_mode = SELECTION_MODE_FORMATION;
+            self.input.selection_machine.context.selection_mode = SELECTION_MODE_FORMATION;
             self.sync_console_prompt();
         }
     }
 
     pub(super) fn select_formation_hotkey(&mut self, formation: i16) {
         let formation = formation.clamp(0, 9);
-        let double_tap = self.last_formation_press.is_some_and(|(prev, tick)| {
-            prev == formation && self.marker_tick.wrapping_sub(tick) <= DOUBLE_TAP_TICKS as u32
+        let double_tap = self.input.last_formation_press.is_some_and(|(prev, tick)| {
+            prev == formation
+                && self.hud_sync.marker_tick.wrapping_sub(tick) <= DOUBLE_TAP_TICKS as u32
         });
-        let in_place = double_tap || self.keys.modifiers().shift;
-        self.last_formation_press = if in_place {
+        let in_place = double_tap || self.input.keys.modifiers().shift;
+        self.input.last_formation_press = if in_place {
             None
         } else {
-            Some((formation, self.marker_tick))
+            Some((formation, self.hud_sync.marker_tick))
         };
         self.select_formation(formation, in_place);
     }
 
     pub(super) fn exit_special_targeting_mode(&mut self) {
-        if self.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL {
-            self.selection_machine.context.selection_mode = SELECTION_MODE_NORMAL;
-            if self.hud_state.active_bottom_button == Some(7) {
-                self.hud_state.active_bottom_button = if self.selected_unit_ids.is_empty() {
-                    None
-                } else {
-                    Some(8 + self.active_formation.clamp(0, 9) as usize)
-                };
+        if self.input.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL {
+            self.input.selection_machine.context.selection_mode = SELECTION_MODE_NORMAL;
+            if self.hud_sync.hud_state.active_bottom_button == Some(7) {
+                self.hud_sync.hud_state.active_bottom_button =
+                    if self.input.selected_unit_ids.is_empty() {
+                        None
+                    } else {
+                        Some(8 + self.input.active_formation.clamp(0, 9) as usize)
+                    };
             }
         }
         self.sync_console_prompt();
     }
 
     pub(super) fn trigger_special_ability(&mut self) {
-        if self.is_replay || self.end_game.is_some() {
+        if self.is_replay || self.hud_sync.end_game.is_some() {
             return;
         }
-        self.pending_waypoints.clear();
+        self.input.pending_waypoints.clear();
         let unit_ids = self.commandable_selection();
         if unit_ids.is_empty() {
             return;
@@ -497,8 +508,8 @@ impl M3WindowApp {
                 });
             }
             M3SpecialAbilityKind::Targeted => {
-                self.selection_machine.context.selection_mode = SELECTION_MODE_SPECIAL;
-                self.hud_state.active_bottom_button = Some(7);
+                self.input.selection_machine.context.selection_mode = SELECTION_MODE_SPECIAL;
+                self.hud_sync.hud_state.active_bottom_button = Some(7);
                 self.sync_console_prompt();
             }
             M3SpecialAbilityKind::None => {}
@@ -518,7 +529,7 @@ impl M3WindowApp {
         let mut sx = 0i64;
         let mut sy = 0i64;
         let mut count = 0i64;
-        for &id in &self.selected_unit_ids {
+        for &id in &self.input.selected_unit_ids {
             if let Some(m) = snap
                 .monsters
                 .iter()
@@ -544,7 +555,7 @@ impl M3WindowApp {
 
     pub(super) fn selected_carried_artifact_text(&self) -> Option<String> {
         let sim = self.sim.as_ref()?;
-        for &id in &self.selected_unit_ids {
+        for &id in &self.input.selected_unit_ids {
             let Some(m) = sim.monsters.iter().find(|m| m.alive && m.identifier == id) else {
                 continue;
             };
@@ -573,20 +584,20 @@ impl M3WindowApp {
     }
 
     pub(super) fn center_selection(&mut self) {
-        if self.camera_control.user_camera_locked() {
+        if self.camera_rig.camera_control.user_camera_locked() {
             return;
         }
         let Some((cx, cy)) = self.selection_centroid() else {
             return;
         };
-        self.scripted_camera_pan = None;
+        self.camera_rig.scripted_camera_pan = None;
         let half_w = f32::from(self.map.mesh.mesh.cell_width) * 0.5;
         let half_d = f32::from(self.map.mesh.mesh.cell_height) * 0.5;
         let mut cell_x = cx as f32 / 512.0;
         let mut cell_y = cy as f32 / 512.0;
-        if let Some(limits) = self.camera_control.limits.as_ref() {
-            let facing_rad =
-                (self.observer.yaw - std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+        if let Some(limits) = self.camera_rig.camera_control.limits.as_ref() {
+            let facing_rad = (self.camera_rig.observer.yaw - std::f32::consts::FRAC_PI_2)
+                .rem_euclid(std::f32::consts::TAU);
             let [low_y, low_x, high_y, high_x] = limits.edges(facing_rad);
             if low_x <= high_x {
                 cell_x = cell_x.clamp(low_x, high_x);
@@ -595,12 +606,16 @@ impl M3WindowApp {
                 cell_y = cell_y.clamp(low_y, high_y);
             }
         }
-        self.observer.origin[0] = half_w - cell_x;
-        self.observer.origin[2] = cell_y - half_d;
-        self.observer.velocity = [0.0; 5];
-        place_camera_at(&self.map.mesh.mesh, &self.observer, &mut self.camera);
-        self.camera_before = self.camera.current_state();
-        self.render_camera = self.camera.clone();
+        self.camera_rig.observer.origin[0] = half_w - cell_x;
+        self.camera_rig.observer.origin[2] = cell_y - half_d;
+        self.camera_rig.observer.velocity = [0.0; 5];
+        place_camera_at(
+            &self.map.mesh.mesh,
+            &self.camera_rig.observer,
+            &mut self.camera_rig.camera,
+        );
+        self.camera_rig.camera_before = self.camera_rig.camera.current_state();
+        self.camera_rig.render_camera = self.camera_rig.camera.clone();
     }
 
     pub(super) fn rotation_pivot(&self, unit_ids: &[i16]) -> Option<(i32, i32)> {
@@ -643,7 +658,7 @@ impl M3WindowApp {
         let Some(pivot) = self.rotation_pivot(&unit_ids) else {
             return;
         };
-        self.pending_waypoints.clear();
+        self.input.pending_waypoints.clear();
         self.push_player_command(M3PlayerCommand::Rotate {
             unit_ids,
             delta_angle,
@@ -656,8 +671,9 @@ impl M3WindowApp {
         if self.is_replay {
             return;
         }
-        let n = self.control_groups.len();
+        let n = self.input.control_groups.len();
         let start = self
+            .hud_sync
             .hud_state
             .active_unit_set
             .and_then(|s| s.checked_sub(1))
@@ -669,7 +685,7 @@ impl M3WindowApp {
                 (None, false) => (step - 1) % n,
                 (None, true) => (n - step) % n,
             };
-            if !self.control_groups[idx].is_empty() {
+            if !self.input.control_groups[idx].is_empty() {
                 self.handle_control_group(idx, false);
                 return;
             }
@@ -681,22 +697,26 @@ impl M3WindowApp {
             return;
         }
         let target = self
+            .hud_sync
             .hud_state
             .active_unit_set
             .and_then(|s| s.checked_sub(1))
-            .filter(|&i| i < self.control_groups.len() && !self.control_groups[i].is_empty())
+            .filter(|&i| {
+                i < self.input.control_groups.len() && !self.input.control_groups[i].is_empty()
+            })
             .or_else(|| {
-                (!self.selected_unit_ids.is_empty()).then(|| {
-                    self.control_groups
+                (!self.input.selected_unit_ids.is_empty()).then(|| {
+                    self.input
+                        .control_groups
                         .iter()
-                        .position(|g| !g.is_empty() && g == &self.selected_unit_ids)
+                        .position(|g| !g.is_empty() && g == &self.input.selected_unit_ids)
                 })?
             });
         if let Some(idx) = target {
-            self.control_groups[idx].clear();
-            self.hud_state.populated_unit_sets[idx] = false;
-            if self.hud_state.active_unit_set == Some(idx + 1) {
-                self.hud_state.active_unit_set = None;
+            self.input.control_groups[idx].clear();
+            self.hud_sync.hud_state.populated_unit_sets[idx] = false;
+            if self.hud_sync.hud_state.active_unit_set == Some(idx + 1) {
+                self.hud_sync.hud_state.active_unit_set = None;
             }
             self.sync_hud_from_snapshot();
         }
@@ -706,12 +726,12 @@ impl M3WindowApp {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        let (dx, dy) = if self.controls.options.reverse_axis {
+        let (dx, dy) = if self.input.controls.options.reverse_axis {
             (-dx, -dy)
         } else {
             (dx, dy)
         };
-        if !self.is_replay && !self.hud_state.paused && self.end_game.is_none() {
+        if !self.is_replay && !self.hud_sync.hud_state.paused && self.hud_sync.end_game.is_none() {
             let mut action = M3InputAction::default();
             if dx < 0.0 {
                 action.set_flag(ACTION_ORBIT_LEFT);
@@ -729,35 +749,40 @@ impl M3WindowApp {
                 return;
             }
         }
-        if self.camera_control.user_camera_locked() {
+        if self.camera_rig.camera_control.user_camera_locked() {
             return;
         }
-        self.scripted_camera_pan = None;
+        self.camera_rig.scripted_camera_pan = None;
         let delta_orbit = -dx * 0.005;
-        let delta_zoom = if self.observer.zoom_locked {
+        let delta_zoom = if self.camera_rig.observer.zoom_locked {
             0.0
         } else {
             -dy * 0.005
         };
-        self.observer.velocity = [0.0, 0.0, 0.0, delta_orbit, delta_zoom];
-        self.observer
-            .advance_within(self.camera_control.limits.as_ref(), None);
-        self.observer.velocity = [0.0; 5];
-        place_camera_at(&self.map.mesh.mesh, &self.observer, &mut self.camera);
-        self.camera_before = self.camera.current_state();
-        self.render_camera = self.camera.clone();
+        self.camera_rig.observer.velocity = [0.0, 0.0, 0.0, delta_orbit, delta_zoom];
+        self.camera_rig
+            .observer
+            .advance_within(self.camera_rig.camera_control.limits.as_ref(), None);
+        self.camera_rig.observer.velocity = [0.0; 5];
+        place_camera_at(
+            &self.map.mesh.mesh,
+            &self.camera_rig.observer,
+            &mut self.camera_rig.camera,
+        );
+        self.camera_rig.camera_before = self.camera_rig.camera.current_state();
+        self.camera_rig.render_camera = self.camera_rig.camera.clone();
     }
 
     pub(super) fn middle_mouse_drag(&mut self, x: f32, y: f32) {
-        let Some((lx, ly)) = self.middle_drag_last else {
+        let Some((lx, ly)) = self.input.middle_drag_last else {
             return;
         };
-        self.middle_drag_last = Some((x, y));
+        self.input.middle_drag_last = Some((x, y));
         self.apply_mouse_orbit_drag(x - lx, y - ly);
     }
 
     pub(super) fn right_mouse_drag(&mut self, x: f32, y: f32) {
-        let Some(drag) = self.right_orbit_drag else {
+        let Some(drag) = self.input.right_orbit_drag else {
             return;
         };
         match drag {
@@ -767,11 +792,11 @@ impl M3WindowApp {
                 if dx.hypot(dy) < RIGHT_ORBIT_DRAG_THRESHOLD_PX {
                     return;
                 }
-                self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+                self.input.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
                 self.apply_mouse_orbit_drag(dx, dy);
             }
             M3RightOrbitDrag::Active { last: (lx, ly) } => {
-                self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+                self.input.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
                 self.apply_mouse_orbit_drag(x - lx, y - ly);
             }
         }
@@ -788,12 +813,14 @@ impl M3WindowApp {
     }
 
     pub(super) fn is_cursor_over_minimap(&self, x: f32, y: f32) -> bool {
-        if !self.hud_state.overhead_map_visible {
+        if !self.hud_sync.hud_state.overhead_map_visible {
             return false;
         }
-        let ui = self.ui_for_size(self.size);
-        if let Some(scene) = self.scene.as_ref() {
-            return scene.hud.is_over_minimap(x, y, ui, &self.hud_state);
+        let ui = self.ui_for_size(self.render_host.size);
+        if let Some(scene) = self.render_host.scene.as_ref() {
+            return scene
+                .hud
+                .is_over_minimap(x, y, ui, &self.hud_sync.hud_state);
         }
         let layout = self.fallback_hud_layout(ui);
         let (lx, ly) = ui.to_logical(x, y);
@@ -801,12 +828,14 @@ impl M3WindowApp {
     }
 
     pub(super) fn minimap_order_point_at(&self, x: f32, y: f32) -> Option<(i32, i32)> {
-        if !self.hud_state.overhead_map_visible {
+        if !self.hud_sync.hud_state.overhead_map_visible {
             return None;
         }
-        let ui = self.ui_for_size(self.size);
-        if let Some(scene) = self.scene.as_ref() {
-            return scene.hud.minimap_order_point(x, y, ui, &self.hud_state);
+        let ui = self.ui_for_size(self.render_host.size);
+        if let Some(scene) = self.render_host.scene.as_ref() {
+            return scene
+                .hud
+                .minimap_order_point(x, y, ui, &self.hud_sync.hud_state);
         }
         let layout = self.fallback_hud_layout(ui);
         let (lx, ly) = ui.to_logical(x, y);
@@ -822,12 +851,14 @@ impl M3WindowApp {
     }
 
     pub(super) fn minimap_drag_point_at(&self, x: f32, y: f32) -> Option<(i32, i32)> {
-        if !self.hud_state.overhead_map_visible {
+        if !self.hud_sync.hud_state.overhead_map_visible {
             return None;
         }
-        let ui = self.ui_for_size(self.size);
-        if let Some(scene) = self.scene.as_ref() {
-            return scene.hud.minimap_drag_point(x, y, ui, &self.hud_state);
+        let ui = self.ui_for_size(self.render_host.size);
+        if let Some(scene) = self.render_host.scene.as_ref() {
+            return scene
+                .hud
+                .minimap_drag_point(x, y, ui, &self.hud_sync.hud_state);
         }
         let layout = self.fallback_hud_layout(ui);
         let (lx, ly) = ui.to_logical(x, y);
@@ -849,65 +880,76 @@ impl M3WindowApp {
 
     pub(super) fn can_issue_minimap_left_order(&self, option: bool) -> bool {
         if self.is_replay
-            || self.end_game.is_some()
-            || self.hud_state.minimap_pen_active
+            || self.hud_sync.end_game.is_some()
+            || self.hud_sync.hud_state.minimap_pen_active
             || self.commandable_selection().is_empty()
         {
             return false;
         }
-        if !self.controls.options.modern_mouse_controls && option {
+        if !self.input.controls.options.modern_mouse_controls && option {
             return true;
         }
         matches!(
-            self.selection_machine.context.selection_mode,
+            self.input.selection_machine.context.selection_mode,
             SELECTION_MODE_ATTACK_GROUND | SELECTION_MODE_SPECIAL
         )
     }
 
     pub(super) fn can_issue_minimap_right_order(&self) -> bool {
-        if self.is_replay || self.end_game.is_some() || self.commandable_selection().is_empty() {
+        if self.is_replay
+            || self.hud_sync.end_game.is_some()
+            || self.commandable_selection().is_empty()
+        {
             return false;
         }
-        self.controls.options.modern_mouse_controls
+        self.input.controls.options.modern_mouse_controls
             || matches!(
-                self.controls.options.right_click,
+                self.input.controls.options.right_click,
                 controls::RightClick::GestureMove | controls::RightClick::AttackGround
             )
     }
 
     pub(super) fn is_cursor_over_dialogue_history(&self, x: f32, y: f32) -> bool {
-        if !self.hud_state.dialogue_history_open {
+        if !self.hud_sync.hud_state.dialogue_history_open {
             return false;
         }
-        let ui = self.ui_for_size(self.size);
-        if let Some(scene) = self.scene.as_ref() {
+        let ui = self.ui_for_size(self.render_host.size);
+        if let Some(scene) = self.render_host.scene.as_ref() {
             return scene
                 .hud
-                .is_over_dialogue_history(x, y, ui, &self.hud_state);
+                .is_over_dialogue_history(x, y, ui, &self.hud_sync.hud_state);
         }
         let layout = self.fallback_hud_layout(ui);
         let (lx, ly) = ui.to_logical(x, y);
         layout
             .dialogue_history_panel_rect(
-                self.hud_state.status_bar_visible,
-                self.hud_state.overhead_map_visible,
+                self.hud_sync.hud_state.status_bar_visible,
+                self.hud_sync.hud_state.overhead_map_visible,
             )
             .contains(lx, ly)
     }
 
     pub(super) fn scroll_dialogue_history(&mut self, delta: i32) {
         if delta > 0 {
-            let max_s = self.scene.as_ref().map_or_else(
-                || self.hud_state.dialogue_history.len().saturating_mul(4),
+            let max_s = self.render_host.scene.as_ref().map_or_else(
+                || {
+                    self.hud_sync
+                        .hud_state
+                        .dialogue_history
+                        .len()
+                        .saturating_mul(4)
+                },
                 |s| s.hud.dialogue_history_max_scroll(),
             );
-            self.hud_state.dialogue_history_scroll = self
+            self.hud_sync.hud_state.dialogue_history_scroll = self
+                .hud_sync
                 .hud_state
                 .dialogue_history_scroll
                 .saturating_add(delta as usize)
                 .min(max_s);
         } else if delta < 0 {
-            self.hud_state.dialogue_history_scroll = self
+            self.hud_sync.hud_state.dialogue_history_scroll = self
+                .hud_sync
                 .hud_state
                 .dialogue_history_scroll
                 .saturating_sub((-delta) as usize);
@@ -919,29 +961,30 @@ impl M3WindowApp {
         pressed: Option<crate::controls::MythKey>,
     ) {
         let held = self
+            .input
             .controls
-            .is_held(ControlAction::DisplayChat, &self.keys);
+            .is_held(ControlAction::DisplayChat, &self.input.keys);
         let shift_up =
-            pressed == Some(crate::controls::MythKey(0x48)) && self.keys.modifiers().shift;
-        let caps = self.caps_lock_key.is_down()
-            && self.controls.options.caps_lock == controls::CapsLock::ChatBacklog;
-        let key_shown = self.display_chat.action(held, shift_up, caps);
-        let next_open = self.dialogue_history_pinned || key_shown;
-        if next_open && !self.hud_state.dialogue_history_open {
-            self.hud_state.dialogue_history_scroll = 0;
+            pressed == Some(crate::controls::MythKey(0x48)) && self.input.keys.modifiers().shift;
+        let caps = self.input.caps_lock_key.is_down()
+            && self.input.controls.options.caps_lock == controls::CapsLock::ChatBacklog;
+        let key_shown = self.hud_sync.display_chat.action(held, shift_up, caps);
+        let next_open = self.hud_sync.dialogue_history_pinned || key_shown;
+        if next_open && !self.hud_sync.hud_state.dialogue_history_open {
+            self.hud_sync.hud_state.dialogue_history_scroll = 0;
         }
-        self.hud_state.dialogue_history_open = next_open;
+        self.hud_sync.hud_state.dialogue_history_open = next_open;
     }
 
     pub(super) fn handle_right_mouse_press(&mut self) {
-        if self.hud_state.minimap_pen_active {
-            self.hud_state.minimap_pen_active = false;
-            if let Some(scene) = self.scene.as_mut() {
+        if self.hud_sync.hud_state.minimap_pen_active {
+            self.hud_sync.hud_state.minimap_pen_active = false;
+            if let Some(scene) = self.render_host.scene.as_mut() {
                 scene.hud.cancel_input();
             }
             return;
         }
-        let Some((x, y)) = self.mouse else {
+        let Some((x, y)) = self.input.mouse else {
             return;
         };
         if self.is_cursor_over_dialogue_history(x, y) {
@@ -951,91 +994,92 @@ impl M3WindowApp {
             if self.can_issue_minimap_right_order()
                 && let Some(point) = self.minimap_order_point_at(x, y)
             {
-                self.minimap_click_location = Some(point);
-                self.minimap_order_drag = true;
-                self.mouse_input.press(false);
+                self.input.minimap_click_location = Some(point);
+                self.input.minimap_order_drag = true;
+                self.input.mouse_input.press(false);
             }
             return;
         }
-        if self.is_replay || self.end_game.is_some() {
-            self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+        if self.is_replay || self.hud_sync.end_game.is_some() {
+            self.input.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
             return;
         }
         let has_commandable = !self.commandable_selection().is_empty();
-        if self.controls.options.modern_mouse_controls {
+        if self.input.controls.options.modern_mouse_controls {
             if has_commandable {
-                self.mouse_input.press(false);
+                self.input.mouse_input.press(false);
             } else {
-                self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+                self.input.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
             }
             return;
         }
-        match self.controls.options.right_click {
+        match self.input.controls.options.right_click {
             controls::RightClick::Ignored => {
-                self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+                self.input.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
             }
             controls::RightClick::GestureMove => {
                 if has_commandable {
-                    self.mouse_input.press(false);
+                    self.input.mouse_input.press(false);
                 } else {
-                    self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+                    self.input.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
                 }
             }
             controls::RightClick::DeselectUnits => {
-                if self.selected_unit_ids.is_empty() {
-                    self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+                if self.input.selected_unit_ids.is_empty() {
+                    self.input.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
                 } else {
-                    self.right_orbit_drag = Some(M3RightOrbitDrag::Pending { start: (x, y) });
+                    self.input.right_orbit_drag = Some(M3RightOrbitDrag::Pending { start: (x, y) });
                 }
             }
             controls::RightClick::AttackGround => {
                 if has_commandable {
-                    self.right_orbit_drag = Some(M3RightOrbitDrag::Pending { start: (x, y) });
+                    self.input.right_orbit_drag = Some(M3RightOrbitDrag::Pending { start: (x, y) });
                 } else {
-                    self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
+                    self.input.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
                 }
             }
         }
     }
 
     pub(super) fn handle_right_mouse_release(&mut self) {
-        match self.right_orbit_drag.take() {
+        match self.input.right_orbit_drag.take() {
             Some(M3RightOrbitDrag::Pending { start }) => {
-                self.mouse_input.cursor = (start.0.floor() as i32, start.1.floor() as i32);
-                self.mouse_input.press(false);
-                self.mouse_input.release(false);
+                self.input.mouse_input.cursor = (start.0.floor() as i32, start.1.floor() as i32);
+                self.input.mouse_input.press(false);
+                self.input.mouse_input.release(false);
             }
             Some(M3RightOrbitDrag::Active { .. }) => {}
             None => {
-                self.mouse_input.release(false);
+                self.input.mouse_input.release(false);
             }
         }
     }
 
     pub(super) fn handle_control_group(&mut self, group_idx: usize, save: bool) {
-        if group_idx >= self.control_groups.len() || self.is_replay {
+        if group_idx >= self.input.control_groups.len() || self.is_replay {
             return;
         }
         if save {
-            self.control_groups[group_idx] = self.selected_unit_ids.clone();
-            let count = self.control_groups[group_idx].len();
-            self.hud_state.populated_unit_sets[group_idx] = count > 0;
-            self.unit_set_recording = false;
-            self.hud_state.active_unit_set = (count > 0).then_some(group_idx + 1);
+            self.input.control_groups[group_idx] = self.input.selected_unit_ids.clone();
+            let count = self.input.control_groups[group_idx].len();
+            self.hud_sync.hud_state.populated_unit_sets[group_idx] = count > 0;
+            self.input.unit_set_recording = false;
+            self.hud_sync.hud_state.active_unit_set = (count > 0).then_some(group_idx + 1);
             if count > 0 {
                 let (title, value) = self
+                    .hud_sync
                     .notification_strings
                     .preset_created_notification(group_idx, count);
                 self.show_popup(title, Some(value), M3_POPUP_SPEED_HOLD_TICKS);
             }
-        } else if !self.control_groups[group_idx].is_empty() {
-            self.selected_unit_ids = self.control_groups[group_idx].clone();
-            self.selection_machine.stop_looking();
+        } else if !self.input.control_groups[group_idx].is_empty() {
+            self.input.selected_unit_ids = self.input.control_groups[group_idx].clone();
+            self.input.selection_machine.stop_looking();
             self.prune_selection();
             if let Some(sim) = self.sim.as_mut() {
-                sim.set_selected_units(&self.selected_unit_ids);
+                sim.set_selected_units(&self.input.selected_unit_ids);
             }
-            self.hud_state.active_unit_set = Some(group_idx + 1);
+            self.hud_sync.hud_state.active_unit_set = Some(group_idx + 1);
             self.sync_hud_from_snapshot();
         }
     }
@@ -1046,13 +1090,14 @@ impl M3WindowApp {
                 if self.managed_by_menus {
                     self.pending_menu_overlay = Some(M3OverlayRequest::Pause);
                 } else {
-                    self.hud_state.paused = !self.hud_state.paused;
-                    if self.hud_state.paused {
-                        self.hud_state.hints_open = false;
+                    self.hud_sync.hud_state.paused = !self.hud_sync.hud_state.paused;
+                    if self.hud_sync.hud_state.paused {
+                        self.hud_sync.hud_state.hints_open = false;
                     }
                     let (title, value) = self
+                        .hud_sync
                         .notification_strings
-                        .pause_notification(self.hud_state.paused);
+                        .pause_notification(self.hud_sync.hud_state.paused);
                     self.show_popup(title, value, M3_POPUP_ACTION_HOLD_TICKS);
                     self.sync_replay_theater_playback();
                 }
@@ -1061,103 +1106,123 @@ impl M3WindowApp {
                 if self.managed_by_menus {
                     self.pending_menu_overlay = Some(M3OverlayRequest::Hints);
                 } else {
-                    self.hud_state.hints_open = !self.hud_state.hints_open;
-                    if self.hud_state.hints_open {
-                        self.hud_state.paused = false;
+                    self.hud_sync.hud_state.hints_open = !self.hud_sync.hud_state.hints_open;
+                    if self.hud_sync.hud_state.hints_open {
+                        self.hud_sync.hud_state.paused = false;
                     }
                 }
             }
             M3HudAction::ToggleDialogueHistory => {
-                if self.hud_state.dialogue_history_open {
-                    self.dialogue_history_pinned = false;
-                    self.display_chat = crate::hud::DisplayChat::default();
-                    self.hud_state.dialogue_history_open = false;
+                if self.hud_sync.hud_state.dialogue_history_open {
+                    self.hud_sync.dialogue_history_pinned = false;
+                    self.hud_sync.display_chat = crate::hud::DisplayChat::default();
+                    self.hud_sync.hud_state.dialogue_history_open = false;
                 } else {
-                    self.dialogue_history_pinned = true;
-                    self.hud_state.dialogue_history_scroll = 0;
-                    self.hud_state.dialogue_history_open = true;
+                    self.hud_sync.dialogue_history_pinned = true;
+                    self.hud_sync.hud_state.dialogue_history_scroll = 0;
+                    self.hud_sync.hud_state.dialogue_history_open = true;
                 }
             }
             M3HudAction::ScrollDialogueHistory(delta) => {
                 self.scroll_dialogue_history(delta);
             }
             M3HudAction::ToggleOverheadMap => {
-                let allowed =
-                    if !self.is_replay && !self.hud_state.paused && self.end_game.is_none() {
-                        self.sim.as_mut().is_none_or(|sim| {
-                            sim.handle_action_sniffing(&M3InputAction::with_actions(&[
-                                ACTION_OVERHEAD_MAP,
-                            ]))
-                            .survives()
-                        })
-                    } else {
-                        true
-                    };
+                let allowed = if !self.is_replay
+                    && !self.hud_sync.hud_state.paused
+                    && self.hud_sync.end_game.is_none()
+                {
+                    self.sim.as_mut().is_none_or(|sim| {
+                        sim.handle_action_sniffing(&M3InputAction::with_actions(&[
+                            ACTION_OVERHEAD_MAP,
+                        ]))
+                        .survives()
+                    })
+                } else {
+                    true
+                };
                 if allowed {
-                    self.hud_state.overhead_map_visible = !self.hud_state.overhead_map_visible;
-                    if !self.hud_state.overhead_map_visible {
-                        self.hud_state.minimap_pen_active = false;
+                    self.hud_sync.hud_state.overhead_map_visible =
+                        !self.hud_sync.hud_state.overhead_map_visible;
+                    if !self.hud_sync.hud_state.overhead_map_visible {
+                        self.hud_sync.hud_state.minimap_pen_active = false;
                     }
                     if let Some(sim) = self.sim.as_mut() {
-                        sim.set_overhead_map_visible(self.hud_state.overhead_map_visible);
+                        sim.set_overhead_map_visible(self.hud_sync.hud_state.overhead_map_visible);
                     }
-                    let (title, value) = self
-                        .notification_strings
-                        .toggle_notification("Overhead Map", self.hud_state.overhead_map_visible);
+                    let (title, value) = self.hud_sync.notification_strings.toggle_notification(
+                        "Overhead Map",
+                        self.hud_sync.hud_state.overhead_map_visible,
+                    );
                     self.show_popup(title, Some(value), M3_POPUP_ACTION_HOLD_TICKS);
                 }
             }
             M3HudAction::ToggleMinimapPen => {
-                if self.hud_state.overhead_map_visible {
-                    self.hud_state.minimap_pen_active = !self.hud_state.minimap_pen_active;
+                if self.hud_sync.hud_state.overhead_map_visible {
+                    self.hud_sync.hud_state.minimap_pen_active =
+                        !self.hud_sync.hud_state.minimap_pen_active;
                 } else {
-                    self.hud_state.minimap_pen_active = false;
+                    self.hud_sync.hud_state.minimap_pen_active = false;
                 }
             }
             M3HudAction::ClearMinimapDrawings => {
-                self.hud_state.clear_minimap_strokes();
+                self.hud_sync.hud_state.clear_minimap_strokes();
             }
             M3HudAction::ToggleStatusBar => {
-                self.hud_state.status_bar_visible = !self.hud_state.status_bar_visible;
+                self.hud_sync.hud_state.status_bar_visible =
+                    !self.hud_sync.hud_state.status_bar_visible;
                 if !self.is_replay {
-                    crate::interface_config::remember_status_bar(self.hud_state.status_bar_visible);
+                    crate::interface_config::remember_status_bar(
+                        self.hud_sync.hud_state.status_bar_visible,
+                    );
                 }
                 let (title, value) = self
+                    .hud_sync
                     .notification_strings
-                    .toggle_notification("Status Bar", self.hud_state.status_bar_visible);
+                    .toggle_notification("Status Bar", self.hud_sync.hud_state.status_bar_visible);
                 self.show_popup(title, Some(value), M3_POPUP_ACTION_HOLD_TICKS);
             }
             M3HudAction::MinimapJump { cell_x, cell_y } => {
-                if self.camera_control.user_camera_locked() {
+                if self.camera_rig.camera_control.user_camera_locked() {
                     return;
                 }
-                self.scripted_camera_pan = None;
+                self.camera_rig.scripted_camera_pan = None;
                 let frame = WorldFrame {
                     half_width: f32::from(self.map.mesh.mesh.cell_width) * 0.5,
                     half_height: f32::from(self.map.mesh.mesh.cell_height) * 0.5,
                 };
                 let mut loc = self
+                    .camera_rig
                     .camera_control
-                    .observer(&self.observer, frame)
+                    .observer(&self.camera_rig.observer, frame)
                     .location();
                 loc.point = ((cell_x * 512.0) as i32, (cell_y * 512.0) as i32);
-                self.camera_control
-                    .set_observer_location(loc, &mut self.observer, frame);
-                place_camera_at(&self.map.mesh.mesh, &self.observer, &mut self.camera);
-                self.camera_before = self.camera.current_state();
+                self.camera_rig.camera_control.set_observer_location(
+                    loc,
+                    &mut self.camera_rig.observer,
+                    frame,
+                );
+                place_camera_at(
+                    &self.map.mesh.mesh,
+                    &self.camera_rig.observer,
+                    &mut self.camera_rig.camera,
+                );
+                self.camera_rig.camera_before = self.camera_rig.camera.current_state();
             }
             M3HudAction::MinimapDrawStart { cell_x, cell_y } => {
-                self.hud_state.begin_minimap_stroke(cell_x, cell_y);
+                self.hud_sync.hud_state.begin_minimap_stroke(cell_x, cell_y);
             }
             M3HudAction::MinimapDrawPoint { cell_x, cell_y } => {
-                self.hud_state.extend_minimap_stroke(cell_x, cell_y);
+                self.hud_sync
+                    .hud_state
+                    .extend_minimap_stroke(cell_x, cell_y);
             }
             M3HudAction::UnitSetButton(idx) => {
                 if idx == 0 {
-                    self.unit_set_recording = !self.unit_set_recording;
-                    self.hud_state.active_unit_set = self.unit_set_recording.then_some(0);
+                    self.input.unit_set_recording = !self.input.unit_set_recording;
+                    self.hud_sync.hud_state.active_unit_set =
+                        self.input.unit_set_recording.then_some(0);
                 } else if idx <= 10 {
-                    let save = self.unit_set_recording || self.keys.modifiers().ctrl;
+                    let save = self.input.unit_set_recording || self.input.keys.modifiers().ctrl;
                     self.handle_control_group(idx - 1, save);
                 }
             }
@@ -1167,8 +1232,8 @@ impl M3WindowApp {
                     return;
                 }
                 if (8..=17).contains(&idx) {
-                    self.last_formation_press = None;
-                    self.select_formation((idx - 8) as i16, self.keys.modifiers().shift);
+                    self.input.last_formation_press = None;
+                    self.select_formation((idx - 8) as i16, self.input.keys.modifiers().shift);
                     return;
                 }
                 self.exit_special_targeting_mode();
@@ -1198,31 +1263,31 @@ impl M3WindowApp {
             if state != ElementState::Pressed || repeat {
                 return;
             }
-            if self.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL {
+            if self.input.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL {
                 self.exit_special_targeting_mode();
                 return;
             }
-            if self.selection_machine.context.selection_mode == SELECTION_MODE_ATTACK_GROUND {
+            if self.input.selection_machine.context.selection_mode == SELECTION_MODE_ATTACK_GROUND {
                 self.exit_attack_ground_mode();
                 return;
             }
-            if self.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION {
+            if self.input.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION {
                 self.exit_formation_mode();
                 return;
             }
-            if self.hud_state.dialogue_history_open {
-                self.dialogue_history_pinned = false;
-                self.display_chat = crate::hud::DisplayChat::default();
-                self.hud_state.dialogue_history_open = false;
+            if self.hud_sync.hud_state.dialogue_history_open {
+                self.hud_sync.dialogue_history_pinned = false;
+                self.hud_sync.display_chat = crate::hud::DisplayChat::default();
+                self.hud_sync.hud_state.dialogue_history_open = false;
                 return;
             }
-            if self.end_game.is_some() {
+            if self.hud_sync.end_game.is_some() {
                 self.exit = true;
             } else if self.managed_by_menus {
                 self.pending_menu_overlay = Some(M3OverlayRequest::Pause);
-            } else if self.hud_state.paused || self.hud_state.hints_open {
-                self.hud_state.paused = false;
-                self.hud_state.hints_open = false;
+            } else if self.hud_sync.hud_state.paused || self.hud_sync.hud_state.hints_open {
+                self.hud_sync.hud_state.paused = false;
+                self.hud_sync.hud_state.hints_open = false;
             } else {
                 self.exit = true;
             }
@@ -1234,8 +1299,8 @@ impl M3WindowApp {
         }
         if let Some(key) = myth_key {
             match state {
-                ElementState::Pressed => self.keys.press(key),
-                ElementState::Released => self.keys.release(key),
+                ElementState::Pressed => self.input.keys.press(key),
+                ElementState::Released => self.input.keys.release(key),
             }
             if key == crate::audio_out::VOLUME_DOWN_KEY || key == crate::audio_out::VOLUME_UP_KEY {
                 if state == ElementState::Released || !repeat {
@@ -1250,7 +1315,7 @@ impl M3WindowApp {
                 || myth_key
                     .is_some_and(|k| k.0 == mandrake_view::selection::state::CAPS_LOCK_KEY as u8))
         {
-            self.caps_lock_key.press();
+            self.input.caps_lock_key.press();
         }
         if !repeat {
             self.update_dialogue_history_open(myth_key.filter(|_| state == ElementState::Pressed));
@@ -1259,7 +1324,7 @@ impl M3WindowApp {
             return;
         }
         let actions = myth_key
-            .map(|key| self.controls.actions_for_press(key, &self.keys))
+            .map(|key| self.input.controls.actions_for_press(key, &self.input.keys))
             .unwrap_or_default();
         let mut handled = false;
         for action in actions {
@@ -1270,8 +1335,10 @@ impl M3WindowApp {
                         self.apply_hud_action(M3HudAction::TogglePause);
                     }
                 }
-                ControlAction::ChatMessage if self.is_network_game() && self.end_game.is_none() => {
-                    let team_only = self.keys.modifiers().shift;
+                ControlAction::ChatMessage
+                    if self.is_network_game() && self.hud_sync.end_game.is_none() =>
+                {
+                    let team_only = self.input.keys.modifiers().shift;
                     self.chat_input = Some((team_only, String::new()));
                     self.sync_console_prompt();
                 }
@@ -1282,15 +1349,17 @@ impl M3WindowApp {
                     self.apply_hud_action(M3HudAction::ToggleStatusBar);
                 }
                 ControlAction::ToggleControlBar => {
-                    self.hud_state.bottom_bar_visible = !self.hud_state.bottom_bar_visible;
+                    self.hud_sync.hud_state.bottom_bar_visible =
+                        !self.hud_sync.hud_state.bottom_bar_visible;
                     if !self.is_replay {
                         crate::interface_config::remember_control_bar(
-                            self.hud_state.bottom_bar_visible,
+                            self.hud_sync.hud_state.bottom_bar_visible,
                         );
                     }
-                    let (title, value) = self
-                        .notification_strings
-                        .toggle_notification("Control Bar", self.hud_state.bottom_bar_visible);
+                    let (title, value) = self.hud_sync.notification_strings.toggle_notification(
+                        "Control Bar",
+                        self.hud_sync.hud_state.bottom_bar_visible,
+                    );
                     self.show_popup(title, Some(value), M3_POPUP_ACTION_HOLD_TICKS);
                 }
                 ControlAction::ToggleFpsDisplay => {
@@ -1308,19 +1377,21 @@ impl M3WindowApp {
                 ControlAction::GameSpeedDown if !self.is_network_game() => self.adjust_speed(-1),
                 ControlAction::GameSpeedUp if !self.is_network_game() => self.adjust_speed(1),
                 ControlAction::ClearSelection => {
-                    let allowed =
-                        if !self.is_replay && !self.hud_state.paused && self.end_game.is_none() {
-                            self.sim.as_mut().is_none_or(|sim| {
-                                sim.handle_action_sniffing(&M3InputAction::with_actions(&[
-                                    ACTION_DESELECT,
-                                ]))
-                                .survives()
-                            })
-                        } else {
-                            true
-                        };
+                    let allowed = if !self.is_replay
+                        && !self.hud_sync.hud_state.paused
+                        && self.hud_sync.end_game.is_none()
+                    {
+                        self.sim.as_mut().is_none_or(|sim| {
+                            sim.handle_action_sniffing(&M3InputAction::with_actions(&[
+                                ACTION_DESELECT,
+                            ]))
+                            .survives()
+                        })
+                    } else {
+                        true
+                    };
                     if allowed {
-                        self.pending_clear_selection = true;
+                        self.input.pending_clear_selection = true;
                     }
                 }
                 ControlAction::StopUnits => {
@@ -1376,29 +1447,30 @@ impl M3WindowApp {
                     self.center_selection();
                 }
                 ControlAction::Inventory => {
-                    self.hud_state.inventory_open = !self.hud_state.inventory_open;
+                    self.hud_sync.hud_state.inventory_open =
+                        !self.hud_sync.hud_state.inventory_open;
                     self.sync_hud_from_snapshot();
                 }
                 ControlAction::RotatePreset => {
-                    self.rotate_preset(self.keys.modifiers().shift);
+                    self.rotate_preset(self.input.keys.modifiers().shift);
                 }
                 ControlAction::ClearPreset => {
                     self.clear_active_preset();
                 }
                 ControlAction::ZoomIn | ControlAction::ZoomOut => {
-                    if self.camera_control.user_camera_locked() {
+                    if self.camera_rig.camera_control.user_camera_locked() {
                         return;
                     }
                     let zoom_in = action == ControlAction::ZoomIn;
-                    if self.keys.modifiers().shift {
+                    if self.input.keys.modifiers().shift {
                         let flag = if zoom_in {
                             ACTION_ZOOM_IN
                         } else {
                             ACTION_ZOOM_OUT
                         };
                         let allowed = if !self.is_replay
-                            && !self.hud_state.paused
-                            && self.end_game.is_none()
+                            && !self.hud_sync.hud_state.paused
+                            && self.hud_sync.end_game.is_none()
                         {
                             self.sim.as_mut().is_none_or(|sim| {
                                 sim.handle_action_sniffing(&M3InputAction::with_actions(&[flag]))
@@ -1408,8 +1480,8 @@ impl M3WindowApp {
                             true
                         };
                         if allowed {
-                            self.scripted_camera_pan = None;
-                            self.observer.cycle_zoom_preset(zoom_in);
+                            self.camera_rig.scripted_camera_pan = None;
+                            self.camera_rig.observer.cycle_zoom_preset(zoom_in);
                         }
                     }
                 }
@@ -1423,15 +1495,15 @@ impl M3WindowApp {
                     if local_team >= 0
                         && let Some(snap) = self.latest_snapshot.as_ref()
                     {
-                        self.selected_unit_ids = snap
+                        self.input.selected_unit_ids = snap
                             .monsters
                             .iter()
                             .filter(|m| m.active && m.controllable && m.team_index == local_team)
                             .map(|m| m.monster_id)
                             .collect();
-                        self.selection_machine.stop_looking();
+                        self.input.selection_machine.stop_looking();
                         if let Some(sim) = self.sim.as_mut() {
-                            sim.set_selected_units(&self.selected_unit_ids);
+                            sim.set_selected_units(&self.input.selected_unit_ids);
                         }
                         self.sync_hud_from_snapshot();
                     }
@@ -1439,12 +1511,13 @@ impl M3WindowApp {
                 a if a.preset_index().is_some() => {
                     let idx = a.preset_index().unwrap();
                     let recall_held = self
+                        .input
                         .controls
-                        .is_held(ControlAction::RecallSetPreset, &self.keys)
-                        || self.keys.modifiers().alt;
-                    if self.unit_set_recording || self.keys.modifiers().ctrl {
+                        .is_held(ControlAction::RecallSetPreset, &self.input.keys)
+                        || self.input.keys.modifiers().alt;
+                    if self.input.unit_set_recording || self.input.keys.modifiers().ctrl {
                         self.handle_control_group(idx, true);
-                    } else if self.controls.options.alternate_preset_recall {
+                    } else if self.input.controls.options.alternate_preset_recall {
                         if recall_held {
                             self.select_formation_hotkey(idx as i16);
                         } else {
@@ -1465,20 +1538,20 @@ impl M3WindowApp {
                 KeyCode::F8 => self.apply_hud_action(M3HudAction::ToggleStatusBar),
                 KeyCode::Minus if !self.is_network_game() => self.adjust_speed(-1),
                 KeyCode::Equal if !self.is_network_game() => self.adjust_speed(1),
-                KeyCode::KeyA if self.keys.modifiers().ctrl && !self.is_replay => {
+                KeyCode::KeyA if self.input.keys.modifiers().ctrl && !self.is_replay => {
                     let local_team = self.local_team_index();
                     if local_team >= 0
                         && let Some(snap) = self.latest_snapshot.as_ref()
                     {
-                        self.selected_unit_ids = snap
+                        self.input.selected_unit_ids = snap
                             .monsters
                             .iter()
                             .filter(|m| m.active && m.controllable && m.team_index == local_team)
                             .map(|m| m.monster_id)
                             .collect();
-                        self.selection_machine.stop_looking();
+                        self.input.selection_machine.stop_looking();
                         if let Some(sim) = self.sim.as_mut() {
-                            sim.set_selected_units(&self.selected_unit_ids);
+                            sim.set_selected_units(&self.input.selected_unit_ids);
                         }
                         self.sync_hud_from_snapshot();
                     }
@@ -1490,9 +1563,9 @@ impl M3WindowApp {
 
     pub(super) fn poll_volume_adjustment(&mut self) {
         let now_ms = self.machine_clock.elapsed().as_millis() as u32;
-        let down = self.keys.is_down(crate::audio_out::VOLUME_DOWN_KEY);
-        let up = self.keys.is_down(crate::audio_out::VOLUME_UP_KEY);
-        let shift = self.keys.is_down(crate::controls::MythKey::SHIFT);
+        let down = self.input.keys.is_down(crate::audio_out::VOLUME_DOWN_KEY);
+        let up = self.input.keys.is_down(crate::audio_out::VOLUME_UP_KEY);
+        let shift = self.input.keys.is_down(crate::controls::MythKey::SHIFT);
         let current = self
             .audio_link
             .as_ref()
@@ -1519,7 +1592,7 @@ impl M3WindowApp {
         let next = (self.speed_index as isize + delta).clamp(1, max_idx as isize) as usize;
         if next != self.speed_index {
             self.speed_index = next;
-            let (title, value) = self.notification_strings.speed_notification(next);
+            let (title, value) = self.hud_sync.notification_strings.speed_notification(next);
             self.show_popup(title, Some(value), M3_POPUP_SPEED_HOLD_TICKS);
             self.sync_replay_theater_playback();
         }
@@ -1529,49 +1602,52 @@ impl M3WindowApp {
         if up == 0.0 {
             return;
         }
-        if let Some((x, y)) = self.mouse
+        if let Some((x, y)) = self.input.mouse
             && self.is_cursor_over_dialogue_history(x, y)
         {
             let step = if up > 0.0 { 2 } else { -2 };
             self.scroll_dialogue_history(step);
             return;
         }
-        let shift = self.keys.modifiers().shift;
+        let shift = self.input.keys.modifiers().shift;
         match self
+            .input
             .wheel
-            .notch(up > 0.0, shift, self.controls.options.mouse_wheel)
+            .notch(up > 0.0, shift, self.input.controls.options.mouse_wheel)
         {
             WheelEffect::ZoomPreset(zoom_in) => {
-                if self.camera_control.user_camera_locked() {
+                if self.camera_rig.camera_control.user_camera_locked() {
                     return;
                 }
-                self.scripted_camera_pan = None;
+                self.camera_rig.scripted_camera_pan = None;
                 let flag = if zoom_in {
                     ACTION_ZOOM_IN
                 } else {
                     ACTION_ZOOM_OUT
                 };
-                let allowed =
-                    if !self.is_replay && !self.hud_state.paused && self.end_game.is_none() {
-                        self.sim.as_mut().is_none_or(|sim| {
-                            sim.handle_action_sniffing(&M3InputAction::with_actions(&[flag]))
-                                .survives()
-                        })
-                    } else {
-                        true
-                    };
+                let allowed = if !self.is_replay
+                    && !self.hud_sync.hud_state.paused
+                    && self.hud_sync.end_game.is_none()
+                {
+                    self.sim.as_mut().is_none_or(|sim| {
+                        sim.handle_action_sniffing(&M3InputAction::with_actions(&[flag]))
+                            .survives()
+                    })
+                } else {
+                    true
+                };
                 if allowed {
-                    self.observer.cycle_zoom_preset(zoom_in);
+                    self.camera_rig.observer.cycle_zoom_preset(zoom_in);
                 }
             }
             WheelEffect::CyclePresets { up } => {
                 self.rotate_preset(!up);
             }
             WheelEffect::Hold => {
-                if self.camera_control.user_camera_locked() {
-                    self.wheel.clear();
+                if self.camera_rig.camera_control.user_camera_locked() {
+                    self.input.wheel.clear();
                 } else {
-                    self.scripted_camera_pan = None;
+                    self.camera_rig.scripted_camera_pan = None;
                 }
             }
             WheelEffect::None | WheelEffect::NotImplemented(_) => {}
@@ -1583,136 +1659,154 @@ impl M3WindowApp {
         let Some(snap) = self.latest_snapshot.as_ref() else {
             return;
         };
-        self.pick_bounds
+        self.hud_sync
+            .pick_bounds
             .ensure_for_monsters(&self.map.archive, &snap.monsters);
         let hovered = pick_monster_at_screen(
             &snap.monsters,
             &self.map.mesh.mesh,
-            &self.render_camera,
-            self.size,
+            &self.camera_rig.render_camera,
+            self.render_host.size,
             (x, y),
             4.0,
-            &self.pick_bounds,
+            &self.hud_sync.pick_bounds,
             local_team,
         )
         .map(|m| m.monster_id);
-        if hovered != self.hovered_monster_id {
-            self.hovered_monster_id = hovered;
+        if hovered != self.input.hovered_monster_id {
+            self.input.hovered_monster_id = hovered;
             self.sync_hud_from_snapshot();
         }
     }
 
     pub(super) fn poll_selection(&mut self) {
-        let clear = std::mem::take(&mut self.pending_clear_selection);
-        let action = self
-            .mouse_input
-            .poll(self.size, &self.keys, &self.controls, clear);
-        if self.is_replay || self.end_game.is_some() {
-            self.minimap_click_location = None;
-            self.minimap_order_drag = false;
-            self.hud_state.selection_box = None;
-            self.hud_state.formation_line = None;
-            self.ground_markers.clear_preview();
+        let clear = std::mem::take(&mut self.input.pending_clear_selection);
+        let action = self.input.mouse_input.poll(
+            self.render_host.size,
+            &self.input.keys,
+            &self.input.controls,
+            clear,
+        );
+        if self.is_replay || self.hud_sync.end_game.is_some() {
+            self.input.minimap_click_location = None;
+            self.input.minimap_order_drag = false;
+            self.hud_sync.hud_state.selection_box = None;
+            self.hud_sync.hud_state.formation_line = None;
+            self.hud_sync.ground_markers.clear_preview();
             return;
         }
-        let overhead_map_click = self.minimap_click_location.take().or_else(|| {
-            self.minimap_order_drag.then(|| {
+        let overhead_map_click = self.input.minimap_click_location.take().or_else(|| {
+            self.input.minimap_order_drag.then(|| {
                 self.minimap_drag_point_at(f32::from(action.cursor.0), f32::from(action.cursor.1))
             })?
         });
         let Some(snap) = self.latest_snapshot.as_ref() else {
             return;
         };
-        self.pick_bounds
+        self.hud_sync
+            .pick_bounds
             .ensure_for_monsters(&self.map.archive, &snap.monsters);
 
-        self.selection_machine.modern_mouse_controls = self.controls.options.modern_mouse_controls;
-        self.selection_machine.left_drag_bands = self.controls.options.left_click_doesnt_gesture;
-        self.selection_machine.right_click =
-            crate::app::input::right_click_mode(self.controls.options.right_click);
+        self.input.selection_machine.modern_mouse_controls =
+            self.input.controls.options.modern_mouse_controls;
+        self.input.selection_machine.left_drag_bands =
+            self.input.controls.options.left_click_doesnt_gesture;
+        self.input.selection_machine.right_click =
+            crate::app::input::right_click_mode(self.input.controls.options.right_click);
 
         let mut selection: Vec<u32> = self
+            .input
             .selected_unit_ids
             .iter()
             .filter_map(|&id| (id >= 0).then_some(id as u32))
             .collect();
 
         if self
+            .input
             .selection_machine
             .attack_ground_right_press(&action, &selection, false)
             == AttackGroundStep::Enter
         {
-            self.selection_machine.context.selection_mode = 2;
+            self.input.selection_machine.context.selection_mode = 2;
         } else if !action.flags.test(selection_input::LEFT_HELD)
             && !action.flags.test(selection_input::RIGHT_HELD)
         {
             match self
+                .input
                 .selection_machine
                 .attack_ground_key(&action, &selection, false)
             {
-                AttackGroundStep::Enter => self.selection_machine.context.selection_mode = 2,
-                AttackGroundStep::Refused => self.selection_machine.context.selection_mode = -1,
+                AttackGroundStep::Enter => self.input.selection_machine.context.selection_mode = 2,
+                AttackGroundStep::Refused => {
+                    self.input.selection_machine.context.selection_mode = -1
+                }
                 AttackGroundStep::None | AttackGroundStep::Exit => {
-                    if self.selection_machine.context.selection_mode == 2
-                        && self.selection_machine.attack_ground_countdown(&action)
+                    if self.input.selection_machine.context.selection_mode == 2
+                        && self
+                            .input
+                            .selection_machine
+                            .attack_ground_countdown(&action)
                             == AttackGroundStep::Exit
                     {
-                        self.selection_machine.context.selection_mode = -1;
+                        self.input.selection_machine.context.selection_mode = -1;
                     }
                 }
             }
         }
 
         let was_special_mode =
-            self.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL;
+            self.input.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL;
         let was_formation_mode =
-            self.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION;
+            self.input.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION;
         let local_team = self.view_team_index();
         let (outcome, picked_interactive) = {
             let mut world = M3SelectionWorld {
                 archive: &self.map.archive,
                 mesh: &self.map.mesh.mesh,
-                camera: &self.render_camera,
-                viewport: self.size,
+                camera: &self.camera_rig.render_camera,
+                viewport: self.render_host.size,
                 snap,
                 sim: self.sim.as_ref(),
-                pick_bounds: &mut self.pick_bounds,
+                pick_bounds: &mut self.hud_sync.pick_bounds,
                 selected: selection.clone(),
                 local_team,
                 overhead_map_click,
                 picked_interactive: None,
             };
             let outcome = self
+                .input
                 .selection_machine
                 .update(&action, &mut world, &mut selection);
             (outcome, world.picked_interactive)
         };
 
-        let had_selection = !self.selected_unit_ids.is_empty();
+        let had_selection = !self.input.selected_unit_ids.is_empty();
         let new_ids: Vec<i16> = selection.into_iter().map(|id| id as i16).collect();
-        let selection_changed = new_ids != self.selected_unit_ids;
-        self.selected_unit_ids = new_ids;
+        let selection_changed = new_ids != self.input.selected_unit_ids;
+        self.input.selected_unit_ids = new_ids;
         if selection_changed {
-            self.pending_waypoints.clear();
-            self.target_object_highlight = None;
+            self.input.pending_waypoints.clear();
+            self.hud_sync.target_object_highlight = None;
             if let Some(sim) = self.sim.as_mut() {
-                sim.set_selected_units(&self.selected_unit_ids);
-                if had_selection && self.selected_unit_ids.is_empty() && !clear {
+                sim.set_selected_units(&self.input.selected_unit_ids);
+                if had_selection && self.input.selected_unit_ids.is_empty() && !clear {
                     sim.handle_action_sniffing(&M3InputAction::with_actions(&[ACTION_DESELECT]));
                 }
             }
         }
 
-        self.hud_state.selection_box = self
+        self.hud_sync.hud_state.selection_box = self
+            .input
             .selection_machine
             .band_bounds()
             .map(|r| [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32]);
-        self.hud_state.formation_line = self.selection_machine.held_gesture().map(|(p0, p1)| {
-            (
-                [f32::from(p0.0), f32::from(p0.1)],
-                [f32::from(p1.0), f32::from(p1.1)],
-            )
-        });
+        self.hud_sync.hud_state.formation_line =
+            self.input.selection_machine.held_gesture().map(|(p0, p1)| {
+                (
+                    [f32::from(p0.0), f32::from(p0.1)],
+                    [f32::from(p1.0), f32::from(p1.1)],
+                )
+            });
 
         let unit_ids = self.commandable_selection();
         self.update_gesture_preview_markers(&unit_ids);
@@ -1720,17 +1814,17 @@ impl M3WindowApp {
             && !action.flags.test(selection_input::LEFT_PRESSED)
             && !action.flags.test(selection_input::RIGHT_HELD)
             && !action.flags.test(selection_input::RIGHT_PRESSED)
-            && !self.mouse_input.left
-            && !self.mouse_input.right
+            && !self.input.mouse_input.left
+            && !self.input.mouse_input.right
         {
-            self.minimap_order_drag = false;
+            self.input.minimap_order_drag = false;
         }
         let mut issued_order = false;
         match outcome {
             Outcome::PickUp {
                 index, identifier, ..
             } if !unit_ids.is_empty() => {
-                self.pending_waypoints.clear();
+                self.input.pending_waypoints.clear();
                 issued_order = true;
                 match picked_interactive {
                     Some(M3InteractiveObjectPick::Activate {
@@ -1764,30 +1858,30 @@ impl M3WindowApp {
                 add_waypoint,
             } if !unit_ids.is_empty() => {
                 if add_waypoint {
-                    if self.pending_waypoints.len() < 16 {
-                        self.pending_waypoints.push(point);
+                    if self.input.pending_waypoints.len() < 16 {
+                        self.input.pending_waypoints.push(point);
                     }
-                    self.ground_markers.spawn_timed(
+                    self.hud_sync.ground_markers.spawn_timed(
                         M3GroundMarkerKind::Waypoint,
                         [point.0, point.1],
-                        self.marker_tick,
+                        self.hud_sync.marker_tick,
                     );
                 } else {
                     issued_order = true;
                     let interactive = if !was_formation_mode
                         && facing.is_none()
-                        && self.pending_waypoints.is_empty()
+                        && self.input.pending_waypoints.is_empty()
                     {
                         self.sim.as_ref().and_then(|sim| {
                             pick_interactive_object_at_screen(
                                 sim,
                                 &self.map.archive,
                                 &self.map.mesh.mesh,
-                                &self.render_camera,
-                                self.size,
+                                &self.camera_rig.render_camera,
+                                self.render_host.size,
                                 (f32::from(action.cursor.0), f32::from(action.cursor.1)),
                                 &unit_ids,
-                                &mut self.pick_bounds,
+                                &mut self.hud_sync.pick_bounds,
                             )
                         })
                     } else {
@@ -1821,20 +1915,20 @@ impl M3WindowApp {
                             }
                         }
                         None => {
-                            self.target_object_highlight = None;
-                            let mut waypoints = std::mem::take(&mut self.pending_waypoints);
+                            self.hud_sync.target_object_highlight = None;
+                            let mut waypoints = std::mem::take(&mut self.input.pending_waypoints);
                             waypoints.push(point);
                             let marker_ids = unit_ids.clone();
                             if self.push_player_command(M3PlayerCommand::Move {
                                 unit_ids,
                                 waypoints,
-                                formation: self.active_formation,
+                                formation: self.input.active_formation,
                                 facing,
                             }) {
                                 self.spawn_move_ground_markers(
                                     &marker_ids,
                                     point,
-                                    self.active_formation,
+                                    self.input.active_formation,
                                     facing,
                                 );
                             }
@@ -1843,7 +1937,7 @@ impl M3WindowApp {
                 }
             }
             Outcome::Attack { target } if !unit_ids.is_empty() => {
-                self.pending_waypoints.clear();
+                self.input.pending_waypoints.clear();
                 issued_order = true;
                 let target_id = target as i16;
                 if was_special_mode {
@@ -1865,7 +1959,7 @@ impl M3WindowApp {
             } => {
                 let ids: Vec<i16> = attackers.into_iter().map(|id| id as i16).collect();
                 if !ids.is_empty() {
-                    self.pending_waypoints.clear();
+                    self.input.pending_waypoints.clear();
                     issued_order = true;
                     let target_id = target as i16;
                     self.push_player_command(M3PlayerCommand::Attack {
@@ -1875,7 +1969,7 @@ impl M3WindowApp {
                 }
             }
             Outcome::AttackGround { point, special } if !unit_ids.is_empty() => {
-                self.pending_waypoints.clear();
+                self.input.pending_waypoints.clear();
                 issued_order = true;
                 let z = self.terrain_fixed_z(point);
                 self.spawn_attack_ground_marker([point.0, point.1, z]);
@@ -1893,12 +1987,12 @@ impl M3WindowApp {
                         special: false,
                     });
                     if !action.flags.test(selection_input::ATTACK_GROUND_HELD) {
-                        self.selection_machine.context.selection_mode = -1;
+                        self.input.selection_machine.context.selection_mode = -1;
                     }
                 }
             }
             Outcome::AttackModel { point, special } if !unit_ids.is_empty() => {
-                self.pending_waypoints.clear();
+                self.input.pending_waypoints.clear();
                 issued_order = true;
                 self.spawn_attack_ground_marker([point.0, point.1, point.2]);
                 if special {
@@ -1915,7 +2009,7 @@ impl M3WindowApp {
                         special: false,
                     });
                     if !action.flags.test(selection_input::ATTACK_GROUND_HELD) {
-                        self.selection_machine.context.selection_mode = -1;
+                        self.input.selection_machine.context.selection_mode = -1;
                     }
                 }
             }
@@ -1923,19 +2017,19 @@ impl M3WindowApp {
                 facing: Some(angle),
             } if !unit_ids.is_empty() => {
                 if let Some(center) = self.selection_centroid() {
-                    self.pending_waypoints.clear();
+                    self.input.pending_waypoints.clear();
                     issued_order = true;
                     let marker_ids = unit_ids.clone();
                     if self.push_player_command(M3PlayerCommand::Move {
                         unit_ids,
                         waypoints: vec![center],
-                        formation: self.active_formation,
+                        formation: self.input.active_formation,
                         facing: Some(angle),
                     }) {
                         self.spawn_move_ground_markers(
                             &marker_ids,
                             center,
-                            self.active_formation,
+                            self.input.active_formation,
                             Some(angle),
                         );
                     }
@@ -1945,17 +2039,17 @@ impl M3WindowApp {
         }
 
         if was_special_mode
-            && (selection_changed || self.selected_unit_ids.is_empty() || issued_order)
+            && (selection_changed || self.input.selected_unit_ids.is_empty() || issued_order)
         {
             self.exit_special_targeting_mode();
         }
-        if was_formation_mode && (self.selected_unit_ids.is_empty() || issued_order) {
+        if was_formation_mode && (self.input.selected_unit_ids.is_empty() || issued_order) {
             self.exit_formation_mode();
         }
 
         if selection_changed {
-            if !issued_order && !self.selected_unit_ids.is_empty() {
-                let ids = self.selected_unit_ids.clone();
+            if !issued_order && !self.input.selected_unit_ids.is_empty() {
+                let ids = self.input.selected_unit_ids.clone();
                 self.emit_unit_voice(&ids, mandrake_tag::MonsterSoundType::SELECTION.0);
             }
             self.sync_hud_from_snapshot();

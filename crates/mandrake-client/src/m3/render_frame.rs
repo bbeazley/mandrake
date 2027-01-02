@@ -18,31 +18,31 @@ use super::scene::M3GpuScene;
 
 impl M3WindowApp {
     pub(super) fn set_os_cursor_visible(&mut self, visible: bool) {
-        let want_hidden = !visible && self.has_custom_cursor;
-        if self.os_cursor_hidden != want_hidden {
-            if let Some(window) = &self.window {
+        let want_hidden = !visible && self.render_host.has_custom_cursor;
+        if self.render_host.os_cursor_hidden != want_hidden {
+            if let Some(window) = &self.render_host.window {
                 window.set_cursor_visible(!want_hidden);
             }
-            self.os_cursor_hidden = want_hidden;
+            self.render_host.os_cursor_hidden = want_hidden;
         }
     }
 
     pub(super) fn confined_cursor_on_leave(&self, is_fullscreen: bool) -> Option<(f64, f64)> {
         if !is_fullscreen
-            || !self.controls.options.confine_cursor
-            || !self.focused
-            || self.dev_console.is_open()
-            || self.suppress_hud_cursor
+            || !self.input.controls.options.confine_cursor
+            || !self.render_host.focused
+            || self.render_host.dev_console.is_open()
+            || self.render_host.suppress_hud_cursor
             || self.pending_menu_overlay.is_some()
         {
             return None;
         }
-        let pos = self.mouse?;
-        crate::app::input::confined_cursor_target(pos, self.size)
+        let pos = self.input.mouse?;
+        crate::app::input::confined_cursor_target(pos, self.render_host.size)
     }
 
     pub(super) fn keep_cursor_in_window(&mut self) -> bool {
-        let Some(window) = self.window.clone() else {
+        let Some(window) = self.render_host.window.clone() else {
             return false;
         };
         let is_fullscreen = crate::app::shell::is_window_fullscreen(&window);
@@ -55,86 +55,90 @@ impl M3WindowApp {
         {
             return false;
         }
-        self.mouse = Some((x as f32, y as f32));
-        self.mouse_input.cursor = (x.floor() as i32, y.floor() as i32);
+        self.input.mouse = Some((x as f32, y as f32));
+        self.input.mouse_input.cursor = (x.floor() as i32, y.floor() as i32);
         self.set_os_cursor_visible(false);
         true
     }
 
     pub(super) fn active_cursor_kind(&self) -> M3CursorKind {
-        if self.middle_drag_last.is_some()
-            || matches!(self.right_orbit_drag, Some(M3RightOrbitDrag::Active { .. }))
+        if self.input.middle_drag_last.is_some()
+            || matches!(
+                self.input.right_orbit_drag,
+                Some(M3RightOrbitDrag::Active { .. })
+            )
         {
             return M3CursorKind::Hand;
         }
-        if let Some((x, y)) = self.mouse
-            && !self.dev_console.is_open()
-            && self.size.0 > 0
-            && self.size.1 > 0
+        if let Some((x, y)) = self.input.mouse
+            && !self.render_host.dev_console.is_open()
+            && self.render_host.size.0 > 0
+            && self.render_host.size.1 > 0
         {
             let edge = controls::edge_scroll_axes(
                 x,
                 y,
-                self.size.0 as f32,
-                self.size.1 as f32,
-                &self.controls.options,
+                self.render_host.size.0 as f32,
+                self.render_host.size.1 as f32,
+                &self.input.controls.options,
             );
             if axes_nonzero(edge) {
                 return M3CursorKind::Scroll;
             }
         }
-        if !self.is_replay && self.end_game.is_none() {
-            let mode = self.selection_machine.context.selection_mode;
+        if !self.is_replay && self.hud_sync.end_game.is_none() {
+            let mode = self.input.selection_machine.context.selection_mode;
             if mode == SELECTION_MODE_SPECIAL || mode == SELECTION_MODE_ATTACK_GROUND {
                 return M3CursorKind::Attack;
             }
             let local_team = self.view_team_index();
             if local_team >= 0
-                && !self.selection_machine.looking()
-                && !self.selected_unit_ids.is_empty()
-                && let Some(hovered_id) = self.hovered_monster_id
+                && !self.input.selection_machine.looking()
+                && !self.input.selected_unit_ids.is_empty()
+                && let Some(hovered_id) = self.input.hovered_monster_id
                 && let Some(snap) = self.latest_snapshot.as_ref()
                 && snap.monsters.iter().any(|m| {
                     m.active
                         && m.monster_id == hovered_id
-                        && !self.hud_state.is_allied_with_local(m.team_index)
+                        && !self.hud_sync.hud_state.is_allied_with_local(m.team_index)
                         && !m.is_ambient
                 })
             {
                 return M3CursorKind::Attack;
             }
         }
-        if self.hud_state.minimap_pen_active {
+        if self.hud_sync.hud_state.minimap_pen_active {
             return M3CursorKind::Hand;
         }
         M3CursorKind::Default
     }
 
     pub(super) fn sync_hud_cursor(&mut self) {
-        self.hud_state.cursor = if self.suppress_hud_cursor || self.dev_console.is_open() {
-            None
-        } else {
-            self.mouse.map(|pos| M3HudCursor {
-                pos,
-                kind: self.active_cursor_kind(),
-            })
-        };
+        self.hud_sync.hud_state.cursor =
+            if self.render_host.suppress_hud_cursor || self.render_host.dev_console.is_open() {
+                None
+            } else {
+                self.input.mouse.map(|pos| M3HudCursor {
+                    pos,
+                    kind: self.active_cursor_kind(),
+                })
+            };
     }
 
     pub(super) fn cancel_active_mouse_input(&mut self) {
-        self.middle_drag_last = None;
-        self.right_orbit_drag = None;
-        self.minimap_click_location = None;
-        self.minimap_order_drag = false;
-        self.mouse_input.clear_buttons();
-        self.hud_left_down = false;
+        self.input.middle_drag_last = None;
+        self.input.right_orbit_drag = None;
+        self.input.minimap_click_location = None;
+        self.input.minimap_order_drag = false;
+        self.input.mouse_input.clear_buttons();
+        self.input.hud_left_down = false;
         let _ = self.replay_hud_on_left_up();
-        self.pending_clear_selection = false;
-        self.hud_state.selection_box = None;
-        self.hud_state.formation_line = None;
-        self.ground_markers.clear_preview();
-        self.hovered_monster_id = None;
-        if let Some(scene) = self.scene.as_mut() {
+        self.input.pending_clear_selection = false;
+        self.hud_sync.hud_state.selection_box = None;
+        self.hud_sync.hud_state.formation_line = None;
+        self.hud_sync.ground_markers.clear_preview();
+        self.input.hovered_monster_id = None;
+        if let Some(scene) = self.render_host.scene.as_mut() {
             scene.hud.cancel_input();
         }
     }
@@ -146,25 +150,25 @@ impl GameScene for M3WindowApp {
     }
 
     fn hides_system_cursor(&self) -> bool {
-        self.has_custom_cursor && !self.dev_console.is_open()
+        self.render_host.has_custom_cursor && !self.render_host.dev_console.is_open()
     }
 
     fn dev_console_open(&self) -> bool {
-        self.dev_console.is_open()
+        self.render_host.dev_console.is_open()
     }
 
     fn on_window(&mut self, _host: &ShellHost, window: &std::sync::Arc<winit::window::Window>) {
-        self.window = Some(std::sync::Arc::clone(window));
+        self.render_host.window = Some(std::sync::Arc::clone(window));
         if self.hides_system_cursor() {
             window.set_cursor_visible(false);
-            self.os_cursor_hidden = true;
+            self.render_host.os_cursor_hidden = true;
         }
     }
 
     fn finish(&mut self) {
         self.set_os_cursor_visible(true);
         self.audio.stop_all();
-        if let Some(rm) = self.ragdolls.as_mut() {
+        if let Some(rm) = self.render_host.ragdolls.as_mut() {
             rm.clear();
         }
         if let Some(net) = self.net.take() {
@@ -192,10 +196,10 @@ impl GameScene for M3WindowApp {
 
     fn release_gpu(&mut self) -> bool {
         self.set_os_cursor_visible(true);
-        self.window = None;
-        self.scene = None;
-        self.depth = None;
-        self.scene_scale = None;
+        self.render_host.window = None;
+        self.render_host.scene = None;
+        self.render_host.depth = None;
+        self.render_host.scene_scale = None;
         true
     }
 }
@@ -216,8 +220,8 @@ impl FrameScene for M3WindowApp {
     }
 
     fn window_event(&mut self, event: &WindowEvent, size: (u32, u32)) {
-        self.size = size;
-        let console_open = self.dev_console.is_open();
+        self.render_host.size = size;
+        let console_open = self.render_host.dev_console.is_open();
         match event {
             WindowEvent::CursorEntered { .. } => {
                 self.set_os_cursor_visible(console_open);
@@ -225,23 +229,27 @@ impl FrameScene for M3WindowApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.set_os_cursor_visible(console_open);
                 let (x, y) = (position.x as f32, position.y as f32);
-                self.mouse = Some((x, y));
-                self.mouse_input.cursor = (position.x.floor() as i32, position.y.floor() as i32);
+                self.input.mouse = Some((x, y));
+                self.input.mouse_input.cursor =
+                    (position.x.floor() as i32, position.y.floor() as i32);
                 if console_open {
                     return;
                 }
-                if self.middle_drag_last.is_some() {
+                if self.input.middle_drag_last.is_some() {
                     self.middle_mouse_drag(x, y);
-                } else if self.right_orbit_drag.is_some() {
+                } else if self.input.right_orbit_drag.is_some() {
                     self.right_mouse_drag(x, y);
                 } else if self.replay_hud_on_move(x, y, size) {
                 } else {
                     let ui = self.ui_for_size(size);
-                    if let Some(scene) = self.scene.as_mut() {
-                        let action = scene.hud.on_mouse_move(x, y, ui, &self.hud_state);
+                    if let Some(scene) = self.render_host.scene.as_mut() {
+                        let action = scene.hud.on_mouse_move(x, y, ui, &self.hud_sync.hud_state);
                         self.apply_hud_action(action);
                     }
-                    if !self.mouse_input.left && !self.mouse_input.right && !self.hud_left_down {
+                    if !self.input.mouse_input.left
+                        && !self.input.mouse_input.right
+                        && !self.input.hud_left_down
+                    {
                         self.update_hover(x, y);
                     }
                 }
@@ -256,58 +264,59 @@ impl FrameScene for M3WindowApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                if let Some((x, y)) = self.mouse {
+                if let Some((x, y)) = self.input.mouse {
                     let ui = self.ui_for_size(size);
                     let pressed = *state == ElementState::Pressed;
                     if pressed {
                         if self.replay_hud_on_left_down(x, y, size) {
                             return;
                         }
-                        let option = self.keys.is_down(crate::controls::MythKey::OPTION);
+                        let option = self.input.keys.is_down(crate::controls::MythKey::OPTION);
                         if self.can_issue_minimap_left_order(option)
                             && self.is_cursor_over_minimap(x, y)
                         {
                             if let Some(point) = self.minimap_order_point_at(x, y) {
-                                self.minimap_click_location = Some(point);
-                                self.minimap_order_drag = true;
-                                self.mouse_input.press(true);
+                                self.input.minimap_click_location = Some(point);
+                                self.input.minimap_order_drag = true;
+                                self.input.mouse_input.press(true);
                             }
                             return;
                         }
-                        let hud_action = if let Some(scene) = self.scene.as_mut() {
-                            scene.hud.on_mouse_down(x, y, ui, &self.hud_state)
+                        let hud_action = if let Some(scene) = self.render_host.scene.as_mut() {
+                            scene.hud.on_mouse_down(x, y, ui, &self.hud_sync.hud_state)
                         } else {
                             let layout = self.fallback_hud_layout(ui);
                             let (lx, ly) = ui.to_logical(x, y);
                             layout.hit_test(
                                 lx as f32,
                                 ly as f32,
-                                self.hud_state.overhead_map_visible,
-                                self.hud_state.status_bar_visible,
+                                self.hud_sync.hud_state.overhead_map_visible,
+                                self.hud_sync.hud_state.status_bar_visible,
                                 self.map.mesh.mesh.cell_width,
                                 self.map.mesh.mesh.cell_height,
                             )
                         };
                         if hud_action != M3HudAction::None {
-                            self.hud_left_down = true;
+                            self.input.hud_left_down = true;
                             self.apply_hud_action(hud_action);
                         } else {
-                            self.mouse_input.press(true);
+                            self.input.mouse_input.press(true);
                         }
                     } else if self.replay_hud_on_left_up() {
-                    } else if self.hud_left_down {
-                        self.hud_left_down = false;
-                        if let Some(scene) = self.scene.as_mut() {
-                            let hud_action = scene.hud.on_mouse_up(x, y, ui, &self.hud_state);
+                    } else if self.input.hud_left_down {
+                        self.input.hud_left_down = false;
+                        if let Some(scene) = self.render_host.scene.as_mut() {
+                            let hud_action =
+                                scene.hud.on_mouse_up(x, y, ui, &self.hud_sync.hud_state);
                             self.apply_hud_action(hud_action);
                         }
                     } else {
-                        self.mouse_input.release(true);
+                        self.input.mouse_input.release(true);
                     }
                 } else if *state == ElementState::Released {
                     let _ = self.replay_hud_on_left_up();
-                    self.hud_left_down = false;
-                    self.mouse_input.release(true);
+                    self.input.hud_left_down = false;
+                    self.input.mouse_input.release(true);
                 }
             }
             WindowEvent::MouseInput {
@@ -317,6 +326,7 @@ impl FrameScene for M3WindowApp {
             } => match state {
                 ElementState::Pressed => {
                     if self
+                        .input
                         .mouse
                         .is_some_and(|(x, y)| self.replay_hud_contains(x, y, size))
                     {
@@ -332,10 +342,10 @@ impl FrameScene for M3WindowApp {
                 ..
             } => match state {
                 ElementState::Pressed => {
-                    self.middle_drag_last = self.mouse;
+                    self.input.middle_drag_last = self.input.mouse;
                 }
                 ElementState::Released => {
-                    self.middle_drag_last = None;
+                    self.input.middle_drag_last = None;
                 }
             },
             WindowEvent::CursorLeft { .. } => {
@@ -343,43 +353,43 @@ impl FrameScene for M3WindowApp {
                     return;
                 }
                 self.set_os_cursor_visible(true);
-                self.mouse = None;
-                self.middle_drag_last = None;
-                self.right_orbit_drag = None;
+                self.input.mouse = None;
+                self.input.middle_drag_last = None;
+                self.input.right_orbit_drag = None;
                 let _ = self.replay_hud_on_left_up();
             }
             WindowEvent::Focused(true) => {
-                self.focused = true;
+                self.render_host.focused = true;
             }
             WindowEvent::Focused(false) => {
-                self.focused = false;
+                self.render_host.focused = false;
                 self.set_os_cursor_visible(true);
-                self.mouse = None;
-                self.middle_drag_last = None;
-                self.right_orbit_drag = None;
-                self.minimap_click_location = None;
-                self.minimap_order_drag = false;
-                self.pending_waypoints.clear();
-                self.last_formation_press = None;
-                self.keys = HeldKeys::default();
+                self.input.mouse = None;
+                self.input.middle_drag_last = None;
+                self.input.right_orbit_drag = None;
+                self.input.minimap_click_location = None;
+                self.input.minimap_order_drag = false;
+                self.input.pending_waypoints.clear();
+                self.input.last_formation_press = None;
+                self.input.keys = HeldKeys::default();
                 self.volume_adjust.reset();
                 self.update_dialogue_history_open(None);
-                self.wheel.clear();
-                self.wheel_notches.clear();
-                self.observer.stop();
-                self.mouse_input.clear_buttons();
-                self.hud_left_down = false;
+                self.input.wheel.clear();
+                self.input.wheel_notches.clear();
+                self.camera_rig.observer.stop();
+                self.input.mouse_input.clear_buttons();
+                self.input.hud_left_down = false;
                 let _ = self.replay_hud_on_left_up();
-                self.pending_clear_selection = false;
-                self.hud_state.selection_box = None;
-                self.hud_state.formation_line = None;
-                self.ground_markers.clear_preview();
-                if let Some(scene) = self.scene.as_mut() {
+                self.input.pending_clear_selection = false;
+                self.hud_sync.hud_state.selection_box = None;
+                self.hud_sync.hud_state.formation_line = None;
+                self.hud_sync.ground_markers.clear_preview();
+                if let Some(scene) = self.render_host.scene.as_mut() {
                     scene.hud.cancel_input();
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.winit_modifiers = modifiers.state();
+                self.input.winit_modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if self.handle_dev_console_key(event) {
@@ -395,19 +405,19 @@ impl FrameScene for M3WindowApp {
                 }
                 let mapped = crate::app::input::myth_key_for_event(
                     event,
-                    self.controls.options.system_keyboard_layout,
+                    self.input.controls.options.system_keyboard_layout,
                 );
                 self.handle_key_input_with(code, mapped, event.state, event.repeat);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.dev_console.is_open() {
-                    let notches = self.wheel_notches.push(*delta);
+                if self.render_host.dev_console.is_open() {
+                    let notches = self.input.wheel_notches.push(*delta);
                     if notches != 0 {
-                        self.dev_console.handle_mouse_wheel(notches);
+                        self.render_host.dev_console.handle_mouse_wheel(notches);
                     }
                     return;
                 }
-                let notches = self.wheel_notches.push(*delta);
+                let notches = self.input.wheel_notches.push(*delta);
                 if notches != 0 {
                     let up = if notches > 0 { 1.0 } else { -1.0 };
                     for _ in 0..notches.unsigned_abs() {
@@ -420,25 +430,29 @@ impl FrameScene for M3WindowApp {
     }
 
     fn frame(&mut self, frame: SceneFrame<'_>) {
-        self.size = frame.size;
-        self.ui = frame.ui;
+        self.render_host.size = frame.size;
+        self.render_host.ui = frame.ui;
         let now = Instant::now();
-        self.frame_timing.record(now);
+        self.render_host.frame_timing.record(now);
         let frame_start = now;
         self.tick_to(now);
         self.poll_volume_adjustment();
-        if self.entry_fade.is_some_and(|f| f.is_done(now)) {
-            self.entry_fade = None;
+        if self.hud_sync.entry_fade.is_some_and(|f| f.is_done(now)) {
+            self.hud_sync.entry_fade = None;
         }
         let wall_dt = now
-            .saturating_duration_since(self.last_ragdoll_frame)
+            .saturating_duration_since(self.render_host.last_ragdoll_frame)
             .as_secs_f32();
-        self.last_ragdoll_frame = now;
-        if let Some(rm) = self.ragdolls.as_mut()
+        self.render_host.last_ragdoll_frame = now;
+        if let Some(rm) = self.render_host.ragdolls.as_mut()
             && let Some(snap) = self.latest_snapshot.as_ref()
         {
-            let sim_dt = if self.hud_state.paused
-                || self.end_game.as_ref().is_some_and(M3EndGame::is_fading)
+            let sim_dt = if self.hud_sync.hud_state.paused
+                || self
+                    .hud_sync
+                    .end_game
+                    .as_ref()
+                    .is_some_and(M3EndGame::is_fading)
             {
                 0.0
             } else {
@@ -463,7 +477,7 @@ impl FrameScene for M3WindowApp {
         let show_all_status_bars = self.show_all_status_bars();
         let _render_phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::M3Render);
         let scene_scale = mandrake_render::SceneScaleTarget::ensure(
-            &mut self.scene_scale,
+            &mut self.render_host.scene_scale,
             frame.device,
             frame.size,
             self.args.resolution_scale,
@@ -473,15 +487,20 @@ impl FrameScene for M3WindowApp {
         let depth = match scene_scale {
             Some(scaled) => scaled.depth_view(),
             None => {
-                if self.depth.as_ref().is_none_or(|(s, _)| *s != frame.size) {
+                if self
+                    .render_host
+                    .depth
+                    .as_ref()
+                    .is_none_or(|(s, _)| *s != frame.size)
+                {
                     let view = crate::render_passes::create_depth_view(
                         frame.device,
                         frame.size.0,
                         frame.size.1,
                     );
-                    self.depth = Some((frame.size, view));
+                    self.render_host.depth = Some((frame.size, view));
                 }
-                let Some((_, depth)) = self.depth.as_ref() else {
+                let Some((_, depth)) = self.render_host.depth.as_ref() else {
                     return;
                 };
                 depth
@@ -490,7 +509,7 @@ impl FrameScene for M3WindowApp {
 
         let map = &self.map;
         let live_sim = self.sim.is_some();
-        let scene = self.scene.get_or_insert_with(|| {
+        let scene = self.render_host.scene.get_or_insert_with(|| {
             let mut built = M3GpuScene::new_with_streaming(
                 frame.device,
                 frame.queue,
@@ -511,7 +530,7 @@ impl FrameScene for M3WindowApp {
             built.set_point_light_shadows_enabled(
                 self.args.lighting != Some(crate::args::Lighting::Off),
             );
-            built.set_ao_config(self.ao_config);
+            built.set_ao_config(self.render_host.ao_config);
             if let Some(sim) = self.sim.as_ref() {
                 if built.streamer.is_enabled() {
                     built.prewarm_sim_assets_streaming(map, sim, frame.device, frame.queue);
@@ -519,7 +538,7 @@ impl FrameScene for M3WindowApp {
                     built.prewarm_sim_assets(map, sim, frame.device, frame.queue);
                 }
             }
-            if let Some(rm) = self.ragdolls.as_mut() {
+            if let Some(rm) = self.render_host.ragdolls.as_mut() {
                 built.sync_shared_skmds_to_ragdolls(rm);
             }
             let active_units = self
@@ -545,7 +564,7 @@ impl FrameScene for M3WindowApp {
             built
         });
 
-        if let Some(enhanced) = self.pending_enhanced_fire.take() {
+        if let Some(enhanced) = self.render_host.pending_enhanced_fire.take() {
             scene.set_enhanced_fire(frame.device, frame.queue, &self.map.archive, enhanced);
         }
 
@@ -565,27 +584,29 @@ impl FrameScene for M3WindowApp {
             self.pending_ground_stains.clear();
         }
         if let Some(snap) = self.latest_snapshot.as_ref() {
-            self.hud_units_cache.sync(
-                &mut self.hud_state,
+            self.hud_sync.hud_units_cache.sync(
+                &mut self.hud_sync.hud_state,
                 &self.map.mesh.mesh,
                 self.snapshot_rev,
                 self.prev_snapshot.as_ref(),
                 snap,
                 self.render_alpha,
-                &self.selected_unit_ids,
-                &mut self.selected_set_scratch,
-                self.hovered_monster_id,
+                &self.input.selected_unit_ids,
+                &mut self.input.selected_set_scratch,
+                self.input.hovered_monster_id,
                 show_all_status_bars,
             );
         }
-        self.ground_markers
-            .fill_active_markers(self.marker_tick, &mut self.ground_markers_scratch);
-        let saved_fade = self.hud_state.fade;
-        let entry_alpha = self.entry_fade.map_or(0.0, |f| f.alpha(now));
-        self.hud_state.fade = compose_entry_fade(saved_fade, entry_alpha);
+        self.hud_sync.ground_markers.fill_active_markers(
+            self.hud_sync.marker_tick,
+            &mut self.hud_sync.ground_markers_scratch,
+        );
+        let saved_fade = self.hud_sync.hud_state.fade;
+        let entry_alpha = self.hud_sync.entry_fade.map_or(0.0, |f| f.alpha(now));
+        self.hud_sync.hud_state.fade = compose_entry_fade(saved_fade, entry_alpha);
         scene.set_target_object_highlight(target_object_ring);
         scene.set_show_all_status_bars(show_all_status_bars);
-        scene.set_ao_config(self.ao_config);
+        scene.set_ao_config(self.render_host.ao_config);
         let replay_hud = self
             .is_replay
             .then(|| {
@@ -604,43 +625,48 @@ impl FrameScene for M3WindowApp {
             self.machine_clock.elapsed().as_millis() as u64,
         );
         let dev_console = self
+            .render_host
             .dev_console
             .is_open()
-            .then_some((&self.dev_console, console_cursor));
+            .then_some((&self.render_host.dev_console, console_cursor));
         if frame.flush_streaming {
             scene.drain_streaming_sync(frame.device, frame.queue);
         } else {
             scene.pump_streaming(frame.device, frame.queue);
         }
-        scene.render_scaled_with_replay_hud(
-            frame.device,
-            frame.queue,
-            frame.encoder,
-            frame.color,
-            frame.interface,
+        scene.render_scaled(super::scene::M3FrameRenderParams {
+            device: frame.device,
+            queue: frame.queue,
+            encoder: frame.encoder,
+            color: frame.color,
+            interface: frame.interface,
             depth,
             scene_scale,
-            frame.ui,
-            self.ui_filter,
-            &self.render_camera,
-            &self.map,
-            self.latest_snapshot.as_ref(),
-            self.prev_snapshot.as_ref(),
-            self.render_alpha,
-            &self.hud_state,
-            &self.ground_markers_scratch,
-            self.sim_tick,
-            self.ragdolls.as_mut(),
+            ui: frame.ui,
+            ui_filter: self.render_host.ui_filter,
+            camera: &self.camera_rig.render_camera,
+            map: &self.map,
+            snapshot: self.latest_snapshot.as_ref(),
+            prev_snapshot: self.prev_snapshot.as_ref(),
+            alpha: self.render_alpha,
+            hud_state: &self.hud_sync.hud_state,
+            ground_markers: &self.hud_sync.ground_markers_scratch,
+            sim_tick: self.sim_tick,
+            ragdolls: self.render_host.ragdolls.as_mut(),
             replay_hud,
             dev_console,
-        );
-        self.hud_state.fade = saved_fade;
-        if let Some(entry_fade) = &mut self.entry_fade {
+        });
+        self.hud_sync.hud_state.fade = saved_fade;
+        if let Some(entry_fade) = &mut self.hud_sync.entry_fade {
             entry_fade.mark_first_frame_drawn(Instant::now());
         }
-        if let Some(budget) = self.frame_budget.as_mut() {
+        if let Some(budget) = self.render_host.frame_budget.as_mut() {
             let elapsed_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-            let ragdoll_stats = self.ragdolls.as_ref().map(M3RagdollManager::last_stats);
+            let ragdoll_stats = self
+                .render_host
+                .ragdolls
+                .as_ref()
+                .map(M3RagdollManager::last_stats);
             if budget.record(Instant::now(), elapsed_ms, ragdoll_stats) {
                 self.exit = true;
             }
@@ -652,16 +678,17 @@ impl FrameScene for M3WindowApp {
     }
 
     fn submitted(&mut self, submit_ms: f32, present_ms: f32) {
-        if let Some(budget) = self.frame_budget.as_mut() {
+        if let Some(budget) = self.render_host.frame_budget.as_mut() {
             budget.record_submit(submit_ms, present_ms);
         }
     }
 
     fn shot_info(&self, size: (u32, u32)) -> crate::screenshot::ShotInfo {
         let o = self
+            .camera_rig
             .camera_control
-            .observer(&self.observer, self.camera_frame());
-        let c = &self.render_camera;
+            .observer(&self.camera_rig.observer, self.camera_frame());
+        let c = &self.camera_rig.render_camera;
         crate::screenshot::ShotInfo {
             film: self.args.replay.clone(),
             mesh: self.map.mesh_name.clone(),
@@ -673,6 +700,7 @@ impl FrameScene for M3WindowApp {
             ),
             tick: self.sim_tick,
             subtitle: self
+                .hud_sync
                 .hud_state
                 .subtitle
                 .as_ref()
@@ -688,8 +716,9 @@ impl FrameScene for M3WindowApp {
                 c.pitch,
             ],
             game_speed: GAME_SPEEDS[self.speed_index],
-            paused: self.hud_state.paused,
+            paused: self.hud_sync.hud_state.paused,
             selection: self
+                .input
                 .selected_unit_ids
                 .iter()
                 .map(|&id| id.max(0) as u32)
@@ -699,10 +728,10 @@ impl FrameScene for M3WindowApp {
             fog: self.args.fog.unwrap_or(crate::args::Fog::Engine),
             fog_seconds: 0.0,
             reflection_soft_edge: false,
-            hover: self.mouse,
-            caps_lock: self.caps_lock_key.is_down(),
-            overhead_map: self.hud_state.overhead_map_visible,
-            ui_scale: crate::screenshot::ShotInfo::ui_scale_name(self.ui),
+            hover: self.input.mouse,
+            caps_lock: self.input.caps_lock_key.is_down(),
+            overhead_map: self.hud_sync.hud_state.overhead_map_visible,
+            ui_scale: crate::screenshot::ShotInfo::ui_scale_name(self.render_host.ui),
             argv: std::env::args().collect(),
             cwd: std::env::current_dir().ok(),
         }
@@ -728,7 +757,7 @@ impl FrameScene for M3WindowApp {
     }
 
     fn current_camera(&self) -> Option<[f32; 6]> {
-        let c = &self.camera;
+        let c = &self.camera_rig.camera;
         Some([
             c.target[0],
             c.target[1],
@@ -740,10 +769,10 @@ impl FrameScene for M3WindowApp {
     }
 
     fn take_fps_cap_override(&mut self) -> Option<crate::app::fps_cap::FpsCap> {
-        self.fps_cap_override.take()
+        self.render_host.fps_cap_override.take()
     }
 
     fn take_ui_zoom_override(&mut self) -> Option<u16> {
-        self.ui_zoom_override.take()
+        self.render_host.ui_zoom_override.take()
     }
 }
