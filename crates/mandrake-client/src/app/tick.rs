@@ -695,6 +695,7 @@ impl ClientApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn run_spectator_tick_bodies(&mut self, polls: u32) -> i32 {
+        self.sim.local_commands.clear();
         let Some(steps) = self.spectator.as_ref().map(|s| s.ticks_to_advance(polls)) else {
             return 0;
         };
@@ -716,6 +717,7 @@ impl ClientApp {
             } else {
                 self.game_tick();
             }
+            self.sim.local_commands.clear();
             ran += 1;
             if let Some(spectator) = self.spectator.as_mut() {
                 spectator.note_sim_tick(self.sim.current_tick);

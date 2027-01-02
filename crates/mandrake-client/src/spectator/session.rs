@@ -272,6 +272,18 @@ impl SpectatorSession {
         self.client.shutdown();
     }
 
+    pub(crate) fn fail_transition(&mut self, reason: String) {
+        self.pending_match_start = None;
+        self.pending_commands.clear();
+        self.active_match_id = None;
+        self.horizon_received = false;
+        self.horizon_tick = 0;
+        self.forwarded_horizon = 0;
+        self.match_ended_at = None;
+        self.phase = SpectatorPhase::Disconnected(reason);
+        self.client.shutdown();
+    }
+
     fn handle_message(&mut self, msg: SpectatorMessage, now: Instant) {
         match msg {
             SpectatorMessage::LobbyStatus {

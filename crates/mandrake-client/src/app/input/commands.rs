@@ -323,36 +323,62 @@ impl ClientApp {
                         .clear_press(&self.sim.engine, &selection, look);
                 self.preset_effects(effects);
             }
-            ControlAction::StopUnits => self.bar_action(
-                command_bar::BarAction::General(command_bar::GENERAL_STOP),
-                shift,
-            ),
-            ControlAction::ScatterUnits | ControlAction::RetreatUnits => self.bar_action(
-                command_bar::BarAction::General(command_bar::GENERAL_SCATTER),
-                shift,
-            ),
-            ControlAction::SpecialAbility => {
-                self.bar_action(command_bar::BarAction::Special, shift)
+            ControlAction::StopUnits => {
+                if !self.is_observer_readonly() {
+                    self.bar_action(
+                        command_bar::BarAction::General(command_bar::GENERAL_STOP),
+                        shift,
+                    );
+                }
             }
-            ControlAction::Taunt => self.bar_action(
-                command_bar::BarAction::General(command_bar::GENERAL_TAUNT),
-                shift,
-            ),
+            ControlAction::ScatterUnits | ControlAction::RetreatUnits => {
+                if !self.is_observer_readonly() {
+                    self.bar_action(
+                        command_bar::BarAction::General(command_bar::GENERAL_SCATTER),
+                        shift,
+                    );
+                }
+            }
+            ControlAction::SpecialAbility => {
+                if !self.is_observer_readonly() {
+                    self.bar_action(command_bar::BarAction::Special, shift);
+                }
+            }
+            ControlAction::Taunt => {
+                if !self.is_observer_readonly() {
+                    self.bar_action(
+                        command_bar::BarAction::General(command_bar::GENERAL_TAUNT),
+                        shift,
+                    );
+                }
+            }
             ControlAction::ChatMessage => {
-                let shift = shift || self.held_keys.modifiers().shift;
-                self.bar_action(command_bar::BarAction::Whisper, shift);
+                if !self.is_observer_readonly() {
+                    let shift = shift || self.held_keys.modifiers().shift;
+                    self.bar_action(command_bar::BarAction::Whisper, shift);
+                }
             }
             ControlAction::DisplayChat => {}
-            ControlAction::DetachUnits => self.detach_press(),
-            ControlAction::FormBreakAlliance => {
-                self.bar_action(command_bar::BarAction::Ally, shift)
+            ControlAction::DetachUnits => {
+                if !self.is_observer_readonly() {
+                    self.detach_press();
+                }
             }
-            ControlAction::Inventory => self.inventory_press(),
+            ControlAction::FormBreakAlliance => {
+                if !self.is_observer_readonly() {
+                    self.bar_action(command_bar::BarAction::Ally, shift);
+                }
+            }
+            ControlAction::Inventory => {
+                if !self.is_observer_readonly() {
+                    self.inventory_press();
+                }
+            }
             other => {
                 if let Some(number) = other.preset_index() {
                     if self.is_spectator() && number < 9 {
                         self.focus_spectator_team_slot(number);
-                    } else {
+                    } else if !self.is_observer_readonly() {
                         self.number_press(number, shift);
                     }
                 } else {
@@ -390,7 +416,7 @@ impl ClientApp {
             mouse_busy: false,
             selection_empty: self.selected_unit_ids.is_empty(),
             look: self.selection_machine.looking(),
-            replay: (self.sim.engine.mode == 0),
+            replay: self.is_observer_readonly() || self.sim.engine.mode == 0,
         }
     }
 
@@ -440,7 +466,11 @@ impl ClientApp {
                 E::Formation {
                     formation,
                     in_place,
-                } => self.bar_action(command_bar::BarAction::Formation(formation), in_place),
+                } => {
+                    if !self.is_observer_readonly() {
+                        self.bar_action(command_bar::BarAction::Formation(formation), in_place);
+                    }
+                }
                 E::Recall { preset, toggle } => {
                     let mut selection = self.selected_unit_ids.clone();
                     {
@@ -494,6 +524,10 @@ impl ClientApp {
                     }
                 }
                 E::AllyPick { number, shift } => {
+                    if self.is_observer_readonly() {
+                        self.ally_menu_close();
+                        continue;
+                    }
                     let team =
                         command_bar::ally_pick(&mut self.sim, self.hud.as_mut(), number, shift);
                     if team.is_some() {
@@ -644,6 +678,7 @@ impl ClientApp {
 
     pub(super) fn chat_end(&mut self) {
         let now = media::local_time(self.sim.current_tick);
+        let readonly = self.is_observer_readonly();
         let Some(hud) = self.hud.as_mut() else {
             return;
         };
@@ -651,7 +686,8 @@ impl ClientApp {
         let entered = hud.console.input.state == crate::console::InputState::Entered;
         let text = std::mem::take(&mut hud.console.input.text);
         hud.console.clear();
-        if entered
+        if !readonly
+            && entered
             && matches!(
                 mode,
                 command_bar::CHAT_MODE_TEAM | command_bar::CHAT_MODE_ALL
@@ -678,6 +714,9 @@ impl ClientApp {
     }
 
     pub(super) fn bar_action(&mut self, action: command_bar::BarAction, shift: bool) {
+        if self.is_observer_readonly() {
+            return;
+        }
         let selection = self.selected_unit_ids.clone();
         let now = media::local_time(self.sim.current_tick);
         let outcome = command_bar::run_bar_action(

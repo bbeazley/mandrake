@@ -223,11 +223,11 @@ impl Myth2Scene {
             self.app = Some(old_app);
             return;
         };
-        let prev_broadcast_hud = old_app.broadcast_hud.take();
-        old_app.release_window();
-        drop(old_app);
         match crate::spectator::myth2::build_startup(&host.args, &match_start) {
             Ok(start) => {
+                let prev_broadcast_hud = old_app.broadcast_hud.take();
+                old_app.release_window();
+                drop(old_app);
                 self.pending_spectator = Some(session);
                 self.pending_broadcast_hud = prev_broadcast_hud;
                 self.start_map(host, start, MapRun::Direct);
@@ -238,6 +238,12 @@ impl Myth2Scene {
                     "spectator: failed to load next Myth II match {}: {e:#}",
                     match_start.match_id
                 );
+                session.fail_transition(format!(
+                    "Failed to load match {}: {e}",
+                    match_start.match_id
+                ));
+                old_app.spectator = Some(session);
+                self.app = Some(old_app);
             }
         }
     }

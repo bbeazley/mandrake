@@ -1323,6 +1323,10 @@ impl M3WindowApp {
                         "spectator: failed to load next Myth III match {}: {e:#}",
                         match_start.match_id
                     );
+                    spectator.session.fail_transition(format!(
+                        "Failed to load match {}: {e}",
+                        match_start.match_id
+                    ));
                 }
             }
         }

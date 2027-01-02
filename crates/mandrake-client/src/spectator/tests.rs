@@ -588,4 +588,103 @@ mod loopback_tests {
         tx_step.send("close").unwrap();
         srv.join().unwrap();
     }
+
+    #[test]
+    fn fail_transition_disconnects_and_suppresses_new_match_packets() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_step, rx_step) = std::sync::mpsc::channel::<&'static str>();
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_client_hello(&mut stream, Duration::from_secs(2)).unwrap();
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::Welcome {
+                    game_kind: GameKind::Myth2,
+                    delay_ticks: 0,
+                    server_name: "Fail Transition Test".to_owned(),
+                    match_active: true,
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::MatchStart {
+                    game_kind: GameKind::Myth2,
+                    match_id: 2,
+                    new_game_data: vec![7, 8, 9],
+                    vets: Vec::new(),
+                    plugins: Vec::new(),
+                    delay_ticks: 0,
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut stream,
+                &SpectatorMessage::CommandBatch {
+                    match_id: 2,
+                    commands: vec![SpectatorCommand {
+                        kind: 5,
+                        player: 0,
+                        tick: 15,
+                        payload: vec![1, 2, 3],
+                    }],
+                    horizon_tick: 25,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rx_step.recv().unwrap(), "more");
+            let _ = write_frame(
+                &mut stream,
+                &SpectatorMessage::CommandBatch {
+                    match_id: 2,
+                    commands: vec![SpectatorCommand {
+                        kind: 5,
+                        player: 0,
+                        tick: 30,
+                        payload: vec![4, 5, 6],
+                    }],
+                    horizon_tick: 40,
+                },
+            );
+            drop(stream);
+        });
+
+        let mut session =
+            SpectatorSession::connect_with_timeout(&addr.to_string(), "", Duration::from_secs(2))
+                .unwrap();
+        poll_until(&mut session, |s| {
+            s.has_pending_match_start() && s.status().horizon_tick == 25
+        });
+
+        session.fail_transition("Failed to load match 2: missing plugin".to_owned());
+
+        assert!(session.is_disconnected());
+        assert_eq!(
+            session.status().phase,
+            SpectatorPhase::Disconnected("Failed to load match 2: missing plugin".to_owned())
+        );
+        assert!(!session.has_pending_match_start());
+        assert!(session.take_match_start().is_none());
+        assert!(session.drain_commands().is_empty());
+        assert!(session.drain_sim_packets().is_empty());
+        assert_eq!(session.ticks_to_advance(1), 0);
+
+        tx_step.send("more").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        session.poll();
+        session.note_sim_tick(10);
+
+        assert!(session.is_disconnected());
+        assert_eq!(
+            session.status().phase,
+            SpectatorPhase::Disconnected("Failed to load match 2: missing plugin".to_owned())
+        );
+        assert!(session.drain_sim_packets().is_empty());
+        assert_eq!(session.ticks_to_advance(1), 0);
+
+        srv.join().unwrap();
+    }
 }

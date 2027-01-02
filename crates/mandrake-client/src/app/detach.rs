@@ -306,6 +306,9 @@ impl ClientApp {
     }
 
     pub(super) fn detach_press(&mut self) {
+        if self.is_observer_readonly() {
+            return;
+        }
         self.clear_local_order_marks(false);
         let game = self.sim.engine.mode != 0;
         if self.selected_unit_ids.is_empty() || self.selection_machine.looking() || !game {
@@ -337,6 +340,9 @@ impl ClientApp {
     }
 
     fn detach_to(&mut self, player: i16) {
+        if self.is_observer_readonly() {
+            return;
+        }
         let look = self.selection_machine.looking();
         if self.selected_unit_ids.is_empty() || look {
             return;
@@ -474,6 +480,9 @@ impl ClientApp {
     }
 
     pub(super) fn inventory_press(&mut self) {
+        if self.is_observer_readonly() {
+            return;
+        }
         if self.controls.options.use_control_bar_inventory {
             let inv = self.selection_inventory();
             let Some(shown) = self.hud.as_mut().and_then(|h| {
@@ -508,7 +517,8 @@ impl ClientApp {
     }
 
     pub(super) fn inventory_select_slot(&mut self, slot: i32, drop: bool, from_menu: bool) -> bool {
-        if self.selected_unit_ids.is_empty()
+        if self.is_observer_readonly()
+            || self.selected_unit_ids.is_empty()
             || self.selection_machine.looking()
             || self.sim.engine.mode == 0
         {
@@ -612,7 +622,8 @@ impl ClientApp {
     }
 
     pub(super) fn cycle_inventory(&mut self, up: bool) {
-        if self.selected_unit_ids.is_empty()
+        if self.is_observer_readonly()
+            || self.selected_unit_ids.is_empty()
             || self.selection_machine.looking()
             || self.sim.engine.mode == 0
         {

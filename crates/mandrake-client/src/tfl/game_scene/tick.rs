@@ -637,10 +637,10 @@ impl TflApp {
             return false;
         };
         let game_dir = spectator.game_dir.clone();
-        let prev_broadcast_hud = old_game.broadcast_hud.take();
-        drop(old_game);
         match crate::spectator::tfl::load_match(&game_dir, &match_start) {
             Ok((map, replay, player_names)) => {
+                let prev_broadcast_hud = old_game.broadcast_hud.take();
+                drop(old_game);
                 let mut next = GameView::new_with_tags(
                     &self.args,
                     &self.view,
@@ -675,6 +675,12 @@ impl TflApp {
                     "spectator: failed to load next TFL match {}: {e:#}",
                     match_start.match_id
                 );
+                spectator.session.fail_transition(format!(
+                    "Failed to load match {}: {e}",
+                    match_start.match_id
+                ));
+                old_game.spectator = Some(spectator);
+                self.game = Some(old_game);
                 false
             }
         }
