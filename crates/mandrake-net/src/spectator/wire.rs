@@ -407,8 +407,9 @@ pub fn encode_frame(msg: &SpectatorMessage) -> Result<Vec<u8>, SpectatorWireErro
     Ok(out)
 }
 
-pub(crate) fn parse_frame_header(
+pub(crate) fn parse_frame_header_with_limit(
     header: &[u8; FRAME_HEADER_BYTES],
+    max_frame_bytes: usize,
 ) -> Result<usize, SpectatorWireError> {
     if header[..4] != SPECTATOR_MAGIC {
         return Err(SpectatorWireError::InvalidMagic);
@@ -421,13 +422,19 @@ pub(crate) fn parse_frame_header(
     if payload_len == 0 {
         return Err(SpectatorWireError::EmptyFrame);
     }
-    if payload_len > MAX_FRAME_BYTES {
+    if payload_len > max_frame_bytes {
         return Err(SpectatorWireError::FrameTooLarge {
             size: payload_len,
-            max: MAX_FRAME_BYTES,
+            max: max_frame_bytes,
         });
     }
     Ok(payload_len)
+}
+
+pub(crate) fn parse_frame_header(
+    header: &[u8; FRAME_HEADER_BYTES],
+) -> Result<usize, SpectatorWireError> {
+    parse_frame_header_with_limit(header, MAX_FRAME_BYTES)
 }
 
 pub fn decode_frame(frame: &[u8]) -> Result<SpectatorMessage, SpectatorWireError> {
@@ -608,58 +615,105 @@ pub(crate) fn decode_payload(payload: &[u8]) -> Result<SpectatorMessage, Spectat
     Ok(msg)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SpectatorFrameSplitter {
     buf: Vec<u8>,
+    read_pos: usize,
+    max_buffer_bytes: usize,
+    max_frame_bytes: usize,
+}
+
+impl Default for SpectatorFrameSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SpectatorFrameSplitter {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(MAX_BUFFER_BYTES, MAX_FRAME_BYTES)
+    }
+
+    pub fn with_limits(max_buffer_bytes: usize, max_frame_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            read_pos: 0,
+            max_buffer_bytes,
+            max_frame_bytes: max_frame_bytes.min(MAX_FRAME_BYTES),
+        }
     }
 
     pub fn buffered_len(&self) -> usize {
-        self.buf.len()
+        self.buf.len().saturating_sub(self.read_pos)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.read_pos >= self.buf.len()
     }
 
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.read_pos = 0;
+    }
+
+    fn compact(&mut self) {
+        if self.read_pos == 0 {
+            return;
+        }
+        if self.read_pos >= self.buf.len() {
+            self.buf.clear();
+        } else {
+            self.buf.copy_within(self.read_pos.., 0);
+            self.buf.truncate(self.buf.len() - self.read_pos);
+        }
+        self.read_pos = 0;
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), SpectatorWireError> {
-        let new_len = self.buf.len().saturating_add(bytes.len());
-        if new_len > MAX_BUFFER_BYTES {
+        let new_len = self.buffered_len().saturating_add(bytes.len());
+        if new_len > self.max_buffer_bytes {
             return Err(SpectatorWireError::BufferOverflow {
                 size: new_len,
-                max: MAX_BUFFER_BYTES,
+                max: self.max_buffer_bytes,
             });
+        }
+        if self.read_pos > 0
+            && (self.read_pos >= self.buf.len()
+                || self.buf.len().saturating_add(bytes.len()) > self.max_buffer_bytes)
+        {
+            self.compact();
         }
         self.buf.extend_from_slice(bytes);
         Ok(())
     }
 
     pub fn next_message(&mut self) -> Result<Option<SpectatorMessage>, SpectatorWireError> {
-        if self.buf.len() < FRAME_HEADER_BYTES {
-            let magic_check = self.buf.len().min(SPECTATOR_MAGIC.len());
-            if self.buf[..magic_check] != SPECTATOR_MAGIC[..magic_check] {
+        let unread = &self.buf[self.read_pos..];
+        if unread.len() < FRAME_HEADER_BYTES {
+            let magic_check = unread.len().min(SPECTATOR_MAGIC.len());
+            if unread[..magic_check] != SPECTATOR_MAGIC[..magic_check] {
                 return Err(SpectatorWireError::InvalidMagic);
             }
             return Ok(None);
         }
-        let header: [u8; FRAME_HEADER_BYTES] = self.buf[..FRAME_HEADER_BYTES]
+        let header: [u8; FRAME_HEADER_BYTES] = unread[..FRAME_HEADER_BYTES]
             .try_into()
             .map_err(|_| SpectatorWireError::Truncated)?;
-        let payload_len = parse_frame_header(&header)?;
+        let payload_len = parse_frame_header_with_limit(&header, self.max_frame_bytes)?;
         let total = FRAME_HEADER_BYTES + payload_len;
-        if self.buf.len() < total {
+        if unread.len() < total {
             return Ok(None);
         }
-        let res = decode_payload(&self.buf[FRAME_HEADER_BYTES..total]);
-        self.buf.drain(..total);
+        let payload_start = self.read_pos + FRAME_HEADER_BYTES;
+        let payload_end = self.read_pos + total;
+        let res = decode_payload(&self.buf[payload_start..payload_end]);
+        self.read_pos = payload_end;
+        if self.read_pos >= self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 4096 && self.read_pos * 2 >= self.buf.len() {
+            self.compact();
+        }
         res.map(Some)
     }
 }

@@ -507,6 +507,10 @@ impl Config {
                 SpectatorConfig::parse(t)?
             }
         };
+        ensure!(
+            !(spectator.enabled && rooms.enabled),
+            "[spectator] is only supported for a single server (not with [rooms])"
+        );
         let control = match root.get("control") {
             None => None,
             Some(item) => {

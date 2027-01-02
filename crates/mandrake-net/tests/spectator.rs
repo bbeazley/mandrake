@@ -426,3 +426,130 @@ fn loopback_password_denial_and_timeout() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn splitter_with_tight_limits_and_cursor_compaction() {
+    let mut tight = SpectatorFrameSplitter::with_limits(4096, 512);
+    let oversized_frame = encode_frame(&SpectatorMessage::MatchStart {
+        game_kind: GameKind::Myth2,
+        match_id: 1,
+        new_game_data: vec![0xaa; 600],
+        vets: Vec::new(),
+        plugins: Vec::new(),
+        delay_ticks: 0,
+    })
+    .unwrap();
+    tight.push(&oversized_frame[..FRAME_HEADER_BYTES]).unwrap();
+    assert_eq!(
+        tight.next_message(),
+        Err(SpectatorWireError::FrameTooLarge {
+            size: oversized_frame.len() - FRAME_HEADER_BYTES,
+            max: 512,
+        })
+    );
+
+    let mut tight_buf = SpectatorFrameSplitter::with_limits(64, 512);
+    tight_buf.push(&[0u8; 64]).unwrap();
+    assert_eq!(
+        tight_buf.push(&[0u8]),
+        Err(SpectatorWireError::BufferOverflow { size: 65, max: 64 })
+    );
+
+    // Burst 5000 small frames (75 KiB) in one push and drain with cursor compaction.
+    let mut bulk = SpectatorFrameSplitter::new();
+    let mut stream = Vec::with_capacity(5000 * 15);
+    for seq in 0..5000u32 {
+        stream.extend_from_slice(&encode_frame(&SpectatorMessage::Ping { seq }).unwrap());
+    }
+    bulk.push(&stream).unwrap();
+    assert_eq!(bulk.buffered_len(), stream.len());
+    for seq in 0..5000u32 {
+        assert_eq!(
+            bulk.next_message().unwrap(),
+            Some(SpectatorMessage::Ping { seq })
+        );
+    }
+    assert!(bulk.is_empty());
+    assert_eq!(bulk.buffered_len(), 0);
+}
+
+#[test]
+fn client_poll_handles_over_4mb_catchup_burst_without_buffer_overflow() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // 100 batches * ~56 KiB = ~5.6 MiB (> MAX_BUFFER_BYTES = 4 MiB).
+    let batch_count = 100u32;
+    let payload_size = 56 * 1024;
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_client_hello(&mut stream, Duration::from_secs(2)).unwrap();
+        write_frame(
+            &mut stream,
+            &SpectatorMessage::Welcome {
+                game_kind: GameKind::Myth2,
+                delay_ticks: 0,
+                server_name: "Burst Relay".to_owned(),
+                match_active: true,
+            },
+        )
+        .unwrap();
+
+        for i in 0..batch_count {
+            let msg = SpectatorMessage::CommandBatch {
+                match_id: 1,
+                horizon_tick: i + 1,
+                commands: vec![SpectatorCommand {
+                    kind: 2,
+                    player: 0,
+                    tick: i + 1,
+                    payload: vec![(i & 0xff) as u8; payload_size],
+                }],
+            };
+            write_frame(&mut stream, &msg).unwrap();
+        }
+    });
+
+    let (mut client, _) = SpectatorClient::connect(addr, "", Duration::from_secs(2)).unwrap();
+    let mut received = 0u32;
+    let mut polls_with_msgs = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for >4 MiB burst (got {received}/{batch_count})"
+        );
+        match client.poll() {
+            Ok(msgs) => {
+                if !msgs.is_empty() {
+                    polls_with_msgs += 1;
+                }
+                for msg in msgs {
+                    match msg {
+                        SpectatorMessage::CommandBatch {
+                            horizon_tick,
+                            commands,
+                            ..
+                        } => {
+                            assert_eq!(horizon_tick, received + 1);
+                            assert_eq!(commands.len(), 1);
+                            assert_eq!(commands[0].payload.len(), payload_size);
+                            assert_eq!(commands[0].payload[0], (received & 0xff) as u8);
+                            received += 1;
+                        }
+                        other => panic!("unexpected message: {other:?}"),
+                    }
+                }
+            }
+            Err(SpectatorClientError::Disconnected) => break,
+            Err(e) => panic!("unexpected poll error during >4 MiB burst: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(received, batch_count);
+    assert!(
+        polls_with_msgs > 1,
+        "expected >4 MiB burst to be paced across multiple poll() calls"
+    );
+    server.join().unwrap();
+}

@@ -1,11 +1,13 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::spectator::{
-    DEFAULT_SPECTATOR_PORT, SpectatorClient, SpectatorClientError, SpectatorCommand,
-    SpectatorLobbyPlayer, SpectatorMessage, SpectatorPluginRef,
+    DEFAULT_SPECTATOR_PORT, MAX_MAP_NAME_LEN, MAX_PLAYER_NAME_LEN, MAX_PLUGIN_NAME_LEN,
+    MAX_PLUGIN_URL_LEN, MAX_REASON_LEN, MAX_SERVER_NAME_LEN, MAX_TEAM_NAME_LEN,
+    SPECTATOR_PROTOCOL_VERSION, SpectatorClient, SpectatorClientError, SpectatorCommand,
+    SpectatorLobbyPlayer, SpectatorMessage, SpectatorPluginRef, read_frame_blocking, write_frame,
 };
 use mandrake_server::config::{Config, DEFAULT_SPECTATOR_MAX_CLIENTS, SpectatorConfig};
 use mandrake_server::spectator::SpectatorHub;
@@ -131,6 +133,22 @@ fn spectator_config_parsing_defaults_validation_and_debug_redaction() {
         .is_err()
     );
     assert!(Config::parse("data_dir = \"d\"\n[spectator]\nunknown_key = 1\n", base).is_err());
+    assert!(
+        Config::parse(
+            "data_dir = \"d\"\n[rooms]\nenabled = true\n[spectator]\nenabled = true\n",
+            base
+        )
+        .is_err(),
+        "[spectator] enabled + [rooms] enabled must be rejected"
+    );
+    assert!(
+        Config::parse(
+            "data_dir = \"d\"\n[rooms]\nenabled = true\n[spectator]\nenabled = false\n",
+            base
+        )
+        .is_ok(),
+        "[spectator] disabled + [rooms] enabled should remain valid"
+    );
 }
 
 #[test]
@@ -571,5 +589,196 @@ fn spectator_hub_maintains_single_connection_across_multiple_matches() {
         SpectatorMessage::CommandBatch { match_id, commands, .. }
             if *match_id == m2 && commands.len() == 1 && commands[0].tick == 7
     )));
+    client.shutdown();
+}
+
+#[test]
+fn spectator_hub_truncates_oversized_utf8_wire_strings() {
+    // Use 4-byte UTF-8 characters so truncation must respect char boundaries.
+    let long_server = "🔥".repeat(MAX_SERVER_NAME_LEN);
+    let hub = SpectatorHub::start(local_config("", 0, 8), GameKind::Myth2, long_server).unwrap();
+    let addr = hub.bound_addr();
+
+    hub.update_lobby(
+        "🗺".repeat(MAX_MAP_NAME_LEN),
+        0,
+        vec![SpectatorLobbyPlayer {
+            name: "⚔".repeat(MAX_PLAYER_NAME_LEN),
+            team_name: "🛡".repeat(MAX_TEAM_NAME_LEN),
+            primary_color: [0; 3],
+            secondary_color: [0; 3],
+            is_bot: false,
+            ready: true,
+        }],
+        "⏳".repeat(MAX_REASON_LEN),
+    );
+
+    let (mut client, welcome) = SpectatorClient::connect(addr, "", CONNECT_TIMEOUT).unwrap();
+    assert!(welcome.server_name.len() <= MAX_SERVER_NAME_LEN);
+    assert!(!welcome.server_name.is_empty());
+
+    let lobby = recv_until(&mut client, POLL_TIMEOUT, |msgs| {
+        msgs.iter()
+            .any(|m| matches!(m, SpectatorMessage::LobbyStatus { .. }))
+    });
+    let Some(SpectatorMessage::LobbyStatus {
+        map_name,
+        players,
+        waiting_reason,
+        ..
+    }) = lobby
+        .into_iter()
+        .find(|m| matches!(m, SpectatorMessage::LobbyStatus { .. }))
+    else {
+        panic!("expected LobbyStatus");
+    };
+    assert!(map_name.len() <= MAX_MAP_NAME_LEN && !map_name.is_empty());
+    assert_eq!(players.len(), 1);
+    assert!(players[0].name.len() <= MAX_PLAYER_NAME_LEN && !players[0].name.is_empty());
+    assert!(players[0].team_name.len() <= MAX_TEAM_NAME_LEN && !players[0].team_name.is_empty());
+    assert!(waiting_reason.len() <= MAX_REASON_LEN && !waiting_reason.is_empty());
+
+    let match_id = hub.begin_match(
+        GameKind::Myth2,
+        vec![1, 2],
+        Vec::new(),
+        vec![SpectatorPluginRef {
+            checksum: 1,
+            name: "📦".repeat(MAX_PLUGIN_NAME_LEN),
+            url: "🔗".repeat(MAX_PLUGIN_URL_LEN),
+        }],
+    );
+    let started = recv_until(&mut client, POLL_TIMEOUT, |msgs| {
+        msgs.iter().any(
+            |m| matches!(m, SpectatorMessage::MatchStart { match_id: id, .. } if *id == match_id),
+        )
+    });
+    let Some(SpectatorMessage::MatchStart { plugins, .. }) = started
+        .into_iter()
+        .find(|m| matches!(m, SpectatorMessage::MatchStart { .. }))
+    else {
+        panic!("expected MatchStart");
+    };
+    assert_eq!(plugins.len(), 1);
+    assert!(plugins[0].name.len() <= MAX_PLUGIN_NAME_LEN && !plugins[0].name.is_empty());
+    assert!(plugins[0].url.len() <= MAX_PLUGIN_URL_LEN && !plugins[0].url.is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn spectator_hub_disconnects_client_on_unexpected_frame() {
+    let hub = SpectatorHub::start(
+        local_config("", 0, 8),
+        GameKind::Myth2,
+        "Strict Hub".to_owned(),
+    )
+    .unwrap();
+    let addr = hub.bound_addr();
+
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).unwrap();
+    write_frame(
+        &mut stream,
+        &SpectatorMessage::Hello {
+            version: SPECTATOR_PROTOCOL_VERSION,
+            password: String::new(),
+        },
+    )
+    .unwrap();
+    let welcome = read_frame_blocking(&mut stream, CONNECT_TIMEOUT).unwrap();
+    assert!(matches!(welcome, SpectatorMessage::Welcome { .. }));
+    assert_eq!(hub.spectator_count(), 1);
+
+    // Connected spectators may only send Ping; sending Heartbeat must disconnect them.
+    write_frame(
+        &mut stream,
+        &SpectatorMessage::Heartbeat {
+            match_id: 1,
+            horizon_tick: 10,
+        },
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while hub.spectator_count() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        hub.spectator_count(),
+        0,
+        "hub must disconnect client after unexpected non-Ping frame"
+    );
+}
+
+#[test]
+fn spectator_hub_streams_over_4mb_mid_match_catchup_incrementally() {
+    let hub = SpectatorHub::start(
+        local_config("", 0, 8),
+        GameKind::Myth2,
+        "Large Catchup".to_owned(),
+    )
+    .unwrap();
+    let addr = hub.bound_addr();
+
+    let match_id = hub.begin_match(GameKind::Myth2, vec![1, 2, 3], Vec::new(), Vec::new());
+    // 200 commands * 32 KiB = 6.4 MiB (> 4 MiB client queue limit AND > 2 MiB max frame size).
+    let total_cmds = 200u32;
+    let payload_len = 32 * 1024;
+    for i in 0..total_cmds {
+        hub.push_command(SpectatorCommand {
+            kind: 5,
+            player: (i % 4) as u8,
+            tick: i + 1,
+            payload: vec![(i & 0xff) as u8; payload_len],
+        });
+    }
+    hub.advance_tick(total_cmds);
+    std::thread::sleep(Duration::from_millis(80));
+
+    let (mut client, welcome) = SpectatorClient::connect(addr, "", CONNECT_TIMEOUT).unwrap();
+    assert!(welcome.match_active);
+
+    let catchup = recv_until(&mut client, Duration::from_secs(10), |msgs| {
+        let count: usize = msgs
+            .iter()
+            .map(|m| match m {
+                SpectatorMessage::CommandBatch { commands, .. } => commands.len(),
+                _ => 0,
+            })
+            .sum();
+        count >= total_cmds as usize
+    });
+    assert!(catchup.iter().any(|m| matches!(
+        m,
+        SpectatorMessage::MatchStart { match_id: id, .. } if *id == match_id
+    )));
+    let cmds: Vec<SpectatorCommand> = catchup
+        .into_iter()
+        .flat_map(|m| match m {
+            SpectatorMessage::CommandBatch { commands, .. } => commands,
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(cmds.len(), total_cmds as usize);
+    for (idx, cmd) in cmds.iter().enumerate() {
+        assert_eq!(cmd.tick, idx as u32 + 1);
+        assert_eq!(cmd.payload.len(), payload_len);
+        assert_eq!(cmd.payload[0], (idx & 0xff) as u8);
+    }
+
+    // Live command after >4 MiB catch-up arrives seamlessly in order.
+    let live_cmd = sample_cmd(total_cmds + 5, 1, &[0x99]);
+    hub.push_command(live_cmd.clone());
+    let live = recv_until(&mut client, POLL_TIMEOUT, |msgs| {
+        msgs.iter()
+            .any(|m| matches!(m, SpectatorMessage::CommandBatch { .. }))
+    });
+    let live_cmds: Vec<SpectatorCommand> = live
+        .into_iter()
+        .flat_map(|m| match m {
+            SpectatorMessage::CommandBatch { commands, .. } => commands,
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(live_cmds, vec![live_cmd]);
     client.shutdown();
 }

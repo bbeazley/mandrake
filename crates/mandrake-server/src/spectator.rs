@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::spectator::{
-    MAX_SERVER_NAME_LEN, SPECTATOR_PROTOCOL_VERSION, SpectatorCommand, SpectatorFrameSplitter,
-    SpectatorLobbyPlayer, SpectatorMessage, SpectatorPluginRef, encode_frame,
+    MAX_FRAME_BYTES, MAX_LOBBY_PLAYERS, MAX_MAP_NAME_LEN, MAX_PLAYER_NAME_LEN, MAX_PLUGIN_NAME_LEN,
+    MAX_PLUGIN_URL_LEN, MAX_PLUGINS, MAX_REASON_LEN, MAX_SERVER_NAME_LEN, MAX_TEAM_NAME_LEN,
+    SPECTATOR_PROTOCOL_VERSION, SpectatorCommand, SpectatorFrameSplitter, SpectatorLobbyPlayer,
+    SpectatorMessage, SpectatorPluginRef, encode_frame,
 };
 use tracing::{debug, info, warn};
 
@@ -21,8 +23,16 @@ const HUB_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_CLIENTS: usize = 64;
 const MAX_CLIENT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+const CATCHUP_QUEUE_HIGH_WATER: usize = MAX_CLIENT_QUEUE_BYTES / 2;
+const SERVER_INBOUND_BUFFER_BYTES: usize = 4 * 1024;
+const SERVER_MAX_CLIENT_FRAME_BYTES: usize = 512;
+const MAX_INBOUND_BYTES_PER_POLL: usize = 4 * 1024;
+const MAX_INBOUND_FRAMES_PER_POLL: usize = 16;
 const READ_CHUNK_BYTES: usize = 4096;
 const CATCHUP_BATCH_SIZE: usize = 256;
+const COMMAND_BATCH_HEADER_BYTES: usize = 11;
+const COMMAND_WIRE_OVERHEAD_BYTES: usize = 10;
+const MAX_COMMAND_BATCH_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - 1024;
 const TICKS_PER_SECOND: f64 = 30.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,14 +180,19 @@ impl SpectatorHub {
         &self,
         map_name: String,
         game_type: i16,
-        players: Vec<SpectatorLobbyPlayer>,
+        mut players: Vec<SpectatorLobbyPlayer>,
         waiting_reason: String,
     ) {
+        players.truncate(MAX_LOBBY_PLAYERS);
+        for player in &mut players {
+            player.name = truncate_utf8(&player.name, MAX_PLAYER_NAME_LEN);
+            player.team_name = truncate_utf8(&player.team_name, MAX_TEAM_NAME_LEN);
+        }
         let _ = self.tx.send(HubEvent::UpdateLobby(LobbySnapshot {
-            map_name,
+            map_name: truncate_utf8(&map_name, MAX_MAP_NAME_LEN),
             game_type,
             players,
-            waiting_reason,
+            waiting_reason: truncate_utf8(&waiting_reason, MAX_REASON_LEN),
         }));
     }
 
@@ -186,8 +201,13 @@ impl SpectatorHub {
         game_kind: GameKind,
         new_game_data: Vec<u8>,
         vets: Vec<u8>,
-        plugins: Vec<SpectatorPluginRef>,
+        mut plugins: Vec<SpectatorPluginRef>,
     ) -> u32 {
+        plugins.truncate(MAX_PLUGINS);
+        for plugin in &mut plugins {
+            plugin.name = truncate_utf8(&plugin.name, MAX_PLUGIN_NAME_LEN);
+            plugin.url = truncate_utf8(&plugin.url, MAX_PLUGIN_URL_LEN);
+        }
         let match_id = self.next_match_id.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(HubEvent::BeginMatch {
             match_id,
@@ -235,6 +255,7 @@ struct ConnectedClient {
     outbound: VecDeque<Vec<u8>>,
     write_offset: usize,
     queued_bytes: usize,
+    catchup_cursor: Option<usize>,
     dead: bool,
 }
 
@@ -247,6 +268,7 @@ impl ConnectedClient {
             outbound: VecDeque::new(),
             write_offset: 0,
             queued_bytes: 0,
+            catchup_cursor: None,
             dead: false,
         }
     }
@@ -431,7 +453,7 @@ impl HubState {
                     self.lobby = snapshot;
                     if self.active_match.is_none() {
                         let msg = self.lobby.to_message();
-                        self.broadcast(&msg);
+                        self.broadcast_all(&msg);
                     }
                 }
             }
@@ -442,12 +464,13 @@ impl HubState {
                 vets,
                 plugins,
             } => {
+                self.clear_catchup_cursors();
                 if let Some(prev) = self.active_match.take() {
                     let end_msg = SpectatorMessage::MatchEnd {
                         match_id: prev.match_id,
                         end_tick: prev.released_horizon,
                     };
-                    self.broadcast(&end_msg);
+                    self.broadcast_all(&end_msg);
                 }
                 self.game_kind = game_kind;
                 let active = ActiveMatch {
@@ -467,7 +490,7 @@ impl HubState {
                 };
                 let start_msg = active.match_start_message();
                 self.active_match = Some(active);
-                self.broadcast(&start_msg);
+                self.broadcast_all(&start_msg);
             }
             HubEvent::PushCommand(cmd) => {
                 if let Some(active) = &mut self.active_match {
@@ -499,19 +522,22 @@ impl HubState {
         loop {
             match self.listener.accept() {
                 Ok((stream, peer)) => {
-                    if self.pending.len() >= MAX_PENDING_CLIENTS {
-                        send_denied_and_close(stream, "server busy");
-                        continue;
-                    }
                     let _ = stream.set_nodelay(true);
                     if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    if self.pending.len() >= MAX_PENDING_CLIENTS {
+                        send_denied_and_close(stream, "server busy");
                         continue;
                     }
                     self.pending.push(PendingClient {
                         stream,
                         peer: Some(peer),
                         connected_at: Instant::now(),
-                        splitter: SpectatorFrameSplitter::new(),
+                        splitter: SpectatorFrameSplitter::with_limits(
+                            SERVER_INBOUND_BUFFER_BYTES,
+                            SERVER_MAX_CLIENT_FRAME_BYTES,
+                        ),
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -535,14 +561,20 @@ impl HubState {
                 continue;
             }
 
+            let mut bytes_read = 0usize;
             let mut disconnected = false;
-            loop {
-                match self.pending[idx].stream.read(&mut self.read_buf) {
+            while bytes_read < MAX_INBOUND_BYTES_PER_POLL {
+                let max_read = (MAX_INBOUND_BYTES_PER_POLL - bytes_read).min(self.read_buf.len());
+                match self.pending[idx]
+                    .stream
+                    .read(&mut self.read_buf[..max_read])
+                {
                     Ok(0) => {
                         disconnected = true;
                         break;
                     }
                     Ok(n) => {
+                        bytes_read += n;
                         if self.pending[idx]
                             .splitter
                             .push(&self.read_buf[..n])
@@ -625,6 +657,7 @@ impl HubState {
 
         if let Some(active) = &self.active_match {
             client.enqueue_msg(&active.match_start_message());
+            client.flush();
             if active.released_started {
                 if active.released.is_empty() {
                     if active.released_horizon > 0 {
@@ -634,13 +667,8 @@ impl HubState {
                         });
                     }
                 } else {
-                    for chunk in active.released.chunks(CATCHUP_BATCH_SIZE) {
-                        client.enqueue_msg(&SpectatorMessage::CommandBatch {
-                            match_id: active.match_id,
-                            commands: chunk.to_vec(),
-                            horizon_tick: active.released_horizon,
-                        });
-                    }
+                    client.catchup_cursor = Some(0);
+                    pump_client_catchup(&mut client, active);
                 }
             }
         } else {
@@ -657,7 +685,8 @@ impl HubState {
     }
 
     fn advance_match_release(&mut self) {
-        let mut to_broadcast: Vec<SpectatorMessage> = Vec::new();
+        let mut live_broadcast: Vec<SpectatorMessage> = Vec::new();
+        let mut end_broadcast: Vec<SpectatorMessage> = Vec::new();
         let mut finished = false;
 
         if let Some(active) = &mut self.active_match {
@@ -683,17 +712,20 @@ impl HubState {
                 active.pending = remaining;
 
                 if !newly_released.is_empty() {
-                    for chunk in newly_released.chunks(CATCHUP_BATCH_SIZE) {
-                        to_broadcast.push(SpectatorMessage::CommandBatch {
+                    let mut pos = 0;
+                    while pos < newly_released.len() {
+                        let end = next_command_batch_end(&newly_released, pos);
+                        live_broadcast.push(SpectatorMessage::CommandBatch {
                             match_id: active.match_id,
-                            commands: chunk.to_vec(),
+                            commands: newly_released[pos..end].to_vec(),
                             horizon_tick: horizon,
                         });
+                        pos = end;
                     }
                     active.released.extend(newly_released);
                     active.last_broadcast_horizon = horizon;
                 } else if horizon > active.last_broadcast_horizon {
-                    to_broadcast.push(SpectatorMessage::Heartbeat {
+                    live_broadcast.push(SpectatorMessage::Heartbeat {
                         match_id: active.match_id,
                         horizon_tick: horizon,
                     });
@@ -703,7 +735,7 @@ impl HubState {
                 if let Some(end) = &active.end_state
                     && active.released_horizon >= end.end_tick
                 {
-                    to_broadcast.push(SpectatorMessage::MatchEnd {
+                    end_broadcast.push(SpectatorMessage::MatchEnd {
                         match_id: active.match_id,
                         end_tick: end.end_tick,
                     });
@@ -712,28 +744,42 @@ impl HubState {
             }
         }
 
-        if finished {
-            self.active_match = None;
-            to_broadcast.push(self.lobby.to_message());
+        for msg in &live_broadcast {
+            self.broadcast_live(msg);
         }
 
-        for msg in &to_broadcast {
-            self.broadcast(msg);
+        if finished {
+            self.clear_catchup_cursors();
+            self.active_match = None;
+            end_broadcast.push(self.lobby.to_message());
+            for msg in &end_broadcast {
+                self.broadcast_all(msg);
+            }
         }
     }
 
     fn poll_clients(&mut self) {
+        let active_match = self.active_match.as_ref();
         for client in &mut self.clients {
             if client.dead {
                 continue;
             }
-            loop {
-                match client.stream.read(&mut self.read_buf) {
+            client.flush();
+            if let Some(active) = active_match
+                && client.catchup_cursor.is_some()
+            {
+                pump_client_catchup(client, active);
+            }
+            let mut bytes_read = 0usize;
+            while !client.dead && bytes_read < MAX_INBOUND_BYTES_PER_POLL {
+                let max_read = (MAX_INBOUND_BYTES_PER_POLL - bytes_read).min(self.read_buf.len());
+                match client.stream.read(&mut self.read_buf[..max_read]) {
                     Ok(0) => {
                         client.dead = true;
                         break;
                     }
                     Ok(n) => {
+                        bytes_read += n;
                         if client.splitter.push(&self.read_buf[..n]).is_err() {
                             client.dead = true;
                             break;
@@ -747,12 +793,22 @@ impl HubState {
                     }
                 }
             }
-            while !client.dead {
+            let mut frames = 0usize;
+            while !client.dead && frames < MAX_INBOUND_FRAMES_PER_POLL {
                 match client.splitter.next_message() {
                     Ok(Some(SpectatorMessage::Ping { seq })) => {
+                        frames += 1;
                         client.enqueue_msg(&SpectatorMessage::Pong { seq });
                     }
-                    Ok(Some(_)) => {}
+                    Ok(Some(other)) => {
+                        debug!(
+                            "spectator: disconnecting {:?} after unexpected {} frame",
+                            client.peer,
+                            other.kind_name()
+                        );
+                        client.dead = true;
+                        break;
+                    }
                     Ok(None) => break,
                     Err(_) => {
                         client.dead = true;
@@ -771,7 +827,21 @@ impl HubState {
         }
     }
 
-    fn broadcast(&mut self, msg: &SpectatorMessage) {
+    fn clear_catchup_cursors(&mut self) {
+        for client in &mut self.clients {
+            client.catchup_cursor = None;
+        }
+    }
+
+    fn broadcast_all(&mut self, msg: &SpectatorMessage) {
+        self.broadcast_filtered(msg, false);
+    }
+
+    fn broadcast_live(&mut self, msg: &SpectatorMessage) {
+        self.broadcast_filtered(msg, true);
+    }
+
+    fn broadcast_filtered(&mut self, msg: &SpectatorMessage, skip_catching_up: bool) {
         if self.clients.is_empty() {
             return;
         }
@@ -780,15 +850,71 @@ impl HubState {
             return;
         };
         for client in &mut self.clients {
+            if skip_catching_up && client.catchup_cursor.is_some() {
+                continue;
+            }
             client.enqueue_bytes(encoded.clone());
             client.flush();
         }
     }
 }
 
+fn next_command_batch_end(commands: &[SpectatorCommand], start: usize) -> usize {
+    let max_end = (start + CATCHUP_BATCH_SIZE).min(commands.len());
+    let mut payload_bytes = COMMAND_BATCH_HEADER_BYTES;
+    let mut end = start;
+    while end < max_end {
+        let cmd_bytes = COMMAND_WIRE_OVERHEAD_BYTES + commands[end].payload.len();
+        if end > start && payload_bytes + cmd_bytes > MAX_COMMAND_BATCH_PAYLOAD_BYTES {
+            break;
+        }
+        payload_bytes += cmd_bytes;
+        end += 1;
+    }
+    end
+}
+
+fn pump_client_catchup(client: &mut ConnectedClient, active: &ActiveMatch) {
+    while !client.dead {
+        let Some(cursor) = client.catchup_cursor else {
+            break;
+        };
+        if cursor >= active.released.len() {
+            client.catchup_cursor = None;
+            break;
+        }
+        if client.queued_bytes >= CATCHUP_QUEUE_HIGH_WATER {
+            break;
+        }
+        let end = next_command_batch_end(&active.released, cursor);
+        let msg = SpectatorMessage::CommandBatch {
+            match_id: active.match_id,
+            commands: active.released[cursor..end].to_vec(),
+            horizon_tick: active.released_horizon,
+        };
+        let Ok(encoded) = encode_frame(&msg) else {
+            warn!("spectator: failed to encode catchup CommandBatch");
+            client.catchup_cursor = None;
+            break;
+        };
+        if client.queued_bytes > 0
+            && client.queued_bytes.saturating_add(encoded.len()) > MAX_CLIENT_QUEUE_BYTES
+        {
+            break;
+        }
+        client.enqueue_bytes(encoded);
+        client.flush();
+        if end >= active.released.len() {
+            client.catchup_cursor = None;
+        } else {
+            client.catchup_cursor = Some(end);
+        }
+    }
+}
+
 fn send_denied_and_close(mut stream: TcpStream, reason: &str) {
     if let Ok(encoded) = encode_frame(&SpectatorMessage::Denied {
-        reason: reason.to_owned(),
+        reason: truncate_utf8(reason, MAX_REASON_LEN),
     }) {
         let _ = stream.write(&encoded);
     }

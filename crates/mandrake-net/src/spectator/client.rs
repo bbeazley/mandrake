@@ -9,6 +9,7 @@ use super::wire::{
 };
 
 const READ_CHUNK_BYTES: usize = 16 * 1024;
+const MAX_POLL_READ_BYTES: usize = 512 * 1024;
 
 #[derive(Debug)]
 pub enum SpectatorClientError {
@@ -215,26 +216,32 @@ impl SpectatorClient {
     }
 
     pub fn poll(&mut self) -> Result<Vec<SpectatorMessage>, SpectatorClientError> {
+        let mut messages = Vec::new();
+        while let Some(msg) = self.splitter.next_message()? {
+            messages.push(msg);
+        }
+
         if !self.disconnected {
-            loop {
-                match self.stream.read(&mut self.read_buf) {
+            let mut bytes_read = 0usize;
+            while bytes_read < MAX_POLL_READ_BYTES {
+                let max_read = (MAX_POLL_READ_BYTES - bytes_read).min(self.read_buf.len());
+                match self.stream.read(&mut self.read_buf[..max_read]) {
                     Ok(0) => {
                         self.disconnected = true;
                         break;
                     }
                     Ok(n) => {
+                        bytes_read += n;
                         self.splitter.push(&self.read_buf[..n])?;
+                        while let Some(msg) = self.splitter.next_message()? {
+                            messages.push(msg);
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(SpectatorClientError::Io(e)),
                 }
             }
-        }
-
-        let mut messages = Vec::new();
-        while let Some(msg) = self.splitter.next_message()? {
-            messages.push(msg);
         }
 
         if messages.is_empty() && self.disconnected {
