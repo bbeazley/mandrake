@@ -1926,7 +1926,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::world_view::myth2::game_blip_rules;
 
-    fn pre_myth_951_isqrt(v: i32) -> i32 {
+    fn float_reference_isqrt(v: i32) -> i32 {
         if v <= 0 {
             return 0;
         }
@@ -1951,11 +1951,11 @@ pub(crate) mod tests {
                 .filter(|&v| v < TOP)
             {
                 let v = v as i32;
-                assert_eq!(isqrt(v), pre_myth_951_isqrt(v), "isqrt({v})");
+                assert_eq!(isqrt(v), float_reference_isqrt(v), "isqrt({v})");
             }
         }
         for v in [i32::MIN, -1_000_000, -1, 0] {
-            assert_eq!(isqrt(v), pre_myth_951_isqrt(v), "isqrt({v})");
+            assert_eq!(isqrt(v), float_reference_isqrt(v), "isqrt({v})");
         }
     }
 
@@ -1968,7 +1968,7 @@ pub(crate) mod tests {
             for t in 0..threads {
                 s.spawn(move || {
                     for v in (t..TOP).step_by(threads as usize) {
-                        assert_eq!(isqrt(v), pre_myth_951_isqrt(v), "isqrt({v})");
+                        assert_eq!(isqrt(v), float_reference_isqrt(v), "isqrt({v})");
                     }
                 });
             }

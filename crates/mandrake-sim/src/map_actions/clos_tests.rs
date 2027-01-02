@@ -123,7 +123,7 @@ fn a_close_class_5_monster_does_not_count_and_the_scan_goes_on() {
 }
 
 #[test]
-fn the_band_draws_at_0x4efa0a_and_passes_below_the_quotient() {
+fn band_draws_and_passes_below_the_quotient() {
     let (below, above) = states();
     let mut w = game(vec![subject(0, 1, 0), other(1, 2, BAND_D)]);
     assert_eq!(run(&mut actions(vec![]), &mut w, below), (2, vec![SCAN]));

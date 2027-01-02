@@ -334,7 +334,7 @@ fn distance_gait_world(k: i8, def_flags: u32) -> EngineWorld {
 }
 
 #[test]
-fn distance_gait_runs_by_sub_50f460() {
+fn distance_gait_runs_by_movement_mode() {
     let w = distance_gait_world(8, 0);
     assert!(!w.runs_at_distance(0, 8 << 9));
     assert!(w.runs_at_distance(0, (8 << 9) - 1));

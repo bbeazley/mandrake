@@ -184,7 +184,7 @@ fn tfl_flood_of_a_type_all_selected_keeps_the_one() {
 
 use mandrake_math::engine::isqrt;
 
-fn pre_myth_951_isqrt(n: u32) -> i32 {
+fn bitwise_reference_isqrt(n: u32) -> i32 {
     let (mut rem, mut root) = (n, 0u32);
     let mut bit = 1u32 << 30;
     while bit > rem {
@@ -213,7 +213,7 @@ fn isqrt_matches_the_old_copy() {
             .flat_map(|v| [v.wrapping_sub(1), v, v + 1])
         {
             if let Ok(v) = u32::try_from(v) {
-                assert_eq!(isqrt(v) as i32, pre_myth_951_isqrt(v), "isqrt({v})");
+                assert_eq!(isqrt(v) as i32, bitwise_reference_isqrt(v), "isqrt({v})");
             }
         }
     }
@@ -228,7 +228,7 @@ fn isqrt_matches_the_old_copy_everywhere() {
             s.spawn(move || {
                 for v in (t..=u64::from(u32::MAX)).step_by(threads as usize) {
                     let v = v as u32;
-                    assert_eq!(isqrt(v) as i32, pre_myth_951_isqrt(v), "isqrt({v})");
+                    assert_eq!(isqrt(v) as i32, bitwise_reference_isqrt(v), "isqrt({v})");
                 }
             });
         }

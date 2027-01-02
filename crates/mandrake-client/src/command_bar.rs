@@ -1084,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn kinds_follow_the_sub_4a4560_table() {
+    fn kinds_follow_inventory_button_table() {
         assert_eq!(bar_action(3), Some(BarAction::General(0)));
         assert_eq!(bar_action(4), Some(BarAction::General(4)));
         assert_eq!(bar_action(5), bar_action(6));

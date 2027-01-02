@@ -1553,7 +1553,7 @@ mod tests {
         assert_eq!(r.seed, 0x3c6e_f35f);
     }
 
-    mod pre_myth_951 {
+    mod float_reference {
         use super::super::WorldPoint;
 
         const TRIG_TABLE_SIZE: u32 = 1024;
@@ -1629,15 +1629,15 @@ mod tests {
         for i in 0..1024u32 {
             let k = i as usize;
             assert_eq!(
-                pre_myth_951::trig_entry(i, f64::sin),
+                float_reference::trig_entry(i, f64::sin),
                 i32::from(engine::SINE[k])
             );
             assert_eq!(
-                pre_myth_951::trig_entry(i, f64::cos),
+                float_reference::trig_entry(i, f64::cos),
                 i32::from(engine::COSINE[k])
             );
             assert_eq!(
-                pre_myth_951::tangent_entry(i),
+                float_reference::tangent_entry(i),
                 engine::TANGENT[k],
                 "tangent {i}"
             );
@@ -1649,7 +1649,7 @@ mod tests {
         let check = |x: i32, y: i32| {
             assert_eq!(
                 arctangent(x, y),
-                pre_myth_951::arctangent(x, y),
+                float_reference::arctangent(x, y),
                 "({x}, {y})"
             );
         };
@@ -1683,7 +1683,7 @@ mod tests {
         let (p, o) = (WorldPoint::new(dx, dy, 0), WorldPoint::new(0, 0, 0));
         assert_eq!(
             distance2d(p, o),
-            pre_myth_951::distance2d(p, o),
+            float_reference::distance2d(p, o),
             "({dx}, {dy})"
         );
     }
