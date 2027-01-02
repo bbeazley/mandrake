@@ -1,14 +1,8 @@
 use std::path::PathBuf;
 
 use mandrake_m3_sim::{M3PlayerCommand, M3Sim};
-use mandrake_rec::command::{
-    AttackLocationCommand, CommandPacket, CommandPayload, CommandType, GeneralCommand,
-    MovementCommand, PickUpCommand, TargetCommand, TickCommands, Waypoint,
-};
-use mandrake_rec::m3::{
-    M3_WIRE_OBJECT_ACTIVATION, M3_WIRE_ROTATION, M3PlayerInfo, M3Recording, M3RecordingHeader,
-    M3Thumbnail,
-};
+use mandrake_rec::command::{CommandPacket, CommandPayload, CommandType, TickCommands, Waypoint};
+use mandrake_rec::m3::{M3PlayerInfo, M3Recording, M3RecordingHeader, M3Thumbnail};
 use tracing::{info, warn};
 
 pub(super) struct M3LiveRecorder {
@@ -143,247 +137,25 @@ impl M3LiveRecorder {
     }
 
     pub(super) fn record_player_command(&mut self, tick: u32, cmd: &M3PlayerCommand, sim: &M3Sim) {
-        let ids_u16 = |ids: &[i16]| -> Vec<u16> { ids.iter().map(|&id| id as u16).collect() };
-        let packet = match cmd {
-            M3PlayerCommand::Move {
-                unit_ids,
-                waypoints,
-                formation,
-                facing,
-            } => {
-                let mut flags = 0x8u16;
-                let f = if let Some(angle) = facing {
-                    flags |= 0x10;
-                    *angle as i16
-                } else {
-                    0
-                };
-                CommandPacket {
-                    tick,
-                    player_index: 0,
-                    command_type: CommandType::Movement,
-                    payload: CommandPayload::Movement(MovementCommand {
-                        flags,
-                        formation: *formation,
-                        facing: f,
-                        unit_ids: ids_u16(unit_ids),
-                        waypoints: waypoints
-                            .iter()
-                            .map(|&(x, y)| Waypoint {
-                                x,
-                                y,
-                                facing_x: 0,
-                                facing_y: 0,
-                            })
-                            .collect(),
-                    }),
-                    raw_payload: Vec::new(),
-                }
-            }
-            M3PlayerCommand::Formation {
-                unit_ids,
-                formation,
-            } => {
-                let facing = unit_ids
-                    .iter()
-                    .find_map(|&uid| {
-                        sim.monsters
-                            .iter()
-                            .find(|m| m.identifier == uid && m.alive)
-                            .and_then(|m| sim.objects.get(m.object_index))
-                            .map(|o| o.facing as i16)
-                    })
-                    .unwrap_or(0);
-                CommandPacket {
-                    tick,
-                    player_index: 0,
-                    command_type: CommandType::Movement,
-                    payload: CommandPayload::Movement(MovementCommand {
-                        flags: 0x58,
-                        formation: *formation,
-                        facing,
-                        unit_ids: ids_u16(unit_ids),
-                        waypoints: Vec::new(),
-                    }),
-                    raw_payload: Vec::new(),
-                }
-            }
-            M3PlayerCommand::Attack {
-                unit_ids,
-                target_ids,
-            } => CommandPacket {
-                tick,
-                player_index: 0,
-                command_type: CommandType::Target,
-                payload: CommandPayload::Target(TargetCommand {
-                    flags: 0,
-                    unit_ids: ids_u16(unit_ids),
-                    target_ids: ids_u16(target_ids),
-                }),
-                raw_payload: Vec::new(),
-            },
-            M3PlayerCommand::AttackLocation {
-                unit_ids,
-                target,
-                special,
-            } => CommandPacket {
-                tick,
-                player_index: 0,
-                command_type: CommandType::AttackLocation,
-                payload: CommandPayload::AttackLocation(AttackLocationCommand {
-                    flags: u16::from(*special),
-                    target_x: target[0],
-                    target_y: target[1],
-                    target_z: target[2],
-                    unit_ids: ids_u16(unit_ids),
-                }),
-                raw_payload: Vec::new(),
-            },
-            M3PlayerCommand::Stop { unit_ids } => CommandPacket {
-                tick,
-                player_index: 0,
-                command_type: CommandType::General,
-                payload: CommandPayload::General(GeneralCommand {
-                    action: mandrake_m3_sim::commands::GENERAL_ACTION_STOP,
-                    unit_ids: ids_u16(unit_ids),
-                }),
-                raw_payload: Vec::new(),
-            },
-            M3PlayerCommand::Scatter { unit_ids } => CommandPacket {
-                tick,
-                player_index: 0,
-                command_type: CommandType::General,
-                payload: CommandPayload::General(GeneralCommand {
-                    action: mandrake_m3_sim::commands::GENERAL_ACTION_SCATTER,
-                    unit_ids: ids_u16(unit_ids),
-                }),
-                raw_payload: Vec::new(),
-            },
-            M3PlayerCommand::Guard { unit_ids } => CommandPacket {
-                tick,
-                player_index: 0,
-                command_type: CommandType::General,
-                payload: CommandPayload::General(GeneralCommand {
-                    action: mandrake_m3_sim::commands::GENERAL_ACTION_GUARD,
-                    unit_ids: ids_u16(unit_ids),
-                }),
-                raw_payload: Vec::new(),
-            },
-            M3PlayerCommand::Retreat { unit_ids } => CommandPacket {
-                tick,
-                player_index: 0,
-                command_type: CommandType::General,
-                payload: CommandPayload::General(GeneralCommand {
-                    action: mandrake_m3_sim::commands::GENERAL_ACTION_RETREAT,
-                    unit_ids: ids_u16(unit_ids),
-                }),
-                raw_payload: Vec::new(),
-            },
-            M3PlayerCommand::Special {
-                unit_ids,
-                target_id,
-                target_pos,
-            } => {
-                if let Some(tid) = target_id {
-                    CommandPacket {
-                        tick,
-                        player_index: 0,
-                        command_type: CommandType::Target,
-                        payload: CommandPayload::Target(TargetCommand {
-                            flags: 2,
-                            unit_ids: ids_u16(unit_ids),
-                            target_ids: vec![*tid as u16],
-                        }),
-                        raw_payload: Vec::new(),
-                    }
-                } else if let Some(pos) = target_pos {
-                    CommandPacket {
-                        tick,
-                        player_index: 0,
-                        command_type: CommandType::AttackLocation,
-                        payload: CommandPayload::AttackLocation(AttackLocationCommand {
-                            flags: 1,
-                            target_x: pos[0],
-                            target_y: pos[1],
-                            target_z: pos[2],
-                            unit_ids: ids_u16(unit_ids),
-                        }),
-                        raw_payload: Vec::new(),
-                    }
-                } else {
-                    CommandPacket {
-                        tick,
-                        player_index: 0,
-                        command_type: CommandType::General,
-                        payload: CommandPayload::General(GeneralCommand {
-                            action: mandrake_m3_sim::commands::GENERAL_ACTION_SPECIAL,
-                            unit_ids: ids_u16(unit_ids),
-                        }),
-                        raw_payload: Vec::new(),
-                    }
-                }
-            }
-            M3PlayerCommand::PickUp {
-                unit_ids,
-                object_index,
-                object_identifier,
-            } => CommandPacket {
-                tick,
-                player_index: 0,
-                command_type: CommandType::PickUp,
-                payload: CommandPayload::PickUp(PickUpCommand {
-                    flags: 0,
-                    object_index: *object_index,
-                    object_identifier: *object_identifier,
-                    unit_ids: ids_u16(unit_ids),
-                }),
-                raw_payload: Vec::new(),
-            },
-            M3PlayerCommand::ObjectActivation {
-                unit_ids,
-                object_index,
-                object_identifier,
-                activate,
-            } => {
-                let mut raw = Vec::with_capacity(10 + unit_ids.len() * 2);
-                raw.extend_from_slice(&u16::from(*activate).to_be_bytes());
-                raw.extend_from_slice(&0u16.to_be_bytes());
-                raw.extend_from_slice(&object_index.to_be_bytes());
-                raw.extend_from_slice(&object_identifier.to_be_bytes());
-                raw.extend_from_slice(&(unit_ids.len() as i16).to_be_bytes());
-                for &uid in unit_ids {
-                    raw.extend_from_slice(&(uid as u16).to_be_bytes());
-                }
-                CommandPacket::parse(tick, 0, M3_WIRE_OBJECT_ACTIVATION, &raw)
-            }
-            M3PlayerCommand::Rotate {
-                unit_ids,
-                delta_angle,
-                pivot,
-                flags,
-            } => {
-                let mut raw = Vec::with_capacity(14 + unit_ids.len() * 2);
-                raw.extend_from_slice(&flags.to_be_bytes());
-                raw.extend_from_slice(&delta_angle.to_be_bytes());
-                raw.extend_from_slice(&pivot.0.to_be_bytes());
-                raw.extend_from_slice(&pivot.1.to_be_bytes());
-                raw.extend_from_slice(&(unit_ids.len() as i16).to_be_bytes());
-                for &uid in unit_ids {
-                    raw.extend_from_slice(&(uid as u16).to_be_bytes());
-                }
-                CommandPacket::parse(tick, 0, M3_WIRE_ROTATION, &raw)
-            }
-            M3PlayerCommand::Taunt { unit_ids } => CommandPacket {
-                tick,
-                player_index: 0,
-                command_type: CommandType::General,
-                payload: CommandPayload::General(GeneralCommand {
-                    action: mandrake_m3_sim::commands::GENERAL_ACTION_TAUNT,
-                    unit_ids: ids_u16(unit_ids),
-                }),
-                raw_payload: Vec::new(),
-            },
-        };
+        let (wire, raw) = super::net::encode_player_command(cmd, sim);
+        let mut packet = CommandPacket::parse(tick, 0, wire, &raw);
+        // CommandPacket::parse caps MovementCommand.waypoints at MAX_WAYPOINTS (4),
+        // while keeping the full wire bytes in raw_payload. Preserve all waypoints
+        // in the parsed payload too so in-memory consumers see the full path.
+        if let (M3PlayerCommand::Move { waypoints, .. }, CommandPayload::Movement(movement)) =
+            (cmd, &mut packet.payload)
+            && waypoints.len() > movement.waypoints.len()
+        {
+            movement.waypoints = waypoints
+                .iter()
+                .map(|&(x, y)| Waypoint {
+                    x,
+                    y,
+                    facing_x: 0,
+                    facing_y: 0,
+                })
+                .collect();
+        }
         self.push_packet(packet);
     }
 
@@ -491,5 +263,342 @@ impl M3LiveRecorder {
         {
             self.write_last_recording_async(tick, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandrake_common::FourCC;
+    use mandrake_m3_sim::commands::{
+        GENERAL_ACTION_GUARD, GENERAL_ACTION_RETREAT, GENERAL_ACTION_SCATTER,
+        GENERAL_ACTION_SPECIAL, GENERAL_ACTION_STOP, GENERAL_ACTION_TAUNT,
+    };
+    use mandrake_rec::m3::{M3Command, decode_m3_command};
+    use mandrake_tag::TagArchive;
+    use mandrake_tag::m3::M3MeshTag;
+    use mandrake_tag::tfl::GorTagHeader;
+
+    fn synthetic_m3_sim() -> M3Sim {
+        let mesh_id = FourCC(*b"01yu");
+        let cell_bytes = 1024 * 32;
+        let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + cell_bytes];
+        raw[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+        raw[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+        raw[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+        raw[0x1c..0x20].copy_from_slice(&(cell_bytes as u32).to_be_bytes());
+        let tag_header = GorTagHeader {
+            name: "test".to_owned(),
+            name_bytes: [0u8; 32],
+            group: FourCC(*b"mesh"),
+            id: mesh_id,
+            reserved: 0,
+            version: 1,
+            unknown_2c: 0,
+            flags: 0,
+            offset: 0,
+            size: raw.len() as u32,
+            user_data: 0,
+        };
+        let archive = TagArchive::from_tfl_tags("test", vec![(tag_header, raw)]);
+        M3Sim::new_solo_with_veterans(&archive, mesh_id, 2, 1, &[]).expect("synthetic M3 sim")
+    }
+
+    fn record_one(sim: &M3Sim, tick: u32, cmd: &M3PlayerCommand) -> CommandPacket {
+        let mut rec = M3LiveRecorder::new_solo(sim, None).expect("solo recorder");
+        rec.record_player_command(tick, cmd, sim);
+        assert_eq!(rec.tick_commands.len(), 1);
+        assert_eq!(rec.tick_commands[0].commands.len(), 1);
+        let pkt = rec.tick_commands[0].commands[0].clone();
+        let (wire, raw) = super::super::net::encode_player_command(cmd, sim);
+        assert_eq!(pkt.command_type.to_u8(), wire);
+        assert_eq!(pkt.raw_payload, raw);
+        pkt
+    }
+
+    #[test]
+    fn record_player_command_round_trips_all_variants() {
+        let sim = synthetic_m3_sim();
+
+        let pkt = record_one(
+            &sim,
+            10,
+            &M3PlayerCommand::Move {
+                unit_ids: vec![1, 2],
+                waypoints: vec![(100, 200), (300, 400)],
+                formation: 3,
+                facing: Some(128),
+            },
+        );
+        match decode_m3_command(&pkt) {
+            Some(M3Command::Movement(m)) => {
+                assert_eq!(m.flags, 0x18);
+                assert_eq!(m.formation, 3);
+                assert_eq!(m.facing, 128);
+                assert_eq!(m.unit_ids, vec![1, 2]);
+                assert_eq!(
+                    m.waypoints.iter().map(|w| (w.x, w.y)).collect::<Vec<_>>(),
+                    vec![(100, 200), (300, 400)]
+                );
+            }
+            other => panic!("expected Movement, got {other:?}"),
+        }
+
+        let pkt = record_one(
+            &sim,
+            11,
+            &M3PlayerCommand::Move {
+                unit_ids: vec![5],
+                waypoints: vec![(10, 20)],
+                formation: 1,
+                facing: None,
+            },
+        );
+        match decode_m3_command(&pkt) {
+            Some(M3Command::Movement(m)) => {
+                assert_eq!(m.flags, 0x08);
+                assert_eq!(m.facing, 0);
+            }
+            other => panic!("expected Movement, got {other:?}"),
+        }
+
+        let pkt = record_one(
+            &sim,
+            12,
+            &M3PlayerCommand::Formation {
+                unit_ids: vec![7, 8],
+                formation: 4,
+            },
+        );
+        match decode_m3_command(&pkt) {
+            Some(M3Command::Movement(m)) => {
+                assert_eq!(m.flags, 0x58);
+                assert_eq!(m.formation, 4);
+                assert_eq!(m.facing, 0);
+                assert_eq!(m.unit_ids, vec![7, 8]);
+                assert!(m.waypoints.is_empty());
+            }
+            other => panic!("expected Movement (Formation), got {other:?}"),
+        }
+
+        let pkt = record_one(
+            &sim,
+            13,
+            &M3PlayerCommand::Attack {
+                unit_ids: vec![1, 2],
+                target_ids: vec![9, 10],
+            },
+        );
+        match decode_m3_command(&pkt) {
+            Some(M3Command::Target(t)) => {
+                assert_eq!(t.flags, 0);
+                assert_eq!(t.unit_ids, vec![1, 2]);
+                assert_eq!(t.target_ids, vec![9, 10]);
+            }
+            other => panic!("expected Target, got {other:?}"),
+        }
+
+        for special in [false, true] {
+            let pkt = record_one(
+                &sim,
+                14,
+                &M3PlayerCommand::AttackLocation {
+                    unit_ids: vec![3],
+                    target: [1000, 2000, 300],
+                    special,
+                },
+            );
+            match decode_m3_command(&pkt) {
+                Some(M3Command::AttackLocation(a)) => {
+                    assert_eq!(a.flags, u16::from(special));
+                    assert_eq!([a.target_x, a.target_y, a.target_z], [1000, 2000, 300]);
+                    assert_eq!(a.unit_ids, vec![3]);
+                }
+                other => panic!("expected AttackLocation, got {other:?}"),
+            }
+        }
+
+        let general_cases = [
+            (
+                M3PlayerCommand::Stop { unit_ids: vec![1] },
+                GENERAL_ACTION_STOP,
+            ),
+            (
+                M3PlayerCommand::Scatter { unit_ids: vec![2] },
+                GENERAL_ACTION_SCATTER,
+            ),
+            (
+                M3PlayerCommand::Guard { unit_ids: vec![3] },
+                GENERAL_ACTION_GUARD,
+            ),
+            (
+                M3PlayerCommand::Retreat { unit_ids: vec![4] },
+                GENERAL_ACTION_RETREAT,
+            ),
+            (
+                M3PlayerCommand::Taunt { unit_ids: vec![5] },
+                GENERAL_ACTION_TAUNT,
+            ),
+            (
+                M3PlayerCommand::Special {
+                    unit_ids: vec![6],
+                    target_id: None,
+                    target_pos: None,
+                },
+                GENERAL_ACTION_SPECIAL,
+            ),
+        ];
+        for (idx, (cmd, expected_action)) in general_cases.into_iter().enumerate() {
+            let pkt = record_one(&sim, 20 + idx as u32, &cmd);
+            match decode_m3_command(&pkt) {
+                Some(M3Command::General(g)) => {
+                    assert_eq!(g.action, expected_action);
+                    assert_eq!(g.unit_ids, vec![(idx + 1) as u16]);
+                }
+                other => panic!("expected General({expected_action}), got {other:?}"),
+            }
+        }
+
+        let pkt = record_one(
+            &sim,
+            30,
+            &M3PlayerCommand::Special {
+                unit_ids: vec![11],
+                target_id: Some(22),
+                target_pos: None,
+            },
+        );
+        match decode_m3_command(&pkt) {
+            Some(M3Command::Target(t)) => {
+                assert_eq!(t.flags, 2);
+                assert_eq!(t.unit_ids, vec![11]);
+                assert_eq!(t.target_ids, vec![22]);
+            }
+            other => panic!("expected Special Target, got {other:?}"),
+        }
+
+        let pkt = record_one(
+            &sim,
+            31,
+            &M3PlayerCommand::Special {
+                unit_ids: vec![12],
+                target_id: None,
+                target_pos: Some([10, 20, 30]),
+            },
+        );
+        match decode_m3_command(&pkt) {
+            Some(M3Command::AttackLocation(a)) => {
+                assert_eq!(a.flags, 1);
+                assert_eq!([a.target_x, a.target_y, a.target_z], [10, 20, 30]);
+                assert_eq!(a.unit_ids, vec![12]);
+            }
+            other => panic!("expected Special AttackLocation, got {other:?}"),
+        }
+
+        let pkt = record_one(
+            &sim,
+            32,
+            &M3PlayerCommand::PickUp {
+                unit_ids: vec![13],
+                object_index: 4,
+                object_identifier: 99,
+            },
+        );
+        match decode_m3_command(&pkt) {
+            Some(M3Command::PickUp(p)) => {
+                assert_eq!(p.flags, 0);
+                assert_eq!(p.object_index, 4);
+                assert_eq!(p.object_identifier, 99);
+                assert_eq!(p.unit_ids, vec![13]);
+            }
+            other => panic!("expected PickUp, got {other:?}"),
+        }
+
+        for activate in [false, true] {
+            let pkt = record_one(
+                &sim,
+                33,
+                &M3PlayerCommand::ObjectActivation {
+                    unit_ids: vec![14, 15],
+                    object_index: 7,
+                    object_identifier: 101,
+                    activate,
+                },
+            );
+            match decode_m3_command(&pkt) {
+                Some(M3Command::ObjectActivation(o)) => {
+                    assert_eq!(o.flags, u16::from(activate));
+                    assert_eq!(o.object_index, 7);
+                    assert_eq!(o.object_identifier, 101);
+                    assert_eq!(o.unit_ids, vec![14, 15]);
+                }
+                other => panic!("expected ObjectActivation, got {other:?}"),
+            }
+        }
+
+        let pkt = record_one(
+            &sim,
+            34,
+            &M3PlayerCommand::Rotate {
+                unit_ids: vec![16, 17],
+                delta_angle: -64,
+                pivot: (5120, 10240),
+                flags: 0x0002,
+            },
+        );
+        match decode_m3_command(&pkt) {
+            Some(M3Command::Rotation(r)) => {
+                assert_eq!(r.flags, 0x0002);
+                assert_eq!(r.delta_angle, -64);
+                assert_eq!((r.pivot_x, r.pivot_y), (5120, 10240));
+                assert_eq!(r.unit_ids, vec![16, 17]);
+            }
+            other => panic!("expected Rotation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_waypoint_move_preserves_all_waypoints_in_memory_and_on_disk() {
+        let sim = synthetic_m3_sim();
+        let waypoints = vec![
+            (100, 1000),
+            (200, 2000),
+            (300, 3000),
+            (400, 4000),
+            (500, 5000),
+            (600, 6000),
+        ];
+        let cmd = M3PlayerCommand::Move {
+            unit_ids: vec![1, 2, 3],
+            waypoints: waypoints.clone(),
+            formation: 2,
+            facing: Some(256),
+        };
+        let mut rec = M3LiveRecorder::new_solo(&sim, None).expect("solo recorder");
+        rec.record_player_command(42, &cmd, &sim);
+
+        let pkt = &rec.tick_commands[0].commands[0];
+        let (_, expected_raw) = super::super::net::encode_player_command(&cmd, &sim);
+        assert_eq!(pkt.raw_payload, expected_raw);
+
+        match decode_m3_command(pkt) {
+            Some(M3Command::Movement(m)) => {
+                let got: Vec<(i32, i32)> = m.waypoints.iter().map(|w| (w.x, w.y)).collect();
+                assert_eq!(got, waypoints);
+            }
+            other => panic!("expected Movement, got {other:?}"),
+        }
+
+        let film_bytes = rec
+            .snapshot_recording(43, None)
+            .to_bytes()
+            .expect("encode film");
+        let parsed = M3Recording::from_bytes(&film_bytes).expect("parse film");
+        assert_eq!(parsed.tick_commands.len(), 1);
+        assert_eq!(parsed.tick_commands[0].commands.len(), 1);
+        assert_eq!(
+            parsed.tick_commands[0].commands[0].raw_payload,
+            expected_raw
+        );
     }
 }
