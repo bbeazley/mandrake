@@ -816,6 +816,12 @@ impl DevConsoleHost for super::shell::M3ShellApp {
                     ));
                     Ok(format!("resolving {summary}..."))
                 }
+                mandrake_conf::InviteTarget::Spectate { host, port } => {
+                    let addr = mandrake_conf::format_host_port(host, *port);
+                    Err(format!(
+                        "spectate target {addr} is not yet wired for live connection from the console"
+                    ))
+                }
             }
         }
     }

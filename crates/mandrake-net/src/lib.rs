@@ -22,6 +22,7 @@ pub mod ours;
 pub mod player_data;
 pub mod plugin_transfer;
 pub mod server;
+pub mod spectator;
 pub mod tfl;
 pub mod topology;
 pub mod transport;

@@ -49,6 +49,13 @@ pub(crate) fn format_confirmation_message(target: &InviteTarget) -> String {
                  Mandrake will connect directly to {addr}."
             )
         }
+        InviteTarget::Spectate { host, port } => {
+            let addr = format_host_port(host, *port);
+            format!(
+                "Spectate match on {addr}?\n\n\
+                 Mandrake will connect to the spectator relay at {addr}."
+            )
+        }
     }
 }
 
@@ -113,7 +120,9 @@ pub(crate) fn resolve_invite_target(
     allow_insecure_loopback_http: bool,
 ) -> Result<String, String> {
     match target {
-        InviteTarget::DirectTcp { host, port } => Ok(format_host_port(host, *port)),
+        InviteTarget::DirectTcp { host, port } | InviteTarget::Spectate { host, port } => {
+            Ok(format_host_port(host, *port))
+        }
         InviteTarget::Room {
             host,
             http_port,

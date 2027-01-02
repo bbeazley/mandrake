@@ -197,7 +197,7 @@ pub fn resolve_invite_target(
     allow_insecure_loopback_http: bool,
 ) -> Result<String, String> {
     match target {
-        InviteTarget::DirectTcp { host, port } => {
+        InviteTarget::DirectTcp { host, port } | InviteTarget::Spectate { host, port } => {
             let validated_host = validate_invite_host(host).map_err(|e| e.to_string())?;
             if *port == 0 {
                 return Err(InviteUrlError::InvalidPort.to_string());

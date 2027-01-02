@@ -729,6 +729,38 @@ impl LauncherApp {
                                                     .wrap(),
                                                 );
                                             }
+                                            mandrake_conf::InviteTarget::Spectate {
+                                                host,
+                                                port,
+                                            } => {
+                                                let addr =
+                                                    mandrake_conf::format_host_port(host, *port);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Spectator Relay:")
+                                                            .small()
+                                                            .strong()
+                                                            .color(palette.secondary_text),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&addr)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(palette.body_text),
+                                                    );
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Connects to the spectator relay at {addr} to watch live matches."
+                                                        ))
+                                                        .small()
+                                                        .color(palette.secondary_text),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
                                         }
                                     });
 
@@ -736,7 +768,8 @@ impl LauncherApp {
                                     mandrake_conf::InviteTarget::Room { .. } => {
                                         self.can_play_game(Game::Myth2)
                                     }
-                                    mandrake_conf::InviteTarget::DirectTcp { .. } => {
+                                    mandrake_conf::InviteTarget::DirectTcp { .. }
+                                    | mandrake_conf::InviteTarget::Spectate { .. } => {
                                         self.can_play_game(direct_game)
                                     }
                                 };
@@ -799,9 +832,10 @@ impl LauncherApp {
                                     Ok(mandrake_conf::InviteTarget::Room { .. }) => {
                                         Some(self.can_play_game(Game::Myth2))
                                     }
-                                    Ok(mandrake_conf::InviteTarget::DirectTcp { .. }) => {
-                                        Some(self.can_play_game(direct_game))
-                                    }
+                                    Ok(
+                                        mandrake_conf::InviteTarget::DirectTcp { .. }
+                                        | mandrake_conf::InviteTarget::Spectate { .. },
+                                    ) => Some(self.can_play_game(direct_game)),
                                     Err(_) => None,
                                 });
                                 let can_confirm = matches!(&parsed, Some(Ok(_)))

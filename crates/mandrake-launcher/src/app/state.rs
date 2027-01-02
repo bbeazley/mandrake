@@ -687,7 +687,8 @@ impl LauncherApp {
     ) {
         let target_game = match &target {
             mandrake_conf::InviteTarget::Room { .. } => Game::Myth2,
-            mandrake_conf::InviteTarget::DirectTcp { .. } => direct_game,
+            mandrake_conf::InviteTarget::DirectTcp { .. }
+            | mandrake_conf::InviteTarget::Spectate { .. } => direct_game,
         };
         if let Err(reason) = self.can_play_game(target_game) {
             self.set_join_invite_error(reason);
@@ -697,6 +698,12 @@ impl LauncherApp {
             mandrake_conf::InviteTarget::DirectTcp { host, port } => {
                 let addr = mandrake_conf::format_host_port(&host, port);
                 self.complete_invite_join(ctx, direct_game, &addr);
+            }
+            mandrake_conf::InviteTarget::Spectate { host, port } => {
+                let addr = mandrake_conf::format_host_port(&host, port);
+                self.set_join_invite_error(format!(
+                    "Spectating {addr} from the launcher is not yet enabled."
+                ));
             }
             room_target @ mandrake_conf::InviteTarget::Room { .. } => {
                 if self.invite_resolve_rx.is_some() {

@@ -2,6 +2,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const INVITE_SCHEME: &str = "mandrake";
+pub const DEFAULT_SPECTATOR_PORT: u16 = 3454;
 pub const MAX_INVITE_URL_LEN: usize = 256;
 pub const MIN_ROOM_CODE_LEN: usize = 3;
 pub const MAX_ROOM_CODE_LEN: usize = 24;
@@ -15,6 +16,10 @@ pub enum InviteTarget {
         insecure_http: bool,
     },
     DirectTcp {
+        host: String,
+        port: u16,
+    },
+    Spectate {
         host: String,
         port: u16,
     },
@@ -47,7 +52,9 @@ impl fmt::Display for InviteUrlError {
             ),
             Self::InvalidChars => f.write_str("invite URL contains invalid characters"),
             Self::InvalidScheme => f.write_str("invite URL must start with mandrake://"),
-            Self::UnsupportedAction => f.write_str("invite URL action must be 'join' or 'tcp'"),
+            Self::UnsupportedAction => {
+                f.write_str("invite URL action must be 'join', 'tcp', or 'spectate'")
+            }
             Self::ContainsCredentials => {
                 f.write_str("invite URL must not contain user credentials")
             }
@@ -311,6 +318,21 @@ impl InviteTarget {
             let port = port.ok_or(InviteUrlError::InvalidPort)?;
             return Ok(Self::DirectTcp { host, port });
         }
+        if action.eq_ignore_ascii_case("spectate") {
+            if remainder.contains('?') {
+                return Err(InviteUrlError::MalformedQuery);
+            }
+            let after_action = remainder
+                .strip_prefix('/')
+                .ok_or(InviteUrlError::InvalidHost)?;
+            let authority = after_action.strip_suffix('/').unwrap_or(after_action);
+            if authority.is_empty() || authority.contains('/') {
+                return Err(InviteUrlError::TrailingPath);
+            }
+            let (host, port) = parse_host_and_optional_port(authority)?;
+            let port = port.unwrap_or(DEFAULT_SPECTATOR_PORT);
+            return Ok(Self::Spectate { host, port });
+        }
         Err(InviteUrlError::UnsupportedAction)
     }
 
@@ -326,6 +348,7 @@ impl InviteTarget {
                 format!("room '{room}' on {authority}")
             }
             Self::DirectTcp { host, port } => format_host_port(host, *port),
+            Self::Spectate { host, port } => format!("spectate {}", format_host_port(host, *port)),
         }
     }
 
@@ -341,6 +364,7 @@ impl InviteTarget {
                 format!("mandrake://join/{authority}/{room}")
             }
             Self::DirectTcp { host, port } => format!("mandrake://tcp/{host}:{port}"),
+            Self::Spectate { host, port } => format!("mandrake://spectate/{host}:{port}"),
         }
     }
 }
@@ -493,6 +517,34 @@ mod tests {
                 port: 3453,
             }
         );
+        assert_eq!(
+            InviteTarget::parse("mandrake://spectate/PLAY.Example.com").unwrap(),
+            InviteTarget::Spectate {
+                host: "play.example.com".to_owned(),
+                port: DEFAULT_SPECTATOR_PORT,
+            }
+        );
+        assert_eq!(
+            InviteTarget::parse("MANDRAKE://SPECTATE/127.0.0.1:4500/").unwrap(),
+            InviteTarget::Spectate {
+                host: "127.0.0.1".to_owned(),
+                port: 4500,
+            }
+        );
+        assert_eq!(
+            InviteTarget::parse("mandrake://spectate/[::1]").unwrap(),
+            InviteTarget::Spectate {
+                host: "[::1]".to_owned(),
+                port: DEFAULT_SPECTATOR_PORT,
+            }
+        );
+        assert_eq!(
+            InviteTarget::parse("mandrake://spectate/[::1]:3455").unwrap(),
+            InviteTarget::Spectate {
+                host: "[::1]".to_owned(),
+                port: 3455,
+            }
+        );
     }
 
     #[test]
@@ -511,6 +563,17 @@ mod tests {
             port: 3453,
         };
         assert_eq!(tcp.to_mandrake_url(), "mandrake://tcp/127.0.0.1:3453");
+
+        let spectate = InviteTarget::parse("mandrake://spectate/play.example.com").unwrap();
+        assert_eq!(
+            spectate.to_mandrake_url(),
+            "mandrake://spectate/play.example.com:3454"
+        );
+        assert_eq!(spectate.display_summary(), "spectate play.example.com:3454");
+        assert_eq!(
+            InviteTarget::parse(&spectate.to_mandrake_url()).unwrap(),
+            spectate
+        );
     }
 
     #[test]
@@ -545,6 +608,13 @@ mod tests {
             "mandrake://tcp/example.com:0",
             "mandrake://tcp/example.com:3453/extra",
             "mandrake://tcp/example.com:3453?x=1",
+            "mandrake://spectate",
+            "mandrake://spectate/",
+            "mandrake://spectate/example.com:0",
+            "mandrake://spectate/example.com:99999",
+            "mandrake://spectate/example.com:3454/extra",
+            "mandrake://spectate/example.com:3454?x=1",
+            "mandrake://spectate/-badhost",
             "mandrake://join/example.com/abc;rm -rf /",
             "mandrake://join/example.com/abc`id`",
             &too_long,

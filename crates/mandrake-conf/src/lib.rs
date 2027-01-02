@@ -25,8 +25,8 @@ pub use controls::{
     read_controls_profile, read_controls_set, write_controls_profile, write_controls_set,
 };
 pub use invite_url::{
-    INVITE_SCHEME, InviteTarget, InviteUrlError, MAX_INVITE_URL_LEN, MAX_ROOM_CODE_LEN,
-    MIN_ROOM_CODE_LEN, RoomApiResolution, format_authority, format_host_port,
+    DEFAULT_SPECTATOR_PORT, INVITE_SCHEME, InviteTarget, InviteUrlError, MAX_INVITE_URL_LEN,
+    MAX_ROOM_CODE_LEN, MIN_ROOM_CODE_LEN, RoomApiResolution, format_authority, format_host_port,
     format_room_invite_links, parse_room_api_error_message, parse_room_api_json,
     validate_invite_host, validate_room_code,
 };
