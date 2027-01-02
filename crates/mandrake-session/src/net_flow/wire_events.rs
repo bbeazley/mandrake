@@ -1,9 +1,9 @@
-use super::{NETWORK_SAVE_NAME, NetState, back_log_notices};
+use super::{LobbyView, NETWORK_SAVE_NAME, NetState, back_log_notices};
 use crate::action::Request;
 use crate::metaserver::MetaserverSession;
 use crate::net::{
-    CODE_MIDGAME, CODE_START, ChatLine, FORCED_RESTART, GAME_STARTED, GameKind, JoinFailed,
-    JoinFailure, NetEvent, NetNotice, NetRequest, may_change_options, missing_plugins,
+    CODE_MIDGAME, CODE_START, ChatLine, FORCED_RESTART, GAME_STARTED, GameDescription, GameKind,
+    JoinFailed, JoinFailure, NetEvent, NetNotice, NetRequest, may_change_options, missing_plugins,
     tfl_data_text,
 };
 use crate::session::{OpenOverlay, RESTORE_TICKS_PER_STEP, Session, State};
@@ -67,23 +67,21 @@ impl Session {
     }
 
     pub(in crate::session) fn host_lost_net_event(&mut self) {
-        match &self.state {
+        match &mut self.state {
             State::Playing(_) => {
                 if let Some(net) = &mut self.net {
                     net.host_lost = true;
                 }
             }
-            State::Net(NetState::EndBarrier) => {
-                if let Some(net) = &mut self.net {
-                    net.host_lost = true;
-                }
+            State::Net(NetState::Active(net, LobbyView::EndBarrier)) => {
+                net.host_lost = true;
                 self.end_barrier_done();
             }
-            State::Net(NetState::Postgame(_)) => {
+            State::Net(NetState::Active(_, LobbyView::Postgame(_))) => {
                 tracing::info!("session: the host left endi: the main menu");
                 self.host_lost_in_endi();
             }
-            State::Net(NetState::Lobby | NetState::GameOptions(_)) => {
+            State::Net(NetState::Active(_, LobbyView::Lobby | LobbyView::GameOptions(_))) => {
                 tracing::info!("session: the host left the lobby: the main menu");
                 self.net_push(NetRequest::Leave);
                 self.leave_net_game();
@@ -103,7 +101,10 @@ impl Session {
                 }
             }
             state => {
-                if matches!(state, State::Net(NetState::Downloading(_))) {
+                if matches!(
+                    state,
+                    State::Net(NetState::Active(_, LobbyView::Downloading(_)))
+                ) {
                     self.net_push(NetRequest::CancelDownload);
                 }
                 self.net_push(NetRequest::Leave);
@@ -119,10 +120,77 @@ impl Session {
         let Some(event) = self.joining_net_event(event) else {
             return;
         };
-        if matches!(event, NetEvent::HostLost) && self.net.is_some() {
+        if matches!(event, NetEvent::HostLost) && self.net_game().is_some() {
             self.host_lost_net_event();
             return;
         }
+        match event {
+            NetEvent::Available(_) | NetEvent::Listening | NetEvent::HostFailed(_) => {
+                self.handle_host_setup_event(event);
+            }
+            NetEvent::DownloadsFrom(_)
+            | NetEvent::DownloadProgress(_)
+            | NetEvent::DownloadDone(_)
+            | NetEvent::Plugins(_) => {
+                self.handle_download_and_plugins_event(event);
+            }
+            NetEvent::Midgame(_)
+            | NetEvent::Configuration(_)
+            | NetEvent::AllSynced
+            | NetEvent::ForcedEnd(_)
+            | NetEvent::NextMap(_)
+            | NetEvent::SaveAllowed(_)
+            | NetEvent::SaveRestoring { .. }
+            | NetEvent::SaveRestored
+            | NetEvent::GameOver
+            | NetEvent::UnitTrading(_)
+            | NetEvent::TradingOver => {
+                self.handle_match_flow_event(event);
+            }
+            NetEvent::Description(description) if self.net_game().is_some() => {
+                self.handle_description_event(*description);
+            }
+            NetEvent::GameDescribed(game) => match &mut self.state {
+                State::Net(NetState::Active(_, LobbyView::GameOptions(o))) => {
+                    o.details = Some(crate::screen::FilmDetails {
+                        name: Text(o.description.game_name.clone()),
+                        game: *game,
+                    });
+                }
+                _ => {
+                    if let Some(net) = self.net_game_mut() {
+                        net.lobby.details = Some(crate::screen::FilmDetails {
+                            name: Text(net.lobby.description.game_name.clone()),
+                            game: *game,
+                        });
+                    } else {
+                        tracing::debug!(
+                            event = ?NetEvent::GameDescribed(game),
+                            screen = self.state.name(),
+                            "session: ignored"
+                        );
+                    }
+                }
+            },
+            NetEvent::Owner
+            | NetEvent::LocalNotice(_)
+            | NetEvent::Chat { .. }
+            | NetEvent::Standings(_)
+            | NetEvent::BarrierWaiting(_)
+            | NetEvent::VeteransSaved { .. }
+            | NetEvent::VeteransLoaded { .. }
+            | NetEvent::Latencies(_)
+            | NetEvent::Player(_)
+            | NetEvent::PlayerLeft { .. } => {
+                self.handle_lobby_update_event(event);
+            }
+            event => {
+                tracing::debug!(?event, screen = self.state.name(), "session: ignored");
+            }
+        }
+    }
+
+    fn handle_host_setup_event(&mut self, event: NetEvent) {
         match (&mut self.state, event) {
             (_, NetEvent::Available(networking)) => {
                 self.main_menu.multiplayer = true;
@@ -130,9 +198,12 @@ impl Session {
                 self.recompute_metaserver_compatibility();
             }
             (State::Net(NetState::HostOrJoin(h)), NetEvent::Listening) if h.hosting => {
-                self.state = State::Net(NetState::Lobby);
-                if let (Some(ms), Some(net)) = (&mut self.metaserver, &self.net) {
-                    ms.on_host_listening(&net.lobby.description, net.lobby.metaserver_locked());
+                self.set_lobby_view(LobbyView::Lobby);
+                let meta = self
+                    .net_game()
+                    .map(|n| (n.lobby.description.clone(), n.lobby.metaserver_locked()));
+                if let (Some(ms), Some((description, locked))) = (&mut self.metaserver, meta) {
+                    ms.on_host_listening(&description, locked);
                 }
             }
             (State::Net(NetState::HostOrJoin(h)), NetEvent::HostFailed(reason)) if h.hosting => {
@@ -152,16 +223,49 @@ impl Session {
                     self.net = None;
                 }
             }
+            (state, event) => {
+                tracing::debug!(?event, screen = state.name(), "session: ignored");
+            }
+        }
+    }
 
-            (_, NetEvent::DownloadsFrom(url)) if self.net.is_some() => {
-                if let Some(net) = &mut self.net {
+    fn handle_download_and_plugins_event(&mut self, event: NetEvent) {
+        match event {
+            NetEvent::DownloadsFrom(url) => {
+                if let Some(net) = self.net_game_mut() {
                     net.download_url = Some(url);
+                } else {
+                    tracing::debug!(
+                        event = ?NetEvent::DownloadsFrom(url),
+                        screen = self.state.name(),
+                        "session: ignored"
+                    );
                 }
             }
-            (State::Net(NetState::Downloading(d)), NetEvent::DownloadProgress(progress)) => {
-                d.progress = progress;
+            NetEvent::DownloadProgress(progress) => {
+                if let State::Net(NetState::Active(_, LobbyView::Downloading(d))) = &mut self.state
+                {
+                    d.progress = progress;
+                } else {
+                    tracing::debug!(
+                        event = ?NetEvent::DownloadProgress(progress),
+                        screen = self.state.name(),
+                        "session: ignored"
+                    );
+                }
             }
-            (State::Net(NetState::Downloading(_)), NetEvent::DownloadDone(failed)) => {
+            NetEvent::DownloadDone(failed) => {
+                if !matches!(
+                    self.state,
+                    State::Net(NetState::Active(_, LobbyView::Downloading(_)))
+                ) {
+                    tracing::debug!(
+                        event = ?NetEvent::DownloadDone(failed),
+                        screen = self.state.name(),
+                        "session: ignored"
+                    );
+                    return;
+                }
                 if let Some(why) = &failed {
                     tracing::warn!(
                         "session: the download failed: {}",
@@ -170,24 +274,23 @@ impl Session {
                 }
                 let installed = self.effective_installed_plugins();
                 let missing = self
-                    .net
-                    .as_ref()
+                    .net_game()
                     .map(|n| missing_plugins(&n.lobby.description, &installed))
                     .unwrap_or_default();
                 if missing.is_empty() {
                     tracing::info!("session: the game's plugins are all here now");
-                    self.state = State::Net(NetState::Lobby);
+                    self.set_lobby_view(LobbyView::Lobby);
                     self.describe_net_game();
                     self.check_lobby_plugins();
                 } else if self.game_kind == GameKind::Myth2
-                    && let Some(net) = &self.net
+                    && let Some(net) = self.net_game()
                     && let Err(refusal) = crate::m3_in_m2::check_m3_net_plugins(
                         &net.lobby.description.plugins.0,
                         self.m3_in_m2_enabled,
                         self.m3_in_m2_catalog.as_ref(),
                     )
                 {
-                    self.state = State::Net(NetState::LobbyFailed(JoinFailed {
+                    self.set_lobby_view(LobbyView::LobbyFailed(JoinFailed {
                         reason: JoinFailure::InvalidGame,
                         text: refusal.join_notice(),
                     }));
@@ -195,124 +298,153 @@ impl Session {
                     self.missing_or_download(missing);
                 }
             }
-            (state, NetEvent::Owner) if self.net.is_some() => {
-                if let Some(net) = &mut self.net {
-                    tracing::info!("session: we own this game on our server");
-                    net.lobby.owner = true;
-                    net.lobby.refresh();
-                    if let State::Net(NetState::Postgame(p)) = state
-                        && !net.disconnected
-                    {
-                        p.can_restart = may_change_options(&net.lobby);
-                    }
-                }
-            }
-            (State::Net(NetState::Lobby), NetEvent::Midgame(start))
-                if self.net.as_ref().is_some_and(|n| !n.lobby.host) =>
-            {
-                tracing::info!("session: state {CODE_MIDGAME:#x}: the game is in play; joining it");
-                self.start_net_load_from(Some(start));
-            }
-
-            (State::Net(NetState::Lobby), NetEvent::Configuration(CODE_START)) => {
-                self.start_net_load();
-            }
-            (State::Net(NetState::Postgame(_)), NetEvent::Configuration(CODE_START)) => {
-                self.state = State::Net(NetState::Lobby);
-                self.take_next_map();
-                if let (Some(ms), Some(net)) = (&mut self.metaserver, &self.net) {
-                    ms.on_return_to_lobby_after_game(
-                        &net.lobby.description,
-                        net.lobby.metaserver_locked(),
-                    );
-                }
-            }
-            (State::Playing(_) | State::Net(NetState::EndBarrier), NetEvent::NextMap(mesh))
-                if self.net.as_ref().is_some_and(|n| {
-                    matches!(
-                        GameKind::of(&n.lobby.description),
-                        GameKind::Tfl | GameKind::Myth3
-                    )
-                }) =>
-            {
-                if let Some(net) = &mut self.net {
-                    net.next_map = Some(mesh);
-                }
-            }
-
-            (_, NetEvent::LocalNotice(line)) if self.net.is_some() => {
-                self.chat_reply(&line.0);
-            }
-            (state, NetEvent::Chat { name, text, kind }) if self.net.is_some() => match state {
-                State::Net(
-                    NetState::Lobby
-                    | NetState::MissingPlugins(_)
-                    | NetState::Downloading(_)
-                    | NetState::GameOptions(_)
-                    | NetState::Postgame(_),
-                ) => {
-                    if let Some(net) = &mut self.net {
-                        net.lobby.chat.push(ChatLine { kind, name, text });
-                    }
-                }
-                _ => tracing::debug!("session: chat out of the lobby"),
-            },
-
-            (State::Loading(_), NetEvent::AllSynced)
-                if self.net.as_ref().is_some_and(|n| n.loaded) =>
-            {
-                self.mission_advances = 0;
-                if let Some(net) = &mut self.net
-                    && back_log_notices(self.game_kind)
-                {
-                    net.lobby.chat.push(ChatLine::notice(GAME_STARTED));
-                }
-                self.requests.push(Request::BeginPlay);
-                self.state = State::Playing(None);
-            }
-            (State::Net(NetState::EndBarrier), NetEvent::AllSynced) => self.end_barrier_done(),
-            (
-                State::Postgame(_) | State::Cutscene(..) | State::CampaignEnd(..),
-                NetEvent::ForcedEnd(kind),
-            ) if self.net.as_ref().is_some_and(|n| n.forced_end == 0) => {
-                if let Some(net) = &mut self.net {
-                    tracing::info!(kind, "session: the forced end came in the postgame");
-                    net.forced_end = kind;
-                    if let Some(line) = crate::net::forced_end_line(kind) {
-                        net.lobby.chat.push(ChatLine::notice(line));
-                    }
-                }
-                self.net_epilogue_opened();
-            }
-            (State::Playing(_), NetEvent::ForcedEnd(kind)) => {
-                if let Some(net) = &mut self.net
-                    && net.forced_end == 0
-                {
-                    net.forced_end = kind;
-                    if let Some(line) = crate::net::forced_end_line(kind) {
-                        net.lobby.chat.push(ChatLine::notice(line));
-                    }
-                }
-            }
-            (_, NetEvent::Plugins(plugins)) => {
+            NetEvent::Plugins(plugins) => {
                 tracing::info!(count = plugins.len(), "session: the plugins read again");
                 if let Some(networking) = &mut self.networking {
                     networking.plugins = plugins;
                 }
                 let installed = self.effective_installed_plugins();
-                if let (State::Net(NetState::MissingPlugins(missing)), Some(net)) =
-                    (&mut self.state, &self.net)
+                if let State::Net(NetState::Active(net, LobbyView::MissingPlugins(missing))) =
+                    &mut self.state
                 {
                     *missing = missing_plugins(&net.lobby.description, &installed);
                 }
                 self.recompute_metaserver_compatibility();
             }
-            (_, NetEvent::SaveAllowed(allowed)) => {
-                if let Some(net) = &mut self.net {
+            event => {
+                tracing::debug!(?event, screen = self.state.name(), "session: ignored");
+            }
+        }
+    }
+
+    fn handle_match_flow_event(&mut self, event: NetEvent) {
+        match event {
+            NetEvent::Midgame(start)
+                if matches!(
+                    &self.state,
+                    State::Net(NetState::Active(net, LobbyView::Lobby)) if !net.lobby.host
+                ) =>
+            {
+                tracing::info!("session: state {CODE_MIDGAME:#x}: the game is in play; joining it");
+                self.start_net_load_from(Some(start));
+            }
+            NetEvent::Configuration(CODE_START) => match &mut self.state {
+                State::Net(NetState::Active(_, LobbyView::Lobby)) => self.start_net_load(),
+                State::Net(NetState::Active(_, LobbyView::Postgame(_))) => {
+                    self.set_lobby_view(LobbyView::Lobby);
+                    self.take_next_map();
+                    let meta = self
+                        .net_game()
+                        .map(|n| (n.lobby.description.clone(), n.lobby.metaserver_locked()));
+                    if let (Some(ms), Some((description, locked))) = (&mut self.metaserver, meta) {
+                        ms.on_return_to_lobby_after_game(&description, locked);
+                    }
+                }
+                State::Playing(_) | State::Net(NetState::Active(_, LobbyView::EndBarrier)) => {
+                    if let Some(net) = self.net_game_mut()
+                        && net.forced_end == FORCED_RESTART
+                        && !net.lobby.host
+                    {
+                        net.start_heard = true;
+                    } else {
+                        tracing::debug!(
+                            event = ?NetEvent::Configuration(CODE_START),
+                            screen = self.state.name(),
+                            "session: ignored"
+                        );
+                    }
+                }
+                state => {
+                    tracing::debug!(
+                        event = ?NetEvent::Configuration(CODE_START),
+                        screen = state.name(),
+                        "session: ignored"
+                    );
+                }
+            },
+            NetEvent::NextMap(mesh) => {
+                let valid_state = matches!(
+                    self.state,
+                    State::Playing(_) | State::Net(NetState::Active(_, LobbyView::EndBarrier))
+                );
+                if valid_state
+                    && let Some(net) = self.net_game_mut()
+                    && matches!(
+                        GameKind::of(&net.lobby.description),
+                        GameKind::Tfl | GameKind::Myth3
+                    )
+                {
+                    net.next_map = Some(mesh);
+                } else {
+                    tracing::debug!(
+                        event = ?NetEvent::NextMap(mesh),
+                        screen = self.state.name(),
+                        "session: ignored"
+                    );
+                }
+            }
+            NetEvent::AllSynced => match &self.state {
+                State::Loading(_) if self.net.as_ref().is_some_and(|n| n.loaded) => {
+                    self.mission_advances = 0;
+                    if let Some(net) = &mut self.net
+                        && back_log_notices(self.game_kind)
+                    {
+                        net.lobby.chat.push(ChatLine::notice(GAME_STARTED));
+                    }
+                    self.requests.push(Request::BeginPlay);
+                    self.state = State::Playing(None);
+                }
+                State::Net(NetState::Active(_, LobbyView::EndBarrier)) => self.end_barrier_done(),
+                State::Playing(_) => {
+                    if let Some(net) = &mut self.net {
+                        net.end_synced = true;
+                    }
+                }
+                state => {
+                    tracing::debug!(
+                        event = ?NetEvent::AllSynced,
+                        screen = state.name(),
+                        "session: ignored"
+                    );
+                }
+            },
+            NetEvent::ForcedEnd(kind) => match &self.state {
+                State::Postgame(_) | State::Cutscene(..) | State::CampaignEnd(..)
+                    if self.net.as_ref().is_some_and(|n| n.forced_end == 0) =>
+                {
+                    if let Some(net) = &mut self.net {
+                        tracing::info!(kind, "session: the forced end came in the postgame");
+                        net.forced_end = kind;
+                        if let Some(line) = crate::net::forced_end_line(kind) {
+                            net.lobby.chat.push(ChatLine::notice(line));
+                        }
+                    }
+                    self.net_epilogue_opened();
+                }
+                State::Playing(_) => {
+                    if let Some(net) = &mut self.net
+                        && net.forced_end == 0
+                    {
+                        net.forced_end = kind;
+                        if let Some(line) = crate::net::forced_end_line(kind) {
+                            net.lobby.chat.push(ChatLine::notice(line));
+                        }
+                    }
+                }
+                state => {
+                    tracing::debug!(
+                        event = ?NetEvent::ForcedEnd(kind),
+                        screen = state.name(),
+                        "session: ignored"
+                    );
+                }
+            },
+            NetEvent::SaveAllowed(allowed) => {
+                if let Some(net) = self.net_game_mut() {
                     net.save_allowed = allowed;
                 }
             }
-            (State::Playing(_), NetEvent::SaveRestoring { ticks, end }) => {
+            NetEvent::SaveRestoring { ticks, end } if matches!(self.state, State::Playing(_)) => {
                 if let Some(net) = &mut self.net {
                     let name = match (&net.saved_game, net.lobby.host) {
                         (Some(save), true) => save.name.clone(),
@@ -327,52 +459,169 @@ impl Session {
                     });
                 }
             }
-            (_, NetEvent::SaveRestored) => {
-                if let Some(net) = &mut self.net {
+            NetEvent::SaveRestored => {
+                if let Some(net) = self.net_game_mut() {
                     net.restoring = None;
                 }
             }
-            (State::Playing(_), NetEvent::GameOver) => {
+            NetEvent::GameOver if matches!(self.state, State::Playing(_)) => {
                 if let Some(net) = &mut self.net {
                     net.game_over = true;
                 }
             }
-            (
-                State::Playing(_) | State::Net(NetState::EndBarrier),
-                NetEvent::Configuration(CODE_START),
-            ) if self
-                .net
-                .as_ref()
-                .is_some_and(|n| n.forced_end == FORCED_RESTART && !n.lobby.host) =>
-            {
-                if let Some(net) = &mut self.net {
-                    net.start_heard = true;
+            NetEvent::UnitTrading(trading) => {
+                if let State::Playing(overlay @ None) = &mut self.state {
+                    *overlay = Some(OpenOverlay::UnitTrading(*trading));
+                } else {
+                    tracing::debug!(
+                        event = ?NetEvent::UnitTrading(trading),
+                        screen = self.state.name(),
+                        "session: ignored"
+                    );
                 }
             }
-            (State::Playing(overlay @ None), NetEvent::UnitTrading(trading)) => {
-                *overlay = Some(OpenOverlay::UnitTrading(*trading));
-            }
-            (
-                State::Playing(overlay @ Some(OpenOverlay::UnitTrading(_))),
-                NetEvent::TradingOver,
-            ) => {
-                if let Some(OpenOverlay::UnitTrading(trading)) = overlay.take() {
-                    self.net_push(NetRequest::TradeUnits(trading.counts));
+            NetEvent::TradingOver => {
+                if let State::Playing(overlay @ Some(OpenOverlay::UnitTrading(_))) = &mut self.state
+                {
+                    if let Some(OpenOverlay::UnitTrading(trading)) = overlay.take() {
+                        self.net_push(NetRequest::TradeUnits(trading.counts));
+                    }
+                } else {
+                    tracing::debug!(
+                        event = ?NetEvent::TradingOver,
+                        screen = self.state.name(),
+                        "session: ignored"
+                    );
                 }
             }
-            (State::Playing(_), NetEvent::AllSynced) => {
-                if let Some(net) = &mut self.net {
-                    net.end_synced = true;
-                }
+            event => {
+                tracing::debug!(?event, screen = self.state.name(), "session: ignored");
             }
+        }
+    }
 
-            (State::Net(NetState::Postgame(p)), NetEvent::Standings(report))
-                if self.net.as_ref().is_some_and(|n| n.disconnected) =>
-            {
-                p.report = *report;
+    fn handle_description_event(&mut self, description: GameDescription) {
+        let is_joiner = self.net_game().is_some_and(|n| !n.lobby.host);
+        if self.game_kind == GameKind::Tfl && is_joiner {
+            let host_archive = mandrake_net::tfl::archive_checksum(&description);
+            if host_archive != self.tfl_data[0] {
+                self.set_lobby_view(LobbyView::LobbyFailed(JoinFailed {
+                    reason: JoinFailure::InvalidGame,
+                    text: tfl_data_text(mandrake_net::tfl::DataMismatch::Archive {
+                        host: host_archive,
+                        ours: self.tfl_data[0],
+                    }),
+                }));
+                return;
             }
-            (_, NetEvent::BarrierWaiting(id)) if self.net.is_some() => {
-                if let Some(net) = &mut self.net {
+            if description.field_230 != self.tfl_data[1]
+                && !self.switch_tfl_plugin(description.field_230)
+            {
+                self.set_lobby_view(LobbyView::LobbyFailed(JoinFailed {
+                    reason: JoinFailure::InvalidGame,
+                    text: tfl_data_text(mandrake_net::tfl::DataMismatch::Plugin {
+                        host: description.field_230,
+                        ours: self.tfl_data[1],
+                    }),
+                }));
+                return;
+            }
+        } else if self.game_kind == GameKind::Tfl && description.field_230 != self.tfl_data[1] {
+            let _ = self.switch_tfl_plugin(description.field_230);
+        }
+        let mut host_desc_changed = false;
+        if let Some(net) = self.net_game_mut() {
+            let prev = net.lobby.description.clone();
+            net.lobby.description = description;
+            net.lobby.refresh();
+            host_desc_changed = net.lobby.host && net.lobby.description != prev;
+        }
+        self.describe_net_game();
+        if host_desc_changed {
+            self.sync_metaserver_hosted_game();
+        }
+        if matches!(
+            self.state,
+            State::Net(NetState::Active(_, LobbyView::MissingPlugins(_)))
+        ) && let Some(net) = self.net_game()
+        {
+            if self.game_kind == GameKind::Myth2
+                && crate::m3_in_m2::check_m3_net_plugins(
+                    &net.lobby.description.plugins.0,
+                    self.m3_in_m2_enabled,
+                    self.m3_in_m2_catalog.as_ref(),
+                )
+                .is_err()
+            {
+                self.set_lobby_view(LobbyView::Lobby);
+                self.check_lobby_plugins();
+            } else {
+                let installed = self.effective_installed_plugins();
+                let Some(net) = self.net_game() else { return };
+                let missing = missing_plugins(&net.lobby.description, &installed);
+                if missing.is_empty() {
+                    self.set_lobby_view(LobbyView::Lobby);
+                    self.check_lobby_plugins();
+                } else {
+                    self.missing_or_download(missing);
+                }
+            }
+        } else {
+            self.check_lobby_plugins();
+        }
+    }
+
+    fn handle_lobby_update_event(&mut self, event: NetEvent) {
+        match event {
+            NetEvent::Owner if self.net_game().is_some() => {
+                if let State::Net(NetState::Active(net, view)) = &mut self.state {
+                    tracing::info!("session: we own this game on our server");
+                    net.lobby.owner = true;
+                    net.lobby.refresh();
+                    if let LobbyView::Postgame(p) = view
+                        && !net.disconnected
+                    {
+                        p.can_restart = may_change_options(&net.lobby);
+                    }
+                } else if let Some(net) = &mut self.net {
+                    tracing::info!("session: we own this game on our server");
+                    net.lobby.owner = true;
+                    net.lobby.refresh();
+                }
+            }
+            NetEvent::LocalNotice(line) if self.net_game().is_some() => {
+                self.chat_reply(&line.0);
+            }
+            NetEvent::Chat { name, text, kind } if self.net_game().is_some() => {
+                if let State::Net(NetState::Active(
+                    net,
+                    LobbyView::Lobby
+                    | LobbyView::MissingPlugins(_)
+                    | LobbyView::Downloading(_)
+                    | LobbyView::GameOptions(_)
+                    | LobbyView::Postgame(_),
+                )) = &mut self.state
+                {
+                    net.lobby.chat.push(ChatLine { kind, name, text });
+                } else {
+                    tracing::debug!("session: chat out of the lobby");
+                }
+            }
+            NetEvent::Standings(report) => {
+                if let State::Net(NetState::Active(net, LobbyView::Postgame(p))) = &mut self.state
+                    && net.disconnected
+                {
+                    p.report = *report;
+                } else {
+                    tracing::debug!(
+                        event = ?NetEvent::Standings(report),
+                        screen = self.state.name(),
+                        "session: ignored"
+                    );
+                }
+            }
+            NetEvent::BarrierWaiting(id) if self.net_game().is_some() => {
+                if let Some(net) = self.net_game_mut() {
                     net.barrier_waiting = id.and_then(|id| {
                         net.lobby.player(id).map(|p| {
                             Text(mandrake_net::player_data::until_nul(&p.appearance.name).to_vec())
@@ -380,119 +629,33 @@ impl Session {
                     });
                 }
             }
-
-            (_, NetEvent::Description(description)) if self.net.is_some() => {
-                let is_joiner = self.net.as_ref().is_some_and(|n| !n.lobby.host);
-                if self.game_kind == GameKind::Tfl && is_joiner {
-                    let host_archive = mandrake_net::tfl::archive_checksum(&description);
-                    if host_archive != self.tfl_data[0] {
-                        self.state = State::Net(NetState::LobbyFailed(JoinFailed {
-                            reason: JoinFailure::InvalidGame,
-                            text: tfl_data_text(mandrake_net::tfl::DataMismatch::Archive {
-                                host: host_archive,
-                                ours: self.tfl_data[0],
-                            }),
-                        }));
-                        return;
-                    }
-                    if description.field_230 != self.tfl_data[1]
-                        && !self.switch_tfl_plugin(description.field_230)
-                    {
-                        self.state = State::Net(NetState::LobbyFailed(JoinFailed {
-                            reason: JoinFailure::InvalidGame,
-                            text: tfl_data_text(mandrake_net::tfl::DataMismatch::Plugin {
-                                host: description.field_230,
-                                ours: self.tfl_data[1],
-                            }),
-                        }));
-                        return;
-                    }
-                } else if self.game_kind == GameKind::Tfl
-                    && description.field_230 != self.tfl_data[1]
-                {
-                    let _ = self.switch_tfl_plugin(description.field_230);
-                }
-                let mut host_desc_changed = false;
-                if let Some(net) = &mut self.net {
-                    let prev = net.lobby.description.clone();
-                    net.lobby.description = *description;
-                    net.lobby.refresh();
-                    host_desc_changed = net.lobby.host && net.lobby.description != prev;
-                }
-                self.describe_net_game();
-                if host_desc_changed {
-                    self.sync_metaserver_hosted_game();
-                }
-                if matches!(self.state, State::Net(NetState::MissingPlugins(_)))
-                    && let Some(net) = &self.net
-                {
-                    if self.game_kind == GameKind::Myth2
-                        && crate::m3_in_m2::check_m3_net_plugins(
-                            &net.lobby.description.plugins.0,
-                            self.m3_in_m2_enabled,
-                            self.m3_in_m2_catalog.as_ref(),
-                        )
-                        .is_err()
-                    {
-                        self.state = State::Net(NetState::Lobby);
-                        self.check_lobby_plugins();
-                    } else {
-                        let installed = self.effective_installed_plugins();
-                        let Some(net) = &self.net else { return };
-                        let missing = missing_plugins(&net.lobby.description, &installed);
-                        if missing.is_empty() {
-                            self.state = State::Net(NetState::Lobby);
-                            self.check_lobby_plugins();
-                        } else {
-                            self.missing_or_download(missing);
-                        }
-                    }
-                } else {
-                    self.check_lobby_plugins();
-                }
-            }
-            (State::Net(NetState::GameOptions(o)), NetEvent::GameDescribed(game)) => {
-                o.details = Some(crate::screen::FilmDetails {
-                    name: Text(o.description.game_name.clone()),
-                    game: *game,
-                });
-            }
-            (_, NetEvent::GameDescribed(game)) if self.net.is_some() => {
-                if let Some(net) = &mut self.net {
-                    net.lobby.details = Some(crate::screen::FilmDetails {
-                        name: Text(net.lobby.description.game_name.clone()),
-                        game: *game,
-                    });
-                }
-            }
-            (_, NetEvent::VeteransSaved { name, saved }) => {
+            NetEvent::VeteransSaved { name, saved } => {
                 self.chat_reply(&crate::chat_commands::save_line(&name.0, saved));
             }
-            (_, NetEvent::VeteransLoaded { name, table }) => self.veterans_loaded(&name, table),
-            (_, NetEvent::Latencies(_)) if self.net.as_ref().is_some_and(|n| n.disconnected) => {}
-            (_, NetEvent::Latencies(latencies)) if self.net.is_some() => {
-                if let Some(net) = &mut self.net {
+            NetEvent::VeteransLoaded { name, table } => self.veterans_loaded(&name, table),
+            NetEvent::Latencies(_) if self.net_game().is_some_and(|n| n.disconnected) => {}
+            NetEvent::Latencies(latencies) if self.net_game().is_some() => {
+                if let Some(net) = self.net_game_mut() {
                     net.latencies = latencies;
                 }
             }
-            (_, NetEvent::Player(player)) if self.net.is_some() => {
-                if let Some(net) = &mut self.net {
+            NetEvent::Player(player) if self.net_game().is_some() => {
+                if let Some(net) = self.net_game_mut() {
                     net.lobby.set_player(*player);
                 }
                 self.sync_metaserver_hosted_game();
             }
-            (state, NetEvent::PlayerLeft { id }) if self.net.is_some() => {
-                if matches!(state, State::Playing(_)) {
+            NetEvent::PlayerLeft { id } if self.net_game().is_some() => {
+                if matches!(self.state, State::Playing(_)) {
                     tracing::info!(id, "session: a player left the game");
                 }
-                if let Some(net) = &mut self.net {
+                if let Some(net) = self.net_game_mut() {
                     net.lobby.remove_player(id);
                 }
                 self.sync_metaserver_hosted_game();
             }
-
-            (state, event) => {
-                tracing::debug!(?event, screen = state.name(), "session: ignored");
+            event => {
+                tracing::debug!(?event, screen = self.state.name(), "session: ignored");
             }
         }
     }

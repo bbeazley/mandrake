@@ -23,7 +23,7 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 
 | Module | What it holds |
 |-|-|
-| `mandrake_session::session` | `Session`: the state machine (`act`, `game_event`, `screen`, `take_requests`) |
+| `mandrake_session::session` (`src/session/{mod,new_game,campaign_flow,films_flow,saves_flow}.rs`) | `Session`: the state machine (`act`, `game_event`, `screen`, `take_requests`), New Game selection, solo campaign flow, Saved Films + plugin auto-fetch, and Saved Games + restore |
 | `mandrake_session::screen` | `Screen` and the plain-data struct of every screen and overlay |
 | `mandrake_session::action` | `Action` (player to session), `Request` (session to game), `GameEvent` (game to session), `GameStart`, `LevelStart` |
 | `mandrake_session::front_end` | the `FrontEnd` trait, `FrameInput`, `FrameOutput`, `UiEvent`, `UiKey`, `SoundCue` |
@@ -45,7 +45,7 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 | `mandrake_session::net_game` | `NetLoop`: one network game's loop on an endpoint, shared by client and server |
 | `session::solo_flow` (private, `src/solo_flow.rs`) | Shared solo campaign, film, and saved-game flow helpers used across Myth II, TFL, and Myth III |
 | `mandrake_session::tfl` + `tfl_flow.rs` | TFL's menus and lobby/plugin helpers (`Session::new_tfl`, `Session::set_tfl`, `Session::set_tfl_external_plugins`), see [tfl.md](tfl.md) |
-| `mandrake_session::m3` + `m3_flow.rs` | Myth III's campaign, prefs (`M3Prefs`), films, saves, and `Session::new_m3` flow; see [myth3.md](myth3.md) |
+| `mandrake_session::m3` (`src/m3/{mod,prefs,catalog,recordings,runtime}.rs`) + `m3_flow.rs` | Myth III's campaign, prefs (`M3Prefs`), catalog, films/saves scanning, `M3Game` runtime, and `Session::new_m3` flow; see [myth3.md](myth3.md) |
 
 ## The boundary
 

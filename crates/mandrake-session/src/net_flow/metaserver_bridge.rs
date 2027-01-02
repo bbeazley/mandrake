@@ -12,13 +12,13 @@ impl Session {
     pub fn set_metaserver_config(&mut self, config: MetaserverConfig) {
         if let Some(ms) = &mut self.metaserver {
             ms.update_config(config);
-            ms.set_auto_fetch_plugins(self.plugin_auto_fetch);
+            ms.set_auto_fetch_plugins(self.plugin_fetch_state.auto_fetch);
             if let Some(target) = self.pending_metaserver_startup_target.take() {
                 ms.set_startup_target(Some(target));
             }
         } else {
             let mut ms = MetaserverSession::new(config);
-            ms.set_auto_fetch_plugins(self.plugin_auto_fetch);
+            ms.set_auto_fetch_plugins(self.plugin_fetch_state.auto_fetch);
             if let Some(target) = self.pending_metaserver_startup_target.take() {
                 ms.set_startup_target(Some(target));
             }
@@ -142,20 +142,19 @@ impl Session {
         let tfl_data = self.tfl_data;
         let tfl_external_plugins = self.tfl_external_plugins.clone();
         let hosted_name = self
-            .net
-            .as_ref()
+            .net_game()
             .filter(|n| n.lobby.host)
             .map(|n| n.lobby.description.game_name.clone());
+        let compat = crate::metaserver::MetaserverCompatContext {
+            game_kind,
+            installed_plugins: &installed,
+            foundation_checksum: foundation,
+            tfl_data,
+            tfl_external_plugins: &tfl_external_plugins,
+            hosted_game_name: hosted_name.as_deref(),
+        };
         let bridge = match &mut self.metaserver {
-            Some(ms) => ms.handle_event(
-                event,
-                game_kind,
-                &installed,
-                foundation,
-                tfl_data,
-                &tfl_external_plugins,
-                hosted_name.as_deref(),
-            ),
+            Some(ms) => ms.handle_event(event, &compat),
             None => SessionBridge::None,
         };
         self.apply_metaserver_bridge(bridge);
@@ -195,7 +194,7 @@ impl Session {
                 }
             }
             SessionBridge::NotifyLobbyDisconnected => {
-                if let Some(net) = &mut self.net {
+                if let Some(net) = self.net_game_mut() {
                     net.lobby
                         .chat
                         .push(ChatLine::notice(b"Connection to metaserver lost."));
@@ -224,10 +223,12 @@ impl Session {
     }
 
     pub(in crate::session) fn sync_metaserver_hosted_game(&mut self) {
-        if let (Some(ms), Some(net)) = (&mut self.metaserver, &self.net)
-            && net.lobby.host
-        {
-            ms.sync_hosted_game(&net.lobby.description, net.lobby.metaserver_locked());
+        let hosted = self
+            .net_game()
+            .filter(|n| n.lobby.host)
+            .map(|n| (n.lobby.description.clone(), n.lobby.metaserver_locked()));
+        if let (Some(ms), Some((description, locked))) = (&mut self.metaserver, hosted) {
+            ms.sync_hosted_game(&description, locked);
         }
     }
 

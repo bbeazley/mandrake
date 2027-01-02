@@ -1,6 +1,6 @@
 use mandrake_net::lobby::InvalidGame;
 
-use super::{NetGame, NetState};
+use super::{LobbyView, NetGame, NetState};
 use crate::net::{
     GameKind, JoinFailed, JoinFailure, Lobby, NetRequest, Plugin, PluginDownload,
     description_valid, invalid_game_text, m3_data_text, missing_plugins, other_game_text,
@@ -17,18 +17,16 @@ impl Session {
     }
 
     pub(in crate::session) fn net_plugins_refreshed(&mut self, plugins: Vec<Plugin>) {
-        self.checked_missing_plugins.clear();
+        self.plugin_fetch_state.checked_missing_plugins.clear();
         if let Some(networking) = &mut self.networking {
             networking.plugins = plugins;
         }
         let installed = self.effective_installed_plugins();
         match &mut self.state {
-            State::Net(NetState::MissingPlugins(missing)) => {
-                if let Some(net) = &self.net {
-                    *missing = missing_plugins(&net.lobby.description, &installed);
-                }
+            State::Net(NetState::Active(net, LobbyView::MissingPlugins(missing))) => {
+                *missing = missing_plugins(&net.lobby.description, &installed);
             }
-            State::Net(NetState::GameOptions(_)) => {
+            State::Net(NetState::Active(_, LobbyView::GameOptions(_))) => {
                 self.refresh_open_game_options_mapsets();
             }
             _ => {}
@@ -37,10 +35,13 @@ impl Session {
     }
 
     pub(in crate::session) fn refresh_open_game_options_mapsets(&mut self) {
-        if matches!(self.state, State::Net(NetState::GameOptions(_))) {
+        if matches!(
+            self.state,
+            State::Net(NetState::Active(_, LobbyView::GameOptions(_)))
+        ) {
             let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
                 self.build_options_mapsets();
-            if let State::Net(NetState::GameOptions(o)) = &mut self.state {
+            if let State::Net(NetState::Active(_, LobbyView::GameOptions(o))) = &mut self.state {
                 o.mapsets = mapsets;
                 o.cooperative_mapsets = cooperative_mapsets;
                 o.cooperative_all_mapsets = cooperative_all_mapsets;
@@ -51,16 +52,22 @@ impl Session {
     pub(in crate::session) fn finish_net_lobby_fetch(&mut self) {
         let installed = self.effective_installed_plugins();
         let missing = self
-            .net
-            .as_ref()
+            .net_game()
             .map(|n| missing_plugins(&n.lobby.description, &installed))
             .unwrap_or_default();
-        if missing.is_empty() && matches!(self.state, State::Net(NetState::MissingPlugins(_))) {
-            self.checked_missing_plugins.clear();
+        if missing.is_empty()
+            && matches!(
+                self.state,
+                State::Net(NetState::Active(_, LobbyView::MissingPlugins(_)))
+            )
+        {
+            self.plugin_fetch_state.checked_missing_plugins.clear();
             self.resume_net_lobby_after_fetch();
-        } else if let State::Net(NetState::MissingPlugins(cur)) = &mut self.state {
+        } else if let State::Net(NetState::Active(_, LobbyView::MissingPlugins(cur))) =
+            &mut self.state
+        {
             *cur = missing;
-            self.plugin_fetch = Some(crate::plugin_fetch::PluginFetchModal::Notice {
+            self.plugin_fetch_state.modal = Some(crate::plugin_fetch::PluginFetchModal::Notice {
                 message: crate::text::Text(
                     b"Installed plugin(s), but the lobby still requires additional missing plugins.".to_vec(),
                 ),
@@ -69,7 +76,7 @@ impl Session {
     }
 
     pub(in crate::session) fn resume_net_lobby_after_fetch(&mut self) {
-        self.state = State::Net(NetState::Lobby);
+        self.set_lobby_view(LobbyView::Lobby);
         self.describe_net_game();
         self.check_lobby_plugins();
     }
@@ -83,8 +90,10 @@ impl Session {
     }
 
     pub(in crate::session) fn check_lobby_plugins(&mut self) {
-        let Some(net) = &self.net else { return };
-        if net.lobby.host || !matches!(self.state, State::Net(NetState::Lobby)) {
+        let State::Net(NetState::Active(net, LobbyView::Lobby)) = &self.state else {
+            return;
+        };
+        if net.lobby.host {
             return;
         }
         if self.game_kind == GameKind::Myth2
@@ -108,14 +117,14 @@ impl Session {
                 }
             }
             tracing::info!(?refusal, "session: Myth III mapset check failed in lobby");
-            self.state = State::Net(NetState::LobbyFailed(JoinFailed {
+            self.set_lobby_view(LobbyView::LobbyFailed(JoinFailed {
                 reason: JoinFailure::InvalidGame,
                 text: refusal.join_notice(),
             }));
             return;
         }
         let installed = self.effective_installed_plugins();
-        let Some(net) = &self.net else { return };
+        let Some(net) = self.net_game() else { return };
         let description = &net.lobby.description;
         let missing = missing_plugins(description, &installed);
         if !missing.is_empty() {
@@ -127,7 +136,7 @@ impl Session {
         } else if self.game_kind == GameKind::Myth2 && !description_valid(description) {
             let text = invalid_game_text(description, &installed);
             tracing::info!("session: the game's version doesn't match");
-            self.state = State::Net(NetState::LobbyFailed(JoinFailed {
+            self.set_lobby_view(LobbyView::LobbyFailed(JoinFailed {
                 reason: JoinFailure::InvalidGame,
                 text,
             }));
@@ -135,7 +144,7 @@ impl Session {
     }
 
     pub(in crate::session) fn missing_or_download(&mut self, missing: Vec<Plugin>) {
-        self.state = State::Net(NetState::MissingPlugins(missing));
+        self.set_lobby_view(LobbyView::MissingPlugins(missing));
     }
 
     pub(in crate::session) fn download_missing_lobby_plugins(&mut self, missing: Vec<Plugin>) {
@@ -149,7 +158,9 @@ impl Session {
                 && mandrake_common::plugin_registry::tain_direct_download_url(&spec.display_url())
                     .is_some()
         });
-        if (!any_direct_tain || !self.plugin_auto_fetch) && self.start_server_download(missing) {
+        if (!any_direct_tain || !self.plugin_fetch_state.auto_fetch)
+            && self.start_server_download(missing)
+        {
             return;
         }
         self.begin_plugin_resolve(
@@ -172,7 +183,7 @@ impl Session {
                         .is_err()
                 })
         });
-        let url = match &mut self.net {
+        let url = match self.net_game_mut() {
             Some(net) if allowed && !has_unsafe_target && net.download_tried != missing => net
                 .download_url
                 .clone()
@@ -196,7 +207,7 @@ impl Session {
             url,
             plugins: missing.clone(),
         });
-        self.state = State::Net(NetState::Downloading(PluginDownload {
+        self.set_lobby_view(LobbyView::Downloading(PluginDownload {
             plugins: missing,
             progress: Default::default(),
         }));
@@ -290,8 +301,11 @@ impl Session {
             details: None,
         };
         lobby.refresh();
-        self.net = Some(NetGame::new(lobby, Text::default(), download_url));
-        self.state = State::Net(NetState::Lobby);
+        self.net = None;
+        self.state = State::Net(NetState::Active(
+            Box::new(NetGame::new(lobby, Text::default(), download_url)),
+            LobbyView::Lobby,
+        ));
         self.describe_net_game();
         self.check_lobby_plugins();
     }

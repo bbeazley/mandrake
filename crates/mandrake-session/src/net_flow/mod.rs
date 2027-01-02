@@ -20,12 +20,7 @@ use crate::text::Text;
 use mandrake_rec::header::MonsterInitializer;
 
 #[derive(Debug)]
-pub(super) enum NetState {
-    Player(NetPlayer),
-    Protocol(NetProtocol, NetPlayer),
-    HostOrJoin(HostOrJoin),
-    Joining(Joining, Box<JoinWait>),
-    JoinFailed(JoinFailed),
+pub(in crate::session) enum LobbyView {
     Lobby,
     MissingPlugins(Vec<Plugin>),
     Downloading(PluginDownload),
@@ -33,6 +28,16 @@ pub(super) enum NetState {
     GameOptions(Box<GameOptions>),
     EndBarrier,
     Postgame(NetPostgame),
+}
+
+#[derive(Debug)]
+pub(super) enum NetState {
+    Player(NetPlayer),
+    Protocol(NetProtocol, NetPlayer),
+    HostOrJoin(HostOrJoin),
+    Joining(Joining, Box<JoinWait>),
+    JoinFailed(JoinFailed),
+    Active(Box<NetGame>, LobbyView),
     Notice(NetNotice),
 }
 
@@ -142,41 +147,30 @@ impl NetGame {
     }
 }
 
-pub(super) fn screen<'a>(
-    state: &'a NetState,
-    net: Option<&'a NetGame>,
-    show_ping: bool,
-) -> NetScreen<'a> {
+pub(super) fn screen<'a>(state: &'a NetState, show_ping: bool) -> NetScreen<'a> {
     match state {
         NetState::Player(s) => NetScreen::Player(s),
         NetState::Protocol(s, _) => NetScreen::Protocol(s),
         NetState::HostOrJoin(s) => NetScreen::HostOrJoin(s),
         NetState::Joining(s, _) => NetScreen::Joining(s),
         NetState::JoinFailed(s) => NetScreen::JoinFailed(s),
-        NetState::Lobby => {
-            let net = net.expect("the lobby has its game");
-            NetScreen::Lobby(net.lobby_screen(show_ping))
-        }
-        NetState::MissingPlugins(plugins) => {
-            let net = net.expect("missing plugins dialog is over the lobby");
-            NetScreen::MissingPlugins(net.lobby_screen(show_ping), plugins)
-        }
-        NetState::Downloading(download) => {
-            let net = net.expect("the download is over the lobby");
-            NetScreen::Downloading(net.lobby_screen(show_ping), download)
-        }
-        NetState::LobbyFailed(failed) => {
-            let net = net.expect("join failure dialog is over the lobby");
-            NetScreen::LobbyFailed(net.lobby_screen(show_ping), failed)
-        }
-        NetState::GameOptions(s) => NetScreen::GameOptions(s),
-        NetState::EndBarrier => NetScreen::EndBarrier {
-            waiting: net.and_then(|n| n.barrier_waiting.as_ref()),
+        NetState::Active(net, view) => match view {
+            LobbyView::Lobby => NetScreen::Lobby(net.lobby_screen(show_ping)),
+            LobbyView::MissingPlugins(plugins) => {
+                NetScreen::MissingPlugins(net.lobby_screen(show_ping), plugins)
+            }
+            LobbyView::Downloading(download) => {
+                NetScreen::Downloading(net.lobby_screen(show_ping), download)
+            }
+            LobbyView::LobbyFailed(failed) => {
+                NetScreen::LobbyFailed(net.lobby_screen(show_ping), failed)
+            }
+            LobbyView::GameOptions(s) => NetScreen::GameOptions(s),
+            LobbyView::EndBarrier => NetScreen::EndBarrier {
+                waiting: net.barrier_waiting.as_ref(),
+            },
+            LobbyView::Postgame(s) => NetScreen::Postgame(s, net.lobby_screen(show_ping)),
         },
-        NetState::Postgame(s) => {
-            let net = net.expect("net postgame has its game");
-            NetScreen::Postgame(s, net.lobby_screen(show_ping))
-        }
         NetState::Notice(n) => NetScreen::Notice(*n),
     }
 }
@@ -188,13 +182,15 @@ pub(super) fn name(state: &NetState) -> &'static str {
         NetState::HostOrJoin(_) => "host or join",
         NetState::Joining(..) => "joining",
         NetState::JoinFailed(_) => "join failed",
-        NetState::Lobby => "lobby",
-        NetState::MissingPlugins(_) => "missing plugins",
-        NetState::Downloading(_) => "downloading plugins",
-        NetState::LobbyFailed(_) => "lobby join failed",
-        NetState::GameOptions(_) => "game options",
-        NetState::EndBarrier => "end barrier",
-        NetState::Postgame(_) => "net postgame",
+        NetState::Active(_, view) => match view {
+            LobbyView::Lobby => "lobby",
+            LobbyView::MissingPlugins(_) => "missing plugins",
+            LobbyView::Downloading(_) => "downloading plugins",
+            LobbyView::LobbyFailed(_) => "lobby join failed",
+            LobbyView::GameOptions(_) => "game options",
+            LobbyView::EndBarrier => "end barrier",
+            LobbyView::Postgame(_) => "net postgame",
+        },
         NetState::Notice(_) => "net notice",
     }
 }
@@ -218,8 +214,39 @@ pub(super) fn back_log_notices(kind: GameKind) -> bool {
 }
 
 impl Session {
+    pub(in crate::session) fn net_game(&self) -> Option<&NetGame> {
+        match &self.state {
+            State::Net(NetState::Active(net, _)) => Some(net),
+            _ => self.net.as_ref(),
+        }
+    }
+
+    pub(in crate::session) fn net_game_mut(&mut self) -> Option<&mut NetGame> {
+        match &mut self.state {
+            State::Net(NetState::Active(net, _)) => Some(net),
+            _ => self.net.as_mut(),
+        }
+    }
+
+    pub(super) fn set_lobby_view(&mut self, view: LobbyView) {
+        if let State::Net(NetState::Active(_, current)) = &mut self.state {
+            *current = view;
+        } else if let Some(net) = self.net.take() {
+            self.state = State::Net(NetState::Active(Box::new(net), view));
+        }
+    }
+
+    pub(super) fn park_net_game_for_match(&mut self) {
+        if matches!(self.state, State::Net(NetState::Active(..)))
+            && let State::Net(NetState::Active(net, _)) =
+                std::mem::replace(&mut self.state, State::MainMenu)
+        {
+            self.net = Some(*net);
+        }
+    }
+
     pub(in crate::session) fn subgame_networked(&self, action: Option<&Action>) -> bool {
-        self.net.is_some()
+        self.net_game().is_some()
             || matches!(self.state, State::Net(_))
             || (matches!(self.state, State::MainMenu)
                 && matches!(
@@ -229,7 +256,7 @@ impl Session {
     }
 
     pub(in crate::session) fn subgame_after_network<F: super::solo_flow::SoloFlow>(&mut self) {
-        if self.net.is_none() && matches!(self.state, State::MainMenu) {
+        if self.net_game().is_none() && matches!(self.state, State::MainMenu) {
             self.solo_back_to_menu::<F>();
         }
     }

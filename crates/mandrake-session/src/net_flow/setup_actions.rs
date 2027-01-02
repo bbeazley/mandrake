@@ -1,7 +1,7 @@
 use mandrake_common::FourCC;
 use mandrake_common::game_options;
 
-use super::{NetState, name};
+use super::{LobbyView, NetState, name};
 use crate::action::{Action, Request};
 use crate::catalog::ENTRY_NET_MASK;
 use crate::net::{
@@ -71,6 +71,9 @@ impl Session {
 
     pub(in crate::session) fn leave_net_game(&mut self) {
         self.net = None;
+        if matches!(self.state, State::Net(NetState::Active(..))) {
+            self.state = State::MainMenu;
+        }
         self.game.net = None;
         self.net_load = None;
         if self.game_kind == GameKind::Tfl {
@@ -278,25 +281,30 @@ impl Session {
                     self.state = State::Net(self.host_or_join());
                 }
             }
-            (NetState::MissingPlugins(missing), Action::Ok) if missing.is_empty() => {
+            (NetState::Active(_, LobbyView::MissingPlugins(missing)), Action::Ok)
+                if missing.is_empty() =>
+            {
                 tracing::info!("session: the game's plugins are all here now");
-                self.state = State::Net(NetState::Lobby);
+                self.set_lobby_view(LobbyView::Lobby);
                 self.describe_net_game();
                 self.check_lobby_plugins();
             }
-            (NetState::MissingPlugins(_), Action::ReloadPlugins) => {
+            (NetState::Active(_, LobbyView::MissingPlugins(_)), Action::ReloadPlugins) => {
                 self.net_push(NetRequest::ReloadPlugins);
             }
-            (NetState::MissingPlugins(missing), Action::FindMissingPlugins) => {
+            (
+                NetState::Active(_, LobbyView::MissingPlugins(missing)),
+                Action::FindMissingPlugins,
+            ) => {
                 let missing = missing.clone();
                 self.download_missing_lobby_plugins(missing);
             }
-            (NetState::MissingPlugins(_), Action::OpenPluginUrl(url)) => {
+            (NetState::Active(_, LobbyView::MissingPlugins(_)), Action::OpenPluginUrl(url)) => {
                 if !url.0.is_empty() {
                     self.requests.push(Request::OpenUrl(url));
                 }
             }
-            (NetState::Downloading(_), Action::Cancel) => {
+            (NetState::Active(_, LobbyView::Downloading(_)), Action::Cancel) => {
                 tracing::info!("session: the download was cancelled");
                 self.net_push(NetRequest::CancelDownload);
                 self.net_push(NetRequest::Leave);
@@ -305,7 +313,10 @@ impl Session {
                     self.state = State::MainMenu;
                 }
             }
-            (NetState::MissingPlugins(_) | NetState::LobbyFailed(_), Action::Ok) => {
+            (
+                NetState::Active(_, LobbyView::MissingPlugins(_) | LobbyView::LobbyFailed(_)),
+                Action::Ok,
+            ) => {
                 self.net_push(NetRequest::Leave);
                 self.leave_net_game();
                 if !self.finish_net_game_return() {
@@ -313,30 +324,47 @@ impl Session {
                 }
             }
 
-            (NetState::Lobby | NetState::GameOptions(_), Action::ChatCommand(command)) => {
+            (
+                NetState::Active(_, LobbyView::Lobby | LobbyView::GameOptions(_)),
+                Action::ChatCommand(command),
+            ) => {
                 self.chat_command(command);
             }
-            (NetState::Postgame(p), Action::ChatCommand(command)) if p.can_chat => {
+            (NetState::Active(_, LobbyView::Postgame(p)), Action::ChatCommand(command))
+                if p.can_chat =>
+            {
                 self.chat_command(command);
             }
-            (NetState::Lobby | NetState::GameOptions(_), Action::LobbyChat(text)) => {
+            (
+                NetState::Active(_, LobbyView::Lobby | LobbyView::GameOptions(_)),
+                Action::LobbyChat(text),
+            ) => {
                 self.net_push(NetRequest::Chat(text));
             }
-            (NetState::Postgame(p), Action::LobbyChat(text)) if p.can_chat => {
+            (NetState::Active(_, LobbyView::Postgame(p)), Action::LobbyChat(text))
+                if p.can_chat =>
+            {
                 self.net_push(NetRequest::Chat(text));
             }
-            (NetState::Postgame(p), Action::LobbyChatTo(to, text)) if p.can_chat => {
+            (NetState::Active(_, LobbyView::Postgame(p)), Action::LobbyChatTo(to, text))
+                if p.can_chat =>
+            {
                 self.send_lobby_chat_to(to, text);
             }
-            (NetState::Lobby | NetState::GameOptions(_), Action::LobbyChatTo(to, text)) => {
+            (
+                NetState::Active(_, LobbyView::Lobby | LobbyView::GameOptions(_)),
+                Action::LobbyChatTo(to, text),
+            ) => {
                 self.send_lobby_chat_to(to, text);
             }
-            (NetState::Lobby, action) => self.lobby_act(action),
-            (NetState::GameOptions(_), action) => self.net_game_options_act(action),
-            (NetState::Postgame(_), action) => self.net_postgame_act(action),
+            (NetState::Active(_, LobbyView::Lobby), action) => self.lobby_act(action),
+            (NetState::Active(_, LobbyView::GameOptions(_)), action) => {
+                self.net_game_options_act(action)
+            }
+            (NetState::Active(_, LobbyView::Postgame(_)), action) => self.net_postgame_act(action),
 
             (NetState::Notice(_), Action::Ok) => self.state = State::MainMenu,
-            (NetState::EndBarrier, Action::Cancel) => {
+            (NetState::Active(_, LobbyView::EndBarrier), Action::Cancel) => {
                 tracing::info!("session: the end barrier given up");
                 self.end_barrier_done();
             }
@@ -444,7 +472,7 @@ impl Session {
     }
 
     pub(in crate::session) fn net_game_options_act(&mut self, action: Action) {
-        let State::Net(NetState::GameOptions(o)) = &mut self.state else {
+        let State::Net(NetState::Active(_, LobbyView::GameOptions(o))) = &mut self.state else {
             return;
         };
         if o.picker.is_some() {
@@ -476,7 +504,9 @@ impl Session {
                 if self.switch_tfl_plugin(checksum) {
                     let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
                         self.build_options_mapsets();
-                    if let State::Net(NetState::GameOptions(o)) = &mut self.state {
+                    if let State::Net(NetState::Active(_, LobbyView::GameOptions(o))) =
+                        &mut self.state
+                    {
                         o.mapsets = mapsets;
                         o.cooperative_mapsets = cooperative_mapsets;
                         o.cooperative_all_mapsets = cooperative_all_mapsets;
@@ -519,43 +549,50 @@ impl Session {
                 let description = o.description.clone();
                 let password = o.password.clone();
                 let saved_game = o.saved_game.clone();
-                if let Some(net) = &mut self.net {
+                let mut push_save = None;
+                let mut push_desc = None;
+                if let Some(net) = self.net_game_mut() {
                     let path = saved_game.as_ref().map(|s| s.path.clone());
                     if net.saved_game.is_some() || path.is_some() {
-                        self.requests.push(Request::Net(NetRequest::NetSave(path)));
+                        push_save = Some(path);
                     }
                     net.saved_game = saved_game;
                     net.password = password.clone();
+                    net.lobby.description = description;
+                    net.lobby.refresh();
+                    push_desc = Some(net.lobby.description.clone());
+                }
+                if let Some(path) = push_save {
+                    self.requests.push(Request::Net(NetRequest::NetSave(path)));
+                }
+                if let Some(description) = push_desc {
                     self.requests
                         .push(Request::Net(NetRequest::Password(password)));
-                    net.lobby.description = description.clone();
-                    net.lobby.refresh();
-                    let description = net.lobby.description.clone();
                     self.net_push(NetRequest::Options(Box::new(description)));
                 }
                 self.describe_net_game();
                 self.sync_metaserver_hosted_game();
-                self.state = State::Net(NetState::Lobby);
+                self.set_lobby_view(LobbyView::Lobby);
             }
             Action::Cancel => {
                 if self.game_kind == GameKind::Tfl
                     && let Some(lobby_plugin) =
-                        self.net.as_ref().map(|n| n.lobby.description.field_230)
+                        self.net_game().map(|n| n.lobby.description.field_230)
                     && self.tfl_data[1] != lobby_plugin
                 {
                     self.switch_tfl_plugin(lobby_plugin);
                 }
-                self.state = State::Net(NetState::Lobby);
+                self.set_lobby_view(LobbyView::Lobby);
             }
             action => tracing::debug!(?action, screen = "game options", "session: ignored"),
         }
     }
 
     pub(in crate::session) fn net_postgame_act(&mut self, action: Action) {
-        let disconnected = self.net.as_ref().is_some_and(|n| n.disconnected);
-        let State::Net(NetState::Postgame(p)) = &self.state else {
+        let State::Net(NetState::Active(net, LobbyView::Postgame(p))) = &self.state else {
             return;
         };
+        let disconnected = net.disconnected;
         let can_restart = p.can_restart;
         match action {
             Action::SaveReplay { name } => {
@@ -573,12 +610,13 @@ impl Session {
                 }
             }
             Action::Ok => {
-                self.state = State::Net(NetState::Lobby);
-                if let (Some(ms), Some(net)) = (&mut self.metaserver, &self.net) {
-                    ms.on_return_to_lobby_after_game(
-                        &net.lobby.description,
-                        net.lobby.metaserver_locked(),
-                    );
+                self.set_lobby_view(LobbyView::Lobby);
+                let lobby_meta = self
+                    .net_game()
+                    .map(|n| (n.lobby.description.clone(), n.lobby.metaserver_locked()));
+                if let (Some(ms), Some((description, locked))) = (&mut self.metaserver, lobby_meta)
+                {
+                    ms.on_return_to_lobby_after_game(&description, locked);
                 }
             }
             Action::Leave => {
@@ -614,7 +652,8 @@ impl Session {
                     .and_then(|row| self.saves.saves.get(row))
                     .cloned();
                 let none = self.saved_games_mut().is_some_and(|s| s.selected.is_none());
-                if let State::Net(NetState::GameOptions(o)) = &mut self.state {
+                if let State::Net(NetState::Active(_, LobbyView::GameOptions(o))) = &mut self.state
+                {
                     if let Some(save) = chosen {
                         o.description =
                             crate::net::description_from_save(&o.description, &save.game);
@@ -632,7 +671,8 @@ impl Session {
                 }
             }
             Action::Cancel => {
-                if let State::Net(NetState::GameOptions(o)) = &mut self.state {
+                if let State::Net(NetState::Active(_, LobbyView::GameOptions(o))) = &mut self.state
+                {
                     o.picker = None;
                 }
             }
@@ -641,14 +681,14 @@ impl Session {
     }
 
     pub(in crate::session) fn describe_net_game(&mut self) {
-        if let Some(net) = &self.net {
+        if let Some(net) = self.net_game() {
             let game = film_game(&net.lobby.description);
             self.requests.push(Request::DescribeNetGame(Box::new(game)));
         }
     }
 
     pub(in crate::session) fn lobby_act(&mut self, action: Action) {
-        let Some(net) = &mut self.net else {
+        let Some(net) = self.net_game_mut() else {
             return;
         };
         let lobby = &mut net.lobby;
@@ -679,7 +719,7 @@ impl Session {
                     saved_game,
                     picker: None,
                 };
-                self.state = State::Net(NetState::GameOptions(Box::new(options)));
+                self.set_lobby_view(LobbyView::GameOptions(Box::new(options)));
             }
             Action::StartNetGame if lobby.can_start => self.start_net_game(),
             Action::Kick(id) if may_kick(lobby, id) => {

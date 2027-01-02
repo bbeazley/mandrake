@@ -565,3 +565,13 @@ impl std::fmt::Debug for SessionBridge {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MetaserverCompatContext<'a> {
+    pub game_kind: GameKind,
+    pub installed_plugins: &'a [mandrake_net::game_description::Plugin],
+    pub foundation_checksum: u32,
+    pub tfl_data: crate::net::DataChecksums,
+    pub tfl_external_plugins: &'a [crate::net::TflExternalPlugin],
+    pub hosted_game_name: Option<&'a [u8]>,
+}

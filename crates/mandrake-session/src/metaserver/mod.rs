@@ -23,8 +23,8 @@ pub use compat::{
     normalized_wire_game_name,
 };
 pub use config::*;
-pub(crate) use protocol::SessionBridge;
 pub use protocol::{MetaserverAction, MetaserverRequest, MetaserverSessionEvent};
+pub(crate) use protocol::{MetaserverCompatContext, SessionBridge};
 pub use types::*;
 
 #[cfg(test)]
@@ -317,15 +317,15 @@ mod game_flag_tests {
             entry.aux.game_id = 7;
 
             let mut session = MetaserverSession::new(MetaserverConfig::default());
-            session.apply_game_list(
-                &[entry],
-                GameKind::Myth2,
-                &[],
-                0,
-                DataChecksums::default(),
-                &[],
-                None,
-            );
+            let compat = MetaserverCompatContext {
+                game_kind: GameKind::Myth2,
+                installed_plugins: &[],
+                foundation_checksum: 0,
+                tfl_data: DataChecksums::default(),
+                tfl_external_plugins: &[],
+                hosted_game_name: None,
+            };
+            session.apply_game_list(&[entry], &compat);
             let game = session.room.game(7).expect("listed");
             assert_eq!(
                 (
@@ -372,18 +372,21 @@ mod game_flag_tests {
             room_flags: 0,
             unused: [0; 4],
         }]);
+        let compat = MetaserverCompatContext {
+            game_kind: GameKind::Myth2,
+            installed_plugins: &[],
+            foundation_checksum: 0,
+            tfl_data: DataChecksums::default(),
+            tfl_external_plugins: &[],
+            hosted_game_name: None,
+        };
         let _ = session.handle_wire_event(
             MetaserverEvent::RoomEntered {
                 room_id: 1,
                 user_id: 42,
                 max_players_per_room: 100,
             },
-            GameKind::Myth2,
-            &[],
-            0,
-            DataChecksums::default(),
-            &[],
-            None,
+            &compat,
         );
         assert!(!session.room().supports_recording_stream());
 
@@ -400,12 +403,7 @@ mod game_flag_tests {
                 in_seconds: 5,
                 reason: b"maintenance".to_vec(),
             }),
-            GameKind::Myth2,
-            &[],
-            0,
-            DataChecksums::default(),
-            &[],
-            None,
+            &compat,
         );
         let _ = session.handle_wire_event(
             MetaserverEvent::RoomEntered {
@@ -413,12 +411,7 @@ mod game_flag_tests {
                 user_id: 42,
                 max_players_per_room: 100,
             },
-            GameKind::Myth2,
-            &[],
-            0,
-            DataChecksums::default(),
-            &[],
-            None,
+            &compat,
         );
         assert_eq!(session.room().active_room_id, Some(99));
         assert_eq!(session.room().active_room_type, ROOM_TYPE_RANKED);
@@ -438,12 +431,7 @@ mod game_flag_tests {
                 in_seconds: 0,
                 reason: Vec::new(),
             }),
-            GameKind::Myth2,
-            &[],
-            0,
-            DataChecksums::default(),
-            &[],
-            None,
+            &compat,
         );
         let _ = session.handle_wire_event(
             MetaserverEvent::RoomEntered {
@@ -451,12 +439,7 @@ mod game_flag_tests {
                 user_id: 42,
                 max_players_per_room: 100,
             },
-            GameKind::Myth2,
-            &[],
-            0,
-            DataChecksums::default(),
-            &[],
-            None,
+            &compat,
         );
         let listed = session.room().active_room().expect("listed room 1");
         assert!(listed.is_tournament);

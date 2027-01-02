@@ -282,7 +282,7 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
 
 ## Session, dialogs, HUD, audio, and client integration
 
-- **Session (`mandrake_session::m3`, `m3_flow.rs`):** Myth III runs on the shared
+- **Session (`mandrake_session::m3` in `src/m3/{mod,prefs,catalog,recordings,runtime}.rs`, `m3_flow.rs`):** Myth III runs on the shared
   `mandrake_session::Session` via `Session::new_m3(M3Game, Option<Progress>)`. `M3Game` holds the
   layered archive, `M3Prefs`, current level, and `LevelCarry` (veterans and rankings). `m3_flow.rs`
   and `solo_flow.rs` handle solo campaign progression (`M3_TRAINING_LEVEL` `00tr`, `M3_FIRST_LEVEL`

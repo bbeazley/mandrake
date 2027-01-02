@@ -1,4 +1,3 @@
-use mandrake_net::game_description::Plugin;
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::metaserver::client::{LoginConfig, RoomMoveRequest, RoomTarget};
 use mandrake_net::metaserver::declaration::{ClientDeclaration, ClientKind, FEATURE_ROOM_MOVE};
@@ -14,7 +13,8 @@ use super::config::{
     ROOM_TYPE_TOURNAMENT, STARTUP_JOIN_WAIT_MS,
 };
 use super::protocol::{
-    MetaserverAction, MetaserverRequest, MetaserverSessionEvent, MetaserverUi, SessionBridge,
+    MetaserverAction, MetaserverCompatContext, MetaserverRequest, MetaserverSessionEvent,
+    MetaserverUi, SessionBridge,
 };
 use super::types::{
     ConnectStage, ErrorReturn, FindPlayerModal, MetaserverConnecting, MetaserverError,
@@ -22,11 +22,78 @@ use super::types::{
     RoomChatKind, RoomChatLine, RoomTab, ServerPluginEntry, ServerSelect,
 };
 use crate::chat_commands::{VERSION_LINE, format_userid_line};
-use crate::net::{DataChecksums, TflExternalPlugin};
 use crate::text::Text;
+
+pub(super) struct ConnectParams<'a> {
+    pub game_kind: GameKind,
+    pub login: Text,
+    pub password: Text,
+    pub guest: bool,
+    pub save_password: bool,
+    pub update_appearance: bool,
+    pub appearance: &'a Appearance,
+    pub persist_settings: bool,
+}
 
 impl MetaserverSession {
     pub(crate) fn handle_action(
+        &mut self,
+        action: MetaserverAction,
+        game_kind: GameKind,
+        appearance: &Appearance,
+        on_net_player: bool,
+    ) -> SessionBridge {
+        match action {
+            MetaserverAction::OpenServerSelect
+            | MetaserverAction::SelectServer(_)
+            | MetaserverAction::ConfirmServerSelect
+            | MetaserverAction::SetHostOverride(_)
+            | MetaserverAction::UpdateLogin { .. }
+            | MetaserverAction::Connect { .. }
+            | MetaserverAction::ConnectTransient { .. } => {
+                self.handle_login_and_server_action(action, game_kind, appearance, on_net_player)
+            }
+            MetaserverAction::Cancel => self.handle_cancel(),
+            MetaserverAction::DismissError => self.handle_dismiss_error(),
+            MetaserverAction::Disconnect => self.handle_disconnect(),
+            MetaserverAction::SwitchRoom(_)
+            | MetaserverAction::SelectPlayer(_)
+            | MetaserverAction::SelectGame(_)
+            | MetaserverAction::SelectTab(_)
+            | MetaserverAction::RefreshTab { .. }
+            | MetaserverAction::Tick { .. }
+            | MetaserverAction::SendChat(_)
+            | MetaserverAction::SendWhisper { .. }
+            | MetaserverAction::ToggleGag(_)
+            | MetaserverAction::AddBuddy(_)
+            | MetaserverAction::RemoveBuddy(_)
+            | MetaserverAction::HostGame { .. }
+            | MetaserverAction::JoinSelectedGame
+            | MetaserverAction::JoinGame(_) => {
+                self.handle_room_action(action, game_kind, appearance)
+            }
+            MetaserverAction::SubmitGamePassword(_)
+            | MetaserverAction::OpenFindPlayer
+            | MetaserverAction::SearchPlayers(_)
+            | MetaserverAction::SelectSearchResult(_)
+            | MetaserverAction::GoToPlayer { .. }
+            | MetaserverAction::OpenPlayerInfo(_)
+            | MetaserverAction::ToggleOrderScores
+            | MetaserverAction::SelectScoreCategory(_)
+            | MetaserverAction::EditProfile { .. }
+            | MetaserverAction::SaveProfile
+            | MetaserverAction::ConfirmUrl
+            | MetaserverAction::DeclineUrl
+            | MetaserverAction::DismissMissingPlugins
+            | MetaserverAction::DownloadMissingPlugins
+            | MetaserverAction::ReloadMissingPlugins
+            | MetaserverAction::OpenMissingPluginUrl(_) => {
+                self.handle_modal_action(action, game_kind)
+            }
+        }
+    }
+
+    fn handle_login_and_server_action(
         &mut self,
         action: MetaserverAction,
         game_kind: GameKind,
@@ -106,7 +173,7 @@ impl MetaserverSession {
                 save_password,
                 update_appearance,
             } if on_net_player => {
-                self.begin_connect(
+                self.begin_connect(ConnectParams {
                     game_kind,
                     login,
                     password,
@@ -114,8 +181,8 @@ impl MetaserverSession {
                     save_password,
                     update_appearance,
                     appearance,
-                    true,
-                );
+                    persist_settings: true,
+                });
                 SessionBridge::None
             }
             MetaserverAction::ConnectTransient {
@@ -124,21 +191,29 @@ impl MetaserverSession {
                 guest,
                 update_appearance,
             } if on_net_player => {
-                self.begin_connect(
+                self.begin_connect(ConnectParams {
                     game_kind,
                     login,
                     password,
                     guest,
-                    false,
+                    save_password: false,
                     update_appearance,
                     appearance,
-                    false,
-                );
+                    persist_settings: false,
+                });
                 SessionBridge::None
             }
-            MetaserverAction::Cancel => self.handle_cancel(),
-            MetaserverAction::DismissError => self.handle_dismiss_error(),
-            MetaserverAction::Disconnect => self.handle_disconnect(),
+            _ => SessionBridge::None,
+        }
+    }
+
+    fn handle_room_action(
+        &mut self,
+        action: MetaserverAction,
+        game_kind: GameKind,
+        appearance: &Appearance,
+    ) -> SessionBridge {
+        match action {
             MetaserverAction::SwitchRoom(room_id) => {
                 if matches!(self.ui, MetaserverUi::Room) {
                     self.clear_startup_target();
@@ -250,6 +325,16 @@ impl MetaserverSession {
                 }
                 SessionBridge::None
             }
+            _ => SessionBridge::None,
+        }
+    }
+
+    fn handle_modal_action(
+        &mut self,
+        action: MetaserverAction,
+        game_kind: GameKind,
+    ) -> SessionBridge {
+        match action {
             MetaserverAction::SubmitGamePassword(password) => {
                 let prompt = match &self.ui {
                     MetaserverUi::PasswordPrompt(p) => p.clone(),
@@ -440,27 +525,13 @@ impl MetaserverSession {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_event(
         &mut self,
         event: MetaserverSessionEvent,
-        game_kind: GameKind,
-        installed_plugins: &[Plugin],
-        foundation_checksum: u32,
-        tfl_data: DataChecksums,
-        tfl_external_plugins: &[TflExternalPlugin],
-        hosted_game_name: Option<&[u8]>,
+        compat: &MetaserverCompatContext<'_>,
     ) -> SessionBridge {
         match event {
-            MetaserverSessionEvent::Wire(wire) => self.handle_wire_event(
-                wire,
-                game_kind,
-                installed_plugins,
-                foundation_checksum,
-                tfl_data,
-                tfl_external_plugins,
-                hosted_game_name,
-            ),
+            MetaserverSessionEvent::Wire(wire) => self.handle_wire_event(wire, compat),
             MetaserverSessionEvent::TransportError { message, fatal } => {
                 self.pending_join = None;
                 self.room.pending_room_id = None;
@@ -575,18 +646,17 @@ impl MetaserverSession {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin_connect(
-        &mut self,
-        game_kind: GameKind,
-        login: Text,
-        password: Text,
-        guest: bool,
-        save_password: bool,
-        update_appearance: bool,
-        appearance: &Appearance,
-        persist_settings: bool,
-    ) {
+    pub(super) fn begin_connect(&mut self, params: ConnectParams<'_>) {
+        let ConnectParams {
+            game_kind,
+            login,
+            password,
+            guest,
+            save_password,
+            update_appearance,
+            appearance,
+            persist_settings,
+        } = params;
         let effective_guest = guest || login.0.is_empty();
         self.transient_connect = !persist_settings;
         self.preserve_last_room_once = false;

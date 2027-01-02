@@ -3,7 +3,7 @@ use mandrake_common::game_options;
 use mandrake_net::game_description::new_game_data;
 use mandrake_rec::header::MonsterInitializer;
 
-use super::{NetEpilogue, NetState, OPTION_COOP_NARRATION, back_log_notices};
+use super::{LobbyView, NetEpilogue, NetState, OPTION_COOP_NARRATION, back_log_notices};
 use crate::Loading;
 use crate::action::{Action, GameEvent, GameStart, LevelStart, Request};
 use crate::net::{
@@ -20,7 +20,7 @@ impl Session {
     }
 
     pub(in crate::session) fn start_net_load_from(&mut self, midgame: Option<Vec<u8>>) {
-        let Some(net) = &mut self.net else {
+        let Some(net) = self.net_game_mut() else {
             return;
         };
         let lobby = &net.lobby;
@@ -144,6 +144,7 @@ impl Session {
         if let Some(ms) = &mut self.metaserver {
             ms.on_game_starting(&meta_desc, meta_locked, player_metaserver_ids);
         }
+        self.park_net_game_for_match();
         if kind == GameKind::Myth2
             && options & OPTION_COOP_NARRATION == OPTION_COOP_NARRATION
             && !restarted
@@ -382,7 +383,7 @@ impl Session {
                 None
             }
         });
-        let Some(net) = &mut self.net else {
+        let Some(net) = self.net_game_mut() else {
             return;
         };
         if let Some((next, name)) = next_choice {
@@ -390,13 +391,13 @@ impl Session {
             net.next_map = Some(next);
             net.next_map_name = name;
         }
+        let synced = std::mem::take(&mut net.end_synced);
+        let host_lost = net.host_lost;
         if let Some(ms) = &mut self.metaserver {
             ms.on_game_map_over();
         }
-        let synced = std::mem::take(&mut net.end_synced);
-        let host_lost = net.host_lost;
         self.net_push(NetRequest::MapOver);
-        self.state = State::Net(NetState::EndBarrier);
+        self.set_lobby_view(LobbyView::EndBarrier);
         if host_lost && synced {
             tracing::info!("session: the host left after the end barrier: the main menu");
             self.host_lost_in_endi();
@@ -406,7 +407,7 @@ impl Session {
     }
 
     pub(in crate::session) fn take_next_map(&mut self) {
-        let Some(net) = &mut self.net else {
+        let Some(net) = self.net_game_mut() else {
             return;
         };
         let Some(mesh) = net.next_map.take() else {
@@ -441,7 +442,7 @@ impl Session {
             return;
         }
         let local = self.local_plugins();
-        let Some(net) = &mut self.net else {
+        let Some(net) = self.net_game_mut() else {
             return;
         };
         let options = net.lobby.description.parameters.options;
@@ -509,7 +510,7 @@ impl Session {
     }
 
     pub(in crate::session) fn chat_reply(&mut self, line: &[u8]) {
-        if let Some(net) = &mut self.net {
+        if let Some(net) = self.net_game_mut() {
             net.replies.push(ChatLine::notice(line));
         }
     }
@@ -521,7 +522,7 @@ impl Session {
     ) {
         use crate::chat_commands::{self as dot, LoadRefused};
 
-        let Some(net) = &mut self.net else {
+        let Some(net) = self.net_game_mut() else {
             return;
         };
         let Some(table) = table else {
@@ -531,10 +532,14 @@ impl Session {
         tracing::info!(veterans = table.len(), "session: .loadvets");
         net.veterans = Some(table);
         let both = game_options::VETERANS | game_options::CARRY_VETERANS;
-        if net.lobby.description.parameters.options & both != both {
+        let description = if net.lobby.description.parameters.options & both != both {
             net.lobby.description.parameters.options |= both;
             net.lobby.refresh();
-            let description = net.lobby.description.clone();
+            Some(net.lobby.description.clone())
+        } else {
+            None
+        };
+        if let Some(description) = description {
             self.net_push(NetRequest::Description(Box::new(description)));
         }
         self.chat_reply(&dot::load_line(&name.0, Ok(())));
@@ -542,15 +547,15 @@ impl Session {
 
     pub(in crate::session) fn start_net_game(&mut self) {
         let vets = self
-            .net
-            .as_ref()
+            .net_game()
             .and_then(|n| n.veterans.as_deref())
             .map(mandrake_rec::writer::initializer_block);
         self.net_push(NetRequest::Start { vets });
     }
 
     pub(in crate::session) fn end_barrier_done(&mut self) {
-        let Some(net) = &mut self.net else {
+        let game_kind = self.game_kind;
+        let Some(net) = self.net_game_mut() else {
             return;
         };
         if net.forced_end == FORCED_RESTART {
@@ -558,7 +563,7 @@ impl Session {
             let heard = std::mem::take(&mut net.start_heard);
             let host = net.lobby.host;
             net.report = PostgameReport::default();
-            self.state = State::Net(NetState::Lobby);
+            self.set_lobby_view(LobbyView::Lobby);
             self.take_next_map();
             if host {
                 self.start_net_game();
@@ -567,14 +572,15 @@ impl Session {
             }
             return;
         }
-        if back_log_notices(self.game_kind) {
+        if back_log_notices(game_kind) {
             net.lobby.chat.push(ChatLine::notice(GAME_OVER));
         }
-        self.state = State::Net(NetState::Postgame(NetPostgame {
+        let postgame = NetPostgame {
             report: std::mem::take(&mut net.report),
             can_restart: may_change_options(&net.lobby),
             can_chat: true,
-        }));
+        };
+        self.set_lobby_view(LobbyView::Postgame(postgame));
     }
 
     pub(in crate::session) fn host_lost_in_endi(&mut self) {
@@ -590,16 +596,17 @@ impl Session {
         self.net_push(NetRequest::Standings);
         self.requests.push(Request::DropGame);
         self.net_push(NetRequest::Leave);
-        if let Some(net) = &mut self.net {
+        let game_kind = self.game_kind;
+        if let Some(net) = self.net_game_mut() {
             net.disconnected = true;
             net.report = PostgameReport::default();
             net.latencies = net.lobby.players.iter().map(|p| (p.net_id, 0)).collect();
-            if back_log_notices(self.game_kind) {
+            if back_log_notices(game_kind) {
                 net.lobby.chat.push(ChatLine::notice(GAME_STARTED));
                 net.lobby.chat.push(ChatLine::notice(GAME_OVER));
             }
         }
-        self.state = State::Net(NetState::Postgame(NetPostgame {
+        self.set_lobby_view(LobbyView::Postgame(NetPostgame {
             report: PostgameReport::default(),
             can_restart: false,
             can_chat: false,
