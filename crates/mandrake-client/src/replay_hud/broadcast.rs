@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use mandrake_render::overlay::{OverlayDraw, OverlayImage, OverlayLayer, OverlayRenderer};
 use mandrake_tag::font::{Bitmap32, FontFamily, STYLE_PLAIN, TextLocale, string_width, text_flags};
 
@@ -5,7 +7,7 @@ use crate::spectator::{SpectatorPhase, SpectatorStatus};
 
 use super::render::{
     BG_DARK, BORDER_TINT, BTN_HOVER, TEXT_ACCENT, TEXT_MUTED, TEXT_PRIMARY, bitmap_to_rgba,
-    draw_label, draw_label_scaled, push_rect_border, rgb8, truncate_ascii,
+    draw_label, push_rect_border, rgb8, truncate_ascii,
 };
 use super::{
     KillFeedEntry, KillFeedLog, ReplayHudState, ReplayStatsSnapshot, TICKS_PER_SECOND, UiRect,
@@ -19,11 +21,24 @@ pub const KILL_FEED_FADE_TICKS: u32 = 45;
 const TEAM_ROW_H: i32 = 20;
 const KILL_STRIP_H: i32 = 22;
 const KILL_STRIP_GAP: i32 = 4;
-const BAR_H: i32 = 48;
+const BAR_H: i32 = 38;
 const BANNER_H: i32 = 26;
 const BOTTOM_MARGIN: i32 = 14;
 const SIDE_MARGIN: i32 = 12;
 const KILL_PILL_MAX_ALPHA: u32 = 100;
+
+const FALLBACK_CHAR_WIDTH_PX: i32 = 11;
+const FALLBACK_FONT_MARGIN_PX: i32 = 4;
+const MAX_ROSTER_PANEL_W: i32 = 460;
+const MAX_KILL_FEED_W: i32 = 420;
+const MAX_KILL_UNIT_NAME_CHARS: usize = 24;
+const MAX_TEAM_NAME_CHARS: usize = 64;
+const ROSTER_SWATCH_X: i32 = 10;
+const ROSTER_SWATCH_W: i32 = 8;
+const ROSTER_SWATCH_GAP: i32 = 8;
+const ROSTER_NAME_UNITS_GAP: i32 = 16;
+const ROSTER_UNITS_KL_GAP: i32 = 14;
+const ROSTER_RIGHT_PAD: i32 = 12;
 
 const ROW_FOCUS_TINT: [u8; 3] = [84, 72, 42];
 const LIVE_DOT_COLOR: [u8; 3] = [255, 245, 230];
@@ -137,11 +152,82 @@ pub fn active_kill_entries(
         .collect()
 }
 
-pub fn badge_pill_width(label: &str, max_w: i32) -> i32 {
+pub fn measure_text_width(
+    text: &str,
+    font: Option<&FontFamily>,
+    locale: Option<&TextLocale>,
+) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    if let Some(font) = font {
+        let default_locale;
+        let loc = match locale {
+            Some(l) => l,
+            None => {
+                default_locale = TextLocale::from_stli_bytes(&[]);
+                &default_locale
+            }
+        };
+        let w = string_width(font, STYLE_PLAIN, text.as_bytes(), loc);
+        if w > 0 {
+            return w;
+        }
+    }
+    (text.chars().count() as i32) * FALLBACK_CHAR_WIDTH_PX
+}
+
+fn font_margin(font: Option<&FontFamily>) -> i32 {
+    font.map_or(FALLBACK_FONT_MARGIN_PX, |f| f.base.margin().max(2))
+}
+
+fn text_box_width(text: &str, font: Option<&FontFamily>, locale: Option<&TextLocale>) -> i32 {
+    measure_text_width(text, font, locale) + font_margin(font) + 4
+}
+
+pub fn badge_pill_width(
+    label: &str,
+    max_w: i32,
+    font: Option<&FontFamily>,
+    locale: Option<&TextLocale>,
+) -> i32 {
     let dot_space = if label.starts_with("LIVE") { 20 } else { 0 };
-    let text_w = (label.chars().count() as i32) * 16;
-    let desired = text_w + dot_space + 24;
-    desired.clamp(96, max_w.max(96))
+    let pad_x = if label.starts_with("LIVE") { 14 } else { 16 };
+    let desired = dot_space + text_box_width(label, font, locale) + pad_x;
+    desired.clamp(76, max_w.max(76))
+}
+
+pub fn kill_strip_width(
+    entry: &KillFeedEntry,
+    max_w: i32,
+    font: Option<&FontFamily>,
+    locale: Option<&TextLocale>,
+) -> i32 {
+    let margin = font_margin(font);
+    let left_pad = 10.max(margin + 4);
+    let right_pad = 12.max(margin + 6);
+    let victim = truncate_ascii(&entry.victim_name, MAX_KILL_UNIT_NAME_CHARS);
+    let total_text_w = if let Some(killer) = entry.killer_name.as_deref() {
+        let killer = truncate_ascii(killer, MAX_KILL_UNIT_NAME_CHARS);
+        measure_text_width(&killer, font, locale).max(1)
+            + measure_text_width(" > ", font, locale).max(1)
+            + measure_text_width(&victim, font, locale).max(1)
+    } else {
+        measure_text_width(&victim, font, locale).max(1)
+            + measure_text_width(" slain", font, locale).max(1)
+    };
+    (total_text_w + left_pad + right_pad + 4).clamp(96, max_w.max(96))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RosterColumns {
+    pub swatch_x: i32,
+    pub name_x: i32,
+    pub name_w: i32,
+    pub units_x: i32,
+    pub units_w: i32,
+    pub kl_x: i32,
+    pub kl_w: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +238,7 @@ pub struct BroadcastHudLayout {
     pub clock_box: UiRect,
     pub status_banner: Option<UiRect>,
     pub roster_panel: Option<UiRect>,
+    pub roster_columns: Option<RosterColumns>,
     pub team_rows: Vec<(usize, i16, UiRect)>,
     pub kill_feed_area: Option<UiRect>,
 }
@@ -182,41 +269,71 @@ impl BroadcastHudLayout {
         has_status_banner: bool,
         badge_label: &str,
     ) -> Self {
+        Self::compute_measured(
+            viewport_w,
+            viewport_h,
+            teams,
+            &[],
+            kill_count,
+            has_status_banner,
+            badge_label,
+            "Tournament Arena",
+            "00:42",
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_measured(
+        viewport_w: i32,
+        viewport_h: i32,
+        teams: &[super::TeamArmyRow],
+        active_kills: &[(&KillFeedEntry, u8)],
+        kill_count: usize,
+        has_status_banner: bool,
+        badge_label: &str,
+        server_name: &str,
+        clock_label: &str,
+        font: Option<&FontFamily>,
+        locale: Option<&TextLocale>,
+    ) -> Self {
         let vw = viewport_w.max(320);
         let vh = viewport_h.max(240);
 
-        let wide_sides = vw >= 1024;
-        let side_w = if vw >= 1200 {
-            ((vw - 760) / 2 - SIDE_MARGIN * 2).clamp(260, 296)
+        let pad = 8;
+        let gap = 12;
+        let max_bar_w = (vw - 32).clamp(280, 760);
+
+        let clock_w = (text_box_width(clock_label, font, locale) + 8)
+            .max(64)
+            .min((max_bar_w / 3).max(64));
+        let max_badge_w = (max_bar_w - pad * 2 - clock_w - gap).max(76);
+        let badge_w = badge_pill_width(badge_label, max_badge_w, font, locale);
+        let desired_server_w = if server_name.is_empty() {
+            0
         } else {
-            256
+            text_box_width(server_name, font, locale) + 8
         };
-        let bar_w = if wide_sides {
-            let center_avail = (vw - 2 * (SIDE_MARGIN + side_w + SIDE_MARGIN)).max(360);
-            center_avail.clamp(300, 760).min(vw - 32)
+        let desired_bar_w = if desired_server_w > 0 {
+            pad + badge_w + gap + desired_server_w + gap + clock_w + pad
         } else {
-            (vw - 32).clamp(300, 760)
+            pad + badge_w + gap + clock_w + pad
         };
+        let min_bar_w = (pad + badge_w + gap + clock_w + pad).min(max_bar_w);
+        let bar_w = desired_bar_w.clamp(min_bar_w, max_bar_w);
         let bar_h = BAR_H;
         let bar_x = (vw - bar_w) / 2;
         let bar_y = (vh - bar_h - BOTTOM_MARGIN).max(8);
         let bar = UiRect::new(bar_x, bar_y, bar_w, bar_h);
 
-        let pad = 8;
-        let inner_y = bar_y + 6;
-        let inner_h = bar_h - 12;
+        let inner_y = bar_y + 5;
+        let inner_h = bar_h - 10;
 
-        let clock_w = 108.min((bar_w / 4).max(72));
         let clock_box = UiRect::new(bar_x + bar_w - pad - clock_w, inner_y, clock_w, inner_h);
-
-        let max_badge_w = (bar_w - pad * 2 - clock_w - 16)
-            .max(96)
-            .min((bar_w * 55 / 100).max(160));
-        let badge_w = badge_pill_width(badge_label, max_badge_w);
         let badge = UiRect::new(bar_x + pad, inner_y, badge_w, inner_h);
-
-        let server_x = badge.x + badge.w + 12;
-        let server_w = (clock_box.x - 12 - server_x).max(0);
+        let server_x = badge.x + badge.w + gap;
+        let server_w = (clock_box.x - gap - server_x).max(0);
         let server_box = UiRect::new(server_x, inner_y, server_w, inner_h);
 
         let status_banner = if has_status_banner {
@@ -230,14 +347,55 @@ impl BroadcastHudLayout {
 
         let visible_teams = teams.len().min(MAX_ROSTER_TEAMS);
         let mut team_rows = Vec::with_capacity(visible_teams);
+        let mut roster_columns = None;
         let roster_panel = if visible_teams > 0 {
-            let panel_w = if wide_sides {
-                side_w
-            } else {
-                260.min(vw - 24).max(200)
-            };
+            let name_x = ROSTER_SWATCH_X + ROSTER_SWATCH_W + ROSTER_SWATCH_GAP;
+            let mut max_name_w = 48;
+            let mut max_units_w = 32;
+            let mut max_kl_w = 48;
+            for (slot, team) in teams.iter().take(visible_teams).enumerate() {
+                let name_label = format!(
+                    "[{}] {}",
+                    slot + 1,
+                    truncate_ascii(&team.team_name, MAX_TEAM_NAME_CHARS)
+                );
+                let units_label = format!("{}/{}", team.alive_units, team.total_units);
+                let kl_label = format!("K:{} L:{}", team.kills, team.losses);
+                max_name_w = max_name_w.max(text_box_width(&name_label, font, locale));
+                max_units_w = max_units_w.max(text_box_width(&units_label, font, locale));
+                max_kl_w = max_kl_w.max(text_box_width(&kl_label, font, locale));
+            }
+            let header_w = text_box_width("TEAMS (1-9)", font, locale) + 16;
+            let desired_panel_w = (name_x
+                + max_name_w
+                + ROSTER_NAME_UNITS_GAP
+                + max_units_w
+                + ROSTER_UNITS_KL_GAP
+                + max_kl_w
+                + ROSTER_RIGHT_PAD)
+                .max(header_w)
+                .max(220);
+            let max_panel_w = MAX_ROSTER_PANEL_W.min(vw - SIDE_MARGIN * 2).max(220);
+            let panel_w = desired_panel_w.min(max_panel_w);
+
+            let kl_w = max_kl_w.min((panel_w - name_x - 40).max(24));
+            let kl_x = panel_w - ROSTER_RIGHT_PAD - kl_w;
+            let units_w = max_units_w.min((kl_x - ROSTER_UNITS_KL_GAP - name_x - 24).max(24));
+            let units_x = kl_x - ROSTER_UNITS_KL_GAP - units_w;
+            let name_w = (units_x - ROSTER_NAME_UNITS_GAP - name_x).max(24);
+            roster_columns = Some(RosterColumns {
+                swatch_x: ROSTER_SWATCH_X,
+                name_x,
+                name_w,
+                units_x,
+                units_w,
+                kl_x,
+                kl_w,
+            });
+
             let panel_x = SIDE_MARGIN;
-            let panel_bottom = if wide_sides {
+            let fits_beside_bar = panel_x + panel_w + SIDE_MARGIN <= bar.x;
+            let panel_bottom = if fits_beside_bar {
                 vh - BOTTOM_MARGIN
             } else {
                 (bar_y - 8).max(56)
@@ -265,15 +423,27 @@ impl BroadcastHudLayout {
             None
         };
 
-        let visible_kills = kill_count.min(MAX_KILL_FEED_ROWS);
+        let visible_kills = if !active_kills.is_empty() {
+            active_kills.len().min(MAX_KILL_FEED_ROWS)
+        } else {
+            kill_count.min(MAX_KILL_FEED_ROWS)
+        };
         let kill_feed_area = if visible_kills > 0 {
-            let feed_w = if wide_sides {
-                side_w.clamp(260, 340)
+            let max_feed_w = MAX_KILL_FEED_W.min(vw - SIDE_MARGIN * 2).max(160);
+            let feed_w = if !active_kills.is_empty() {
+                active_kills
+                    .iter()
+                    .take(visible_kills)
+                    .map(|(entry, _)| kill_strip_width(entry, max_feed_w, font, locale))
+                    .max()
+                    .unwrap_or(200)
+                    .min(max_feed_w)
             } else {
-                260.min(vw - 24).max(160)
+                280.min(max_feed_w)
             };
             let feed_x = (vw - SIDE_MARGIN - feed_w).max(SIDE_MARGIN);
-            let feed_bottom = if wide_sides {
+            let fits_beside_bar = feed_x >= bar.x + bar.w + SIDE_MARGIN;
+            let feed_bottom = if fits_beside_bar {
                 vh - BOTTOM_MARGIN
             } else {
                 (bar_y - 8).max(56)
@@ -293,10 +463,20 @@ impl BroadcastHudLayout {
             clock_box,
             status_banner,
             roster_panel,
+            roster_columns,
             team_rows,
             kill_feed_area,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct CachedBroadcastLayout {
+    viewport_w: i32,
+    viewport_h: i32,
+    team_count: usize,
+    has_status_banner: bool,
+    layout: BroadcastHudLayout,
 }
 
 #[derive(Clone, Debug)]
@@ -309,6 +489,7 @@ pub struct BroadcastHudState {
     pub focused_team: Option<i16>,
     last_focused_slot: Option<usize>,
     focused_unit_cursor: usize,
+    cached_layout: RefCell<Option<CachedBroadcastLayout>>,
 }
 
 impl Default for BroadcastHudState {
@@ -328,7 +509,44 @@ impl BroadcastHudState {
             focused_team: None,
             last_focused_slot: None,
             focused_unit_cursor: 0,
+            cached_layout: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn cache_layout(
+        &self,
+        viewport_w: i32,
+        viewport_h: i32,
+        team_count: usize,
+        has_status_banner: bool,
+        layout: BroadcastHudLayout,
+    ) {
+        *self.cached_layout.borrow_mut() = Some(CachedBroadcastLayout {
+            viewport_w,
+            viewport_h,
+            team_count,
+            has_status_banner,
+            layout,
+        });
+    }
+
+    fn resolved_layout(
+        &self,
+        viewport_w: i32,
+        viewport_h: i32,
+        stats: &ReplayStatsSnapshot,
+        kill_count: usize,
+        has_status_banner: bool,
+    ) -> BroadcastHudLayout {
+        if let Some(cached) = self.cached_layout.borrow().as_ref()
+            && cached.viewport_w == viewport_w
+            && cached.viewport_h == viewport_h
+            && cached.team_count == stats.teams.len().min(MAX_ROSTER_TEAMS)
+            && cached.has_status_banner == has_status_banner
+        {
+            return cached.layout.clone();
+        }
+        self.layout(viewport_w, viewport_h, stats, kill_count, has_status_banner)
     }
 
     pub fn is_hud_drawn(&self) -> bool {
@@ -449,7 +667,8 @@ impl BroadcastHudState {
         if !self.is_hud_drawn() {
             return false;
         }
-        let layout = self.layout(viewport_w, viewport_h, stats, kill_count, has_status_banner);
+        let layout =
+            self.resolved_layout(viewport_w, viewport_h, stats, kill_count, has_status_banner);
         layout.bar.contains(px, py)
             || layout.status_banner.is_some_and(|r| r.contains(px, py))
             || layout.roster_panel.is_some_and(|r| r.contains(px, py))
@@ -496,7 +715,8 @@ impl BroadcastHudState {
             return (false, None);
         }
         self.cursor_pos = Some((px, py));
-        let layout = self.layout(viewport_w, viewport_h, stats, kill_count, has_status_banner);
+        let layout =
+            self.resolved_layout(viewport_w, viewport_h, stats, kill_count, has_status_banner);
         for &(slot, team_index, rect) in &layout.team_rows {
             if rect.contains(px, py) {
                 return (
@@ -583,7 +803,8 @@ struct BannerTextKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RosterPanelTextKey {
     panel: UiRect,
-    team_lines: Vec<(String, String)>,
+    columns: RosterColumns,
+    team_lines: Vec<(String, String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -605,6 +826,7 @@ struct CachedKillStrip {
 #[derive(Default)]
 pub struct BroadcastHudRenderer {
     white: Option<OverlayImage>,
+    last_layout: Option<BroadcastHudLayout>,
     bar_key: Option<BarTextKey>,
     bar_image: Option<(UiRect, OverlayImage)>,
     banner_key: Option<BannerTextKey>,
@@ -641,6 +863,7 @@ impl BroadcastHudRenderer {
             self.white = Some(renderer.create_image(device, queue, 1, 1, &[0xff; 4]));
         }
         let Some(font) = font else {
+            self.last_layout = None;
             self.bar_key = None;
             self.bar_image = None;
             self.banner_key = None;
@@ -655,23 +878,39 @@ impl BroadcastHudRenderer {
 
         let badge = format_phase_badge(status);
         let active_kills = active_kill_entries(kill_feed, status.current_tick);
-        let layout = state.layout_with_badge(
+        let badge_label = truncate_ascii(&badge.label, 32);
+        let server_name = truncate_ascii(&status.server_name, 48);
+        let clock_label = ReplayHudState::format_time(status.current_tick);
+        let layout = BroadcastHudLayout::compute_measured(
             viewport_w,
             viewport_h,
-            stats,
+            &stats.teams,
+            &active_kills,
             active_kills.len(),
             badge.detail.is_some(),
-            &badge.label,
+            &badge_label,
+            &server_name,
+            &clock_label,
+            Some(font),
+            Some(locale),
         );
+        state.cache_layout(
+            viewport_w,
+            viewport_h,
+            stats.teams.len().min(MAX_ROSTER_TEAMS),
+            badge.detail.is_some(),
+            layout.clone(),
+        );
+        self.last_layout = Some(layout.clone());
 
         let bar_key = BarTextKey {
             bar: layout.bar,
             badge: layout.badge,
             server_box: layout.server_box,
             clock_box: layout.clock_box,
-            badge_label: truncate_ascii(&badge.label, 24),
-            server_name: truncate_ascii(&status.server_name, 34),
-            clock_label: ReplayHudState::format_time(status.current_tick),
+            badge_label,
+            server_name,
+            clock_label,
         };
         if self.bar_key.as_ref() != Some(&bar_key) {
             let bmp = rasterize_bottom_bar(&bar_key, font, locale);
@@ -689,7 +928,7 @@ impl BroadcastHudRenderer {
         if let (Some(banner_rect), Some(detail)) = (layout.status_banner, badge.detail.as_deref()) {
             let bkey = BannerTextKey {
                 rect: banner_rect,
-                text: truncate_ascii(detail, 64),
+                text: truncate_ascii(detail, 80),
             };
             if self.banner_key.as_ref() != Some(&bkey) {
                 let bmp = rasterize_banner(&bkey, font, locale);
@@ -708,22 +947,28 @@ impl BroadcastHudRenderer {
             self.banner_image = None;
         }
 
-        if let Some(panel) = layout.roster_panel {
-            let team_lines: Vec<(String, String)> = stats
+        if let (Some(panel), Some(columns)) = (layout.roster_panel, layout.roster_columns) {
+            let team_lines: Vec<(String, String, String)> = stats
                 .teams
                 .iter()
                 .take(MAX_ROSTER_TEAMS)
                 .enumerate()
                 .map(|(idx, t)| {
-                    let left = format!("[{}] {}", idx + 1, truncate_ascii(&t.team_name, 13));
-                    let right = format!(
-                        "{}/{}  K:{} L:{}",
-                        t.alive_units, t.total_units, t.kills, t.losses
+                    let name = format!(
+                        "[{}] {}",
+                        idx + 1,
+                        truncate_ascii(&t.team_name, MAX_TEAM_NAME_CHARS)
                     );
-                    (left, right)
+                    let units = format!("{}/{}", t.alive_units, t.total_units);
+                    let kl = format!("K:{} L:{}", t.kills, t.losses);
+                    (name, units, kl)
                 })
                 .collect();
-            let rkey = RosterPanelTextKey { panel, team_lines };
+            let rkey = RosterPanelTextKey {
+                panel,
+                columns,
+                team_lines,
+            };
             if self.roster_key.as_ref() != Some(&rkey) {
                 let bmp = rasterize_roster_panel(&rkey, font, locale);
                 let img = renderer.create_image(
@@ -790,14 +1035,21 @@ impl BroadcastHudRenderer {
         let layer = OverlayLayer::Dialog;
         let badge = format_phase_badge(status);
         let active_kills = active_kill_entries(kill_feed, status.current_tick);
-        let layout = state.layout_with_badge(
-            viewport_w,
-            viewport_h,
-            stats,
-            active_kills.len(),
-            badge.detail.is_some(),
-            &badge.label,
-        );
+        let layout = self.last_layout.clone().unwrap_or_else(|| {
+            BroadcastHudLayout::compute_measured(
+                viewport_w,
+                viewport_h,
+                &stats.teams,
+                &active_kills,
+                active_kills.len(),
+                badge.detail.is_some(),
+                &badge.label,
+                &status.server_name,
+                &ReplayHudState::format_time(status.current_tick),
+                None,
+                None,
+            )
+        });
         let mut draws = Vec::with_capacity(64);
 
         // Bottom-center broadcast bar backdrop, border, and phase badge pill.
@@ -943,9 +1195,12 @@ impl BroadcastHudRenderer {
 fn kill_strip_key(entry: &KillFeedEntry, max_w: i32) -> KillStripKey {
     KillStripKey {
         max_w,
-        killer_name: entry.killer_name.as_deref().map(|k| truncate_ascii(k, 14)),
+        killer_name: entry
+            .killer_name
+            .as_deref()
+            .map(|k| truncate_ascii(k, MAX_KILL_UNIT_NAME_CHARS)),
         killer_color: entry.killer_color,
-        victim_name: truncate_ascii(&entry.victim_name, 14),
+        victim_name: truncate_ascii(&entry.victim_name, MAX_KILL_UNIT_NAME_CHARS),
         victim_color: entry.victim_color,
     }
 }
@@ -967,56 +1222,46 @@ fn rasterize_bottom_bar(key: &BarTextKey, font: &FontFamily, locale: &TextLocale
         UiRect::new(
             badge_rel.x + 20,
             badge_rel.y,
-            (badge_rel.w - 24).max(1),
+            (badge_rel.w - 26).max(1),
             badge_rel.h,
         )
     } else {
         UiRect::new(
-            badge_rel.x + 4,
+            badge_rel.x + 6,
             badge_rel.y,
-            (badge_rel.w - 8).max(1),
+            (badge_rel.w - 12).max(1),
             badge_rel.h,
         )
     };
-    draw_label_scaled(
+    draw_label(
         &mut bmp,
         badge_text_rect,
         &key.badge_label,
         font,
         BADGE_TEXT_COLOR,
         center,
-        2,
         locale,
     );
 
     if key.server_box.w > 24 && !key.server_name.is_empty() {
-        let srv_rel = rel(key.server_box);
-        let text_1x = string_width(font, STYLE_PLAIN, key.server_name.as_bytes(), locale);
-        let srv_scale = if text_1x > 0 && text_1x * 2 <= srv_rel.w - 8 {
-            2
-        } else {
-            1
-        };
-        draw_label_scaled(
+        draw_label(
             &mut bmp,
-            srv_rel,
+            rel(key.server_box),
             &key.server_name,
             font,
             TEXT_PRIMARY,
             center,
-            srv_scale,
             locale,
         );
     }
 
-    draw_label_scaled(
+    draw_label(
         &mut bmp,
         rel(key.clock_box),
         &key.clock_label,
         font,
         TEXT_ACCENT,
         right_mid,
-        2,
         locale,
     );
     bmp
@@ -1047,6 +1292,7 @@ fn rasterize_roster_panel(
     let mut bmp = Bitmap32::new(w, h, 0);
     let left_mid = text_flags::MIDDLE | text_flags::SHADOW;
     let right_mid = text_flags::RIGHT | text_flags::MIDDLE | text_flags::SHADOW;
+    let cols = key.columns;
 
     if !key.team_lines.is_empty() {
         draw_label(
@@ -1059,15 +1305,15 @@ fn rasterize_roster_panel(
             locale,
         );
         let team_start_y = 24;
-        for (idx, (left, right)) in key.team_lines.iter().enumerate() {
+        for (idx, (name, units, kl)) in key.team_lines.iter().enumerate() {
             let y = team_start_y + idx as i32 * TEAM_ROW_H;
             if y + TEAM_ROW_H > h - 4 {
                 break;
             }
             draw_label(
                 &mut bmp,
-                UiRect::new(22, y, (w / 2).max(80), TEAM_ROW_H),
-                left,
+                UiRect::new(cols.name_x, y, cols.name_w, TEAM_ROW_H),
+                name,
                 font,
                 TEXT_PRIMARY,
                 left_mid,
@@ -1075,8 +1321,17 @@ fn rasterize_roster_panel(
             );
             draw_label(
                 &mut bmp,
-                UiRect::new(22, y, w - 30, TEAM_ROW_H),
-                right,
+                UiRect::new(cols.units_x, y, cols.units_w, TEAM_ROW_H),
+                units,
+                font,
+                TEXT_MUTED,
+                right_mid,
+                locale,
+            );
+            draw_label(
+                &mut bmp,
+                UiRect::new(cols.kl_x, y, cols.kl_w, TEAM_ROW_H),
+                kl,
                 font,
                 TEXT_MUTED,
                 right_mid,
@@ -1093,48 +1348,55 @@ fn rasterize_kill_strip(
     font: &FontFamily,
     locale: &TextLocale,
 ) -> (Bitmap32, i32) {
-    let left_pad = 10;
-    let right_pad = 12;
+    let margin = font.base.margin().max(2);
+    let left_pad = 10.max(margin + 4);
+    let right_pad = 12.max(margin + 6);
     let left_mid = text_flags::MIDDLE | text_flags::SHADOW;
     let victim_rgb = legible_team_rgb(key.victim_color);
 
     if let Some(killer) = key.killer_name.as_deref() {
         let sep = " > ";
-        let w_k = string_width(font, STYLE_PLAIN, killer.as_bytes(), locale).max(16);
-        let w_s = string_width(font, STYLE_PLAIN, sep.as_bytes(), locale).max(10);
-        let w_v = string_width(font, STYLE_PLAIN, key.victim_name.as_bytes(), locale).max(16);
+        let w_k = string_width(font, STYLE_PLAIN, killer.as_bytes(), locale).max(1);
+        let w_s = string_width(font, STYLE_PLAIN, sep.as_bytes(), locale).max(1);
+        let w_v = string_width(font, STYLE_PLAIN, key.victim_name.as_bytes(), locale).max(1);
         let total_text_w = w_k + w_s + w_v;
-        let strip_w = (total_text_w + left_pad + right_pad).clamp(110, key.max_w.max(110));
+        let strip_w = (total_text_w + left_pad + right_pad + 4).clamp(96, key.max_w.max(96));
         let mut bmp = Bitmap32::new(strip_w, KILL_STRIP_H, 0);
 
         let content_x = (strip_w - right_pad - total_text_w).max(left_pad);
         let killer_rgb = key.killer_color.map_or(TEXT_PRIMARY, legible_team_rgb);
+        // Offset each segment's rect left by `margin` so draw_string's left margin
+        // lands pen.0 on the exact cursor x while keeping `avail > seg_w`.
+        let k_rect_x = (content_x - margin).max(0);
+        let k_rect_w = (w_k + margin * 2 + 4).min(strip_w - k_rect_x);
         draw_label(
             &mut bmp,
-            UiRect::new(content_x, 0, w_k + 2, KILL_STRIP_H),
+            UiRect::new(k_rect_x, 0, k_rect_w, KILL_STRIP_H),
             killer,
             font,
             killer_rgb,
             left_mid,
             locale,
         );
+        let s_rect_x = (content_x + w_k - margin).max(0);
+        let s_rect_w = (w_s + margin * 2 + 4).min(strip_w - s_rect_x);
         draw_label(
             &mut bmp,
-            UiRect::new(content_x + w_k, 0, w_s + 2, KILL_STRIP_H),
+            UiRect::new(s_rect_x, 0, s_rect_w, KILL_STRIP_H),
             sep,
             font,
             TEXT_MUTED,
             left_mid,
             locale,
         );
+        let v_rect_x = (content_x + w_k + w_s - margin).max(0);
+        let v_rect_w = (w_v + margin * 2 + 4)
+            .min(strip_w - right_pad + margin + 4 - v_rect_x)
+            .max(1)
+            .min(strip_w - v_rect_x);
         draw_label(
             &mut bmp,
-            UiRect::new(
-                content_x + w_k + w_s,
-                0,
-                (strip_w - right_pad - (content_x + w_k + w_s)).max(1),
-                KILL_STRIP_H,
-            ),
+            UiRect::new(v_rect_x, 0, v_rect_w, KILL_STRIP_H),
             &key.victim_name,
             font,
             victim_rgb,
@@ -1144,30 +1406,32 @@ fn rasterize_kill_strip(
         (bmp, strip_w)
     } else {
         let suffix = " slain";
-        let w_v = string_width(font, STYLE_PLAIN, key.victim_name.as_bytes(), locale).max(16);
-        let w_s = string_width(font, STYLE_PLAIN, suffix.as_bytes(), locale).max(20);
+        let w_v = string_width(font, STYLE_PLAIN, key.victim_name.as_bytes(), locale).max(1);
+        let w_s = string_width(font, STYLE_PLAIN, suffix.as_bytes(), locale).max(1);
         let total_text_w = w_v + w_s;
-        let strip_w = (total_text_w + left_pad + right_pad).clamp(110, key.max_w.max(110));
+        let strip_w = (total_text_w + left_pad + right_pad + 4).clamp(96, key.max_w.max(96));
         let mut bmp = Bitmap32::new(strip_w, KILL_STRIP_H, 0);
 
         let content_x = (strip_w - right_pad - total_text_w).max(left_pad);
+        let v_rect_x = (content_x - margin).max(0);
+        let v_rect_w = (w_v + margin * 2 + 4).min(strip_w - v_rect_x);
         draw_label(
             &mut bmp,
-            UiRect::new(content_x, 0, w_v + 2, KILL_STRIP_H),
+            UiRect::new(v_rect_x, 0, v_rect_w, KILL_STRIP_H),
             &key.victim_name,
             font,
             victim_rgb,
             left_mid,
             locale,
         );
+        let s_rect_x = (content_x + w_v - margin).max(0);
+        let s_rect_w = (w_s + margin * 2 + 4)
+            .min(strip_w - right_pad + margin + 4 - s_rect_x)
+            .max(1)
+            .min(strip_w - s_rect_x);
         draw_label(
             &mut bmp,
-            UiRect::new(
-                content_x + w_v,
-                0,
-                (strip_w - right_pad - (content_x + w_v)).max(1),
-                KILL_STRIP_H,
-            ),
+            UiRect::new(s_rect_x, 0, s_rect_w, KILL_STRIP_H),
             suffix,
             font,
             TEXT_MUTED,
@@ -1309,8 +1573,46 @@ mod tests {
         assert_eq!(disc.detail.as_deref(), Some("connection reset"));
     }
 
+    fn synthetic_proportional_font() -> FontFamily {
+        use mandrake_common::FourCC;
+        use mandrake_tag::font::{FONT_DEFINITION_SIZE, FontTag};
+
+        let mut data = Vec::new();
+        let mut count = 0u32;
+        for ch in 32u8..=126u8 {
+            let adv: i16 = match ch {
+                b' ' => 6,
+                b'i' | b'l' | b'!' | b'.' | b':' | b'1' => 6,
+                b'[' | b']' | b'-' | b'/' => 7,
+                b'W' | b'M' => 13,
+                b'A'..=b'Z' => 11,
+                _ => 9,
+            };
+            let w = (adv - 1).max(2);
+            let h = 11i16;
+            for v in [ch as i16, adv, w, h, 0, 10, 0, 0] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            let n = (w * h) as usize;
+            data.extend(std::iter::repeat_n(0xffu8, n));
+            if n & 1 == 1 {
+                data.push(0);
+            }
+            count += 1;
+        }
+        let mut d = vec![0u8; FONT_DEFINITION_SIZE];
+        d[4..6].copy_from_slice(&12i16.to_be_bytes());
+        d[6..8].copy_from_slice(&3i16.to_be_bytes());
+        d[0x0c..0x10].copy_from_slice(&count.to_be_bytes());
+        d[0x10..0x14].copy_from_slice(&(FONT_DEFINITION_SIZE as u32).to_be_bytes());
+        d[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        d[0x18..0x28].fill(0xff);
+        d.extend(data);
+        FontFamily::from_font(FourCC(*b"test"), FontTag::from_bytes(&d).unwrap())
+    }
+
     #[test]
-    fn bottom_center_bar_and_dynamic_badge_fit_delay_label_at_2x_scale() {
+    fn bottom_center_bar_fits_delay_badge_server_and_clock_at_1x() {
         let stats = sample_stats();
         let layout = BroadcastHudLayout::compute_with_badge(
             1280,
@@ -1318,16 +1620,17 @@ mod tests {
             &stats.teams,
             3,
             true,
-            "LIVE -3S DELAY",
+            "LIVE -3s DELAY",
         );
 
-        // Bar sits at bottom-center.
+        // Bar sits at bottom-center with crisp 1x height.
         assert!(layout.bar.y > 720 / 2, "bar must be in bottom half");
         assert_eq!(layout.bar.y + layout.bar.h, 720 - BOTTOM_MARGIN);
+        assert_eq!(layout.bar.h, BAR_H);
         let center_x = layout.bar.x + layout.bar.w / 2;
         assert!((center_x - 640).abs() <= 1, "bar must be centered");
 
-        // Badge dynamically sizes wide enough for 2x "LIVE -3S DELAY" without clipping.
+        // Badge dynamically sizes wide enough for "LIVE -3s DELAY" without clipping.
         let live_only =
             BroadcastHudLayout::compute_with_badge(1280, 720, &stats.teams, 0, false, "LIVE");
         assert!(
@@ -1336,16 +1639,194 @@ mod tests {
             layout.badge.w,
             live_only.badge.w
         );
+        let badge_text_w = measure_text_width("LIVE -3s DELAY", None, None);
         assert!(
-            layout.badge.w >= 240,
-            "badge width {} must accommodate 2x 'LIVE -3S DELAY' + live dot",
+            layout.badge.w - 26 - font_margin(None) > badge_text_w,
+            "badge width {} must fit 'LIVE -3s DELAY' ({badge_text_w}px) without truncation",
             layout.badge.w
+        );
+        let clock_text_w = measure_text_width("00:42", None, None);
+        assert!(
+            layout.clock_box.w - font_margin(None) > clock_text_w,
+            "clock width {} must fit '00:42' ({clock_text_w}px) without truncation",
+            layout.clock_box.w
         );
         assert!(layout.badge.x + layout.badge.w < layout.clock_box.x);
 
         // Status banner sits cleanly just above the bottom-center bar.
         let banner = layout.status_banner.expect("status banner present");
         assert!(banner.y + banner.h <= layout.bar.y);
+    }
+
+    #[test]
+    fn zero_truncation_for_live_delay_clock_bot_team_and_kill_feed() {
+        let font = synthetic_proportional_font();
+        let locale = TextLocale::from_stli_bytes(&[]);
+        let margin = font.base.margin();
+
+        let teams = vec![
+            TeamArmyRow {
+                team_index: 0,
+                team_name: "[Bot] Cruniac".to_owned(),
+                color: [60, 120, 220],
+                alive_units: 27,
+                total_units: 29,
+                kills: 12,
+                losses: 2,
+                damage_dealt: 540,
+                damage_taken: 110,
+            },
+            TeamArmyRow {
+                team_index: 1,
+                team_name: "[Bot] Balin".to_owned(),
+                color: [220, 60, 60],
+                alive_units: 18,
+                total_units: 29,
+                kills: 2,
+                losses: 12,
+                damage_dealt: 110,
+                damage_taken: 540,
+            },
+        ];
+
+        let kill_bowman = KillFeedEntry {
+            tick: 900,
+            victim_id: 42,
+            victim_name: std::sync::Arc::from("Dwarf"),
+            victim_team: 1,
+            victim_color: [220, 60, 60],
+            killer_name: Some(std::sync::Arc::from("Bowman")),
+            killer_team: Some(0),
+            killer_color: Some([60, 120, 220]),
+            world_pos: None,
+        };
+        let active_kills = [(&kill_bowman, 255u8)];
+
+        for badge_label in ["LIVE -3s DELAY", "CATCHING UP 82%", "BUFFERING DELAY 3s"] {
+            let layout = BroadcastHudLayout::compute_measured(
+                1280,
+                720,
+                &teams,
+                &active_kills,
+                active_kills.len(),
+                false,
+                badge_label,
+                "Tournament Arena",
+                "00:42",
+                Some(&font),
+                Some(&locale),
+            );
+
+            // 1. Bottom-center bar: badge, server name, and clock never truncate.
+            let badge_inner_w = if badge_label.starts_with("LIVE") {
+                layout.badge.w - 26
+            } else {
+                layout.badge.w - 12
+            };
+            let badge_px = string_width(&font, STYLE_PLAIN, badge_label.as_bytes(), &locale);
+            assert!(
+                badge_inner_w - margin > badge_px,
+                "badge '{badge_label}' ({badge_px}px) must fit inside inner width {badge_inner_w}px"
+            );
+
+            let clock_px = string_width(&font, STYLE_PLAIN, b"00:42", &locale);
+            assert!(
+                layout.clock_box.w - margin > clock_px,
+                "clock '00:42' ({clock_px}px) must fit inside clock_box ({}px)",
+                layout.clock_box.w
+            );
+
+            let srv_px = string_width(&font, STYLE_PLAIN, b"Tournament Arena", &locale);
+            assert!(
+                layout.server_box.w - margin > srv_px,
+                "server name ({srv_px}px) must fit inside server_box ({}px)",
+                layout.server_box.w
+            );
+
+            // 2. Bottom-left TEAMS panel: zero truncation & non-overlapping columns.
+            let roster = layout.roster_panel.expect("roster panel present");
+            let cols = layout.roster_columns.expect("roster columns present");
+            assert!(cols.swatch_x + ROSTER_SWATCH_W < cols.name_x);
+            assert!(
+                cols.name_x + cols.name_w + ROSTER_NAME_UNITS_GAP <= cols.units_x,
+                "name column ({}..{}) must not overlap units column ({})",
+                cols.name_x,
+                cols.name_x + cols.name_w,
+                cols.units_x
+            );
+            assert!(
+                cols.units_x + cols.units_w + ROSTER_UNITS_KL_GAP <= cols.kl_x,
+                "units column ({}..{}) must not overlap K/L column ({})",
+                cols.units_x,
+                cols.units_x + cols.units_w,
+                cols.kl_x
+            );
+            assert!(cols.kl_x + cols.kl_w <= roster.w);
+
+            let team_px = string_width(&font, STYLE_PLAIN, b"[1] [Bot] Cruniac", &locale);
+            assert!(
+                cols.name_w - margin > team_px,
+                "'[1] [Bot] Cruniac' ({team_px}px) must fit inside name_w ({}px) without truncation",
+                cols.name_w
+            );
+            let units_px = string_width(&font, STYLE_PLAIN, b"27/29", &locale);
+            assert!(cols.units_w - margin > units_px);
+            let kl_px = string_width(&font, STYLE_PLAIN, b"K:12 L:2", &locale);
+            assert!(cols.kl_w - margin > kl_px);
+
+            // 3. Bottom-right kill feed: "Bowman > Dwarf" never truncates.
+            let feed = layout.kill_feed_area.expect("kill feed present");
+            let kkey = kill_strip_key(&kill_bowman, feed.w);
+            assert_eq!(kkey.killer_name.as_deref(), Some("Bowman"));
+            assert_eq!(kkey.victim_name, "Dwarf");
+            let (bmp, strip_w) = rasterize_kill_strip(&kkey, &font, &locale);
+            assert_eq!(bmp.width, strip_w);
+            let full_kill_px = string_width(&font, STYLE_PLAIN, b"Bowman", &locale)
+                + string_width(&font, STYLE_PLAIN, b" > ", &locale)
+                + string_width(&font, STYLE_PLAIN, b"Dwarf", &locale);
+            assert!(
+                strip_w >= full_kill_px + 22,
+                "kill strip width {strip_w} must fit full 'Bowman > Dwarf' ({full_kill_px}px) + padding"
+            );
+            assert!(strip_w <= feed.w);
+        }
+    }
+
+    #[test]
+    fn hit_testing_uses_cached_font_measured_layout() {
+        let font = synthetic_proportional_font();
+        let locale = TextLocale::from_stli_bytes(&[]);
+        let mut state = BroadcastHudState::new();
+        let stats = sample_stats();
+        let measured = BroadcastHudLayout::compute_measured(
+            1280,
+            720,
+            &stats.teams,
+            &[],
+            0,
+            false,
+            "LIVE -3s DELAY",
+            "Tournament Arena",
+            "00:42",
+            Some(&font),
+            Some(&locale),
+        );
+        state.cache_layout(1280, 720, stats.teams.len(), false, measured.clone());
+
+        let (_, team0, rect0) = measured.team_rows[0];
+        let px = (rect0.x + rect0.w - 4) as f32;
+        let py = (rect0.y + rect0.h / 2) as f32;
+        assert!(state.contains_point(px, py, 1280, 720, &stats, 0, false));
+        assert_eq!(
+            state.on_pointer_down(px, py, 1280, 720, &stats, 0, false),
+            (
+                true,
+                Some(BroadcastHudAction::FocusTeam {
+                    slot: 0,
+                    team_index: team0,
+                })
+            )
+        );
     }
 
     #[test]
