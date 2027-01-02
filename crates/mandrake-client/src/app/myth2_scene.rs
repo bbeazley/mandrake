@@ -21,6 +21,8 @@ const NET_HIDDEN_WAKE: Duration = Duration::from_millis(5);
 pub(crate) struct Myth2Scene {
     pub(crate) pending_net: Option<crate::net_game::NetPlay>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_spectator: Option<crate::spectator::SpectatorSession>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) connecting: Option<crate::net_game::Connecting>,
     #[cfg(target_arch = "wasm32")]
     pub(super) connecting: Option<crate::web::Connecting>,
@@ -67,6 +69,8 @@ impl Myth2Scene {
     pub(crate) fn new() -> Self {
         Self {
             pending_net: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_spectator: None,
             connecting: None,
             net_clock: Instant::now(),
             net_announced: false,
@@ -117,6 +121,11 @@ impl Myth2Scene {
         if let Some(net) = self.pending_net.take() {
             app.net_strings = crate::net_game::networking_strings(&host.args.archive);
             app.net = Some(net);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(session) = self.pending_spectator.take() {
+            app.net_strings = crate::net_game::networking_strings(&host.args.archive);
+            app.spectator = Some(session);
         }
         if run == MapRun::Direct
             && args::records_direct_game(&host.args)
@@ -172,6 +181,50 @@ impl Myth2Scene {
         app.attach_gpu(gpu);
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn spectator_status(&self) -> Option<crate::spectator::SpectatorStatus> {
+        self.app.as_ref().and_then(ClientApp::spectator_status)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_spectator_next_match(&mut self, host: &mut ShellHost) {
+        let ready = self
+            .app
+            .as_ref()
+            .and_then(|app| app.spectator.as_ref())
+            .is_some_and(crate::spectator::SpectatorSession::has_pending_match_start);
+        if !ready {
+            return;
+        }
+        let Some(mut old_app) = self.app.take() else {
+            return;
+        };
+        let Some(mut session) = old_app.spectator.take() else {
+            self.app = Some(old_app);
+            return;
+        };
+        let Some(match_start) = session.take_match_start() else {
+            old_app.spectator = Some(session);
+            self.app = Some(old_app);
+            return;
+        };
+        old_app.release_window();
+        drop(old_app);
+        match crate::spectator::myth2::build_startup(&host.args, &match_start) {
+            Ok(start) => {
+                self.pending_spectator = Some(session);
+                self.start_map(host, start, MapRun::Direct);
+                self.attach_map(host);
+            }
+            Err(e) => {
+                tracing::error!(
+                    "spectator: failed to load next Myth II match {}: {e:#}",
+                    match_start.match_id
+                );
+            }
+        }
+    }
+
     fn after_map_event(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop) {
         let Some(app) = self.app.as_mut() else {
             return;
@@ -179,6 +232,7 @@ impl Myth2Scene {
         host.capture_from_client(app);
         app.night_brightness_override = None;
         app.fps_cap_override = None;
+        let is_spectator = app.is_spectator();
         let granted = app.granted_window_size.take();
         let quit = std::mem::take(&mut app.quit_requested);
         let map_over = app.map_over.take();
@@ -193,7 +247,7 @@ impl Myth2Scene {
                 if let Some(window) = host.window() {
                     window.request_redraw();
                 }
-            } else {
+            } else if !is_spectator {
                 host.quit(self, event_loop);
             }
         }
@@ -388,6 +442,8 @@ impl GameScene for Myth2Scene {
         if host.fps_report_done(self, event_loop) {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_spectator_next_match(host);
         let map_drives = self.app.is_some()
             && !matches!(self.load, LoadFlow::AttachGpu | LoadFlow::Loading { .. });
         let map_frame = self.app.as_mut().filter(|_| map_drives).is_some_and(|app| {

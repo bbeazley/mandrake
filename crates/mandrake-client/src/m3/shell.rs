@@ -1198,6 +1198,28 @@ pub(super) fn run_m3_net_window(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_m3_spectator_window(
+    args: &Args,
+    map: M3Map,
+    sim: mandrake_m3_sim::M3Sim,
+    spectator: crate::spectator::m3::M3SpectatorState,
+) -> anyhow::Result<()> {
+    let (controls, _) = controls::load(args.conf.as_deref(), false);
+    ShellHost::new(args.clone()).run_scene(controls.clone(), |args, setup| {
+        let app = M3WindowApp::new_spectator(
+            args.clone(),
+            map,
+            sim,
+            Box::new(spectator),
+            controls,
+            setup.audio,
+            setup.view.ui_filter,
+        );
+        Ok(Box::new(app))
+    })
+}
+
 pub(crate) fn run_m3(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
     if opens_m3_menus(args) {
         return run_m3_menu_window(args, game_dir);

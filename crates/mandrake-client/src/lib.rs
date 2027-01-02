@@ -74,6 +74,7 @@ mod region_view;
 mod render_passes;
 pub mod replay_hud;
 mod scenery_billboards;
+pub(crate) mod spectator;
 mod sprite_interp;
 #[cfg(not(target_arch = "wasm32"))]
 mod sprite_interp_gen;
@@ -262,6 +263,9 @@ pub unsafe fn init_audio_env() {
 pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     #[cfg(target_arch = "wasm32")]
     {
+        if args.spectate.is_some() {
+            anyhow::bail!("--spectate is not supported on wasm32");
+        }
         if args.open_url.is_some() {
             anyhow::bail!("--open-url is not supported on wasm32");
         }
@@ -328,6 +332,10 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(raw_url) = args.open_url.clone() {
+        let is_spectate_url = matches!(
+            parsed_open_url_target,
+            Some(mandrake_conf::InviteTarget::Spectate { .. })
+        );
         if matches!(
             parsed_open_url_target,
             Some(mandrake_conf::InviteTarget::Room { .. })
@@ -339,12 +347,25 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
         else {
             return Ok(());
         };
-        if args.is_headless() {
+        if is_spectate_url {
+            args.spectate = Some(resolved);
+        } else if args.is_headless() {
             args.net_join = Some(resolved);
         } else {
             args.resolved_invite_address = Some(resolved);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let spectator_session = if let Some(addr) = args.spectate.as_deref() {
+        let session = spectator::SpectatorSession::connect(
+            addr,
+            args.spectate_password.as_deref().unwrap_or(""),
+        )?;
+        args.game = Some(spectator::game_from_kind(session.game_kind()));
+        Some(session)
+    } else {
+        None
+    };
     if args.is_headless()
         && let Some(addr) = args.join_lobby.take()
     {
@@ -364,6 +385,12 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     };
     if let Some(values) = &args.view_camera {
         screenshot::set_view_camera(values)?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(session) = spectator_session {
+        let result = spectator::run(&args, session);
+        interface_config::save_at_exit(args.is_headless());
+        return result;
     }
     match tfl_game::chosen_game(&args) {
         (mandrake_tag::tfl::Game::Tfl, Some(dir)) => {

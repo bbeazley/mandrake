@@ -83,6 +83,54 @@ pub(super) fn parse_join_lobby(text: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+pub(crate) fn parse_spectate_address(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("expected a HOST[:PORT] spectator address".to_owned());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("spectator address must not contain whitespace".to_owned());
+    }
+    let default_port = mandrake_net::spectator::DEFAULT_SPECTATOR_PORT;
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| "unterminated IPv6 bracket in spectator address".to_owned())?;
+        if host.is_empty() {
+            return Err("empty host in spectator address".to_owned());
+        }
+        if after.is_empty() {
+            return Ok(format!("[{host}]:{default_port}"));
+        }
+        let port_str = after
+            .strip_prefix(':')
+            .ok_or_else(|| format!("unexpected suffix '{after}' after IPv6 host"))?;
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("invalid spectator port '{port_str}'"))?;
+        if port == 0 {
+            return Err("spectator port must be > 0".to_owned());
+        }
+        return Ok(format!("[{host}]:{port}"));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.contains(':') {
+            return Err("IPv6 addresses must be enclosed in brackets, e.g. [::1]:3454".to_owned());
+        }
+        if host.is_empty() {
+            return Err("empty host in spectator address".to_owned());
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("invalid spectator port '{port_str}'"))?;
+        if port == 0 {
+            return Err("spectator port must be > 0".to_owned());
+        }
+        return Ok(format!("{host}:{port}"));
+    }
+    Ok(format!("{trimmed}:{default_port}"))
+}
+
 pub(super) fn parse_stream_budget_mb(text: &str) -> Result<f32, String> {
     let value: f32 = text.trim().parse().map_err(|_| {
         format!(

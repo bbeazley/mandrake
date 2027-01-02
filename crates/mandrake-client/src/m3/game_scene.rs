@@ -210,6 +210,8 @@ pub(super) struct M3WindowApp {
     pub(super) map: M3Map,
     pub(super) sim: Option<M3Sim>,
     pub(super) net: Option<Box<super::net::M3NetWindow>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) spectator: Option<Box<crate::spectator::m3::M3SpectatorState>>,
     pub(super) net_sim_step_at: Option<Instant>,
     pub(super) chat_input: Option<(bool, String)>,
     pub(super) is_replay: bool,
@@ -389,6 +391,8 @@ impl M3WindowApp {
             map,
             sim,
             net: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            spectator: None,
             net_sim_step_at: None,
             chat_input: None,
             is_replay,
@@ -605,6 +609,8 @@ impl M3WindowApp {
             map,
             sim: Some(sim),
             net: Some(net),
+            #[cfg(not(target_arch = "wasm32"))]
+            spectator: None,
             net_sim_step_at: None,
             chat_input: None,
             is_replay: false,
@@ -714,6 +720,220 @@ impl M3WindowApp {
             &[],
         );
         app
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn new_spectator(
+        args: Args,
+        map: M3Map,
+        sim: M3Sim,
+        spectator: Box<crate::spectator::m3::M3SpectatorState>,
+        controls: Controls,
+        audio_link: Option<AudioLink>,
+        ui_filter: Option<UiFilter>,
+    ) -> Self {
+        let cli_camera_override = args.observer.is_some()
+            || args.target_x.is_some()
+            || args.target_z.is_some()
+            || args.zoom.is_some()
+            || args.yaw.is_some()
+            || args.pitch.is_some();
+        let mut camera = start_camera_for(&map, &args, 1, 0);
+        let mut observer = ObserverController::from_camera(&camera);
+        if !cli_camera_override {
+            observer.origin[1] = myth_observer::START_HEIGHT;
+        }
+        observer.constants = crate::start_camera::load_m3_observer_physics_constants(
+            &map.game_dir,
+            &args.camera_addon,
+            false,
+            &map.archive,
+        );
+        observer.min_zoom = myth_observer::MIN_ZOOM_STANDARD;
+        let mut camera_control = CameraControl::new_for_map(0, false);
+        camera_control.limits = Some(observer_limits(&map.mesh));
+        place_camera_at(&map.mesh.mesh, &observer, &mut camera);
+        let camera_before = camera.current_state();
+        let render_camera = camera.clone();
+        let size = (args.width, args.height);
+        let ui = UiScale::new(args.ui_scale.unwrap_or_default(), size.0, size.1);
+
+        let ragdolls = args.m3_ragdolls_enabled().then(M3RagdollManager::new);
+        let frame_budget = args.frame_budget.map(M3FrameBudget::new);
+        let sim_tick = sim.tick;
+        let latest_snapshot = Some(sim.snapshot());
+        let subtitle_tracker = latest_snapshot
+            .as_ref()
+            .map(|s| subtitle_tracker_from_snapshot(&map.archive, s))
+            .unwrap_or_default();
+        let casualty_tracker = M3CasualtyTracker::default();
+        let unit_names = load_m3_unit_names(&map.archive);
+        let notification_strings = M3NotificationStrings::from_archive(&map.archive);
+        let selection_prompts = M3SelectionPrompts::from_archive(&map.archive);
+        let mut hud_state = initial_m3_hud_state_for_team(
+            &map,
+            latest_snapshot.as_ref(),
+            -1,
+            sim.is_network_game(),
+            sim.data.alliances,
+        );
+        sync_m3_observer_minimap(
+            &mut hud_state,
+            Some(&sim),
+            Some(sim.data.film.header.players.as_slice()),
+            true,
+        );
+        if let Some(snap) = latest_snapshot.as_ref() {
+            hud_state.units = hud_units_from_snapshot_for_team(&map.mesh.mesh, snap, &[], None, -1);
+        }
+        sync_m3_hud_flags(&mut hud_state, Some(&sim));
+        let iface = crate::interface_config::load(
+            args.conf.as_deref(),
+            args.is_headless() || (cfg!(test) && args.conf.is_none()),
+        );
+        hud_state.status_bar_visible = iface.status_bar_visible;
+        hud_state.bottom_bar_visible = iface.control_bar;
+        let audio = M3AudioPlayer::new_with_config(
+            audio_link.as_ref().map(|l| l.audio.clone()),
+            &map.archive,
+            &map.mesh,
+            &map.game_dir,
+            args.sound_3d_enabled(),
+            args.reverb_mode(),
+        );
+        let input = M3InputState::new(controls, args.caps_lock);
+        let has_custom_cursor = CursorBitmap::m3_default_from_archive(&map.archive).is_some();
+        let difficulty = sim.difficulty;
+        let ao_config = mandrake_render::GtaoConfig::with_quality(args.ao_quality());
+        let mut app = Self {
+            args,
+            map,
+            sim: Some(sim),
+            net: None,
+            spectator: Some(spectator),
+            net_sim_step_at: None,
+            chat_input: None,
+            is_replay: true,
+            replay_theater: None,
+            replay_tracker: super::replay_theater::M3ReplayTracker::default(),
+            pending_scene_jump_reset: None,
+            recording: None,
+            managed_by_menus: false,
+            pending_menu_overlay: None,
+            prev_snapshot: None,
+            latest_snapshot,
+            snapshot_rev: 1,
+            render_alpha: 1.0,
+            pending_blood_marks: Vec::new(),
+            pending_ground_stains: Vec::new(),
+            audio,
+            audio_link,
+            volume_adjust: crate::audio_out::VolumeAdjuster::default(),
+            last_voice_tick: None,
+            last_tick: Instant::now(),
+            machine_clock: Instant::now(),
+            fps: crate::hud::FpsDisplay::default(),
+            sim_tick,
+            speed_index: DEFAULT_SPEED_INDEX,
+            speed_accum: 0,
+            exit: false,
+            input,
+            camera_rig: M3CameraRig {
+                camera,
+                camera_before,
+                render_camera,
+                observer,
+                camera_control,
+                scripted_camera_pan: None,
+                saved_camera_pose: None,
+                last_applied_camera_seq: None,
+                last_applied_camera_hint_tick: None,
+            },
+            hud_sync: M3HudSyncState {
+                entry_fade: None,
+                end_game: None,
+                subtitle_tracker,
+                display_chat: crate::hud::DisplayChat::default(),
+                dialogue_history_pinned: false,
+                popup_tracker: M3PopupTracker::default(),
+                notification_strings,
+                selection_prompts,
+                casualty_tracker,
+                last_unit_trading_applied: false,
+                unit_names,
+                pick_bounds: M3PickBoundsCache::default(),
+                hud_state,
+                hud_units_cache: M3HudUnitsSyncCache::default(),
+                ground_markers: M3GroundMarkers::default(),
+                ground_markers_scratch: Vec::new(),
+                target_object_highlight: None,
+                marker_tick: 0,
+            },
+            render_host: M3RenderHost {
+                size,
+                ui,
+                ui_filter,
+                window: None,
+                focused: true,
+                has_custom_cursor,
+                os_cursor_hidden: false,
+                suppress_hud_cursor: false,
+                scene: None,
+                ragdolls,
+                last_ragdoll_frame: Instant::now(),
+                frame_budget,
+                depth: None,
+                scene_scale: None,
+                dev_console: crate::dev_console::DevConsole::new(),
+                frame_timing: crate::dev_console::FrameTimingTracker::default(),
+                fps_cap_override: None,
+                ui_zoom_override: None,
+                ao_config,
+                pending_enhanced_fire: None,
+            },
+            #[cfg(test)]
+            dispatched_commands: Vec::new(),
+            #[cfg(test)]
+            emitted_voice_events: Vec::new(),
+            #[cfg(test)]
+            emitted_narrator_sounds: Vec::new(),
+        };
+        if let Some(sim) = app.sim.as_mut() {
+            sim.set_overhead_map_visible(app.hud_sync.hud_state.overhead_map_visible);
+        }
+        if !cli_camera_override {
+            app.sync_camera_hint();
+        }
+        app.reseed_m3_alive_monsters();
+        app.sync_dev_console_initial();
+        if app.args.console_open {
+            app.render_host.dev_console.open();
+        }
+        crate::crash_report::enter_map(
+            "myth3",
+            "spectator",
+            &app.map.mesh_name,
+            app.map.mesh.mesh.mesh_id.as_str(),
+            Some(difficulty),
+            Some(f32::from(GAME_SPEEDS[app.speed_index]) / 256.0),
+            false,
+            &[],
+        );
+        app
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn spectator_status(&self) -> Option<crate::spectator::SpectatorStatus> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spectator
+                .as_deref()
+                .map(crate::spectator::m3::M3SpectatorState::status)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 }
 

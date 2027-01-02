@@ -398,6 +398,21 @@ impl ClientApp {
     }
 
     pub(crate) fn poll_network(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(spectator) = self.spectator.as_mut() {
+            spectator.poll();
+            if !spectator.has_pending_match_start() {
+                for cmd in spectator.drain_commands() {
+                    let pkt = mandrake_rec::CommandPacket::parse(
+                        cmd.tick,
+                        cmd.player,
+                        cmd.kind,
+                        &cmd.payload,
+                    );
+                    self.sim.queue_incoming_command(pkt);
+                }
+            }
+        }
         let Some(net) = self.net.as_mut() else {
             return;
         };
@@ -617,6 +632,10 @@ impl ClientApp {
     }
 
     fn run_tick_bodies(&mut self, polls: u32) -> i32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.net.is_none() && self.spectator.is_some() {
+            return self.run_spectator_tick_bodies(polls);
+        }
         let (game_ticks, mut frame) = match self.net.as_mut() {
             Some(net) => {
                 let polls = if net.started { polls } else { 0 };
@@ -676,6 +695,48 @@ impl ClientApp {
                 net.map_over();
             }
         }
+        ran
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_spectator_tick_bodies(&mut self, polls: u32) -> i32 {
+        let Some(steps) = self.spectator.as_ref().map(|s| s.ticks_to_advance(polls)) else {
+            return 0;
+        };
+        let mut ran = 0i32;
+        let fast_catchup = steps > 4;
+        for idx in 0..steps {
+            if self.sim.game_over() {
+                break;
+            }
+            if !self.sim.net_body_may_run() {
+                break;
+            }
+            let dropped = crate::net_game::dropped_players(&self.sim);
+            let chats = crate::net_game::chats(&self.sim);
+            let tick = self.sim.current_tick;
+            let is_last = idx + 1 == steps;
+            if fast_catchup && !is_last {
+                self.game_tick_for_seek();
+            } else {
+                self.game_tick();
+            }
+            ran += 1;
+            if let Some(spectator) = self.spectator.as_mut() {
+                spectator.note_sim_tick(self.sim.current_tick);
+            }
+            for player in dropped {
+                self.net_console_line(crate::net_game::STRING_PLAYER_LEFT, player);
+            }
+            for (sender, flags, text) in chats {
+                self.chat_line(tick, sender, flags, &text);
+            }
+            self.alliance_lines();
+        }
+        if fast_catchup && ran > 0 {
+            self.sync_visuals_after_tick(false);
+        }
+        self.show_system_events();
         ran
     }
 

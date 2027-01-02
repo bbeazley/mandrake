@@ -186,6 +186,15 @@ impl TflApp {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(spectator) = self.game.as_mut().and_then(|g| g.spectator.as_mut()) {
+                spectator.poll_and_queue();
+            }
+            if self.check_tfl_spectator_next_match() {
+                return;
+            }
+        }
         let Some(game) = self.game.as_mut() else {
             return;
         };
@@ -242,6 +251,11 @@ impl TflApp {
         let live_history = before.as_ref().map(|(_, h)| h);
         if game.live.is_some() {
             self.step_live_sim(ui, cleared, locked, live_history);
+        } else if cfg!(not(target_arch = "wasm32")) && game.spectator_status().is_some() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.step_spectator_sim(ui, cleared, locked, live_history) {
+                return false;
+            }
         } else if game.replay.is_some()
             && !self.step_film_sim(ui, cleared, locked, live_history, was_seeking)
         {
@@ -488,5 +502,166 @@ impl TflApp {
             );
         }
         true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn step_spectator_sim(
+        &mut self,
+        ui: UiScale,
+        cleared: bool,
+        locked: bool,
+        live_history: Option<&crate::world_view::tfl::ObjectHistory>,
+    ) -> bool {
+        let Some(game) = self.game.as_mut() else {
+            return true;
+        };
+        Self::sync_common_mouse(&mut game.film.mouse, &self.controls, &self.keys);
+        Self::film_poll_with(
+            game,
+            self.size,
+            ui,
+            || selection_rules(&self.args),
+            cleared,
+            locked,
+            live_history,
+        );
+        let Some(spectator) = game.spectator.as_mut() else {
+            return true;
+        };
+        spectator.poll_and_queue();
+        if spectator.session.has_pending_match_start() {
+            return true;
+        }
+        let steps = spectator.session.ticks_to_advance(1);
+        let mut stepped = 0u32;
+        if let Some(hud) = game.hud.as_ref()
+            && let Some(r) = game.replay.as_mut()
+        {
+            r.set_overhead_map_state(hud.map_state());
+        }
+        for _ in 0..steps {
+            let Some(r) = game.replay.as_mut() else {
+                break;
+            };
+            if r.sim().is_some_and(mandrake_tfl_sim::TflSim::game_over) {
+                break;
+            }
+            let Some(spectator) = game.spectator.as_mut() else {
+                break;
+            };
+            let net = &mut spectator.net;
+            if r.step_with(|sim| net.body(sim)).is_none() {
+                break;
+            }
+            let tick = r.tick();
+            spectator.session.note_sim_tick(tick);
+            stepped += 1;
+        }
+        if let Some(spectator) = game.spectator.as_mut() {
+            let chats = spectator.net.take_chats();
+            if let Some(hud) = game.hud.as_mut() {
+                for chat in chats {
+                    let _ = spectator.player_name(chat.player);
+                    hud.chat(chat.player, &chat.text);
+                }
+            }
+        }
+        track(game);
+        if let (Some(film), Some(sim)) = (
+            game.film.ui.as_mut(),
+            game.replay.as_ref().and_then(TflReplay::sim),
+        ) {
+            film.selection.forget_removed(sim);
+            if let Some(hud) = game.hud.as_mut() {
+                hud.update_selection(
+                    sim,
+                    &film.selection.selected,
+                    crate::tfl_hud_selection::Viewer::FILM,
+                );
+            }
+        }
+        if let Some(r) = game.replay.as_mut() {
+            let sound = game.film.sound.get_or_insert_with(|| {
+                let sources = r
+                    .sim()
+                    .map(|s| s.sound_sources().to_vec())
+                    .unwrap_or_default();
+                let link = self.audio.clone().filter(|_| !self.args.mute);
+                let flags = crate::app::sound::sound_preference_flags(&self.args.archive);
+                tfl_sound::TflLevelSound::open_with_config(
+                    &game.map,
+                    &sources,
+                    link,
+                    flags,
+                    game.sound_rules,
+                    self.args.sound_3d_enabled(),
+                    self.args.reverb_mode(),
+                )
+            });
+            play_sounds(
+                sound,
+                &game.map,
+                game.scene.as_mut(),
+                &mut game.replay,
+                &game.observer,
+                stepped,
+                Vec::new(),
+                game.hud.as_mut(),
+            );
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_tfl_spectator_next_match(&mut self) -> bool {
+        let ready = self
+            .game
+            .as_ref()
+            .and_then(|g| g.spectator.as_ref())
+            .is_some_and(|s| s.session.has_pending_match_start());
+        if !ready {
+            return false;
+        }
+        let Some(mut old_game) = self.game.take() else {
+            return false;
+        };
+        let Some(mut spectator) = old_game.spectator.take() else {
+            self.game = Some(old_game);
+            return false;
+        };
+        let Some(match_start) = spectator.session.take_match_start() else {
+            old_game.spectator = Some(spectator);
+            self.game = Some(old_game);
+            return false;
+        };
+        let game_dir = spectator.game_dir.clone();
+        drop(old_game);
+        match crate::spectator::tfl::load_match(&game_dir, &match_start) {
+            Ok((map, replay, player_names)) => {
+                let mut next = GameView::new_with_tags(
+                    &self.args,
+                    &self.view,
+                    map,
+                    replay,
+                    self.tfl_tags.clone(),
+                );
+                next.film.end_tick = None;
+                next.spectator = Some(crate::spectator::tfl::TflSpectatorState::new(
+                    spectator.session,
+                    player_names,
+                    game_dir,
+                ));
+                self.game = Some(next);
+                self.last_tick = Instant::now();
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    "spectator: failed to load next TFL match {}: {e:#}",
+                    match_start.match_id
+                );
+                false
+            }
+        }
     }
 }

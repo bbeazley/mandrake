@@ -132,6 +132,8 @@ pub(super) struct GameView {
     pub(super) camera_control: crate::camera_control::CameraControl,
     pub(super) scene: Option<TflScene>,
     pub(super) live: Option<Live>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) spectator: Option<crate::spectator::tfl::TflSpectatorState>,
     pub(super) hud: Option<TflHud>,
     pub(super) hud_gpu: Option<HudGpu>,
     pub(super) world: u64,
@@ -598,12 +600,28 @@ impl GameView {
             camera_control,
             scene: None,
             live: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            spectator: None,
             hud,
             hud_gpu: None,
             world: 0,
         };
         view.reseed_tfl_alive_monsters();
         view
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn spectator_status(&self) -> Option<crate::spectator::SpectatorStatus> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spectator
+                .as_ref()
+                .map(crate::spectator::tfl::TflSpectatorState::status)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 
     pub(super) fn current_night_brightness(&self) -> Option<i16> {

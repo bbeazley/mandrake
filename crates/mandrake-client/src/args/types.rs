@@ -496,6 +496,50 @@ pub struct Args {
     pub(crate) net_join: Option<String>,
 
     #[arg(
+        long,
+        value_name = "HOST[:PORT]",
+        value_parser = parse_spectate_address,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "join_lobby",
+            "room",
+            "open_url",
+            "metaserver_room",
+            "metaserver_join_host",
+            "metaserver_join_game",
+            "metaserver_host_game",
+            "metaserver_guest",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Spectate a live dedicated-server match at HOST[:PORT] (default port 3454)"
+    )]
+    pub(crate) spectate: Option<String>,
+
+    #[arg(
+        long = "spectate-password",
+        value_name = "PASSWORD",
+        allow_hyphen_values = true,
+        help = "Password for --spectate when the server's spectator relay requires one"
+    )]
+    pub(crate) spectate_password: Option<String>,
+
+    #[arg(
         long = "join-lobby",
         value_name = "HOST:PORT",
         value_parser = parse_join_lobby,

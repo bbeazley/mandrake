@@ -285,6 +285,7 @@ pub(crate) fn wants_menu(a: &Args) -> bool {
             && a.play.is_none()
             && a.net_join.is_none()
             && a.net_host.is_none()
+            && a.spectate.is_none()
             && a.replay.is_none()
             && !a.is_headless()
             && a.film_report.is_none()

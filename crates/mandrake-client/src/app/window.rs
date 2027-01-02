@@ -58,6 +58,24 @@ pub(crate) fn run_network_window(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_spectator_window(
+    args: Args,
+    start: Startup,
+    session: crate::spectator::SpectatorSession,
+) -> anyhow::Result<()> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(idle_control_flow());
+    let mut host = ShellHost::new(args);
+    let mut game = Myth2Scene::new();
+    game.pending_spectator = Some(session);
+    game.start_map(&mut host, start, MapRun::Direct);
+    let mut shell = Shell::new(host, Box::new(game));
+    crate::app::guard::install();
+    event_loop.run_app(&mut shell)?;
+    Ok(())
+}
+
 pub(crate) struct MapBuildContext {
     pub(crate) map_size: (u32, u32),
     pub(crate) controls: crate::controls::Controls,
@@ -423,8 +441,39 @@ impl ClientApp {
         app
     }
 
+    pub(crate) fn is_spectator(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spectator.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn is_observer_readonly(&self) -> bool {
+        self.sim.is_replay() || self.is_spectator()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn spectator_status(&self) -> Option<crate::spectator::SpectatorStatus> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spectator
+                .as_ref()
+                .map(crate::spectator::SpectatorSession::status)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
     pub(crate) fn report_enter_map(&self, args: &Args, active_plugins: &[String]) {
-        let telemetry_mode = if self.replay.is_some() {
+        let telemetry_mode = if self.is_spectator() {
+            "spectator"
+        } else if self.replay.is_some() {
             "film_replay"
         } else if args.net_host.is_some() {
             "multiplayer_host"

@@ -29,6 +29,8 @@ mod tick;
 mod window_tests;
 
 pub(crate) use shell::run_m3;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use shell::run_m3_spectator_window;
 
 #[cfg(test)]
 mod test_support {

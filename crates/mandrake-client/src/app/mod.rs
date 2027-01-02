@@ -188,6 +188,8 @@ pub(crate) struct ClientApp {
     stop_report: Option<String>,
     test_stop_at: Option<u32>,
     pub(crate) net: Option<crate::net_game::NetPlay>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) spectator: Option<crate::spectator::SpectatorSession>,
     pub(crate) net_strings: Vec<Vec<u8>>,
     snapshot_wanted: Option<save_game::SnapshotUse>,
     snapshot: Option<mandrake_rec::saved_game::Snapshot>,
@@ -391,6 +393,8 @@ impl ClientApp {
                 .ok()
                 .and_then(|t| t.parse().ok()),
             net: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            spectator: None,
             net_strings: Vec::new(),
             snapshot_wanted: None,
             snapshot: None,

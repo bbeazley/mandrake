@@ -13,4 +13,6 @@ mod view_tests;
 mod window_tests;
 
 pub(crate) use scene::{tag_blend_table, tfl_landscape_texels, tfl_region, world_frame};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use shell::{NETWORK_GAME_MODE, run_tfl_spectator_window};
 pub(crate) use shell::{run_tfl, run_tfl_net_window};

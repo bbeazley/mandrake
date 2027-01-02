@@ -121,7 +121,7 @@ impl ClientApp {
         });
         self.interface.targets.update(action.elapsed);
         self.interface.order_hide.update(action.elapsed);
-        let replay = self.sim.is_replay() || self.sim.engine.mode == 0;
+        let replay = self.is_observer_readonly() || self.sim.engine.mode == 0;
         self.selection_machine.modern_mouse_controls = self.controls.options.modern_mouse_controls;
         let step = self.selection_machine.attack_ground_right_press(
             &action,
@@ -376,7 +376,7 @@ impl ClientApp {
     }
 
     pub(super) fn can_issue_minimap_left_order(&self, option: bool) -> bool {
-        if self.sim.is_replay()
+        if self.is_observer_readonly()
             || self.sim.engine.mode == 0
             || self.selected_unit_ids.is_empty()
             || self.selection_machine.looking()
@@ -393,7 +393,7 @@ impl ClientApp {
     }
 
     pub(super) fn can_issue_minimap_right_order(&self) -> bool {
-        if self.sim.is_replay()
+        if self.is_observer_readonly()
             || self.sim.engine.mode == 0
             || self.selected_unit_ids.is_empty()
             || self.selection_machine.looking()

@@ -5,6 +5,8 @@ use mandrake_m3_sim::{M3CameraAction, M3GameOutcome, M3GameOutcomeKind, M3Player
 use mandrake_view::model_surfaces::WorldFrame;
 use tracing::warn;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::app::game_scene::GameScene;
 use crate::camera_control::FLAG_MOVE;
 use crate::clock::Instant;
 use crate::controls::{self, ControlAction};
@@ -955,7 +957,11 @@ impl M3WindowApp {
             return;
         }
 
-        if !self.hud_sync.hud_state.paused && self.net.is_none() && !self.is_replay_seeking() {
+        if !self.hud_sync.hud_state.paused
+            && self.net.is_none()
+            && self.spectator_status().is_none()
+            && !self.is_replay_seeking()
+        {
             let speed = i32::from(GAME_SPEEDS[self.speed_index]);
             self.speed_accum += speed;
             while self.speed_accum >= 0x100
@@ -1114,11 +1120,15 @@ impl M3WindowApp {
         if self.net.is_some() {
             self.poll_network_frame(observer_polls);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.spectator.is_some() {
+            self.poll_spectator_frame(observer_polls);
+        }
         if self.is_replay_seeking() {
             self.step_replay_seek_budgeted();
         }
         let alpha = camera_alpha(now.saturating_duration_since(self.last_tick));
-        self.render_alpha = if self.net.is_some() {
+        self.render_alpha = if self.net.is_some() || self.spectator_status().is_some() {
             if self
                 .hud_sync
                 .end_game
@@ -1155,5 +1165,138 @@ impl M3WindowApp {
             self.camera_rig.camera.clone()
         };
         self.apply_camera_shake();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_spectator_frame(&mut self, observer_polls: u32) {
+        let Some(mut spectator) = self.spectator.take() else {
+            return;
+        };
+        spectator.poll_and_queue();
+        if spectator.session.has_pending_match_start()
+            && let Some(match_start) = spectator.session.take_match_start()
+        {
+            let game_dir = spectator.game_dir.clone();
+            match crate::spectator::m3::load_match(&game_dir, &match_start) {
+                Ok((map, sim, player_names)) => {
+                    let window = self.render_host.window.clone();
+                    let size = self.render_host.size;
+                    let focused = self.render_host.focused;
+                    let controls = self.input.controls.clone();
+                    let audio_link = self.audio_link.clone();
+                    let ui_filter = self.render_host.ui_filter;
+                    let args = self.args.clone();
+                    self.audio.stop_all();
+                    self.release_gpu();
+                    let next_state = crate::spectator::m3::M3SpectatorState::new(
+                        spectator.session,
+                        player_names,
+                        game_dir,
+                    );
+                    let mut next = M3WindowApp::new_spectator(
+                        args,
+                        map,
+                        sim,
+                        Box::new(next_state),
+                        controls,
+                        audio_link,
+                        ui_filter,
+                    );
+                    next.render_host.window = window;
+                    next.render_host.size = size;
+                    next.render_host.focused = focused;
+                    *self = next;
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "spectator: failed to load next Myth III match {}: {e:#}",
+                        match_start.match_id
+                    );
+                }
+            }
+        }
+
+        let steps = spectator.session.ticks_to_advance(observer_polls);
+        let listener = self.sound_listener();
+        let mut sound_events = Vec::new();
+        let mut stepped = 0u32;
+        let mut penultimate = None;
+        if let Some(sim) = self.sim.as_mut() {
+            for idx in 0..steps {
+                if sim.game_over() {
+                    break;
+                }
+                if idx + 1 == steps && steps > 1 {
+                    penultimate = Some(sim.snapshot());
+                }
+                if let Err(stop) = spectator.net.body(sim) {
+                    warn!(
+                        "spectator: Myth III sim stopped at tick {}: {stop}",
+                        sim.tick
+                    );
+                    break;
+                }
+                spectator.session.note_sim_tick(sim.tick);
+                stepped += 1;
+            }
+            if stepped > 0 {
+                sound_events = sim.drain_sound_events();
+                for ev in sim.drain_narration_events() {
+                    if let Some(sub) = ev.subtitle.or_else(|| {
+                        mandrake_m3_sim::data::resolve_sound_subtitle(
+                            &self.map.archive,
+                            ev.sound_tag,
+                        )
+                    }) {
+                        self.hud_sync.subtitle_tracker.push(ev.tick, sub);
+                    }
+                }
+                self.pending_blood_marks.extend(sim.drain_blood_marks());
+                self.pending_ground_stains.extend(sim.drain_ground_stains());
+                if let Some(rm) = self.render_host.ragdolls.as_mut() {
+                    let deaths = sim.drain_death_events();
+                    if !deaths.is_empty() {
+                        rm.push_death_events(&deaths);
+                    }
+                    let explosions = sim.drain_explosion_events();
+                    if !explosions.is_empty() {
+                        rm.push_explosion_events(&explosions);
+                    }
+                } else {
+                    let _ = sim.drain_death_events();
+                    let _ = sim.drain_explosion_events();
+                }
+                let snap = sim.snapshot();
+                self.sim_tick = snap.tick;
+                self.prev_snapshot = penultimate
+                    .filter(|ps| ps.tick < snap.tick)
+                    .or_else(|| self.latest_snapshot.take());
+                self.latest_snapshot = Some(snap);
+                self.net_sim_step_at = Some(self.last_tick);
+                self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
+            }
+        }
+
+        for chat in spectator.net.take_chats() {
+            let sender = spectator.player_name(chat.player);
+            let line = if chat.team_only {
+                format!("[Team] {sender}: {}", chat.message)
+            } else {
+                format!("{sender}: {}", chat.message)
+            };
+            self.hud_sync.subtitle_tracker.push(self.sim_tick, line);
+        }
+        let _ = spectator.net.take_sketches();
+
+        self.spectator = Some(spectator);
+        if !sound_events.is_empty() {
+            self.audio
+                .play_events(&self.map.archive, &sound_events, &listener);
+        }
+        if stepped > 0 {
+            self.sync_camera_hint();
+            self.sync_hud_from_snapshot();
+        }
     }
 }

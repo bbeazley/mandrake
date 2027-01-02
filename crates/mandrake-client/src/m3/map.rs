@@ -29,7 +29,7 @@ pub(super) const MARKER_TYPE_SCENERY: i16 = 1;
 pub(super) const MARKER_TYPE_UNIT: i16 = 3;
 pub(super) const MARKER_FLAG_INVISIBLE: u32 = 0x0001;
 pub(crate) struct M3Map {
-    pub(super) archive: TagArchive,
+    pub(crate) archive: TagArchive,
     pub(super) mesh: M3MeshTag,
     pub(super) mesh_name: String,
     pub(super) light: M3GlobalLight,
@@ -112,7 +112,7 @@ fn first_plugin_entry_mesh<'a>(
     None
 }
 
-pub(super) fn load_m3_map_by_id_with_options(
+pub(crate) fn load_m3_map_by_id_with_options(
     game_dir: &Path,
     mesh_id: FourCC,
     plugins: &[String],

@@ -4,6 +4,9 @@ use tracing::{info, warn};
 
 impl ClientApp {
     pub(crate) fn order_attack_on(&mut self, target_id: u32, flags: selection_input::ActionFlags) {
+        if self.is_observer_readonly() {
+            return;
+        }
         let attackers: Vec<u32> = self
             .selected_unit_ids
             .iter()
@@ -46,6 +49,9 @@ impl ClientApp {
     }
 
     pub(crate) fn order_attack_again(&mut self, attackers: &[u32], target: u32, shift: bool) {
+        if self.is_observer_readonly() {
+            return;
+        }
         let flags = if shift { 0x81 } else { 1 };
         let w = &self.sim.engine;
         let selection: Vec<usize> = attackers
@@ -85,6 +91,9 @@ impl ClientApp {
         facing: Option<u16>,
         add_waypoint: bool,
     ) {
+        if self.is_observer_readonly() {
+            return;
+        }
         let target = self.sim.command_point_to_world(point.0, point.1);
         let (x, z) = (target.x.to_f32(), target.z.to_f32());
         let kind = self
@@ -139,6 +148,9 @@ impl ClientApp {
     }
 
     pub(crate) fn order_unit_click(&mut self, facing: Option<u16>) {
+        if self.is_observer_readonly() {
+            return;
+        }
         let selection = self.selected_unit_ids.clone();
         match self.sim.local_move_click(
             &selection,
@@ -168,7 +180,7 @@ impl ClientApp {
             .sim
             .engine
             .local_attack_location(point.0, point.1, special);
-        if self.sim.is_replay() {
+        if self.is_observer_readonly() {
             return;
         }
         let selection = self.selected_unit_ids.clone();
@@ -198,7 +210,7 @@ impl ClientApp {
     }
 
     pub(crate) fn order_attack_model(&mut self, point: (i32, i32, i32), special: bool) {
-        if self.sim.is_replay() {
+        if self.is_observer_readonly() {
             return;
         }
         let selection = self.selected_unit_ids.clone();
@@ -228,7 +240,7 @@ impl ClientApp {
     }
 
     pub(crate) fn order_pick_up(&mut self, index: i16, identifier: i16, units: &[u32]) {
-        if self.sim.is_replay() {
+        if self.is_observer_readonly() {
             return;
         }
         let alive: Vec<u32> = units

@@ -61,7 +61,7 @@ pub(crate) fn opens_menus(args: &Args) -> bool {
     crate::args::wants_menu(&a) || a.play.is_some()
 }
 
-pub(in crate::tfl) const NETWORK_GAME_MODE: i16 = 1;
+pub(crate) const NETWORK_GAME_MODE: i16 = 1;
 
 pub(in crate::tfl) fn resolve_cli_tfl_plugin(
     game_dir: &std::path::Path,
@@ -117,6 +117,27 @@ pub(crate) fn run_tfl_net_window(
     let mut net = net;
     let (map, replay) = net.load(game_dir)?;
     run_window(args, Some(map), replay, Some(Box::new(net)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_tfl_spectator_window(
+    args: &Args,
+    map: TflMap,
+    replay: Option<TflReplay>,
+    spectator: crate::spectator::tfl::TflSpectatorState,
+) -> anyhow::Result<()> {
+    let (controls, _) = crate::controls::tfl::load(args.conf.as_deref());
+    let host = crate::app::shell::ShellHost::new(args.clone());
+    let interp = host.view().sprite_interpolation;
+    crate::sprite_interp::install(interp);
+    host.run_scene(controls.clone(), |args, setup| {
+        let mut app = TflApp::new(args, setup, Some(map), replay, controls)?;
+        if let Some(game) = app.game.as_mut() {
+            game.film.end_tick = None;
+            game.spectator = Some(spectator);
+        }
+        Ok(Box::new(app))
+    })
 }
 
 pub(in crate::tfl) fn run_window(
@@ -219,6 +240,11 @@ pub(crate) struct TflApp {
 }
 
 impl TflApp {
+    #[allow(dead_code)]
+    pub(crate) fn spectator_status(&self) -> Option<crate::spectator::SpectatorStatus> {
+        self.game.as_ref().and_then(GameView::spectator_status)
+    }
+
     pub(in crate::tfl) fn caps_lock(&self) -> Option<mandrake_view::selection::state::CapsLock> {
         self.caps_lock_key
             .is_down()

@@ -6,6 +6,16 @@ use mandrake_conf::{InviteTarget, format_authority, format_host_port, validate_r
 const MAX_ROOM_API_BYTES: u64 = 16 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const INVITE_DIALOG_TITLE: &str = "Join Multiplayer Game";
+#[cfg(not(target_arch = "wasm32"))]
+const SPECTATE_DIALOG_TITLE: &str = "Spectate Match";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dialog_title(target: &InviteTarget) -> &'static str {
+    match target {
+        InviteTarget::Spectate { .. } => SPECTATE_DIALOG_TITLE,
+        InviteTarget::Room { .. } | InviteTarget::DirectTcp { .. } => INVITE_DIALOG_TITLE,
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use mandrake_common::plugin_registry::is_loopback_host;
@@ -75,7 +85,7 @@ pub(crate) fn handle_open_url_startup(
     let target = InviteTarget::parse(raw_url.trim()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let allow_stdin = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let message = format_confirmation_message(&target);
-    let confirmed = os_confirm_dialog(INVITE_DIALOG_TITLE, &message, allow_stdin)
+    let confirmed = os_confirm_dialog(dialog_title(&target), &message, allow_stdin)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     if !confirmed {
         tracing::info!("invite: cancelled by user ({raw_url})");
@@ -93,7 +103,7 @@ where
     F: FnOnce(&str, &str) -> bool,
 {
     let message = format_confirmation_message(target);
-    prompt(INVITE_DIALOG_TITLE, &message)
+    prompt(dialog_title(target), &message)
 }
 
 #[cfg(test)]
