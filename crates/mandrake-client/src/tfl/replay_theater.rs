@@ -314,11 +314,11 @@ impl ReplayTheaterHost for GameView {
     }
 
     fn theater(&self) -> Option<&ReplayTheater<TflSimCheckpoint>> {
-        self.replay_theater.as_ref()
+        self.film.theater.as_ref()
     }
 
     fn theater_mut(&mut self) -> Option<&mut ReplayTheater<TflSimCheckpoint>> {
-        self.replay_theater.as_mut()
+        self.film.theater.as_mut()
     }
 
     fn current_tick(&self) -> Option<u32> {
@@ -357,7 +357,7 @@ impl ReplayTheaterHost for GameView {
     }
 
     fn restore_checkpoint_and_resync(&mut self, checkpoint: &TflSimCheckpoint, rewound: bool) {
-        if let Some(mut sound) = self.film_sound.take() {
+        if let Some(mut sound) = self.film.sound.take() {
             sound.stop();
         }
         if let Some(replay) = self.replay.as_mut() {
@@ -369,7 +369,7 @@ impl ReplayTheaterHost for GameView {
     fn begin_seek_slice(&mut self) {}
 
     fn is_seek_stopped(&self) -> bool {
-        !steps_on(self.replay.as_ref(), self.film_end)
+        !steps_on(self.replay.as_ref(), self.film.end_tick)
             || self.replay.as_ref().is_some_and(|r| r.stop().is_some())
     }
 
@@ -395,7 +395,7 @@ impl ReplayTheaterHost for GameView {
         if jumped || stepped > 0 {
             self.world = self.world.wrapping_add(1);
             if let (Some(film), Some(sim)) = (
-                self.film_ui.as_mut(),
+                self.film.ui.as_mut(),
                 self.replay.as_ref().and_then(TflReplay::sim),
             ) {
                 film.selection.forget_removed(sim);
@@ -457,17 +457,18 @@ impl GameView {
     }
 
     pub(super) fn reseed_tfl_alive_monsters(&mut self) {
-        if self.live.is_some() || self.replay_theater.is_none() {
+        if self.live.is_some() || self.film.theater.is_none() {
             return;
         }
         let Some(sim) = self.replay.as_ref().and_then(TflReplay::sim) else {
-            self.replay_tracker.alive.reseed(|_| {});
+            self.film.tracker.alive.reseed(|_| {});
             return;
         };
-        self.replay_tracker.sync_untracked_defs(sim);
+        self.film.tracker.sync_untracked_defs(sim);
         let map = &self.map;
-        let untracked = &self.replay_tracker.untracked_defs;
-        self.replay_tracker
+        let untracked = &self.film.tracker.untracked_defs;
+        self.film
+            .tracker
             .alive
             .reseed(|out| fill_tfl_alive_monsters(map, sim, untracked, out));
     }
@@ -476,7 +477,7 @@ impl GameView {
         if self.live.is_some() {
             return;
         }
-        let Some(theater) = self.replay_theater.as_mut() else {
+        let Some(theater) = self.film.theater.as_mut() else {
             return;
         };
         let Some(replay) = self.replay.as_ref() else {
@@ -486,10 +487,10 @@ impl GameView {
         let Some(sim) = replay.sim() else {
             return;
         };
-        self.replay_tracker.sync_untracked_defs(sim);
+        self.film.tracker.sync_untracked_defs(sim);
         let map = &self.map;
-        let untracked = &self.replay_tracker.untracked_defs;
-        let tracker = &mut self.replay_tracker.alive;
+        let untracked = &self.film.tracker.untracked_defs;
+        let tracker = &mut self.film.tracker.alive;
         tracker.begin_tick(|out| fill_tfl_alive_monsters(map, sim, untracked, out));
         tracker.record_disappeared(
             current_tick,
@@ -509,11 +510,11 @@ impl GameView {
     }
 
     fn resync_after_jump(&mut self, rewound: bool) {
-        self.end = MapEnd::new(false);
-        self.end_announced = false;
-        self.motion = MotionClock::default();
-        self.motion_tick = None;
-        self.fraction = FRACTION_ONE;
+        self.save.end = MapEnd::new(false);
+        self.save.end_announced = false;
+        self.interp.motion = MotionClock::default();
+        self.interp.motion_tick = None;
+        self.interp.fraction = FRACTION_ONE;
         self.obmo = ObmoCamera::default();
         if let Some(scene) = self.scene.as_mut() {
             scene.reset_for_jump(&self.map, rewound);

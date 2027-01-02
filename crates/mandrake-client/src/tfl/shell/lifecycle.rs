@@ -57,7 +57,11 @@ impl TflApp {
                 }
             }
             LoadWork::AttachGpu => {
-                if self.game.as_ref().is_some_and(|g| g.restoring.is_some()) {
+                if self
+                    .game
+                    .as_ref()
+                    .is_some_and(|g| g.save.restoring.is_some())
+                {
                     self.load.restore();
                     self.restore_step();
                 }
@@ -73,7 +77,7 @@ impl TflApp {
             self.load.restored();
             return;
         };
-        let Some(end) = game.restoring else {
+        let Some(end) = game.save.restoring else {
             self.load.restored();
             return;
         };
@@ -93,8 +97,8 @@ impl TflApp {
                     .game_event(mandrake_session::GameEvent::Restoring { ticks: tick });
                 if over {
                     println!("TFL game: restored to tick {tick}");
-                    game.restoring = None;
-                    game.motion_tick = None;
+                    game.save.restoring = None;
+                    game.interp.motion_tick = None;
                     if let Some(mut old) = game.live.take() {
                         old.sound.stop();
                         let at = (old.level, old.difficulty);
@@ -123,7 +127,7 @@ impl TflApp {
         let (Some(game), Some(menus)) = (self.game.as_mut(), self.menus.as_mut()) else {
             return;
         };
-        let Some(copy) = game.snapshot_copy.take() else {
+        let Some(copy) = game.save.snapshot_copy.take() else {
             return;
         };
         let _phase = crate::app::guard::enter_phase(crate::app::guard::HangPhase::TflSnapshotRead);
@@ -141,7 +145,7 @@ impl TflApp {
         }
         let lines = tfl_menu::snapshot_drawn(
             &mut menus.session,
-            &mut game.snapshots,
+            &mut game.save.snapshots,
             snapshot,
             tfl_live::save::saves_dir().as_deref(),
         );
@@ -291,9 +295,9 @@ impl TflApp {
                             self.audio.clone(),
                             (level, difficulty),
                         ));
-                        view.replay_theater = None;
-                        view.film_end = None;
-                        view.restoring = restoring;
+                        view.film.theater = None;
+                        view.film.end_tick = None;
+                        view.save.restoring = restoring;
                         self.game = Some(view);
                         tfl_menu::list_saves(
                             &mut menus.session,
@@ -590,14 +594,14 @@ impl TflApp {
             }
             (None, true) => {
                 let mut game = self.game.take();
-                if let Some(sound) = game.as_mut().and_then(|g| g.film_sound.as_mut()) {
+                if let Some(sound) = game.as_mut().and_then(|g| g.film.sound.as_mut()) {
                     sound.stop();
                 }
                 if film_report.is_some() {
                     println!("TFL film: the carnage report (pocr)");
                     self.report_backdrop = game.map(|mut g| {
-                        g.hover_frames = false;
-                        g.quit = None;
+                        g.interp.hover_frames = false;
+                        g.overlays.quit = None;
                         g
                     });
                 }

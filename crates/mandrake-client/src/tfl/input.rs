@@ -552,7 +552,7 @@ pub(super) fn press_actions(game: &mut GameView, presses: Vec<(ControlAction, bo
                 }
                 ControlAction::OverheadMap => match game.live.as_mut() {
                     Some(live) => live.mouse.overhead_map = true,
-                    None => game.film_mouse.overhead_map = true,
+                    None => game.film.mouse.overhead_map = true,
                 },
                 a if a.preset_index().is_some() => {
                     if let (Some(live), Some(sim), Some(number)) = (
@@ -791,7 +791,7 @@ impl TflApp {
         let (lx, ly) = ui.to_logical(x as f32, y as f32);
         let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
         let (action, consumed) = {
-            let Some(theater) = game.replay_theater.as_mut() else {
+            let Some(theater) = game.film.theater.as_mut() else {
                 return false;
             };
             let action = theater.state.on_pointer_move(lx as f32, ly as f32, vw, vh);
@@ -816,7 +816,7 @@ impl TflApp {
         let (lx, ly) = ui.to_logical(x as f32, y as f32);
         let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
         let (consumed, action) = {
-            let Some(theater) = game.replay_theater.as_mut() else {
+            let Some(theater) = game.film.theater.as_mut() else {
                 return false;
             };
             theater.state.on_pointer_down(lx as f32, ly as f32, vw, vh)
@@ -834,7 +834,8 @@ impl TflApp {
         if game.live.is_some() {
             return false;
         }
-        game.replay_theater
+        game.film
+            .theater
             .as_mut()
             .is_some_and(|theater| theater.state.on_pointer_up())
     }
@@ -849,7 +850,8 @@ impl TflApp {
         }
         let (lx, ly) = ui.to_logical(x as f32, y as f32);
         let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
-        game.replay_theater
+        game.film
+            .theater
             .as_ref()
             .is_some_and(|t| t.state.contains_point(lx as f32, ly as f32, vw, vh))
     }
@@ -953,10 +955,10 @@ impl TflApp {
             return false;
         }
         let pressed = event.pressed;
-        if game.quit.is_some() && !game.modal() {
+        if game.overlays.quit.is_some() && !game.modal() {
             return code == KeyCode::Escape;
         }
-        if game.quit.is_some() {
+        if game.overlays.quit.is_some() {
             let quicksave = pressed
                 && !event.repeat
                 && game.live.is_some()
@@ -983,7 +985,7 @@ impl TflApp {
                 event.repeat,
                 event.text,
                 modifiers,
-                &mut game.quit_events,
+                &mut game.overlays.quit_events,
             );
             return true;
         }
@@ -991,8 +993,8 @@ impl TflApp {
             if loading {
                 return true;
             }
-            game.quit = Self::open_quit_dialog(&mut self.quit_cache, dir);
-            match (game.quit.is_some(), self.menus.as_mut()) {
+            game.overlays.quit = Self::open_quit_dialog(&mut self.quit_cache, dir);
+            match (game.overlays.quit.is_some(), self.menus.as_mut()) {
                 (true, Some(menus)) => {
                     menus.session.act(mandrake_session::Action::OpenPause);
                     if matches!(
@@ -1010,7 +1012,7 @@ impl TflApp {
                             "TFL game: the session opened no quit dialog on {:?}",
                             menus.session.screen()
                         );
-                        Self::close_quit_dialog(&mut self.quit_cache, &mut game.quit);
+                        Self::close_quit_dialog(&mut self.quit_cache, &mut game.overlays.quit);
                     }
                 }
                 (true, None) if is_net => {
@@ -1019,7 +1021,7 @@ impl TflApp {
                         .as_ref()
                         .and_then(|l| l.game.net())
                         .is_some_and(|n| n.play.is_host());
-                    game.net_pause = Some(net_quit_dialog(host));
+                    game.overlays.net_pause = Some(net_quit_dialog(host));
                     println!("TFL network game: the quit dialog open");
                 }
                 _ => {
@@ -1067,14 +1069,16 @@ impl TflApp {
         let Some(game) = self.game.as_mut() else {
             return;
         };
-        let fit = quit_fit(game.quit.as_ref(), ui);
+        let fit = quit_fit(game.overlays.quit.as_ref(), ui);
         let Some(live) = game.live.as_mut() else {
-            if game.quit.is_some() {
+            if game.overlays.quit.is_some() {
                 match event {
                     WindowEvent::CursorMoved { position, .. } => {
                         let (x, y) =
                             fit.to_canvas(position.x.floor() as i32, position.y.floor() as i32);
-                        game.quit_events.push(UiEvent::PointerMoved { x, y });
+                        game.overlays
+                            .quit_events
+                            .push(UiEvent::PointerMoved { x, y });
                     }
                     WindowEvent::MouseInput { state, button, .. } => {
                         let left = match button {
@@ -1083,16 +1087,22 @@ impl TflApp {
                             _ => return,
                         };
                         let pressed = *state == ElementState::Pressed;
-                        game.quit_events.push(UiEvent::Button { left, pressed });
+                        game.overlays
+                            .quit_events
+                            .push(UiEvent::Button { left, pressed });
                     }
                     _ => {}
                 }
             } else if game.replay.is_some() {
-                feed_mouse(&mut game.film_mouse, event);
+                feed_mouse(&mut game.film.mouse, event);
             }
             return;
         };
-        let modeless = game.quit.as_ref().and_then(TflQuitDialog::modeless_rect);
+        let modeless = game
+            .overlays
+            .quit
+            .as_ref()
+            .and_then(TflQuitDialog::modeless_rect);
         let route = match modeless {
             Some(rect) => {
                 let at = match event {
@@ -1105,13 +1115,13 @@ impl TflApp {
                     event,
                     fit.to_canvas(at.0, at.1),
                     rect,
-                    &mut game.modeless_press,
+                    &mut game.overlays.modeless_press,
                     right_click_through_ui,
                 )
             }
-            None if game.quit.is_some() => ModelessRoute::Dialog,
+            None if game.overlays.quit.is_some() => ModelessRoute::Dialog,
             None => {
-                game.modeless_press = false;
+                game.overlays.modeless_press = false;
                 ModelessRoute::Game
             }
         };
@@ -1123,7 +1133,9 @@ impl TflApp {
                 live.mouse.cursor = p;
                 if dialog {
                     let (x, y) = fit.to_canvas(p.0, p.1);
-                    game.quit_events.push(UiEvent::PointerMoved { x, y });
+                    game.overlays
+                        .quit_events
+                        .push(UiEvent::PointerMoved { x, y });
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1134,7 +1146,9 @@ impl TflApp {
                 };
                 let pressed = *state == ElementState::Pressed;
                 if dialog {
-                    game.quit_events.push(UiEvent::Button { left, pressed });
+                    game.overlays
+                        .quit_events
+                        .push(UiEvent::Button { left, pressed });
                 }
                 if !to_game {
                     return;
@@ -1208,8 +1222,8 @@ impl TflApp {
         let Some(sim) = game.replay.as_ref().and_then(TflReplay::sim) else {
             return;
         };
-        let camera = if game.smooth {
-            &game.render_camera
+        let camera = if game.interp.smooth {
+            &game.interp.render_camera
         } else {
             &game.camera
         };
@@ -1224,8 +1238,8 @@ impl TflApp {
             in_view_test,
         ) {
             place_camera_at(&game.map, &game.observer, &mut game.camera);
-            game.camera_before = game.camera.current_state();
-            game.render_camera = game.camera.clone();
+            game.interp.camera_before = game.camera.current_state();
+            game.interp.render_camera = game.camera.clone();
         }
     }
 
@@ -1343,10 +1357,10 @@ impl TflApp {
             && let Some(sim) = game.replay.as_ref().and_then(TflReplay::sim)
         {
             let (camera, fraction) = Self::pick_camera_and_fraction(
-                game.smooth,
-                &game.render_camera,
+                game.interp.smooth,
+                &game.interp.render_camera,
                 &game.camera,
-                game.fraction,
+                game.interp.fraction,
             );
             let world = drawn_world_with_live(game.replay.as_ref(), fraction, live_history);
             let view = tfl_input::View {
@@ -1504,11 +1518,11 @@ impl TflApp {
         locked: bool,
         live_history: Option<&crate::world_view::tfl::ObjectHistory>,
     ) {
-        let quit_open = game.quit.is_some();
-        game.film_time += 1;
-        let mut action = game.film_mouse.action(game.film_time, size);
+        let quit_open = game.overlays.quit.is_some();
+        game.film.time += 1;
+        let mut action = game.film.mouse.action(game.film.time, size);
         Self::toggle_overhead_map(
-            &mut game.film_mouse,
+            &mut game.film.mouse,
             game.hud.as_mut(),
             cleared,
             locked,
@@ -1527,10 +1541,10 @@ impl TflApp {
                 return;
             };
             let (camera, fraction) = Self::pick_camera_and_fraction(
-                game.smooth,
-                &game.render_camera,
+                game.interp.smooth,
+                &game.interp.render_camera,
                 &game.camera,
-                game.fraction,
+                game.interp.fraction,
             );
             let world = drawn_world_with_live(game.replay.as_ref(), fraction, live_history);
             let view = tfl_input::View {
@@ -1541,10 +1555,10 @@ impl TflApp {
                 models: game.scene.as_ref().map(TflScene::model_pick),
             };
             let map = &game.map;
-            let film = game.film_ui.get_or_insert_with(|| {
+            let film = game.film.ui.get_or_insert_with(|| {
                 tfl_input::FilmInterface::new(rules(), tfl_input::SelectionStrings::of_map(map))
             });
-            let time = i32::try_from(game.film_time).unwrap_or(i32::MAX);
+            let time = i32::try_from(game.film.time).unwrap_or(i32::MAX);
             let centre = film.poll(
                 sim,
                 &view,
@@ -1573,7 +1587,7 @@ impl TflApp {
             Self::center_on_selection(game, &selected, size, in_view_test);
         }
         if action.left_pressed
-            && let Some(film) = game.film_ui.as_ref()
+            && let Some(film) = game.film.ui.as_ref()
             && !film.selection.selected.is_empty()
         {
             println!("TFL film: looking at {:?}", film.selection.selected);

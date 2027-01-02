@@ -722,7 +722,7 @@ What a TFL run reuses and what is its own:
 
 | area | shared with Myth II | TFL's own |
 |---|---|---|
-| shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl/shell.rs` + `tfl/game_scene.rs`, `TflApp`, reporting active `game_tick()` to the hang watchdog), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
+| shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl/shell/` + `tfl/game_scene/{mod,tick,draw,events,overlays}.rs`, `TflApp`, reporting active `game_tick()` to the hang watchdog), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
 | menus | the dialog engine, `mandrake_session::Session` (`Session::new_tfl`), the cutscene player, the post-game page, shared `app/menu_sound.rs` | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs` |
 | sim state to drawing | `world_view::WorldView`, read by every drawing module; the interpolation between ticks | the adapter `world_view/tfl.rs` and `TflReplay` (`tfl_game.rs`), which work out each object's colours when it appears |
 | rendering | the frame's passes, the model renderer, the sprite path, point-light & directional sun shadows, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local/` with `Rules::Tfl`), fog, lighting, projectile lighting, and enhanced water config (keys `tfl.map` / `[water.tfl.map.*]` / `[projectile_lighting.tfl.*]` and unified plugin presets) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl/scene/{mod,billboards,cache,cull,encode,ground,look,prepare,weather}.rs`) |

@@ -108,12 +108,12 @@ impl TflApp {
 
     pub(super) fn clear_console_mouse_buttons(&mut self) {
         if let Some(game) = self.game.as_mut() {
-            game.film_mouse.left = false;
-            game.film_mouse.right = false;
-            game.film_mouse.left_pressed = false;
-            game.film_mouse.right_pressed = false;
-            game.film_mouse.press_cursor = None;
-            game.film_mouse.center_held = false;
+            game.film.mouse.left = false;
+            game.film.mouse.right = false;
+            game.film.mouse.left_pressed = false;
+            game.film.mouse.right_pressed = false;
+            game.film.mouse.press_cursor = None;
+            game.film.mouse.center_held = false;
             if let Some(live) = game.live.as_mut() {
                 live.mouse.left = false;
                 live.mouse.right = false;
@@ -125,7 +125,7 @@ impl TflApp {
             if let Some(hud) = game.hud.as_mut().filter(|h| h.tracking()) {
                 let _ = hud.release((640, 480), i32::MIN, i32::MIN);
             }
-            if let Some(theater) = game.replay_theater.as_mut() {
+            if let Some(theater) = game.film.theater.as_mut() {
                 theater.state.on_pointer_up();
             }
         }
@@ -230,7 +230,7 @@ impl TflApp {
         let sound_3d = self.args.sound_3d_enabled();
         let reverb = self.args.reverb_mode();
         if let Some(game) = self.game.as_mut() {
-            if let Some(film_sound) = game.film_sound.as_mut() {
+            if let Some(film_sound) = game.film.sound.as_mut() {
                 film_sound.apply_sound_config(sound_3d, reverb);
             }
             if let Some(live) = game.live.as_mut() {

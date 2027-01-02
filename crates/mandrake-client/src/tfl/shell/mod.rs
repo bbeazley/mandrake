@@ -417,7 +417,7 @@ impl TflApp {
             self.audio.clone(),
             level,
         ));
-        view.film_end = None;
+        view.film.end_tick = None;
         self.keys = HeldKeys::default();
         self.last_tick = Instant::now();
     }
@@ -434,7 +434,7 @@ impl TflApp {
             };
             if live.game.is_net() {
                 t += " (network game)";
-            } else if game.quit.is_some() || game.paused {
+            } else if game.overlays.quit.is_some() || game.paused {
                 t += " (paused)";
             }
             return t;
@@ -442,7 +442,7 @@ impl TflApp {
         if let Some(r) = &game.replay {
             t += &format!(" - {}", r.status());
             if r.stop().is_none() {
-                if game.paused || game.quit.is_some() {
+                if game.paused || game.overlays.quit.is_some() {
                     t += " (paused)";
                 } else if game.speed.speed() != mandrake_sim::game_speed::NORMAL_SPEED {
                     t += &format!(" ({}/256 speed)", game.speed.speed());

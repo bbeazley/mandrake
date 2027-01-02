@@ -103,7 +103,7 @@ impl TflApp {
                     .session
                     .game_event(mandrake_session::GameEvent::Net(event));
             }
-            let may_open = game.quit.is_none()
+            let may_open = game.overlays.quit.is_none()
                 && matches!(
                     menus.session.screen(),
                     mandrake_session::Screen::Playing { overlay: None }
@@ -120,13 +120,13 @@ impl TflApp {
                 overlay: Some(mandrake_session::Overlay::UnitTrading(_))
             }
         );
-        if trading && game.quit.is_none() {
+        if trading && game.overlays.quit.is_none() {
             let dir = menus.session.tfl().map(|t| t.game_dir.clone());
-            game.quit = Self::open_quit_dialog(&mut self.quit_cache, dir);
+            game.overlays.quit = Self::open_quit_dialog(&mut self.quit_cache, dir);
             println!("TFL network game: untr open");
         }
-        let quit_actions = if let Some(quit) = game.quit.as_mut() {
-            let events = std::mem::take(&mut game.quit_events);
+        let quit_actions = if let Some(quit) = game.overlays.quit.as_mut() {
+            let events = std::mem::take(&mut game.overlays.quit_events);
             quit.frame(&menus.session, &events, now)
         } else {
             Vec::new()
@@ -153,7 +153,7 @@ impl TflApp {
                     menus.progress.as_ref(),
                     live,
                     tfl_live::save::saves_dir,
-                    &mut game.snapshots,
+                    &mut game.save.snapshots,
                 )
             }
             None => {
@@ -183,9 +183,9 @@ impl TflApp {
             mandrake_session::Screen::Playing { overlay: Some(_) }
         );
         if launch.is_none() && (playing || loading) {
-            if !open && game.quit.is_some() {
+            if !open && game.overlays.quit.is_some() {
                 println!("TFL game: resumed");
-                Self::close_quit_dialog(&mut self.quit_cache, &mut game.quit);
+                Self::close_quit_dialog(&mut self.quit_cache, &mut game.overlays.quit);
                 if let Some(live) = game.live.as_mut() {
                     live.mouse = Mouse {
                         cursor: live.mouse.cursor,
@@ -201,7 +201,7 @@ impl TflApp {
         } else if let Some(launch) = launch {
             println!("TFL game: ended for {launch:?}");
             menus.dialogs.reset();
-            Self::close_quit_dialog(&mut self.quit_cache, &mut game.quit);
+            Self::close_quit_dialog(&mut self.quit_cache, &mut game.overlays.quit);
             self.end_live_game();
             self.load = LoadFlow::begin(launch, self.load_clock());
         }
@@ -214,10 +214,13 @@ impl TflApp {
         if Self::net_trade_frame(game, &self.args, &mut self.quit_cache, now) {
             return;
         }
-        let (Some(quit), Some(paused)) = (game.quit.as_mut(), game.net_pause.as_ref()) else {
+        let (Some(quit), Some(paused)) = (
+            game.overlays.quit.as_mut(),
+            game.overlays.net_pause.as_ref(),
+        ) else {
             return;
         };
-        let events = std::mem::take(&mut game.quit_events);
+        let events = std::mem::take(&mut game.overlays.quit_events);
         let screen = mandrake_session::Screen::Playing {
             overlay: Some(mandrake_session::Overlay::Paused(paused)),
         };
@@ -226,8 +229,8 @@ impl TflApp {
             match action {
                 mandrake_session::Action::Resume => {
                     println!("TFL network game: the quit dialog closed");
-                    Self::close_quit_dialog(&mut self.quit_cache, &mut game.quit);
-                    game.net_pause = None;
+                    Self::close_quit_dialog(&mut self.quit_cache, &mut game.overlays.quit);
+                    game.overlays.net_pause = None;
                     if let Some(live) = game.live.as_mut() {
                         live.mouse = Mouse {
                             cursor: live.mouse.cursor,
@@ -256,30 +259,33 @@ impl TflApp {
         let Some(net) = game.live.as_mut().and_then(|l| l.game.net_mut()) else {
             return false;
         };
-        for event in net.trading_events(game.replay.as_ref(), game.quit.is_none()) {
+        for event in net.trading_events(game.replay.as_ref(), game.overlays.quit.is_none()) {
             match event {
                 NetEvent::UnitTrading(trade) => {
                     let dir = crate::tfl_game::chosen_game(args).1;
-                    game.quit = Self::open_quit_dialog(quit_cache, dir);
-                    if game.quit.is_some() {
-                        game.net_trade = Some(*trade);
+                    game.overlays.quit = Self::open_quit_dialog(quit_cache, dir);
+                    if game.overlays.quit.is_some() {
+                        game.overlays.net_trade = Some(*trade);
                         println!("TFL network game: untr open");
                     }
                 }
                 NetEvent::TradingOver => {
-                    if let Some(trade) = game.net_trade.take() {
+                    if let Some(trade) = game.overlays.net_trade.take() {
                         net.trade_units(&trade.counts);
-                        Self::close_quit_dialog(quit_cache, &mut game.quit);
+                        Self::close_quit_dialog(quit_cache, &mut game.overlays.quit);
                         println!("TFL network game: untr closed at the planning time's end");
                     }
                 }
                 _ => {}
             }
         }
-        let (Some(quit), Some(trade)) = (game.quit.as_mut(), game.net_trade.as_mut()) else {
+        let (Some(quit), Some(trade)) = (
+            game.overlays.quit.as_mut(),
+            game.overlays.net_trade.as_mut(),
+        ) else {
             return false;
         };
-        let events = std::mem::take(&mut game.quit_events);
+        let events = std::mem::take(&mut game.overlays.quit_events);
         let actions = quit.frame_screen(
             &mandrake_session::Screen::Playing {
                 overlay: Some(mandrake_session::Overlay::UnitTrading(trade)),
@@ -299,8 +305,8 @@ impl TflApp {
                         net.trade_units(&trade.counts);
                     }
                     println!("TFL network game: untr closed ({action:?})");
-                    Self::close_quit_dialog(quit_cache, &mut game.quit);
-                    game.net_trade = None;
+                    Self::close_quit_dialog(quit_cache, &mut game.overlays.quit);
+                    game.overlays.net_trade = None;
                     return false;
                 }
                 other => tracing::debug!(?other, "TFL network game: not in untr"),
@@ -666,10 +672,11 @@ pub(in crate::tfl) fn draw_quit(
     target: &wgpu::TextureView,
     size: (u32, u32),
 ) {
-    let Some(quit) = game.quit.as_ref() else {
+    let Some(quit) = game.overlays.quit.as_ref() else {
         return;
     };
     let quit_gpu = game
+        .overlays
         .quit_gpu
         .get_or_insert_with(|| LiveGpu::new(gpu.device, gpu.interface_format));
     quit_gpu.draw_quit(
