@@ -88,7 +88,6 @@ fn is_tfl_film(path: &Path) -> bool {
     is_tfl_film_in_vfs(mandrake_common::game_vfs(), path)
 }
 
-const SCEN_NET_GAME_ITEM: u32 = 0x8;
 const OBJECT_NO_SEQUENCE: u32 = 0x200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,7 +100,6 @@ pub(crate) struct UnitLook {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Placed {
     identifier: i16,
-    hidden: bool,
     unit: Option<UnitLook>,
 }
 
@@ -214,6 +212,7 @@ impl TflReplay {
                         p.unit = *unit;
                     }
                 }
+                sync_flag_looks(&sim, &mut placed);
                 let shapes = monster_shapes(&sim, map, &placed);
                 Self {
                     sim: Some(sim),
@@ -561,6 +560,7 @@ impl TflReplay {
                 }
             }
         }
+        sync_flag_looks(sim, &mut placed);
         self.stop = None;
         self.placed = placed;
         self.history = None;
@@ -616,30 +616,29 @@ impl TflReplay {
             .iter()
             .zip(&self.placed)
             .any(|(o, p)| o.identifier != 0 && o.identifier != p.identifier);
-        if !has_new {
-            return;
-        }
-        let exact = if made.is_empty() {
-            HashMap::new()
-        } else {
-            let before = self
-                .sources_buf
-                .iter()
-                .map(|s| (s.placed.identifier, &s.placed.unit));
-            coloured_by_source(before, made)
-        };
-        for (index, (o, p)) in sim.objects.iter().zip(&mut self.placed).enumerate() {
-            if o.identifier != 0 && o.identifier != p.identifier {
-                *p = match exact.get(&o.identifier) {
-                    Some(&unit) => Placed {
-                        identifier: o.identifier,
-                        hidden: false,
-                        unit,
-                    },
-                    None => look_of(sim, index, &self.sources_buf),
-                };
+        if has_new {
+            let exact = if made.is_empty() {
+                HashMap::new()
+            } else {
+                let before = self
+                    .sources_buf
+                    .iter()
+                    .map(|s| (s.placed.identifier, &s.placed.unit));
+                coloured_by_source(before, made)
+            };
+            for (index, (o, p)) in sim.objects.iter().zip(&mut self.placed).enumerate() {
+                if o.identifier != 0 && o.identifier != p.identifier {
+                    *p = match exact.get(&o.identifier) {
+                        Some(&unit) => Placed {
+                            identifier: o.identifier,
+                            unit,
+                        },
+                        None => look_of(sim, index, &self.sources_buf),
+                    };
+                }
             }
         }
+        sync_flag_looks(sim, &mut self.placed);
     }
 
     pub(crate) fn drawable(
@@ -656,13 +655,7 @@ impl TflReplay {
             .iter()
             .zip(&self.placed)
             .enumerate()
-            .filter(|(_, (o, p))| {
-                o.identifier != 0
-                    && p.identifier == o.identifier
-                    && !p.hidden
-                    && o.flags & OBJECT_NO_SEQUENCE == 0
-                    && o.sequence >= 0
-            })
+            .filter(|(_, (o, p))| is_drawable_object(o, p))
             .map(|(index, (o, p))| (index, o, p.unit))
     }
 
@@ -732,6 +725,77 @@ struct Source {
     placed: Placed,
 }
 
+fn is_drawable_object(o: &mandrake_tfl_sim::objects::TflObject, p: &Placed) -> bool {
+    o.identifier != 0
+        && p.identifier == o.identifier
+        && o.flags & OBJECT_NO_SEQUENCE == 0
+        && o.sequence >= 0
+}
+
+fn team_colour_player(players: &[mandrake_rec::tfl::TflFilmPlayer], team_players: &[i16]) -> i16 {
+    team_players
+        .iter()
+        .copied()
+        .find(|&slot| {
+            usize::try_from(slot)
+                .ok()
+                .and_then(|i| players.get(i))
+                .is_some_and(|p| p.captain == p.net_id || p.captain == -1)
+        })
+        .or_else(|| team_players.first().copied())
+        .unwrap_or(-1)
+}
+
+fn flag_owner_player(sim: &TflSim, team: i16) -> i16 {
+    if team < 0 {
+        return -1;
+    }
+    let team_players = sim.team_players(team);
+    team_colour_player(&sim.data.film.header.players, &team_players)
+}
+
+fn apply_flag_owners(
+    flags: impl IntoIterator<Item = (usize, i16, i16)>,
+    placed: &mut [Placed],
+    resolve_player: impl Fn(i16) -> i16,
+) {
+    for (object, identifier, team) in flags {
+        let Some(p) = placed.get_mut(object) else {
+            continue;
+        };
+        if identifier != 0
+            && p.identifier == identifier
+            && let Some(unit) = p.unit.as_mut()
+        {
+            unit.player = resolve_player(team);
+        }
+    }
+}
+
+fn sync_flag_looks(sim: &TflSim, placed: &mut [Placed]) {
+    let flags = sim.flags.iter().filter_map(|(_, flag)| {
+        let o = sim.objects.get(flag.object)?;
+        Some((flag.object, o.identifier, flag.team))
+    });
+    apply_flag_owners(flags, placed, |team| flag_owner_player(sim, team));
+}
+
+fn scenery_placed(
+    identifier: i16,
+    core: Option<FourCC>,
+    player: i16,
+    permutation: usize,
+) -> Placed {
+    Placed {
+        identifier,
+        unit: core.map(|core| UnitLook {
+            core,
+            player,
+            permutation,
+        }),
+    }
+}
+
 fn look_of(sim: &TflSim, index: usize, sources: &[Source]) -> Placed {
     let o = &sim.objects[index];
     let identifier = o.identifier;
@@ -770,7 +834,6 @@ fn look_of(sim: &TflSim, index: usize, sources: &[Source]) -> Placed {
         let core = def(b"unit", m.unit).and_then(|u| u.tag(0x04));
         return Placed {
             identifier,
-            hidden: false,
             unit: core.map(|core| UnitLook {
                 core,
                 player: i16::from(m.player),
@@ -779,15 +842,12 @@ fn look_of(sim: &TflSim, index: usize, sources: &[Source]) -> Placed {
         };
     }
     if let Some(scen) = o.scenery.and_then(|id| def(b"scen", id)) {
-        return Placed {
-            identifier,
-            hidden: scen.u32(0) & SCEN_NET_GAME_ITEM != 0,
-            unit: scen.tag(0x08).map(|core| UnitLook {
-                core,
-                player: -1,
-                permutation,
-            }),
-        };
+        let player = sim
+            .flags
+            .iter()
+            .find(|(_, f)| f.object == index)
+            .map_or(-1, |(_, f)| flag_owner_player(sim, f.team));
+        return scenery_placed(identifier, scen.tag(0x08), player, permutation);
     }
     let keeps = sim
         .projectiles
@@ -810,11 +870,7 @@ fn look_of(sim: &TflSim, index: usize, sources: &[Source]) -> Placed {
         })
         .flatten()
         .map(|(_, u)| UnitLook { permutation, ..u });
-    Placed {
-        identifier,
-        hidden: false,
-        unit,
-    }
+    Placed { identifier, unit }
 }
 
 fn be_i16(d: &[u8], o: usize) -> Option<i16> {
@@ -939,5 +995,83 @@ mod tests {
         assert_eq!(exact.get(&-6), Some(&ghoul));
         assert_eq!(exact.get(&-7), Some(&None));
         assert_eq!(exact.get(&-8), None);
+    }
+
+    fn film_player(slot: usize, net_id: i16, captain: i16) -> mandrake_rec::tfl::TflFilmPlayer {
+        mandrake_rec::tfl::TflFilmPlayer {
+            slot,
+            name: format!("p{slot}"),
+            team_name: String::new(),
+            primary: [0; 4],
+            secondary: [0; 4],
+            team: -1,
+            field_02: 0,
+            flags: 1,
+            captain,
+            net_id,
+            field_0a: 0,
+            metaserver_id: 0,
+            field_10: [0; 8],
+            appearance_00: 0,
+            appearance_02: 0,
+        }
+    }
+
+    #[test]
+    fn active_netgame_flag_scenery_is_drawable() {
+        let mut flag = mandrake_tfl_sim::objects::TflObject::new(0, 0, FourCC::new(*b"nesc"), 0);
+        flag.identifier = 42;
+        flag.scenery = Some(FourCC::new(*b"nelm"));
+        flag.sequence = 0;
+        flag.flags = 0x100;
+
+        let placed = scenery_placed(flag.identifier, Some(FourCC::new(*b"nesc")), -1, 0);
+        assert!(is_drawable_object(&flag, &placed));
+        assert_eq!(placed.unit, look(b"nesc", -1, 0));
+
+        flag.flags |= OBJECT_NO_SEQUENCE;
+        assert!(!is_drawable_object(&flag, &placed));
+    }
+
+    #[test]
+    fn team_colour_player_prefers_captain_or_independent_leader() {
+        let players = vec![
+            film_player(0, 10, 11),
+            film_player(1, 11, 11),
+            film_player(2, 12, -1),
+            film_player(3, 13, 99),
+            film_player(4, 14, 99),
+        ];
+
+        assert_eq!(team_colour_player(&players, &[]), -1);
+        assert_eq!(team_colour_player(&players, &[2]), 2);
+        assert_eq!(team_colour_player(&players, &[0, 1]), 1);
+        assert_eq!(team_colour_player(&players, &[3, 4]), 3);
+    }
+
+    #[test]
+    fn flag_owner_updates_change_placed_player_colour() {
+        let mut placed = vec![
+            scenery_placed(10, Some(FourCC::new(*b"nesc")), -1, 0),
+            scenery_placed(11, Some(FourCC::new(*b"tree")), -1, 0),
+        ];
+        let resolve = |team: i16| match team {
+            0 => 1,
+            1 => 2,
+            _ => -1,
+        };
+
+        apply_flag_owners([(0, 10, 0)], &mut placed, resolve);
+        assert_eq!(placed[0].unit, look(b"nesc", 1, 0));
+        assert_eq!(placed[1].unit, look(b"tree", -1, 0));
+
+        apply_flag_owners([(0, 10, -1)], &mut placed, resolve);
+        assert_eq!(placed[0].unit, look(b"nesc", -1, 0));
+
+        apply_flag_owners([(0, 10, 1)], &mut placed, resolve);
+        assert_eq!(placed[0].unit, look(b"nesc", 2, 0));
+
+        apply_flag_owners([(0, 99, 0)], &mut placed, resolve);
+        assert_eq!(placed[0].unit, look(b"nesc", 2, 0));
     }
 }
