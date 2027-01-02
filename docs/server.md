@@ -162,7 +162,7 @@ config file's folder.
 | `[[game.rotation]]` | `[]` | ordered list of map rotation entries (`map`, optional `game_type`, optional `time_limit_minutes`, and optional `plugins` override across Myth II, TFL, and Myth III: omit to inherit `[game] plugins` / `tfl_plugin`, or set `plugins = []` to switch back to stock maps; Myth II also auto-attaches `Patch 1.8.5 Maps` or `m3_in_m2` virtual plugins when required by the target map) |
 | `[metaserver]` | none | Myth II, TFL, and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
 | `[control]` | none | one server (not with `[rooms]`): `bind`, a loopback address and port where a controlling program connects (see *A controlling program*) |
-| `[spectator]` | `enabled = false`, `bind = "0.0.0.0:3454"`, `delay_seconds = 0`, `password = ""`, `max_spectators = 64` | opt-in M2SP v1 live spectator relay (`SpectatorConfig`): `enabled`, `bind` (`IP:PORT`), optional `password`, anti-stream-sniping `delay_seconds` (`0..=300`), and `max_spectators` (`1..=256`) |
+| `[spectator]` | `enabled = false`, `bind = "0.0.0.0:3454"`, `delay_seconds = 0`, `password = ""`, `max_spectators = 32` | one server (cannot be combined with `[rooms]`): opt-in M2SP v1 live spectator relay (`SpectatorConfig`): `enabled`, `bind` (`IP:PORT`), optional `password`, anti-stream-sniping `delay_seconds` (`0..=300`), and `max_spectators` (`1..=256`) |
 | `[rooms]` | `enabled = false` | on-demand multi-room mode (`RoomsConfig`): `enabled`, `max_rooms` (`8`, clamped `1..=64`), `port_start`..=`port_end` (`3453`..=`3460`), `bind_addr` (`0.0.0.0`), `control_bind` (`127.0.0.1:3452`), `allow_non_loopback_control` (`false`), `idle_timeout_secs` (`120`), `empty_reap_secs` (`30`), `create_rate_limit_per_ip` (`5` per 60 s), `public_host` |
 
 `Config::description` builds the first lobby's description: the base (the description file's,
@@ -866,9 +866,11 @@ or exit code means the server's sim disagreed with the host's SYNCs.
 
 ## Live spectator relay (`mandrake_server::spectator`)
 
-When `[spectator] enabled = true` is configured in `server.toml`, `Server` starts a background
-`SpectatorHub` listener (default `0.0.0.0:3454`) that streams live matches over M2SP v1
-([networking.md](networking.md)) across Myth II, TFL, and Myth III without using game player slots:
+When `[spectator] enabled = true` is configured in `server.toml` (single-room mode only; cannot be
+combined with `[rooms]`), `Server` starts a background
+`SpectatorHub` listener (default `0.0.0.0:3454`, up to `max_spectators = 32` by default) that
+streams live matches over M2SP v1 ([networking.md](networking.md)) across Myth II, TFL, and Myth III
+without using game player slots:
 
 - **Delay buffer:** commands and match-end events are held in a per-match ring until
   `delay_seconds` (`0..=300`, converted to 30 Hz ticks) has elapsed, preventing stream sniping in

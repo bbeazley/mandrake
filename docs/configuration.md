@@ -508,7 +508,8 @@ write inside the game directory.
 | `[plugins]` `registry_url` | HTTPS URL of a curated JSON or TOML plugin registry manifest (`schema_version = 1`; default `""`, disabling remote registry fetches; optional local `<config_dir>/plugin-registry.toml` sidecar still works) | `--plugin-registry` |
 | `[plugins]` `allowed_hosts` | Host allowlist for registry manifests, curated plugin downloads, and their HTTP redirects (default `["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]`; direct Tain downloads validate the initial origin against `allowed_hosts` and allow HTTPS redirects to external CDN/object-storage hosts with SSRF blocking) | none |
 | `[plugins]` `allow_peer_uploads` | `false` (default): opt-in toggle allowing a hosting Myth II lobby to offer and transfer active third-party `TYPE_PLUGIN` files to connecting Mandrake joiners over `M2PT` | `--allow-peer-plugin-uploads` (`on`/`off`) |
-| Invite, lobby & room CLI options | Direct invite deep-link, interactive lobby join, and browser room entry (`mandrake_conf::invite_url`): `--join-lobby <HOST:PORT>` (opens a windowed session straight into the multiplayer lobby for `<HOST:PORT>` across Myth II, TFL, and Myth III, honoring `--net-password`; unlike session-less `--net-join`, returns cleanly to menus on leave/postgame), `--open-url <mandrake://...>` (explicit confirmation before resolving over HTTPS and joining), `--room <CODE>` (browser `?room=CODE` launch) | `--join-lobby`, `--open-url`, `--room` |
+| Invite, lobby & room CLI options | Direct invite deep-link, interactive lobby join, and browser room entry (`mandrake_conf::invite_url`): `--join-lobby <HOST:PORT>` (opens a windowed session straight into the multiplayer lobby for `<HOST:PORT>` across Myth II, TFL, and Myth III, honoring `--net-password`; unlike session-less `--net-join`, returns cleanly to menus on leave/postgame), `--open-url <mandrake://...>` (explicit confirmation before resolving over HTTPS and joining, including `mandrake://spectate/<host>[:<port>]`), `--room <CODE>` (browser `?room=CODE` launch) | `--join-lobby`, `--open-url`, `--room` |
+| Live spectator & Auto-Cam CLI options | Connect to a `mandrake-server` M2SP v1 spectator relay across Myth II, TFL, and Myth III (default port `3454`) with Broadcast HUD (`F10` toggles Broadcast HUD, `Shift+F10` toggles Clean OBS Feed hiding both Broadcast HUD and game HUD) and Cinematic Director Auto-Cam (`F9` toggles; default ON in spectator mode, opt-in via `--auto-camera` in saved film replays) | `--spectate <HOST[:PORT]>`, `--spectate-password <PASSWORD>`, `--auto-camera` |
 | Client-hosted bot override CLI options | Optional TOML overrides for tactical bots in native client-hosted Myth II, TFL, and Myth III games (`.bot`/`.bots`, Shift+Host autohost), falling back to plugin/map `.bot.toml` and `.policy.toml` sidecars when unset | `--bot-params <FILE>`, `--bot-policy <FILE>` |
 | In-game settings console startup | Start with the drop-down settings console (`dev_console/`) already open (`Shift+Backquote` (`~`) toggles interactively; also drawn in `--headless --screenshot` captures) | `--console-open` |
 | `mandrake_conf::PRESET_KEYS` | All 22 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `night_brightness`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `ao`, `detail_textures`, `hd_sprites`, `async_streaming`, `stream_budget_mb`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
@@ -588,12 +589,16 @@ optional `--plugin`). Its **Bagrada** tab (`bagrada_api/`, `app/bagrada_tab/`) p
 multi-title Bagrada Metaserver API v1 lobby for browsing rooms, linking an account via device code,
 chatting/whispering, and launching straight into Myth II, TFL, or Myth III rooms and hosted games
 while staying connected in companion mode. Its **Server** tab (`server_host.rs`, `app/server_tab.rs`)
-manages a local `mandrake-server` process backed by `<config_dir>/server.toml` (preserved across
-self-updates, with live bounded log viewing, graceful shutdown before updates/repairs, and one-click
-**Join Lobby** via `mandrake --join-lobby 127.0.0.1:<port>`). Its footer and Advanced tab also
-provide one-off `Join Invite...` (`mandrake://join/...`, `mandrake://tcp/...`,
+manages a local `mandrake-server` process backed by `<config_dir>/server.toml` (including
+`[spectator]` relay settings — enabled, port, broadcast delay `0..=300` s, and optional password —
+written with `0600` permissions on Unix whenever any password is present, preserved across
+self-updates, with live bounded log viewing, graceful shutdown before updates/repairs, one-click
+**Join Lobby** via `mandrake --join-lobby 127.0.0.1:<port>`, and one-click **Spectate** via
+`mandrake --spectate 127.0.0.1:<spectator_port>` when the relay is enabled). Its footer and Advanced
+tab also provide one-off `Spectate...` (`HOST[:PORT]` or `mandrake://spectate/<host>[:<port>]` plus
+optional password), `Join Invite...` (`mandrake://join/...`, `mandrake://tcp/...`,
 `https://<host>/join/<room>`, `https://<host>/?room=<room>`, or direct `<host>:<port>`, with
-explicit confirmation, SSRF-safe HTTPS `/api/rooms/<room>` resolution, and `--join-lobby` launching)
+explicit confirmation, SSRF-safe HTTPS `/api/rooms/<room>` resolution, and `--join-lobby` launching),
 and `Replay Film...` quick-launching without altering `extra_args`.
 
 ### Map, preset, and tag editor (`ballistic.toml`)
@@ -620,6 +625,9 @@ include:
   `game_type` (`0..=15`), `time_limit_minutes` (`1..=240`), `planning_time_seconds` (`0..=600`,
   converted to 30 Hz ticks), `difficulty`, `max_players`, `cooperative` (`0x80`), `unit_trading`
   (`0x1000`), `veterans` (`0x20`, clearing `0x40` when `false`), and `password`.
+- **`[spectator]`:** optional M2SP v1 live spectator relay (single-room only; cannot be combined
+  with `[rooms]`): `enabled` (`false`), `bind` (`"0.0.0.0:3454"`), `delay_seconds` (`0..=300`),
+  `password` (`""`), and `max_spectators` (`32`, clamped `1..=256`).
 - **`[[game.rotation]]`:** ordered map/mode rotation entries, each taking a required 4-character
   `map` tag and optional `game_type`, `time_limit_minutes`, and `plugins` overrides across Myth II,
   TFL, and Myth III (omit `plugins` to inherit `[game] plugins` / `tfl_plugin`, or set `plugins = []`

@@ -174,7 +174,7 @@ impl ServerHostConfig {
 
     pub fn has_secret(&self) -> bool {
         !self.password.is_empty()
-            || (self.spectator_enabled && !self.spectator_password.is_empty())
+            || !self.spectator_password.is_empty()
             || (self.metaserver.enabled && !self.metaserver.password.is_empty())
     }
 
@@ -1256,6 +1256,40 @@ mod tests {
         let mut too_delayed = cfg;
         too_delayed.spectator_delay_seconds = MAX_SPECTATOR_DELAY_SECONDS + 1;
         assert!(too_delayed.validate(Some(data_dir), true).is_err());
+    }
+
+    #[test]
+    fn has_secret_is_true_for_spectator_password_even_when_spectator_disabled() {
+        let dir = unique_temp_dir("spectator-secret-disabled");
+        let data_dir = dir.join("Myth II");
+        let mut cfg = ServerHostConfig::default_for(&dir);
+        assert!(!cfg.has_secret());
+
+        cfg.spectator_enabled = false;
+        cfg.spectator_password = "disabled-relay-secret".to_owned();
+        assert!(
+            cfg.has_secret(),
+            "plaintext spectator password written to server.toml must trigger private permissions even when disabled"
+        );
+
+        let saved_path = cfg
+            .save_to_config_dir(&dir, &data_dir)
+            .expect("save server.toml");
+        let raw = std::fs::read_to_string(&saved_path).expect("read server.toml");
+        assert!(raw.contains("disabled-relay-secret"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&saved_path)
+                .expect("stat server.toml")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

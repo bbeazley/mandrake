@@ -756,9 +756,10 @@ Myth III (`mandrake_net::m3`) carries `M3_HOST_OBSERVER` (`0x10000`), archive/pl
 separate TCP port (`DEFAULT_SPECTATOR_PORT = 3454`) without occupying any of the 16 game player
 slots and never transmit simulation commands.
 
-- **Framing:** each message is prefixed with the 4-byte magic `b"M2SP"`, a big-endian `u16` protocol
-  version (`1`), a `u8` message kind, and a big-endian `u32` payload length (bounded by
-  `MAX_FRAME_PAYLOAD = 4 MiB`).
+- **Framing:** each message starts with a 10-byte header (`FRAME_HEADER_BYTES = 10`): 4-byte magic
+  `b"M2SP"`, big-endian `u16` protocol version (`1`), and big-endian `u32` payload length (bounded
+  by `MAX_FRAME_BYTES = 2 MiB`; splitter buffer cap `MAX_BUFFER_BYTES = 4 MiB`), followed by the
+  payload beginning with a `u8` message tag.
 - **Messages:**
   - `Hello` (`protocol_version`, optional `password`) -> `Welcome` (`server_name`, `game_kind`,
     `delay_ticks`, `match_active`) or `Denied` (`reason`).

@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use mandrake_render::overlay::{OverlayDraw, OverlayImage, OverlayLayer, OverlayRenderer};
 use mandrake_tag::font::{Bitmap32, FontFamily, STYLE_PLAIN, TextLocale, string_width, text_flags};
 
-use crate::spectator::{SpectatorPhase, SpectatorStatus};
+use crate::spectator::{SpectatorLobbySnapshot, SpectatorPhase, SpectatorStatus};
 
 use super::render::{
     BG_DARK, BORDER_TINT, BTN_HOVER, TEXT_ACCENT, TEXT_MUTED, TEXT_PRIMARY, bitmap_to_rgba,
@@ -537,6 +537,10 @@ impl BroadcastHudState {
         }
     }
 
+    pub(crate) fn has_cached_layout(&self) -> bool {
+        self.cached_layout.borrow().is_some()
+    }
+
     pub(crate) fn cache_layout(
         &self,
         viewport_w: i32,
@@ -852,9 +856,170 @@ struct CachedKillStrip {
     image: OverlayImage,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TeamRosterSig {
+    team_index: i16,
+    team_name: String,
+    alive_units: u32,
+    total_units: u32,
+    kills: u32,
+    losses: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveKillSig {
+    tick: u32,
+    victim_id: u32,
+    victim_color: [u8; 3],
+    killer_color: Option<[u8; 3]>,
+    victim_name: std::sync::Arc<str>,
+    killer_name: Option<std::sync::Arc<str>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BroadcastFrameKey {
+    viewport_w: i32,
+    viewport_h: i32,
+    auto_camera_enabled: bool,
+    focused_team: Option<i16>,
+    font_ptr: usize,
+    locale_ptr: Option<usize>,
+    current_tick: u32,
+    delay_ticks: u32,
+    phase: SpectatorPhase,
+    server_name: String,
+    lobby_status: Option<SpectatorLobbySnapshot>,
+    teams: Vec<TeamRosterSig>,
+    active_kills: Vec<ActiveKillSig>,
+}
+
+impl BroadcastFrameKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        viewport_w: i32,
+        viewport_h: i32,
+        auto_camera_enabled: bool,
+        focused_team: Option<i16>,
+        font: &FontFamily,
+        locale: Option<&TextLocale>,
+        status: &SpectatorStatus,
+        stats: &ReplayStatsSnapshot,
+        kill_feed: &KillFeedLog,
+    ) -> bool {
+        if self.viewport_w != viewport_w
+            || self.viewport_h != viewport_h
+            || self.auto_camera_enabled != auto_camera_enabled
+            || self.focused_team != focused_team
+            || self.font_ptr != (font as *const FontFamily as usize)
+            || self.locale_ptr != locale.map(|l| l as *const TextLocale as usize)
+            || self.current_tick != status.current_tick
+            || self.delay_ticks != status.delay_ticks
+            || self.phase != status.phase
+            || self.server_name != status.server_name
+            || self.lobby_status != status.lobby_status
+        {
+            return false;
+        }
+        let visible_teams = stats.teams.len().min(MAX_ROSTER_TEAMS);
+        if self.teams.len() != visible_teams {
+            return false;
+        }
+        for (sig, team) in self
+            .teams
+            .iter()
+            .zip(stats.teams.iter().take(visible_teams))
+        {
+            if sig.team_index != team.team_index
+                || sig.alive_units != team.alive_units
+                || sig.total_units != team.total_units
+                || sig.kills != team.kills
+                || sig.losses != team.losses
+                || sig.team_name != team.team_name
+            {
+                return false;
+            }
+        }
+        let mut active_iter = kill_feed
+            .entries_up_to(status.current_tick)
+            .iter()
+            .rev()
+            .take(MAX_KILL_FEED_ROWS)
+            .filter(|e| kill_feed_entry_alpha(e.tick, status.current_tick) > 0);
+        for sig in &self.active_kills {
+            let Some(entry) = active_iter.next() else {
+                return false;
+            };
+            if sig.tick != entry.tick
+                || sig.victim_id != entry.victim_id
+                || sig.victim_color != entry.victim_color
+                || sig.killer_color != entry.killer_color
+                || sig.victim_name.as_ref() != entry.victim_name.as_ref()
+                || sig.killer_name.as_deref() != entry.killer_name.as_deref()
+            {
+                return false;
+            }
+        }
+        active_iter.next().is_none()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_inputs(
+        viewport_w: i32,
+        viewport_h: i32,
+        auto_camera_enabled: bool,
+        focused_team: Option<i16>,
+        font: &FontFamily,
+        locale: Option<&TextLocale>,
+        status: &SpectatorStatus,
+        stats: &ReplayStatsSnapshot,
+        active_kills: &[(&KillFeedEntry, u8)],
+    ) -> Self {
+        Self {
+            viewport_w,
+            viewport_h,
+            auto_camera_enabled,
+            focused_team,
+            font_ptr: font as *const FontFamily as usize,
+            locale_ptr: locale.map(|l| l as *const TextLocale as usize),
+            current_tick: status.current_tick,
+            delay_ticks: status.delay_ticks,
+            phase: status.phase.clone(),
+            server_name: status.server_name.clone(),
+            lobby_status: status.lobby_status.clone(),
+            teams: stats
+                .teams
+                .iter()
+                .take(MAX_ROSTER_TEAMS)
+                .map(|t| TeamRosterSig {
+                    team_index: t.team_index,
+                    team_name: t.team_name.clone(),
+                    alive_units: t.alive_units,
+                    total_units: t.total_units,
+                    kills: t.kills,
+                    losses: t.losses,
+                })
+                .collect(),
+            active_kills: active_kills
+                .iter()
+                .map(|(e, _)| ActiveKillSig {
+                    tick: e.tick,
+                    victim_id: e.victim_id,
+                    victim_color: e.victim_color,
+                    killer_color: e.killer_color,
+                    victim_name: std::sync::Arc::clone(&e.victim_name),
+                    killer_name: e.killer_name.as_ref().map(std::sync::Arc::clone),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct BroadcastHudRenderer {
     white: Option<OverlayImage>,
+    last_frame_key: Option<BroadcastFrameKey>,
+    last_badge: Option<BroadcastPhaseBadge>,
     last_layout: Option<BroadcastHudLayout>,
     bar_key: Option<BarTextKey>,
     bar_image: Option<(UiRect, OverlayImage)>,
@@ -892,6 +1057,8 @@ impl BroadcastHudRenderer {
             self.white = Some(renderer.create_image(device, queue, 1, 1, &[0xff; 4]));
         }
         let Some(font) = font else {
+            self.last_frame_key = None;
+            self.last_badge = None;
             self.last_layout = None;
             self.bar_key = None;
             self.bar_image = None;
@@ -902,8 +1069,34 @@ impl BroadcastHudRenderer {
             self.kill_strips.clear();
             return;
         };
+        if self.last_frame_key.as_ref().is_some_and(|key| {
+            key.matches(
+                viewport_w,
+                viewport_h,
+                state.auto_camera_enabled,
+                state.focused_team,
+                font,
+                locale,
+                status,
+                stats,
+                kill_feed,
+            )
+        }) {
+            if !state.has_cached_layout()
+                && let Some(layout) = self.last_layout.as_ref()
+            {
+                state.cache_layout(
+                    viewport_w,
+                    viewport_h,
+                    stats.teams.len().min(MAX_ROSTER_TEAMS),
+                    self.last_badge.as_ref().is_some_and(|b| b.detail.is_some()),
+                    layout.clone(),
+                );
+            }
+            return;
+        }
         let default_locale = TextLocale::from_stli_bytes(&[]);
-        let locale = locale.unwrap_or(&default_locale);
+        let resolved_locale = locale.unwrap_or(&default_locale);
 
         let badge = format_phase_badge(status);
         let active_kills = active_kill_entries(kill_feed, status.current_tick);
@@ -921,7 +1114,7 @@ impl BroadcastHudRenderer {
             &server_name,
             &clock_label,
             Some(font),
-            Some(locale),
+            Some(resolved_locale),
         );
         state.cache_layout(
             viewport_w,
@@ -944,7 +1137,7 @@ impl BroadcastHudRenderer {
             clock_label,
         };
         if self.bar_key.as_ref() != Some(&bar_key) {
-            let bmp = rasterize_bottom_bar(&bar_key, font, locale);
+            let bmp = rasterize_bottom_bar(&bar_key, font, resolved_locale);
             let img = renderer.create_image(
                 device,
                 queue,
@@ -962,7 +1155,7 @@ impl BroadcastHudRenderer {
                 text: truncate_chars(detail, 80),
             };
             if self.banner_key.as_ref() != Some(&bkey) {
-                let bmp = rasterize_banner(&bkey, font, locale);
+                let bmp = rasterize_banner(&bkey, font, resolved_locale);
                 let img = renderer.create_image(
                     device,
                     queue,
@@ -1001,7 +1194,7 @@ impl BroadcastHudRenderer {
                 team_lines,
             };
             if self.roster_key.as_ref() != Some(&rkey) {
-                let bmp = rasterize_roster_panel(&rkey, font, locale);
+                let bmp = rasterize_roster_panel(&rkey, font, resolved_locale);
                 let img = renderer.create_image(
                     device,
                     queue,
@@ -1025,7 +1218,7 @@ impl BroadcastHudRenderer {
                 if let Some(pos) = prev_cache.iter().position(|c| c.key == kkey) {
                     next_cache.push(prev_cache.swap_remove(pos));
                 } else {
-                    let (bmp, strip_w) = rasterize_kill_strip(&kkey, font, locale);
+                    let (bmp, strip_w) = rasterize_kill_strip(&kkey, font, resolved_locale);
                     let img = renderer.create_image(
                         device,
                         queue,
@@ -1046,6 +1239,19 @@ impl BroadcastHudRenderer {
         } else {
             self.kill_strips.clear();
         }
+
+        self.last_badge = Some(badge);
+        self.last_frame_key = Some(BroadcastFrameKey::from_inputs(
+            viewport_w,
+            viewport_h,
+            state.auto_camera_enabled,
+            state.focused_team,
+            font,
+            locale,
+            status,
+            stats,
+            &active_kills,
+        ));
     }
 
     pub fn draws<'a>(
@@ -1064,10 +1270,19 @@ impl BroadcastHudRenderer {
             return Vec::new();
         };
         let layer = OverlayLayer::Dialog;
-        let badge = format_phase_badge(status);
-        let active_kills = active_kill_entries(kill_feed, status.current_tick);
-        let layout = self.last_layout.clone().unwrap_or_else(|| {
-            BroadcastHudLayout::compute_measured(
+        let fallback_badge;
+        let badge = if let Some(cached) = self.last_badge.as_ref() {
+            cached
+        } else {
+            fallback_badge = format_phase_badge(status);
+            &fallback_badge
+        };
+        let fallback_layout;
+        let layout = if let Some(cached) = self.last_layout.as_ref() {
+            cached
+        } else {
+            let active_kills = active_kill_entries(kill_feed, status.current_tick);
+            fallback_layout = BroadcastHudLayout::compute_measured(
                 viewport_w,
                 viewport_h,
                 &stats.teams,
@@ -1079,8 +1294,9 @@ impl BroadcastHudRenderer {
                 &ReplayHudState::format_time(status.current_tick),
                 None,
                 None,
-            )
-        });
+            );
+            &fallback_layout
+        };
         let mut draws = Vec::with_capacity(64);
 
         // Bottom-center broadcast bar backdrop, border, and phase badge pill.
@@ -1222,13 +1438,16 @@ impl BroadcastHudRenderer {
         if let Some(feed_area) = layout.kill_feed_area {
             let right_edge = feed_area.x + feed_area.w;
             let bottom_edge = feed_area.y + feed_area.h;
-            for (idx, ((_, alpha), strip)) in
-                active_kills.iter().zip(self.kill_strips.iter()).enumerate()
-            {
-                let alpha = *alpha;
-                if alpha == 0 {
-                    continue;
-                }
+            let active_alphas = kill_feed
+                .entries_up_to(status.current_tick)
+                .iter()
+                .rev()
+                .take(MAX_KILL_FEED_ROWS)
+                .filter_map(|e| {
+                    let alpha = kill_feed_entry_alpha(e.tick, status.current_tick);
+                    (alpha > 0).then_some(alpha)
+                });
+            for (idx, (alpha, strip)) in active_alphas.zip(self.kill_strips.iter()).enumerate() {
                 let strip_y =
                     bottom_edge - (idx as i32 + 1) * KILL_STRIP_H - idx as i32 * KILL_STRIP_GAP;
                 let strip_w = strip.strip_w.min(feed_area.w).max(60);
@@ -1458,41 +1677,51 @@ fn rasterize_kill_strip(
         // Offset each segment's rect left by `margin` so draw_string's left margin
         // lands pen.0 on the exact cursor x while keeping `avail > seg_w`.
         let k_rect_x = (content_x - margin).max(0);
-        let k_rect_w = (w_k + margin * 2 + 4).min(strip_w - k_rect_x);
-        draw_label(
-            &mut bmp,
-            UiRect::new(k_rect_x, 0, k_rect_w, KILL_STRIP_H),
-            killer,
-            font,
-            killer_rgb,
-            left_mid,
-            locale,
-        );
+        if k_rect_x < strip_w {
+            let k_rect_w = (w_k + margin * 2 + 4).min(strip_w - k_rect_x);
+            if k_rect_w > 0 {
+                draw_label(
+                    &mut bmp,
+                    UiRect::new(k_rect_x, 0, k_rect_w, KILL_STRIP_H),
+                    killer,
+                    font,
+                    killer_rgb,
+                    left_mid,
+                    locale,
+                );
+            }
+        }
         let s_rect_x = (content_x + w_k - margin).max(0);
-        let s_rect_w = (w_s + margin * 2 + 4).min(strip_w - s_rect_x);
-        draw_label(
-            &mut bmp,
-            UiRect::new(s_rect_x, 0, s_rect_w, KILL_STRIP_H),
-            sep,
-            font,
-            TEXT_MUTED,
-            left_mid,
-            locale,
-        );
+        if s_rect_x < strip_w {
+            let s_rect_w = (w_s + margin * 2 + 4).min(strip_w - s_rect_x);
+            if s_rect_w > 0 {
+                draw_label(
+                    &mut bmp,
+                    UiRect::new(s_rect_x, 0, s_rect_w, KILL_STRIP_H),
+                    sep,
+                    font,
+                    TEXT_MUTED,
+                    left_mid,
+                    locale,
+                );
+            }
+        }
         let v_rect_x = (content_x + w_k + w_s - margin).max(0);
-        let v_rect_w = (w_v + margin * 2 + 4)
-            .min(strip_w - right_pad + margin + 4 - v_rect_x)
-            .max(1)
-            .min(strip_w - v_rect_x);
-        draw_label(
-            &mut bmp,
-            UiRect::new(v_rect_x, 0, v_rect_w, KILL_STRIP_H),
-            &key.victim_name,
-            font,
-            victim_rgb,
-            left_mid,
-            locale,
-        );
+        if v_rect_x < strip_w {
+            let avail = strip_w - v_rect_x;
+            let v_rect_w = (w_v + margin * 2 + 4)
+                .min(strip_w - right_pad + margin + 4 - v_rect_x)
+                .clamp(1, avail);
+            draw_label(
+                &mut bmp,
+                UiRect::new(v_rect_x, 0, v_rect_w, KILL_STRIP_H),
+                &key.victim_name,
+                font,
+                victim_rgb,
+                left_mid,
+                locale,
+            );
+        }
         (bmp, strip_w)
     } else {
         let suffix = " slain";
@@ -1504,30 +1733,36 @@ fn rasterize_kill_strip(
 
         let content_x = (strip_w - right_pad - total_text_w).max(left_pad);
         let v_rect_x = (content_x - margin).max(0);
-        let v_rect_w = (w_v + margin * 2 + 4).min(strip_w - v_rect_x);
-        draw_label(
-            &mut bmp,
-            UiRect::new(v_rect_x, 0, v_rect_w, KILL_STRIP_H),
-            &key.victim_name,
-            font,
-            victim_rgb,
-            left_mid,
-            locale,
-        );
+        if v_rect_x < strip_w {
+            let v_rect_w = (w_v + margin * 2 + 4).min(strip_w - v_rect_x);
+            if v_rect_w > 0 {
+                draw_label(
+                    &mut bmp,
+                    UiRect::new(v_rect_x, 0, v_rect_w, KILL_STRIP_H),
+                    &key.victim_name,
+                    font,
+                    victim_rgb,
+                    left_mid,
+                    locale,
+                );
+            }
+        }
         let s_rect_x = (content_x + w_v - margin).max(0);
-        let s_rect_w = (w_s + margin * 2 + 4)
-            .min(strip_w - right_pad + margin + 4 - s_rect_x)
-            .max(1)
-            .min(strip_w - s_rect_x);
-        draw_label(
-            &mut bmp,
-            UiRect::new(s_rect_x, 0, s_rect_w, KILL_STRIP_H),
-            suffix,
-            font,
-            TEXT_MUTED,
-            left_mid,
-            locale,
-        );
+        if s_rect_x < strip_w {
+            let avail = strip_w - s_rect_x;
+            let s_rect_w = (w_s + margin * 2 + 4)
+                .min(strip_w - right_pad + margin + 4 - s_rect_x)
+                .clamp(1, avail);
+            draw_label(
+                &mut bmp,
+                UiRect::new(s_rect_x, 0, s_rect_w, KILL_STRIP_H),
+                suffix,
+                font,
+                TEXT_MUTED,
+                left_mid,
+                locale,
+            );
+        }
         (bmp, strip_w)
     }
 }
@@ -2200,5 +2435,175 @@ mod tests {
             state.on_pointer_down(cx, cy, 1280, 720, &stats, 0, false),
             (false, None)
         );
+    }
+
+    #[test]
+    fn rasterize_kill_strip_guards_narrow_viewport_with_long_unit_names() {
+        let font = synthetic_proportional_font();
+        let locale = TextLocale::from_stli_bytes(&[]);
+
+        let long_killer_key = KillStripKey {
+            max_w: 96,
+            killer_name: Some("MMMMMMMMMMMMMMMMMMMMMMMM".to_owned()),
+            killer_color: Some([60, 120, 220]),
+            victim_name: "WWWWWWWWWWWWWWWWWWWWWWWW".to_owned(),
+            victim_color: [220, 60, 60],
+        };
+        let (bmp, strip_w) = rasterize_kill_strip(&long_killer_key, &font, &locale);
+        assert_eq!(strip_w, 96);
+        assert_eq!(bmp.width, 96);
+        assert_eq!(bmp.height, KILL_STRIP_H);
+
+        let long_victim_only_key = KillStripKey {
+            max_w: 96,
+            killer_name: None,
+            killer_color: None,
+            victim_name: "WWWWWWWWWWWWWWWWWWWWWWWW".to_owned(),
+            victim_color: [220, 60, 60],
+        };
+        let (bmp2, strip_w2) = rasterize_kill_strip(&long_victim_only_key, &font, &locale);
+        assert_eq!(strip_w2, 96);
+        assert_eq!(bmp2.width, 96);
+        assert_eq!(bmp2.height, KILL_STRIP_H);
+    }
+
+    #[test]
+    fn frame_dirty_key_matches_unchanged_and_invalidates_on_any_change() {
+        let font = synthetic_proportional_font();
+        let locale = TextLocale::from_stli_bytes(&[]);
+        let status = sample_status(SpectatorPhase::Live, 300);
+        let stats = sample_stats();
+        let mut kill_feed = KillFeedLog::new();
+        kill_feed.record(sample_kill(890, 1, "Thrall"));
+        let active = active_kill_entries(&kill_feed, status.current_tick);
+
+        let key = BroadcastFrameKey::from_inputs(
+            1280,
+            720,
+            true,
+            None,
+            &font,
+            Some(&locale),
+            &status,
+            &stats,
+            &active,
+        );
+        assert!(key.matches(
+            1280,
+            720,
+            true,
+            None,
+            &font,
+            Some(&locale),
+            &status,
+            &stats,
+            &kill_feed,
+        ));
+
+        // Viewport change invalidates.
+        assert!(!key.matches(
+            1920,
+            1080,
+            true,
+            None,
+            &font,
+            Some(&locale),
+            &status,
+            &stats,
+            &kill_feed,
+        ));
+        // Auto-cam toggle invalidates.
+        assert!(!key.matches(
+            1280,
+            720,
+            false,
+            None,
+            &font,
+            Some(&locale),
+            &status,
+            &stats,
+            &kill_feed,
+        ));
+        // Focused team change invalidates.
+        assert!(!key.matches(
+            1280,
+            720,
+            true,
+            Some(0),
+            &font,
+            Some(&locale),
+            &status,
+            &stats,
+            &kill_feed,
+        ));
+        // Tick change invalidates.
+        let mut next_tick = status.clone();
+        next_tick.current_tick += 1;
+        assert!(!key.matches(
+            1280,
+            720,
+            true,
+            None,
+            &font,
+            Some(&locale),
+            &next_tick,
+            &stats,
+            &kill_feed,
+        ));
+        // Phase / server name / delay change invalidates.
+        let mut next_phase = status.clone();
+        next_phase.phase = SpectatorPhase::MatchEnded;
+        assert!(!key.matches(
+            1280,
+            720,
+            true,
+            None,
+            &font,
+            Some(&locale),
+            &next_phase,
+            &stats,
+            &kill_feed,
+        ));
+        let mut next_server = status.clone();
+        next_server.server_name = "Other Server".to_owned();
+        assert!(!key.matches(
+            1280,
+            720,
+            true,
+            None,
+            &font,
+            Some(&locale),
+            &next_server,
+            &stats,
+            &kill_feed,
+        ));
+        // Team stats change invalidates.
+        let mut next_stats = stats.clone();
+        next_stats.teams[0].kills += 1;
+        assert!(!key.matches(
+            1280,
+            720,
+            true,
+            None,
+            &font,
+            Some(&locale),
+            &status,
+            &next_stats,
+            &kill_feed,
+        ));
+        // New kill feed entry invalidates.
+        let mut next_feed = kill_feed.clone();
+        next_feed.record(sample_kill(900, 2, "Myrmidon"));
+        assert!(!key.matches(
+            1280,
+            720,
+            true,
+            None,
+            &font,
+            Some(&locale),
+            &status,
+            &stats,
+            &next_feed,
+        ));
     }
 }

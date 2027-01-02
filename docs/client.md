@@ -403,6 +403,15 @@ without modifying the original game's files:
 - **Quick-launch Spectate (`Spectate...` modal & `mandrake://spectate/`):** opens from the launcher
   footer or Advanced tab, accepting `HOST[:PORT]` (default port `3454`) or
   `mandrake://spectate/<host>[:<port>]` plus an optional spectator password.
+- **TFL Sprite Cache Manager (`tfl_sprite_cache.rs`):** inspects, pre-builds, rebuilds, or clears
+  the RIFE v4.6 TFL locomotion sprite interpolation cache before launching.
+- **Invite URI Scheme Registration (`uri_register.rs`):** per-user registration and status checks for
+  `mandrake://` links in the Advanced tab (Linux `~/.local/share/applications/mandrake-url-handler.desktop`
+  + `xdg-mime`, Windows `HKCU\Software\Classes\mandrake`, macOS `Info.plist` `CFBundleURLTypes`).
+- **Opt-in bug/crash reporting (`bug_report.rs`, `app/report_modal.rs`, client `crash_report/`,
+  `mandrake_common::report`):** captures fatal crashes or manual reports with automatic redaction
+  of usernames, home paths, and IPs, full payload preview, offline bundle export, and optional
+  submission to `mandrake-reports`.
 
 ## Live spectator mode & Broadcast HUD (`spectator/`, `replay_hud/broadcast.rs`)
 
@@ -414,9 +423,9 @@ seamlessly across consecutive matches on the same server.
 - **Live Broadcast HUD (`BroadcastHudRenderer`, `BroadcastHudState`, `BroadcastSessionData`):**
   rendered via `OverlayRenderer` using the game's own fonts (cached per text-key change to stay
   within the 4 ms frame budget), showing:
-  - Bottom broadcast bar with status badge (`LIVE`, `LIVE -Ns DELAY`, `CATCHING UP`, `BUFFERING DELAY`,
-    `WAITING FOR MATCH`, `MATCH ENDED`, `DISCONNECTED`), server name, clickable `AUTO CAM` toggle
-    pill, and `MM:SS` match clock.
+  - Bottom-center broadcast bar with status badge (`LIVE`, `LIVE -Ns DELAY`, `CATCHING UP`,
+    `BUFFERING DELAY`, `WAITING FOR MATCH`, `MATCH ENDED`, `DISCONNECTED`), server name, clickable
+    `AUTO CAM` toggle pill, and `MM:SS` match clock.
   - Team Rosters & Army Strength panel (`[1]`..`[9]`, team color swatches, alive/total counts,
     kills, and losses).
   - Live Kill Feed driven by `AliveUnitTracker` across Myth II, TFL, and Myth III.
@@ -444,15 +453,6 @@ seamlessly across consecutive matches on the same server.
 - **Clean OBS toggles:** `F10` (`toggle_replay_hud`) toggles the Broadcast HUD on/off (default ON
   in spectator mode); `Shift+F10` toggles **Clean OBS Feed** mode, hiding both the Broadcast HUD and
   the game's original HUD bars, minimap, and status bar across Myth II, TFL, and Myth III.
-- **TFL Sprite Cache Manager (`tfl_sprite_cache.rs`):** inspects, pre-builds, rebuilds, or clears
-  the RIFE v4.6 TFL locomotion sprite interpolation cache before launching.
-- **Invite URI Scheme Registration (`uri_register.rs`):** per-user registration and status checks for
-  `mandrake://` links in the Advanced tab (Linux `~/.local/share/applications/mandrake-url-handler.desktop`
-  + `xdg-mime`, Windows `HKCU\Software\Classes\mandrake`, macOS `Info.plist` `CFBundleURLTypes`).
-- **Opt-in bug/crash reporting (`bug_report.rs`, `app/report_modal.rs`, client `crash_report/`,
-  `mandrake_common::report`):** captures fatal crashes or manual reports with automatic redaction
-  of usernames, home paths, and IPs, full payload preview, offline bundle export, and optional
-  submission to `mandrake-reports`.
 
 ## Headless runs
 
