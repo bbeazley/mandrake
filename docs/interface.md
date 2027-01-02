@@ -144,7 +144,7 @@ interface)`. Each dialog comes from these tags:
   and `wheel`.
 - `Control::new` picks a `Behaviour` from the item's four-character type.
 - The control types are: buttons, check boxes and radio buttons (`button.rs`); static text; bitmaps
-  with crossfade; lists (`list.rs`); edit and password fields; the scrolling briefing text
+  with crossfade; lists (`list/{mod,payload,scrollbar,render}.rs`); edit and password fields; the scrolling briefing text
   (`prol.rs`); tabs; the postgame report (`repo.rs`); the carnage graph and tables (`carnage.rs`);
   snapshots; progress bars; the colour picker; the icon pop-up; number fields (`numb.rs`); lobby
   rows; and missing-plugin rows.
@@ -176,7 +176,7 @@ interface)`. Each dialog comes from these tags:
 | `game_options` | Host's game options |
 | `net_postgame` | Network postgame |
 | `end_barrier` | Wait-for-everyone at a network game's end |
-| `metaserver/` | Myth II metaserver screens (`controller::GenericMetaserverController<S>` / `MetaserverUiStyle` parameterized across Myth II, TFL `tfl/metaserver.rs`, and Myth III `m3/metaserver/`, plus `server_select`, `progress` / `prdn`, `room` / `medi`, `password` / `gapd`, `find_player`, `player_info`, `url_prompt` / `meud`) |
+| `metaserver/` | Myth II metaserver screens (`controller::GenericMetaserverController<S>` / `MetaserverUiStyle` parameterized across Myth II, TFL `tfl/metaserver.rs`, and Myth III `m3/metaserver/`, plus `server_select`, `progress` / `prdn`, `room` / `medi` + shared `room_common`, `password` / `gapd`, `find_player`, `player_info`, `url_prompt` / `meud`) |
 
 Some kinds have no dialog: `Playing` without an overlay, `Cutscene` and `Quit`. For these
 `screens::open` returns `None`. `answer_to_unbuilt_screen` in the client answers

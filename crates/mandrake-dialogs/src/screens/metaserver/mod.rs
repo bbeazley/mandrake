@@ -4,6 +4,7 @@ pub mod password;
 pub mod player_info;
 pub mod progress;
 pub mod room;
+pub(crate) mod room_common;
 pub mod server_select;
 pub mod url_prompt;
 

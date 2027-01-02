@@ -1,17 +1,21 @@
+mod payload;
+mod render;
+mod scrollbar;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use mandrake_session::UiKey;
-use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip, text_flags};
+use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor};
 use mandrake_tag::{DialogItem, Rect};
-use mandrake_view::interface_bitmap::{
-    InterfaceArt, blend_level, draw_bitmap_from_sequence, palette_pixel, placement,
-    tile_and_bevel_rectangle,
-};
+use mandrake_view::interface_bitmap::InterfaceArt;
 
-use super::game_list::{self, GameRow};
-use super::lobby_rows::{self, ChatRow, PlayerRow};
-use super::mpll::{self, MissingPluginRow};
+use self::payload::ListPayload;
+pub(in crate::controls) use self::render::{fill_rect, frame_rect, inset};
+use self::scrollbar::BAR_WIDTH;
+use super::game_list;
+use super::lobby_rows;
+use super::mpll;
 use super::{Click, ControlProc, DrawContext, ItemState, Key};
 use crate::resources::{BAIE, Resources};
 
@@ -34,29 +38,11 @@ use list_flags as lf;
 const STRING_ROW_MARGIN: i32 = 0x14;
 const GUTTER_ACROSS: i32 = 1;
 const GUTTER_DOWN: i32 = 2;
-const ARROW_RATE: i32 = 4;
 const PAGE_PART: i32 = 4;
-const BAR_WIDTH: i32 = 16;
-const ARROW_HEIGHT: i32 = 0xe;
-const BAR_SEQUENCE: i32 = 0;
-const TRACK_SEQUENCE: i32 = 4;
-const SIZED_THUMB_FRAMES: i32 = 7;
 const TYPE_AHEAD_TICKS: u64 = 30;
-const COUNTDOWN_TICKS_PER_SECOND: u64 = 30;
-const REFRESH_INTERVAL_TICKS: u64 = 60 * 30;
-const CHAT_ROWS: usize = 0x400;
 const PLUGIN_NAME_BYTES: usize = 31;
 const MARK_OPEN: u8 = 0xc3;
 const MARK_LOCKED: u8 = 0xa5;
-const ORDER_COLORS: [RgbColor; 7] = [
-    [0, 0, 0],
-    [17664, 38144, 58624],
-    [44288, 3584, 58880],
-    [54528, 16384, 25856],
-    [16384, 54528, 20480],
-    [49152, 54528, 16384],
-    [54528, 34048, 16384],
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -115,19 +101,7 @@ pub struct List {
     tracking: Track,
     grab: i32,
     gutters: (i32, i32),
-    carnage: Option<super::carnage::StatsRows>,
-    players: Vec<PlayerRow>,
-    games: Vec<GameRow>,
-    chat: VecDeque<ChatRow>,
-    chat_base: usize,
-    missing: Vec<MissingPluginRow>,
-    missing_plugin_url_click: Option<usize>,
-    sba: Option<Arc<InterfaceArt>>,
-    nepi: Option<Arc<InterfaceArt>>,
-    negi: Option<Arc<InterfaceArt>>,
-    last_countdown_tick: Option<u64>,
-    last_refresh_tick: Option<u64>,
-    refresh_needed: bool,
+    payload: ListPayload,
     last_row: Option<usize>,
     double_click_item: Option<i16>,
     line_height: i32,
@@ -141,40 +115,6 @@ pub struct List {
     typed_tick: u64,
     wants_focus: bool,
     press_request: Option<i16>,
-}
-
-pub(super) fn fill_rect(bitmap: &mut Bitmap32, color: RgbColor, rect: Rect, transparency: u32) {
-    let [r, g, b] = color.map(|v| (v >> 8) as u8);
-    let c = palette_pixel([r, g, b, 0xff]);
-    let level = transparency >> 12 & 0xf;
-    for y in rect.top.max(0)..rect.bottom.min(bitmap.height) {
-        for x in rect.left.max(0)..rect.right.min(bitmap.width) {
-            let v = if level == 0 {
-                c
-            } else {
-                blend_level(bitmap.get(x, y), c, level)
-            };
-            bitmap.set(x, y, v);
-        }
-    }
-}
-
-pub(super) fn frame_rect(bitmap: &mut Bitmap32, color: RgbColor, rect: Rect, transparency: u32) {
-    let (t, l, b, r) = (rect.top, rect.left, rect.bottom - 1, rect.right - 1);
-    let one = |top, left, bottom, right| Rect::new(top, left, bottom, right);
-    fill_rect(bitmap, color, one(t, l, t + 1, r + 1), transparency);
-    fill_rect(bitmap, color, one(t, r, b + 1, r + 1), transparency);
-    fill_rect(bitmap, color, one(b, l, b + 1, r + 1), transparency);
-    fill_rect(bitmap, color, one(t, l, b + 1, l + 1), transparency);
-}
-
-pub(super) const fn inset(r: Rect, across: i32, down: i32) -> Rect {
-    Rect::new(
-        r.top + down,
-        r.left + across,
-        r.bottom - down,
-        r.right - across,
-    )
 }
 
 fn starts_with_fuzzy(name: &[u8], typed: &[u8]) -> bool {
@@ -227,51 +167,66 @@ impl List {
             Kind::Chat => lf::TILED_TRACK,
             Kind::MissingPlugins => lf::FRAME | lf::TILED_TRACK | lf::SELECT_DISABLED,
         };
-        let sba = if kind == Kind::MissingPlugins {
-            res.art(mandrake_common::FourCC(*b"!sba"))
-        } else {
-            None
-        };
-        let negi = if kind == Kind::Games {
-            res.art(mandrake_common::FourCC(*b"negi"))
-        } else {
-            None
-        };
         let family = res.font(0).cloned();
-        let (line_height, gutters) = match kind {
-            Kind::Carnage | Kind::Players | Kind::Buddies | Kind::Order => (0x15, (2, 2)),
-            Kind::Games => (game_list::row_height(negi.as_ref()), (2, 2)),
+        let plain_line_height = family
+            .as_ref()
+            .map_or(0, |f| f.font(font::STYLE_PLAIN).line_height());
+        let (payload, line_height, gutters) = match kind {
+            Kind::Carnage => (ListPayload::Carnage(None), 0x15, (2, 2)),
+            Kind::Players | Kind::Buddies | Kind::Order => (
+                ListPayload::Players {
+                    rows: Vec::new(),
+                    nepi: None,
+                    last_refresh_tick: None,
+                    refresh_needed: false,
+                },
+                0x15,
+                (2, 2),
+            ),
+            Kind::Games => {
+                let negi = res.art(mandrake_common::FourCC(*b"negi"));
+                let height = game_list::row_height(negi.as_ref());
+                (
+                    ListPayload::Games {
+                        rows: Vec::new(),
+                        negi,
+                        last_countdown_tick: None,
+                    },
+                    height,
+                    (2, 2),
+                )
+            }
             Kind::Chat => (
-                family
-                    .as_ref()
-                    .map_or(0, |f| f.font(font::STYLE_PLAIN).line_height())
-                    + 2,
+                ListPayload::Chat {
+                    rows: VecDeque::new(),
+                    base: 0,
+                },
+                plain_line_height + 2,
                 (1, 4),
             ),
-            Kind::MissingPlugins => (mpll::line_height(sba.as_ref()), (2, 2)),
+            Kind::MissingPlugins => {
+                let sba = res.art(mandrake_common::FourCC(*b"!sba"));
+                let height = mpll::line_height(sba.as_ref());
+                (
+                    ListPayload::MissingPlugins {
+                        rows: Vec::new(),
+                        url_click: None,
+                        sba,
+                    },
+                    height,
+                    (2, 2),
+                )
+            }
             _ => (
-                family
-                    .as_ref()
-                    .map_or(0, |f| f.font(font::STYLE_PLAIN).line_height()),
+                ListPayload::None,
+                plain_line_height,
                 (GUTTER_ACROSS, GUTTER_DOWN),
             ),
         };
         Self {
             kind,
             gutters,
-            carnage: None,
-            players: Vec::new(),
-            games: Vec::new(),
-            chat: VecDeque::new(),
-            chat_base: 0,
-            missing: Vec::new(),
-            missing_plugin_url_click: None,
-            sba,
-            nepi: None,
-            negi,
-            last_countdown_tick: None,
-            last_refresh_tick: None,
-            refresh_needed: false,
+            payload,
             bounds: item.rect,
             flags,
             rows: Vec::new(),
@@ -326,7 +281,13 @@ impl List {
         let lh = self.font_line_height();
         self.line_height = match self.kind {
             Kind::Players | Kind::Buddies | Kind::Order => self.player_row_height(),
-            Kind::Games => game_list::row_height_for_font(self.negi.as_ref(), lh),
+            Kind::Games => {
+                let negi = match &self.payload {
+                    ListPayload::Games { negi, .. } => negi.as_ref(),
+                    _ => None,
+                };
+                game_list::row_height_for_font(negi, lh)
+            }
             Kind::Chat => {
                 if lh > 0 {
                     lh + 2
@@ -335,7 +296,13 @@ impl List {
                 }
             }
             Kind::Carnage => 0x15,
-            Kind::MissingPlugins => mpll::line_height(self.sba.as_ref()),
+            Kind::MissingPlugins => {
+                let sba = match &self.payload {
+                    ListPayload::MissingPlugins { sba, .. } => sba.as_ref(),
+                    _ => None,
+                };
+                mpll::line_height(sba)
+            }
             _ => {
                 if lh > 0 {
                     lh
@@ -404,97 +371,6 @@ impl List {
         self.double_click_item = Some(item);
     }
 
-    pub fn set_carnage_rows(&mut self, rows: super::carnage::StatsRows) {
-        self.clear();
-        for index in 0..rows.len() {
-            self.add_row(b"", index as i32, true);
-        }
-        self.carnage = Some(rows);
-    }
-
-    pub fn set_player_rows(&mut self, rows: Vec<PlayerRow>, nepi: Option<Arc<InterfaceArt>>) {
-        let chosen = self.selected_value();
-        let (first, within) = (self.first, self.within);
-        self.line_height = self.player_row_height();
-        self.rows.clear();
-        for row in &rows {
-            self.add_row(&row.name, row.id, !row.dimmed);
-        }
-        self.players = rows;
-        self.nepi = nepi;
-        if let Some(id) = chosen {
-            self.select_value(id);
-        }
-        if first < self.rows.len() {
-            self.first = first;
-            self.within = within;
-        }
-        self.layout();
-    }
-
-    pub fn set_game_rows(
-        &mut self,
-        rows: Vec<GameRow>,
-        negi: Option<Arc<InterfaceArt>>,
-        now_tick: u64,
-    ) {
-        let chosen = self.selected_value();
-        let (first, within) = (self.first, self.within);
-        if let Some(art) = negi {
-            self.negi = Some(art);
-        }
-        self.line_height =
-            game_list::row_height_for_font(self.negi.as_ref(), self.font_line_height());
-        self.rows.clear();
-        for row in &rows {
-            self.add_row(&row.name, row.game_id as i32, true);
-        }
-        self.games = rows;
-        self.last_countdown_tick = Some(now_tick);
-        if let Some(id) = chosen {
-            self.select_value(id);
-        }
-        if first < self.rows.len() {
-            self.first = first;
-            self.within = within;
-        }
-        self.layout();
-    }
-
-    pub fn game_rows(&self) -> &[GameRow] {
-        &self.games
-    }
-
-    pub fn selected_game_id(&self) -> Option<u32> {
-        self.selected_value().map(|v| v as u32)
-    }
-
-    pub fn take_refresh_needed(&mut self) -> bool {
-        std::mem::take(&mut self.refresh_needed)
-    }
-
-    pub fn reset_refresh_timer(&mut self, now_tick: u64) {
-        self.last_refresh_tick = Some(now_tick);
-        self.refresh_needed = false;
-    }
-
-    pub const fn needs_idle_timer(&self) -> bool {
-        matches!(self.kind, Kind::Games | Kind::Buddies | Kind::Order)
-    }
-
-    pub fn set_missing_plugin_rows(&mut self, rows: Vec<MissingPluginRow>) {
-        self.clear();
-        for (index, row) in rows.iter().enumerate() {
-            self.add_row(&row.name, index as i32, true);
-        }
-        self.missing = rows;
-        self.missing_plugin_url_click = None;
-    }
-
-    pub fn take_missing_plugin_url_click(&mut self) -> Option<usize> {
-        self.missing_plugin_url_click.take()
-    }
-
     fn row_at_point(&self, point: (i32, i32)) -> Option<(usize, i32, i32)> {
         let b = self.bounds;
         let bar = Rect::new(b.top, b.right - BAR_WIDTH, b.bottom, b.right);
@@ -513,55 +389,16 @@ impl List {
             .map(|row| (row, y - self.rows[row].top, width - x))
     }
 
-    pub fn player_row(&self, id: i32) -> Option<&PlayerRow> {
-        self.players.iter().find(|p| p.id == id)
-    }
-
     pub fn clear_selection(&mut self) {
         self.rows.iter_mut().for_each(|r| r.selected = false);
     }
 
-    pub fn add_chat(&mut self, name: &[u8], color: RgbColor, text: &[u8]) {
-        self.add_chat_of_kind(0, name, color, text);
-    }
-
-    pub fn add_chat_of_kind(&mut self, kind: i16, name: &[u8], color: RgbColor, text: &[u8]) {
-        let Some(family) = self.family.clone() else {
-            return;
-        };
-        let width = self.bounds.width() - lobby_rows::chat_wrap_margin(&family);
-        for piece in lobby_rows::wrap_chat(&family, &self.locale, text, width) {
-            let value = (self.chat_base + self.chat.len()) as i32;
-            self.chat.push_back(ChatRow {
-                kind,
-                name: name.to_vec(),
-                color,
-                text: piece,
-            });
-            self.add_row(b"", value, true);
-        }
-        let mut trimmed = false;
-        while self.rows.len() > CHAT_ROWS {
-            self.rows.remove(0);
-            trimmed = true;
-        }
-        while self.chat.len() > CHAT_ROWS {
-            self.chat.pop_front();
-            self.chat_base += 1;
-        }
-        if trimmed {
-            self.layout();
-        }
-        let (view, end) = (self.view_height(), self.content_end());
-        if end > view {
-            self.set_scroll(end - view);
-        }
-    }
-
     pub fn clear(&mut self) {
         self.rows.clear();
-        self.chat.clear();
-        self.chat_base = 0;
+        if let ListPayload::Chat { rows, base } = &mut self.payload {
+            rows.clear();
+            *base = 0;
+        }
         self.first = 0;
         self.within = 0;
         self.last_row = None;
@@ -826,115 +663,6 @@ impl List {
         true
     }
 
-    const fn has_bar(&self) -> bool {
-        self.flags & lf::NO_SCROLLBAR == 0
-    }
-
-    const fn bar_rect(&self) -> Rect {
-        let b = self.bounds;
-        Rect::new(b.top, b.right - BAR_WIDTH, b.bottom, b.right)
-    }
-
-    fn sized_thumb(&self) -> bool {
-        self.baie
-            .as_ref()
-            .is_some_and(|a| a.frames(BAR_SEQUENCE) >= SIZED_THUMB_FRAMES)
-    }
-
-    fn thumb_rect(&self, bar: Rect) -> Option<Rect> {
-        let sized = self.sized_thumb();
-        let track = bar.height() - if sized { ARROW_HEIGHT * 2 } else { 0x2a };
-        let (content, view) = (self.content_height(), self.view_height());
-        if content <= view {
-            return None;
-        }
-        let scroll = self.scroll();
-        if sized {
-            let height = (view * track / content).max(ARROW_HEIGHT);
-            let mut at = scroll * track / content;
-            if track < at + height {
-                at = track - height;
-            }
-            let top = at + bar.top + ARROW_HEIGHT;
-            Some(Rect::new(top, bar.left, top + height, bar.right))
-        } else {
-            let at = scroll * track / (content - view) + bar.top;
-            Some(Rect::new(
-                at + ARROW_HEIGHT,
-                bar.left,
-                at + ARROW_HEIGHT * 2,
-                bar.right,
-            ))
-        }
-    }
-
-    fn click_bar(&mut self, point: (i32, i32)) -> bool {
-        if !self.has_bar() || self.flags & lf::SCROLLABLE == 0 {
-            return false;
-        }
-        let (x, y) = point;
-        let bar = self.bar_rect();
-        if !self.rows.is_empty() {
-            if self.tracking == Track::Thumb {
-                self.drag_thumb(bar, y);
-            } else if bar.contains(x, y) {
-                self.press_bar(bar, y);
-                return true;
-            }
-        }
-        !matches!(self.tracking, Track::None | Track::Unselected | Track::Row)
-    }
-
-    fn drag_thumb(&mut self, bar: Rect, y: i32) {
-        let (content, view) = (self.content_height(), self.view_height());
-        let scroll = if self.sized_thumb() {
-            let (low, high) = (bar.top + ARROW_HEIGHT, bar.bottom - ARROW_HEIGHT);
-            if high <= low {
-                return;
-            }
-            let at = (y + self.grab).clamp(low, high);
-            let scroll = (at - low) * content / (high - low);
-            scroll.min(content - view)
-        } else {
-            let (low, high) = (bar.top + 0x15, bar.bottom - 0x15);
-            if high <= low {
-                return;
-            }
-            let at = y.clamp(low, high);
-            (at - low) * (content - view) / (high - low)
-        };
-        self.set_scroll(scroll);
-    }
-
-    fn press_bar(&mut self, bar: Rect, y: i32) {
-        let Some(thumb) = self.thumb_rect(bar) else {
-            return;
-        };
-        let up_arrow_end = bar.top + ARROW_HEIGHT;
-        let down_arrow_top = bar.bottom - ARROW_HEIGHT;
-        let page = self.view_height() / PAGE_PART;
-        let (part, delta) = if y < up_arrow_end {
-            (Track::ArrowUp, -ARROW_RATE)
-        } else if y < thumb.top {
-            (Track::PageUp, -page)
-        } else if y < thumb.bottom {
-            (Track::Thumb, 0)
-        } else if y < down_arrow_top {
-            (Track::PageDown, page)
-        } else {
-            (Track::ArrowDown, ARROW_RATE)
-        };
-        if self.tracking != Track::None && self.tracking != part {
-            return;
-        }
-        self.tracking = part;
-        if part == Track::Thumb {
-            self.grab = thumb.top - y;
-        } else {
-            self.move_by(delta);
-        }
-    }
-
     fn click_rows(&mut self, point: (i32, i32), double: bool) -> bool {
         if self.flags & lf::NO_ROW_CLICKS != 0 {
             return false;
@@ -971,250 +699,6 @@ impl List {
         let again = chosen && double && self.last_row == Some(row);
         self.last_row = Some(row);
         again
-    }
-
-    fn draw_bar(&self, bitmap: &mut Bitmap32, on: bool) {
-        let Some(art) = self.baie.clone() else { return };
-        let bar = self.bar_rect();
-        if self.flags & lf::TILED_TRACK != 0 {
-            let view = if on { 0 } else { 2 };
-            tile_and_bevel_rectangle(bitmap, &art, TRACK_SEQUENCE, view, bar, None, None);
-        }
-        let part = |held: Track| {
-            if !on {
-                2
-            } else {
-                i32::from(self.tracking == held)
-            }
-        };
-        let part_at = |bitmap: &mut Bitmap32, view, frame, rect, flags| {
-            draw_bitmap_from_sequence(bitmap, &art, BAR_SEQUENCE, view, frame, rect, flags, 0, 0);
-        };
-        part_at(bitmap, part(Track::ArrowUp), 0, bar, placement::TOP);
-        part_at(bitmap, part(Track::ArrowDown), 1, bar, placement::BOTTOM);
-        let Some(thumb) = self.thumb_rect(bar) else {
-            return;
-        };
-        let view = part(Track::Thumb);
-        if !self.sized_thumb() {
-            part_at(bitmap, view, 2, thumb, placement::BOTTOM << 1);
-            return;
-        }
-        let height_of = |frame| {
-            art.bitmap(BAR_SEQUENCE, 0, frame % art.frames(BAR_SEQUENCE))
-                .map_or(0, |(b, _)| b.height)
-        };
-        let (cap_top, cap_bottom, centre, tile) =
-            (height_of(3), height_of(4), height_of(5), height_of(6));
-        if thumb.height() > ARROW_HEIGHT && tile > 0 {
-            let x0 = thumb.left.max(0);
-            let x1 = thumb.right.min(bitmap.width);
-            let row_w = (x1 - x0).max(0) as usize;
-            let saved_rows: Vec<i32> = if row_w > 0 {
-                [thumb.top, thumb.bottom - 1]
-                    .into_iter()
-                    .chain(thumb.bottom..(thumb.bottom + tile).min(bitmap.height))
-                    .filter(|&y| y >= 0 && y < bitmap.height)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let mut saved_pixels = Vec::with_capacity(saved_rows.len() * row_w);
-            for &y in &saved_rows {
-                let start = (y * bitmap.width + x0) as usize;
-                saved_pixels.extend_from_slice(&bitmap.pixels[start..start + row_w]);
-            }
-            let mut top = thumb.top;
-            while top < thumb.bottom {
-                let rect = Rect::new(top, thumb.left, top + tile, thumb.right);
-                part_at(bitmap, view, 6, rect, placement::TOP);
-                top += tile;
-            }
-            for (idx, &y) in saved_rows.iter().enumerate() {
-                let start = (y * bitmap.width + x0) as usize;
-                let src = idx * row_w;
-                bitmap.pixels[start..start + row_w]
-                    .copy_from_slice(&saved_pixels[src..src + row_w]);
-            }
-        }
-        let top = thumb.top + (thumb.height() - centre) / 2;
-        let middle = Rect::new(top, thumb.left, top + centre, thumb.right);
-        part_at(bitmap, view, 5, middle, placement::TOP);
-        let upper = Rect::new(thumb.top, thumb.left, thumb.top + cap_top, thumb.right);
-        part_at(bitmap, view, 3, upper, placement::TOP);
-        let lower = Rect::new(
-            thumb.bottom - cap_bottom,
-            thumb.left,
-            thumb.bottom,
-            thumb.right,
-        );
-        part_at(bitmap, view, 4, lower, placement::TOP);
-    }
-
-    fn draw_row(
-        &self,
-        row: &Row,
-        rect: Rect,
-        clip: Rect,
-        enabled: bool,
-        ctx: &DrawContext<'_>,
-        bitmap: &mut Bitmap32,
-    ) {
-        let Some(family) = &self.family else { return };
-        let c = &self.colors;
-        if row.selected && (self.kind != Kind::Games || self.games.is_empty()) {
-            let area = Rect::new(
-                rect.top.max(clip.top),
-                rect.left.max(clip.left),
-                rect.bottom.min(clip.bottom),
-                rect.right.min(clip.right),
-            );
-            fill_rect(bitmap, c[6], area, 0x4000);
-        }
-        let shadow = if row.selected || self.no_shadow {
-            0
-        } else {
-            text_flags::SHADOW
-        };
-        let (color, flags) = match self.kind {
-            Kind::Plain => return,
-            Kind::Players | Kind::Buddies | Kind::Order if self.players.is_empty() => {
-                let color = if row.selected {
-                    c[7]
-                } else if enabled {
-                    c[3]
-                } else {
-                    c[4]
-                };
-                (color, 0)
-            }
-            Kind::Players | Kind::Buddies | Kind::Order | Kind::Chat => {
-                let art = lobby_rows::RowArt {
-                    family,
-                    locale: ctx.res.locale(),
-                    nepi: self.nepi.as_ref(),
-                    name_padding: self.player_name_padding,
-                };
-                let index = usize::try_from(row.value).unwrap_or(usize::MAX);
-                if matches!(self.kind, Kind::Players | Kind::Buddies | Kind::Order) {
-                    if let Some(p) = self.players.iter().find(|p| p.id == row.value) {
-                        lobby_rows::draw_player(p, rect, clip, enabled, &art, bitmap);
-                    }
-                } else if let Some(c) = index
-                    .checked_sub(self.chat_base)
-                    .and_then(|i| self.chat.get(i))
-                {
-                    lobby_rows::draw_chat(c, rect, clip, &art, bitmap);
-                }
-                return;
-            }
-            Kind::Games if self.games.is_empty() => {
-                let color = if row.selected {
-                    c[7]
-                } else if enabled {
-                    c[3]
-                } else {
-                    c[4]
-                };
-                (color, 0)
-            }
-            Kind::Games => {
-                let art = game_list::GameRowArt {
-                    family,
-                    locale: ctx.res.locale(),
-                    negi: self.negi.as_ref(),
-                };
-                if let Some(g) = self.games.iter().find(|g| g.game_id as i32 == row.value) {
-                    game_list::draw_game(g, rect, clip, row.selected, enabled, &art, bitmap);
-                }
-                return;
-            }
-            Kind::MissingPlugins => {
-                let art = mpll::RowArt {
-                    family,
-                    locale: ctx.res.locale(),
-                    sba: self.sba.as_ref(),
-                    baie: self.baie.as_ref(),
-                    colors: &self.colors,
-                };
-                let index = usize::try_from(row.value).unwrap_or(usize::MAX);
-                if let Some(m) = self.missing.get(index) {
-                    mpll::draw_row(m, rect, clip, row.selected, enabled, &art, bitmap);
-                }
-                return;
-            }
-            Kind::Carnage => {
-                if let Some(rows) = &self.carnage {
-                    let index = usize::try_from(row.value).unwrap_or(usize::MAX);
-                    rows.draw_row(index, rect, clip, family, ctx.res.locale(), bitmap);
-                }
-                return;
-            }
-            Kind::Tags => {
-                let color = if row.selected {
-                    c[7]
-                } else if enabled {
-                    c[3]
-                } else {
-                    c[4]
-                };
-                (color, 0)
-            }
-            Kind::Entries => {
-                let color = if row.selected {
-                    c[7]
-                } else if !row.look.listed {
-                    c[5]
-                } else if (100..700).contains(&row.look.order) {
-                    ORDER_COLORS[(row.look.order / 100) as usize]
-                } else {
-                    c[3]
-                };
-                let color = if enabled {
-                    color
-                } else {
-                    color.map(|v| ((u32::from(v) * 0xaaaa) >> 16) as u16)
-                };
-                (color, shadow)
-            }
-            Kind::Plugins => {
-                let color = if !enabled {
-                    c[4]
-                } else if row.selected {
-                    c[7]
-                } else {
-                    c[3]
-                };
-                (color, shadow)
-            }
-            Kind::Strings => {
-                let color = if row.selected {
-                    c[7]
-                } else if enabled {
-                    c[3]
-                } else {
-                    c[4]
-                };
-                let flags = if self.flags & lf::ROW_STYLE != 0 {
-                    text_flags::WRAP
-                } else {
-                    shadow
-                };
-                (color, flags)
-            }
-        };
-        font::draw_string(
-            bitmap,
-            rect,
-            TextClip::Rect(clip),
-            family,
-            font::STYLE_PLAIN,
-            &row.text,
-            color,
-            flags,
-            0,
-            ctx.res.locale(),
-        );
     }
 
     fn find_typed(&mut self, ch: u8, now_tick: u64) -> Option<usize> {
@@ -1261,8 +745,12 @@ impl ControlProc for List {
                     let index = usize::try_from(self.rows[row].value).ok()?;
                     Some((index, down, across))
                 });
-            if let Some(idx) = mpll::click(&mut self.missing, hit, click.held, self.baie.as_ref()) {
-                self.missing_plugin_url_click = Some(idx);
+            if let ListPayload::MissingPlugins {
+                rows, url_click, ..
+            } = &mut self.payload
+                && let Some(idx) = mpll::click(rows, hit, click.held, self.baie.as_ref())
+            {
+                *url_click = Some(idx);
             }
         }
         if !click.held {
@@ -1335,42 +823,7 @@ impl ControlProc for List {
     }
 
     fn idle(&mut self, item: &mut ItemState, now_tick: u64) -> bool {
-        match self.kind {
-            Kind::Games => {
-                let Some(last) = self.last_countdown_tick else {
-                    self.last_countdown_tick = Some(now_tick);
-                    return false;
-                };
-                let delta = now_tick.saturating_sub(last);
-                if delta < COUNTDOWN_TICKS_PER_SECOND {
-                    return false;
-                }
-                let secs = delta / COUNTDOWN_TICKS_PER_SECOND;
-                self.last_countdown_tick = Some(last + secs * COUNTDOWN_TICKS_PER_SECOND);
-                let mut changed = false;
-                for g in &mut self.games {
-                    if g.tick_second(secs as i32) {
-                        changed = true;
-                    }
-                }
-                changed
-            }
-            Kind::Buddies | Kind::Order => {
-                if !item.visible() {
-                    return false;
-                }
-                let Some(last) = self.last_refresh_tick else {
-                    self.last_refresh_tick = Some(now_tick);
-                    return false;
-                };
-                if now_tick.saturating_sub(last) >= REFRESH_INTERVAL_TICKS {
-                    self.last_refresh_tick = Some(now_tick);
-                    self.refresh_needed = true;
-                }
-                false
-            }
-            _ => false,
-        }
+        self.tick_payload(item.visible(), now_tick)
     }
 
     fn wheel(&mut self, item: &mut ItemState, delta: i32) -> bool {
@@ -1383,52 +836,15 @@ impl ControlProc for List {
     }
 
     fn draw(&self, item: &ItemState, ctx: &DrawContext<'_>, bitmap: &mut Bitmap32) {
-        let b = self.bounds;
-        if self.flags & lf::FRAME != 0 {
-            frame_rect(bitmap, [0; 3], b, 0x8000);
-            fill_rect(bitmap, [0; 3], inset(b, 1, 1), 0x5555);
-        }
-        if self.has_bar() {
-            self.draw_bar(bitmap, self.flags & lf::SCROLLABLE != 0);
-        }
-        let view = self.view_height();
-        let scroll = if self.kind == Kind::Chat && self.content_end() < view {
-            self.content_end() - view
-        } else {
-            self.scroll()
-        };
-        let right_cut = if self.has_bar() { BAR_WIDTH } else { 0 };
-        for row in self.rows.iter().filter(|r| r.visible) {
-            if row.top + row.height <= scroll || row.top >= scroll + view {
-                continue;
-            }
-            let (across, down) = self.gutters;
-            let top = b.top + down + row.top - scroll;
-            let rect = Rect::new(
-                top,
-                b.left + across,
-                top + row.height,
-                b.right - across - right_cut,
-            );
-            let clip = Rect::new(
-                top.max(b.top + down),
-                rect.left,
-                (top + row.height).min(b.top + down + view),
-                rect.right,
-            );
-            self.draw_row(row, rect, clip, row.enabled && item.enabled(), ctx, bitmap);
-        }
-        if ctx.focused && self.flags & lf::FOCUS_RING != 0 {
-            let ring = inset(b, -4, -4);
-            frame_rect(bitmap, self.colors[9], ring, 0x8000);
-            frame_rect(bitmap, self.colors[9], inset(ring, 1, 1), 0);
-        }
+        self.draw_list(item, ctx, bitmap);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controls::game_list::GameRow;
+    use crate::controls::lobby_rows::PlayerRow;
     use mandrake_common::FourCC;
 
     fn make_list(kind: &[u8; 4], rect: Rect) -> List {

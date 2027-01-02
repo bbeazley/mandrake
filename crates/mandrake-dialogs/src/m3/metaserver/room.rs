@@ -17,11 +17,21 @@ use crate::core::{Dialog, DialogStack, dialog_flags};
 use crate::m3::net::{style_m3_button_seq, style_m3_edit};
 use crate::m3::{PARCHMENT_INK, PARCHMENT_SELECT_BG, TEXT_COLOR, open_panel, style_static};
 use crate::resources::Resources;
-use crate::screens::metaserver::room::{
-    ChatSyncOp, append_chat_line, game_row_of, non_empty, player_row_of, search_rows_of,
+use crate::screens::metaserver::room_common::{
+    ChatSyncOp, RoomActionButtonIds, RoomActionLabels, RoomCommand, append_chat_line,
+    apply_common_action_buttons, buddy_or_order_double_click, can_join_room_game,
+    dispatch_room_command, game_row_of, non_empty, player_row_of, search_rows_of, send_room_chat,
     sync_chat_lines,
 };
 use crate::screens::metaserver::{INMS, MetaserverFrame, NEGI, NEPI};
+
+const ACTION_BUTTON_IDS: RoomActionButtonIds = RoomActionButtonIds {
+    mute: NEMA_MUTE,
+    stats: NEMA_STATS,
+    find: NEMA_FIND,
+    buddy: NEMA_BUDDY,
+    host_game: NEMA_HOST_GAME,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
@@ -144,10 +154,7 @@ pub struct M3RoomScreen {
     order_enabled: bool,
     last_selected_player: Option<u32>,
     last_selected_game: Option<u32>,
-    mute_label: Vec<u8>,
-    unmute_label: Vec<u8>,
-    buddy_label: Vec<u8>,
-    not_buddy_label: Vec<u8>,
+    labels: RoomActionLabels,
 }
 
 impl M3RoomScreen {
@@ -156,8 +163,63 @@ impl M3RoomScreen {
         res: &mut Resources,
         stack: &mut DialogStack,
     ) -> Option<Self> {
-        let mut nema = open_panel(NEMA, Some(BG_ART), 0, res)?;
         let jtab = res.art(JTAB_ART);
+        Self::open_nema_panel(jtab.clone(), res, stack)?;
+
+        let right_tab = if room.display_room_id().is_some() {
+            RightTab::Room
+        } else {
+            RightTab::World
+        };
+
+        Self::open_tabs(room, right_tab, jtab.clone(), res, stack);
+        Self::open_list_panels(room, right_tab, res, stack);
+
+        let labels = RoomActionLabels::from_indices(
+            res,
+            STRING_MUTE,
+            STRING_UNMUTE,
+            STRING_TAB_BUDDY,
+            STRING_NOT_BUDDY,
+        );
+
+        let mut screen = Self {
+            jtab,
+            nepi: res.art(NEPI),
+            negi: res.art(NEGI),
+            game_types: res.string_list(INNN).to_vec(),
+            rooms_rev: None,
+            active_room_id: None,
+            last_entered_room_id: room.active_room_id,
+            max_players_per_room: 0,
+            players: Vec::new(),
+            players_rev: None,
+            buddies: Vec::new(),
+            buddies_rev: None,
+            order_members: Vec::new(),
+            order_rev: None,
+            games: Vec::new(),
+            games_rev: None,
+            chat_synced: 0,
+            chat_clear_rev: room.chat_clear_rev,
+            active_tab: room.active_tab,
+            right_tab,
+            buddies_enabled: room.buddies_tab_enabled,
+            order_enabled: room.order_tab_enabled,
+            last_selected_player: room.selected_player,
+            last_selected_game: room.selected_game,
+            labels,
+        };
+        screen.sync(room, stack, false, 0);
+        Some(screen)
+    }
+
+    fn open_nema_panel(
+        jtab: Option<Arc<InterfaceArt>>,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<()> {
+        let mut nema = open_panel(NEMA, Some(BG_ART), 0, res)?;
 
         for id in [
             NEMA_LEAVE,
@@ -194,16 +256,19 @@ impl M3RoomScreen {
         nema.set_button_caption(NEMA_STATS, b"Stats");
         nema.set_button_caption(NEMA_FIND, b"Find");
         stack.push(nema);
+        Some(())
+    }
 
+    fn open_tabs(
+        room: &MetaserverRoom,
+        right_tab: RightTab,
+        jtab: Option<Arc<InterfaceArt>>,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) {
         let tab_room = non_empty(res.string_line(INMS, STRING_TAB_ROOM), b"Room");
         let tab_buddy = non_empty(res.string_line(INMS, STRING_TAB_BUDDY), b"Buddy");
         let tab_order = non_empty(res.string_line(INMS, STRING_TAB_ORDER), b"Order");
-
-        let right_tab = if room.display_room_id().is_some() {
-            RightTab::Room
-        } else {
-            RightTab::World
-        };
 
         if let Some(rota) = build_tab_dialog(
             ROTA,
@@ -272,7 +337,7 @@ impl M3RoomScreen {
             NATA,
             NATA_TAB,
             &room_title,
-            jtab.clone(),
+            jtab,
             if right_tab == RightTab::Room {
                 JTAB_TAB_LONG_DOWN
             } else {
@@ -282,7 +347,14 @@ impl M3RoomScreen {
         ) {
             stack.push(nata);
         }
+    }
 
+    fn open_list_panels(
+        room: &MetaserverRoom,
+        right_tab: RightTab,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) {
         if let Some(mut plli) = build_left_list_panel(PLLI, PLLI_LIST, b"PLAYERS", res) {
             plli.set_panel_visible(room.active_tab == RoomTab::Players);
             stack.push(plli);
@@ -322,44 +394,6 @@ impl M3RoomScreen {
             gali.set_panel_visible(right_tab == RightTab::Room);
             stack.push(gali);
         }
-
-        let mute_label = non_empty(res.string_line(INMS, STRING_MUTE), b"Mute");
-        let unmute_label = non_empty(res.string_line(INMS, STRING_UNMUTE), b"Unmute");
-        let buddy_label = non_empty(res.string_line(INMS, STRING_TAB_BUDDY), b"Buddy");
-        let not_buddy_label = non_empty(res.string_line(INMS, STRING_NOT_BUDDY), b"Not Buddy");
-
-        let mut screen = Self {
-            jtab,
-            nepi: res.art(NEPI),
-            negi: res.art(NEGI),
-            game_types: res.string_list(INNN).to_vec(),
-            rooms_rev: None,
-            active_room_id: None,
-            last_entered_room_id: room.active_room_id,
-            max_players_per_room: 0,
-            players: Vec::new(),
-            players_rev: None,
-            buddies: Vec::new(),
-            buddies_rev: None,
-            order_members: Vec::new(),
-            order_rev: None,
-            games: Vec::new(),
-            games_rev: None,
-            chat_synced: 0,
-            chat_clear_rev: room.chat_clear_rev,
-            active_tab: room.active_tab,
-            right_tab,
-            buddies_enabled: room.buddies_tab_enabled,
-            order_enabled: room.order_tab_enabled,
-            last_selected_player: room.selected_player,
-            last_selected_game: room.selected_game,
-            mute_label,
-            unmute_label,
-            buddy_label,
-            not_buddy_label,
-        };
-        screen.sync(room, stack, false, 0);
-        Some(screen)
     }
 
     pub fn sync_background(
@@ -466,64 +500,78 @@ impl M3RoomScreen {
             nema.set_button_caption_if_changed(NEMA_HOST_GAME, host_caption);
         }
 
+        self.sync_rooms(room, stack);
+        self.sync_tabs(room, stack, now_tick);
+        self.sync_lists(room, stack, now_tick);
+        self.sync_chat(room, stack);
+        self.update_action_buttons(room, stack);
+    }
+
+    fn sync_rooms(&mut self, room: &MetaserverRoom, stack: &mut DialogStack) {
         let display_room_id = room.display_room_id();
-        if self.rooms_rev != Some(room.rooms_rev)
-            || display_room_id != self.active_room_id
-            || room.max_players_per_room != self.max_players_per_room
+        if self.rooms_rev == Some(room.rooms_rev)
+            && display_room_id == self.active_room_id
+            && room.max_players_per_room == self.max_players_per_room
         {
-            if let Some(nata) = stack.find_mut(NATA) {
-                let caption = room
-                    .active_room()
-                    .map_or_else(|| b"Room".to_vec(), |r| r.name.0.clone());
-                nata.set_button_caption_if_changed(NATA_TAB, &caption);
-            }
-            if let Some(roli) = stack.find_mut(ROLI) {
-                let prev_sel = roli.selected_list_value(ROLI_LIST);
-                if let Some(list) = roli.list_mut(ROLI_LIST) {
-                    list.clear();
-                    for entry in &room.rooms {
-                        let is_current = Some(entry.info.room_id) == display_room_id;
-                        let text = format_room_row(entry, room.max_players_per_room, is_current);
-                        let enabled = !entry.is_full && !entry.is_locked;
-                        list.add_row(&text, i32::from(entry.info.room_id), enabled);
-                    }
-                    if let Some(sel) = prev_sel {
-                        list.select_value(sel);
-                    } else if let Some(active) = display_room_id {
-                        list.select_value(i32::from(active));
-                    }
-                }
-                if let Some(c) = roli.control_mut(ROLI_LIST) {
-                    c.item.dirty = true;
-                }
-            }
-            self.active_room_id = display_room_id;
-            self.max_players_per_room = room.max_players_per_room;
-            self.rooms_rev = Some(room.rooms_rev);
+            return;
         }
-
-        if self.buddies_enabled != room.buddies_tab_enabled
-            || self.order_enabled != room.order_tab_enabled
-            || self.active_tab != room.active_tab
-        {
-            let tab_changed = self.active_tab != room.active_tab;
-            self.buddies_enabled = room.buddies_tab_enabled;
-            self.order_enabled = room.order_tab_enabled;
-            self.active_tab = room.active_tab;
-            self.apply_left_tabs(room, stack);
-            if tab_changed {
-                if room.active_tab == RoomTab::Buddies
-                    && let Some(list) = stack.find_mut(PBLI).and_then(|d| d.list_mut(PBLI_LIST))
-                {
-                    list.reset_refresh_timer(now_tick);
-                } else if room.active_tab == RoomTab::Order
-                    && let Some(list) = stack.find_mut(POLI).and_then(|d| d.list_mut(POLI_LIST))
-                {
-                    list.reset_refresh_timer(now_tick);
+        if let Some(nata) = stack.find_mut(NATA) {
+            let caption = room
+                .active_room()
+                .map_or_else(|| b"Room".to_vec(), |r| r.name.0.clone());
+            nata.set_button_caption_if_changed(NATA_TAB, &caption);
+        }
+        if let Some(roli) = stack.find_mut(ROLI) {
+            let prev_sel = roli.selected_list_value(ROLI_LIST);
+            if let Some(list) = roli.list_mut(ROLI_LIST) {
+                list.clear();
+                for entry in &room.rooms {
+                    let is_current = Some(entry.info.room_id) == display_room_id;
+                    let text = format_room_row(entry, room.max_players_per_room, is_current);
+                    let enabled = !entry.is_full && !entry.is_locked;
+                    list.add_row(&text, i32::from(entry.info.room_id), enabled);
                 }
+                if let Some(sel) = prev_sel {
+                    list.select_value(sel);
+                } else if let Some(active) = display_room_id {
+                    list.select_value(i32::from(active));
+                }
+            }
+            if let Some(c) = roli.control_mut(ROLI_LIST) {
+                c.item.dirty = true;
             }
         }
+        self.active_room_id = display_room_id;
+        self.max_players_per_room = room.max_players_per_room;
+        self.rooms_rev = Some(room.rooms_rev);
+    }
 
+    fn sync_tabs(&mut self, room: &MetaserverRoom, stack: &mut DialogStack, now_tick: u64) {
+        if self.buddies_enabled == room.buddies_tab_enabled
+            && self.order_enabled == room.order_tab_enabled
+            && self.active_tab == room.active_tab
+        {
+            return;
+        }
+        let tab_changed = self.active_tab != room.active_tab;
+        self.buddies_enabled = room.buddies_tab_enabled;
+        self.order_enabled = room.order_tab_enabled;
+        self.active_tab = room.active_tab;
+        self.apply_left_tabs(room, stack);
+        if tab_changed {
+            if room.active_tab == RoomTab::Buddies
+                && let Some(list) = stack.find_mut(PBLI).and_then(|d| d.list_mut(PBLI_LIST))
+            {
+                list.reset_refresh_timer(now_tick);
+            } else if room.active_tab == RoomTab::Order
+                && let Some(list) = stack.find_mut(POLI).and_then(|d| d.list_mut(POLI_LIST))
+            {
+                list.reset_refresh_timer(now_tick);
+            }
+        }
+    }
+
+    fn sync_lists(&mut self, room: &MetaserverRoom, stack: &mut DialogStack, now_tick: u64) {
         if self.players_rev != Some(room.players_rev) {
             let player_rows: Vec<PlayerRow> = room.players.iter().map(player_row_of).collect();
             if player_rows != self.players {
@@ -603,7 +651,9 @@ impl M3RoomScreen {
             }
             self.games_rev = Some(room.games_rev);
         }
+    }
 
+    fn sync_chat(&mut self, room: &MetaserverRoom, stack: &mut DialogStack) {
         if let Some(nema) = stack.find_mut(NEMA) {
             let chat_dirty = sync_chat_lines(
                 &mut self.chat_synced,
@@ -622,8 +672,6 @@ impl M3RoomScreen {
                 c.item.dirty = true;
             }
         }
-
-        self.update_action_buttons(room, stack);
     }
 
     const fn active_left_panel(&self) -> (FourCC, i16) {
@@ -659,7 +707,6 @@ impl M3RoomScreen {
 
     fn update_action_buttons(&self, room: &MetaserverRoom, stack: &mut DialogStack) {
         let sel_player = self.selected_player_id(stack);
-        let is_other = sel_player.is_some_and(|id| id != 0 && id != room.user_id);
         let sel_game = Self::selected_game_id(stack);
         let sel_room = Self::selected_room_id(stack);
 
@@ -667,36 +714,7 @@ impl M3RoomScreen {
             return;
         };
 
-        nema.set_enabled_if(NEMA_MUTE, is_other);
-        let gagged = sel_player.is_some_and(|id| room.is_gagged(id));
-        nema.set_button_caption_if_changed(
-            NEMA_MUTE,
-            if gagged {
-                &self.unmute_label
-            } else {
-                &self.mute_label
-            },
-        );
-
-        let can_stats = sel_player.is_some() || (!room.is_guest && room.user_id != 0);
-        nema.set_enabled_if(NEMA_STATS, can_stats);
-        nema.set_enabled_if(NEMA_FIND, room.connected);
-
-        nema.set_enabled_if(NEMA_BUDDY, is_other && !room.is_guest);
-        let is_buddy = sel_player.is_some_and(|id| room.is_buddy(id));
-        nema.set_button_caption_if_changed(
-            NEMA_BUDDY,
-            if is_buddy {
-                &self.not_buddy_label
-            } else {
-                &self.buddy_label
-            },
-        );
-
-        nema.set_enabled_if(
-            NEMA_HOST_GAME,
-            room.connected && room.pending_room_id.is_none(),
-        );
+        apply_common_action_buttons(nema, ACTION_BUTTON_IDS, &self.labels, room, sel_player);
 
         match self.right_tab {
             RightTab::World => {
@@ -711,286 +729,212 @@ impl M3RoomScreen {
             }
             RightTab::Room => {
                 nema.set_button_caption_if_changed(NEMA_ENTER_OR_JOIN, b"Join Game");
-                let can_join = sel_game.is_some_and(|id| Self::can_join_game(room, id));
+                let can_join = sel_game.is_some_and(|id| can_join_room_game(room, id, false));
                 nema.set_enabled_if(NEMA_ENTER_OR_JOIN, can_join);
             }
         }
     }
 
-    fn can_join_game(room: &MetaserverRoom, gid: u32) -> bool {
-        room.game(gid).is_some_and(|g| {
-            g.incompatible.is_none() && !g.is_closed && (!g.in_progress || g.allows_midgame)
-        })
-    }
-
     pub fn frame(&mut self, room: &MetaserverRoom, frame: &mut MetaserverFrame<'_>) {
         self.sync(room, frame.stack, frame.input.shift_held, frame.now_tick);
 
+        let sel_game = self.poll_refresh_and_selection(
+            frame.stack,
+            frame.input.now_ms,
+            &mut frame.out.metaserver_actions,
+        );
+        self.handle_double_clicks(room, frame.stack, &mut frame.out.metaserver_actions);
+
+        for hit in frame.hits {
+            self.handle_hit(
+                hit.dialog,
+                hit.item,
+                room,
+                sel_game,
+                frame.stack,
+                frame.host_game_name,
+                frame.host_port,
+                frame.input.shift_held,
+                &mut frame.out.metaserver_actions,
+            );
+        }
+    }
+
+    fn poll_refresh_and_selection(
+        &mut self,
+        stack: &mut DialogStack,
+        now_ms: u64,
+        out: &mut Vec<MetaserverAction>,
+    ) -> Option<u32> {
         if self.active_tab != RoomTab::Players {
             let (dlg_id, list_id) = self.active_left_panel();
-            let refresh_due = frame
-                .stack
+            let refresh_due = stack
                 .find_mut(dlg_id)
                 .and_then(|d| d.list_mut(list_id))
                 .is_some_and(|l| l.take_refresh_needed());
             if refresh_due {
-                frame
-                    .out
-                    .metaserver_actions
-                    .push(MetaserverAction::RefreshTab {
-                        now_ms: frame.input.now_ms,
-                    });
+                out.push(MetaserverAction::RefreshTab { now_ms });
             }
         }
 
         if self.active_tab == RoomTab::Players {
-            let sel_player = self.selected_player_id(frame.stack);
+            let sel_player = self.selected_player_id(stack);
             if sel_player != self.last_selected_player {
                 self.last_selected_player = sel_player;
-                frame
-                    .out
-                    .metaserver_actions
-                    .push(MetaserverAction::SelectPlayer(sel_player));
+                out.push(MetaserverAction::SelectPlayer(sel_player));
             }
         }
 
-        let sel_game = Self::selected_game_id(frame.stack);
+        let sel_game = Self::selected_game_id(stack);
         if sel_game != self.last_selected_game {
             self.last_selected_game = sel_game;
-            frame
-                .out
-                .metaserver_actions
-                .push(MetaserverAction::SelectGame(sel_game));
+            out.push(MetaserverAction::SelectGame(sel_game));
         }
+        sel_game
+    }
 
-        // Double-click handling across separate panel dialogs.
-        if let Some(plli) = frame.stack.find_mut(PLLI)
+    fn handle_double_clicks(
+        &mut self,
+        room: &MetaserverRoom,
+        stack: &mut DialogStack,
+        out: &mut Vec<MetaserverAction>,
+    ) {
+        if let Some(plli) = stack.find_mut(PLLI)
             && plli.take_double_clicked_item() == Some(PLLI_LIST)
             && let Some(pid) = plli.selected_list_value(PLLI_LIST).map(|v| v as u32)
         {
-            frame
-                .out
-                .metaserver_actions
-                .push(MetaserverAction::OpenPlayerInfo(pid));
+            out.push(MetaserverAction::OpenPlayerInfo(pid));
         }
         for (dlg_id, list_id, results) in [
             (PBLI, PBLI_LIST, &room.buddy_results),
             (POLI, POLI_LIST, &room.order_results),
         ] {
-            if let Some(dlg) = frame.stack.find_mut(dlg_id)
+            if let Some(dlg) = stack.find_mut(dlg_id)
                 && dlg.take_double_clicked_item() == Some(list_id)
                 && let Some(pid) = dlg.selected_list_value(list_id).map(|v| v as u32)
-                && let Some(entry) = results.iter().find(|r| r.player_id == pid)
             {
-                if Some(entry.room_id) != room.active_room_id {
-                    frame
-                        .out
-                        .metaserver_actions
-                        .push(MetaserverAction::GoToPlayer {
-                            player_id: entry.player_id,
-                            room_id: entry.room_id,
-                        });
-                } else {
-                    frame
-                        .out
-                        .metaserver_actions
-                        .push(MetaserverAction::OpenPlayerInfo(entry.player_id));
-                }
+                buddy_or_order_double_click(pid, results, room, out);
             }
         }
-        if let Some(roli) = frame.stack.find_mut(ROLI)
+        if let Some(roli) = stack.find_mut(ROLI)
             && roli.take_double_clicked_item() == Some(ROLI_LIST)
             && let Some(room_id) = roli.selected_list_value(ROLI_LIST).map(|v| v as i16)
         {
             if Some(room_id) != room.display_room_id() {
-                frame
-                    .out
-                    .metaserver_actions
-                    .push(MetaserverAction::SwitchRoom(room_id));
+                out.push(MetaserverAction::SwitchRoom(room_id));
             } else {
                 self.right_tab = RightTab::Room;
-                self.apply_right_tabs(frame.stack);
+                self.apply_right_tabs(stack);
             }
         }
-        if let Some(gali) = frame.stack.find_mut(GALI)
+        if let Some(gali) = stack.find_mut(GALI)
             && gali.take_double_clicked_item() == Some(GALI_LIST)
             && let Some(gid) = gali
                 .control(GALI_LIST)
                 .and_then(|c| c.list())
                 .and_then(|l| l.selected_game_id())
-            && Self::can_join_game(room, gid)
+            && can_join_room_game(room, gid, false)
         {
-            frame
-                .out
-                .metaserver_actions
-                .push(MetaserverAction::JoinGame(gid));
+            out.push(MetaserverAction::JoinGame(gid));
         }
+    }
 
-        let hits: Vec<(FourCC, i16)> = frame.hits.iter().map(|h| (h.dialog, h.item)).collect();
-        for (dlg, item) in hits {
-            match (dlg, item) {
-                (ROTA, ROTA_TAB) if self.active_tab != RoomTab::Players => {
-                    frame
-                        .out
-                        .metaserver_actions
-                        .push(MetaserverAction::SelectTab(RoomTab::Players));
-                }
-                (BUTA, BUTA_TAB)
-                    if room.buddies_tab_enabled && self.active_tab != RoomTab::Buddies =>
-                {
-                    frame
-                        .out
-                        .metaserver_actions
-                        .push(MetaserverAction::SelectTab(RoomTab::Buddies));
-                }
-                (ORTA, ORTA_TAB) if room.order_tab_enabled && self.active_tab != RoomTab::Order => {
-                    frame
-                        .out
-                        .metaserver_actions
-                        .push(MetaserverAction::SelectTab(RoomTab::Order));
-                }
-                (LOTA, LOTA_TAB) if self.right_tab != RightTab::World => {
-                    self.right_tab = RightTab::World;
-                    self.apply_right_tabs(frame.stack);
-                    self.update_action_buttons(room, frame.stack);
-                }
-                (NATA, NATA_TAB) if self.right_tab != RightTab::Room => {
-                    self.right_tab = RightTab::Room;
-                    self.apply_right_tabs(frame.stack);
-                    self.update_action_buttons(room, frame.stack);
-                }
-                (NEMA, NEMA_SEND) => {
-                    let typed = frame
-                        .stack
-                        .find_mut(NEMA)
-                        .map(|nema| {
-                            let s = nema.edit_text_slice(NEMA_CHAT_EDIT).to_vec();
-                            if !s.is_empty() {
-                                nema.set_edit_text(NEMA_CHAT_EDIT, b"");
-                            }
-                            s
-                        })
-                        .unwrap_or_default();
-                    if !typed.is_empty() {
-                        if typed.starts_with(b".") {
-                            frame
-                                .out
-                                .metaserver_actions
-                                .push(MetaserverAction::SendChat(Text(typed)));
-                        } else if self.active_tab == RoomTab::Players
-                            && let Some(target_id) = self
-                                .selected_player_id(frame.stack)
-                                .filter(|&id| id != 0 && id != room.user_id)
-                        {
-                            frame
-                                .out
-                                .metaserver_actions
-                                .push(MetaserverAction::SendWhisper {
-                                    target_id,
-                                    text: Text(typed),
-                                });
-                        } else {
-                            frame
-                                .out
-                                .metaserver_actions
-                                .push(MetaserverAction::SendChat(Text(typed)));
-                        }
-                    }
-                }
-                (NEMA, NEMA_LEAVE) => {
-                    frame
-                        .out
-                        .metaserver_actions
-                        .push(MetaserverAction::Disconnect);
-                }
-                (NEMA, NEMA_MUTE) => {
-                    if let Some(pid) = self
-                        .selected_player_id(frame.stack)
-                        .filter(|&id| id != 0 && id != room.user_id)
-                    {
-                        frame
-                            .out
-                            .metaserver_actions
-                            .push(MetaserverAction::ToggleGag(pid));
-                    }
-                }
-                (NEMA, NEMA_STATS) => {
-                    let target = self
-                        .selected_player_id(frame.stack)
-                        .or_else(|| (!room.is_guest && room.user_id != 0).then_some(room.user_id));
-                    if let Some(pid) = target {
-                        frame
-                            .out
-                            .metaserver_actions
-                            .push(MetaserverAction::OpenPlayerInfo(pid));
-                    }
-                }
-                (NEMA, NEMA_FIND) => {
-                    frame
-                        .out
-                        .metaserver_actions
-                        .push(MetaserverAction::OpenFindPlayer);
-                }
-                (NEMA, NEMA_BUDDY) => {
-                    if let Some(pid) = self
-                        .selected_player_id(frame.stack)
-                        .filter(|&id| id != 0 && id != room.user_id)
-                    {
-                        let action = if room.is_buddy(pid) {
-                            MetaserverAction::RemoveBuddy(pid)
-                        } else {
-                            MetaserverAction::AddBuddy(pid)
-                        };
-                        frame.out.metaserver_actions.push(action);
-                    }
-                }
-                (NEMA, NEMA_HOST_GAME) => {
-                    let name = if frame.host_game_name.0.is_empty() {
-                        b"Metaserver Game".to_vec()
-                    } else {
-                        frame.host_game_name.0.clone()
-                    };
-                    frame
-                        .out
-                        .metaserver_actions
-                        .push(MetaserverAction::HostGame {
-                            name: Text(name),
-                            password: Text::default(),
-                            port: frame.host_port,
-                            autohost: frame.input.shift_held,
-                        });
-                }
-                (NEMA, NEMA_ENTER_OR_JOIN) => match self.right_tab {
-                    RightTab::World => {
-                        if let Some(room_id) = Self::selected_room_id(frame.stack) {
-                            if Some(room_id) != room.display_room_id() {
-                                frame
-                                    .out
-                                    .metaserver_actions
-                                    .push(MetaserverAction::SwitchRoom(room_id));
-                            } else {
-                                self.right_tab = RightTab::Room;
-                                self.apply_right_tabs(frame.stack);
-                                self.update_action_buttons(room, frame.stack);
-                            }
-                        }
-                    }
-                    RightTab::Room => {
-                        if let Some(gid) = sel_game {
-                            frame
-                                .out
-                                .metaserver_actions
-                                .push(MetaserverAction::JoinGame(gid));
-                        } else {
-                            frame
-                                .out
-                                .metaserver_actions
-                                .push(MetaserverAction::JoinSelectedGame);
-                        }
-                    }
-                },
-                _ => {}
+    #[allow(clippy::too_many_arguments)]
+    fn handle_hit(
+        &mut self,
+        dlg: FourCC,
+        item: i16,
+        room: &MetaserverRoom,
+        sel_game: Option<u32>,
+        stack: &mut DialogStack,
+        host_game_name: &Text,
+        host_port: u16,
+        shift_held: bool,
+        out: &mut Vec<MetaserverAction>,
+    ) {
+        match (dlg, item) {
+            (ROTA, ROTA_TAB) if self.active_tab != RoomTab::Players => {
+                out.push(MetaserverAction::SelectTab(RoomTab::Players));
             }
+            (BUTA, BUTA_TAB) if room.buddies_tab_enabled && self.active_tab != RoomTab::Buddies => {
+                out.push(MetaserverAction::SelectTab(RoomTab::Buddies));
+            }
+            (ORTA, ORTA_TAB) if room.order_tab_enabled && self.active_tab != RoomTab::Order => {
+                out.push(MetaserverAction::SelectTab(RoomTab::Order));
+            }
+            (LOTA, LOTA_TAB) if self.right_tab != RightTab::World => {
+                self.right_tab = RightTab::World;
+                self.apply_right_tabs(stack);
+                self.update_action_buttons(room, stack);
+            }
+            (NATA, NATA_TAB) if self.right_tab != RightTab::Room => {
+                self.right_tab = RightTab::Room;
+                self.apply_right_tabs(stack);
+                self.update_action_buttons(room, stack);
+            }
+            (NEMA, NEMA_SEND) => {
+                let typed = stack
+                    .find_mut(NEMA)
+                    .map(|nema| {
+                        let s = nema.edit_text_slice(NEMA_CHAT_EDIT).to_vec();
+                        if !s.is_empty() {
+                            nema.set_edit_text(NEMA_CHAT_EDIT, b"");
+                        }
+                        s
+                    })
+                    .unwrap_or_default();
+                let selected_player = self.selected_player_id(stack);
+                send_room_chat(typed, self.active_tab, selected_player, room, out);
+            }
+            (
+                NEMA,
+                NEMA_LEAVE | NEMA_MUTE | NEMA_STATS | NEMA_FIND | NEMA_BUDDY | NEMA_HOST_GAME,
+            ) => {
+                let cmd = match item {
+                    NEMA_LEAVE => RoomCommand::Leave,
+                    NEMA_MUTE => RoomCommand::Mute,
+                    NEMA_STATS => RoomCommand::Stats,
+                    NEMA_FIND => RoomCommand::Find,
+                    NEMA_BUDDY => RoomCommand::Buddy,
+                    _ => RoomCommand::HostGame,
+                };
+                dispatch_room_command(
+                    cmd,
+                    room,
+                    self.selected_player_id(stack),
+                    sel_game,
+                    host_game_name,
+                    host_port,
+                    shift_held,
+                    out,
+                );
+            }
+            (NEMA, NEMA_ENTER_OR_JOIN) => match self.right_tab {
+                RightTab::World => {
+                    if let Some(room_id) = Self::selected_room_id(stack) {
+                        if Some(room_id) != room.display_room_id() {
+                            out.push(MetaserverAction::SwitchRoom(room_id));
+                        } else {
+                            self.right_tab = RightTab::Room;
+                            self.apply_right_tabs(stack);
+                            self.update_action_buttons(room, stack);
+                        }
+                    }
+                }
+                RightTab::Room => {
+                    dispatch_room_command(
+                        RoomCommand::Join,
+                        room,
+                        self.selected_player_id(stack),
+                        sel_game,
+                        host_game_name,
+                        host_port,
+                        shift_held,
+                        out,
+                    );
+                }
+            },
+            _ => {}
         }
     }
 }
