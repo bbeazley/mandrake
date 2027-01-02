@@ -4,6 +4,7 @@ pub mod billboard;
 pub mod camera;
 pub mod canvas_fit;
 pub mod connector;
+pub mod director;
 pub mod interface_bitmap;
 pub mod interface_picture;
 pub mod landscape;

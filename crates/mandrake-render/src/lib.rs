@@ -1,5 +1,7 @@
 use mandrake_view::{camera, landscape, media, model_surfaces};
 
+pub use mandrake_view::director;
+
 pub mod billboard;
 pub mod detail;
 pub mod fire;
