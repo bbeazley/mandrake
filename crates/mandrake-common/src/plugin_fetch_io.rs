@@ -27,6 +27,7 @@ pub const PLUGIN_REGISTRY_SIDECAR_NAMES: &[&str] = &[
 pub struct FetchUrlPolicy {
     pub allowed_hosts: Vec<String>,
     pub allow_insecure_loopback_http: bool,
+    pub allow_external_redirects: bool,
 }
 
 impl FetchUrlPolicy {
@@ -34,6 +35,7 @@ impl FetchUrlPolicy {
         Self {
             allowed_hosts,
             allow_insecure_loopback_http: false,
+            allow_external_redirects: false,
         }
     }
 
@@ -41,7 +43,13 @@ impl FetchUrlPolicy {
         Self {
             allowed_hosts,
             allow_insecure_loopback_http: true,
+            allow_external_redirects: false,
         }
+    }
+
+    pub fn with_external_redirects(mut self, allow: bool) -> Self {
+        self.allow_external_redirects = allow;
+        self
     }
 
     pub fn validate_url(&self, url: &str) -> Result<ParsedUrl, String> {
@@ -50,8 +58,12 @@ impl FetchUrlPolicy {
     }
 
     pub fn validate_redirect_url(&self, url: &str) -> Result<ParsedUrl, String> {
-        validate_redirect_target_url(url, self.allow_insecure_loopback_http)
-            .map_err(|e| e.to_string())
+        if self.allow_external_redirects {
+            validate_redirect_target_url(url, self.allow_insecure_loopback_http)
+                .map_err(|e| e.to_string())
+        } else {
+            self.validate_url(url)
+        }
     }
 }
 
@@ -533,11 +545,30 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn redirects_allow_https_cdn_from_allowlisted_origin_but_block_downgrade_and_ssrf() {
-        let policy = FetchUrlPolicy::production(vec!["tain.totalcodex.net".to_owned()]);
-
-        // Allowlisted origin redirecting to external HTTPS object storage succeeds.
+    fn redirects_enforce_allowlist_by_default_and_allow_https_cdn_when_opted_in() {
+        let strict_policy = FetchUrlPolicy::production(vec!["tain.totalcodex.net".to_owned()]);
         let r2_url = "https://699e794559d0126e4c3e6ddd90576150.r2.cloudflarestorage.com/tain-storage/files/HM_RM05.zip";
+
+        let err_external = http_get_with_validated_redirects(
+            "https://tain.totalcodex.net/items/download/heroes-and-madmen-remix-v05",
+            &strict_policy,
+            |_| -> Result<(HttpResponseHead, ()), String> {
+                Ok((
+                    HttpResponseHead {
+                        status: 302,
+                        location: Some(r2_url.to_owned()),
+                        content_length: None,
+                    },
+                    (),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(err_external.contains("allowed_hosts"), "{err_external}");
+
+        let policy = strict_policy.with_external_redirects(true);
+
+        // Allowlisted origin redirecting to external HTTPS object storage succeeds when opted in.
         let (final_url, _head, body) = http_get_with_validated_redirects(
             "https://tain.totalcodex.net/items/download/heroes-and-madmen-remix-v05",
             &policy,
@@ -563,7 +594,7 @@ mod tests {
                 }
             },
         )
-        .expect("HTTPS redirect from allowlisted origin should succeed");
+        .expect("HTTPS redirect from allowlisted origin should succeed when opted in");
         assert_eq!(final_url, r2_url);
         assert_eq!(body, b"zip!");
 

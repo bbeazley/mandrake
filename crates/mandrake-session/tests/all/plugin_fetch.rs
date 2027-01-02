@@ -694,3 +694,144 @@ fn mac_roman_plugin_names_and_saturating_download_totals_do_not_corrupt_or_overf
     };
     assert_eq!(*total_bytes, u64::MAX);
 }
+
+#[test]
+fn confirm_message_surfaces_unhashed_direct_download_and_unknown_size() {
+    let msg = mandrake_session::plugin_fetch::format_confirm_message(
+        &[PluginFetchConfirmItem {
+            plugin_name: "Heroes Remix".to_owned(),
+            plugin_checksum: 0xCAFE_BABE,
+            source_url: "https://tain.totalcodex.net/items/download/heroes-remix".to_owned(),
+            sha256: String::new(),
+            size_bytes: 0,
+            archive_kind: mandrake_common::plugin_registry::ArchiveKind::Zip,
+            checksum_mismatch_warning: None,
+            target_filename: "Heroes Remix".to_owned(),
+        }],
+        &[],
+    )
+    .to_plain_utf8();
+    assert!(msg.contains("size unknown"), "{msg}");
+    assert!(msg.contains("0xcafebabe"), "{msg}");
+    assert!(msg.contains("unhashed direct download"), "{msg}");
+}
+
+#[test]
+fn lobby_server_download_is_not_bypassed_for_mixed_plugins_and_falls_back_when_tain_fails() {
+    let setup_lobby = |plugins: Vec<WirePlugin>| -> Session {
+        let mut s = Session::new(catalog(), Progress::default());
+        s.set_plugin_auto_fetch(true);
+        s.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+            settings: NetSettings::default(),
+            plugins: Vec::new(),
+            foundation_checksum: 0,
+            allow_downloads: true,
+            server: None,
+        }))));
+        s.act(Action::Multiplayer);
+        s.act(Action::ChooseOther);
+        s.act(Action::Ok);
+        s.act(Action::JoinByAddress {
+            address: text("127.0.0.1:3453"),
+            password: Text::default(),
+        });
+        s.take_requests();
+
+        let mut desc = host_description(&text("Host"), &text("Game"), 0);
+        desc.plugins = PluginList(plugins);
+        s.game_event(GameEvent::Net(NetEvent::Joined { id: 2 }));
+        s.game_event(GameEvent::Net(NetEvent::DownloadsFrom(text(
+            "https://downloads.example.com/plugins/",
+        ))));
+        let mut host = PlayerData::new(b"Host", b"HostTeam", [0; 8]);
+        host.net_id = 0;
+        s.game_event(GameEvent::Net(NetEvent::Player(Box::new(host))));
+        s.game_event(GameEvent::Net(NetEvent::Description(Box::new(desc))));
+        s.take_requests();
+        s
+    };
+
+    // Case 1: Mixed Tain + non-Tain missing plugins must use dedicated server download directly.
+    let mut mixed = setup_lobby(vec![
+        WirePlugin {
+            checksum: 0x1111_2222,
+            name: b"Tain Mod".to_vec(),
+            url: b"https://tain.totalcodex.net/items/show/tain-mod".to_vec(),
+        },
+        WirePlugin {
+            checksum: 0x3333_4444,
+            name: b"Server Only Mod".to_vec(),
+            url: Vec::new(),
+        },
+    ]);
+    mixed.act(Action::FindMissingPlugins);
+    let reqs = mixed.take_requests();
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, Request::Net(mandrake_session::net::NetRequest::DownloadPlugins { plugins, .. }) if plugins.len() == 2)),
+        "mixed missing plugins must use dedicated server download instead of skipping it: {reqs:?}"
+    );
+
+    // Case 2: All-Tain missing plugins try resolve first, then fall back to dedicated server on
+    // failure, and respect net.download_tried on a second failure.
+    let mut tain_only = setup_lobby(vec![WirePlugin {
+        checksum: 0x5555_6666,
+        name: b"Tain Mod".to_vec(),
+        url: b"https://tain.totalcodex.net/items/show/tain-mod".to_vec(),
+    }]);
+    tain_only.act(Action::FindMissingPlugins);
+    assert!(tain_only.take_requests().iter().any(|r| matches!(
+        r,
+        Request::ResolveMissingPlugins {
+            source: PluginFetchSource::NetLobby,
+            ..
+        }
+    )));
+
+    // Direct Tain download fails -> falls back to dedicated server download.
+    tain_only.game_event(GameEvent::PluginFetch(PluginFetchEvent::Done {
+        source: PluginFetchSource::NetLobby,
+        installed_plugins: Vec::new(),
+        error: Some("HTTP 404".to_owned()),
+    }));
+    let fallback_reqs = tain_only.take_requests();
+    assert!(
+        fallback_reqs.iter().any(|r| matches!(
+            r,
+            Request::Net(mandrake_session::net::NetRequest::DownloadPlugins { .. })
+        )),
+        "failed NetLobby plugin fetch must fall back to dedicated server download: {fallback_reqs:?}"
+    );
+    assert!(tain_only.plugin_fetch_modal().is_none());
+
+    // Dedicated server download also fails -> returns to MissingPlugins.
+    tain_only.game_event(GameEvent::Net(NetEvent::DownloadDone(Some(text(
+        "server 404",
+    )))));
+    tain_only.take_requests();
+    assert!(matches!(
+        tain_only.screen(),
+        Screen::Net(NetScreen::MissingPlugins(..))
+    ));
+
+    // Second failure must NOT loop into DownloadPlugins again (download_tried guard).
+    tain_only.game_event(GameEvent::PluginFetch(PluginFetchEvent::Resolved {
+        source: PluginFetchSource::NetLobby,
+        explicit: true,
+        items: Vec::new(),
+        unavailable: vec!["Tain Mod".to_owned()],
+        error: Some("unavailable".to_owned()),
+    }));
+    let second_reqs = tain_only.take_requests();
+    assert!(
+        second_reqs.iter().all(|r| !matches!(
+            r,
+            Request::Net(mandrake_session::net::NetRequest::DownloadPlugins { .. })
+        )),
+        "download_tried guard must prevent repeated server download loops: {second_reqs:?}"
+    );
+    assert!(matches!(
+        tain_only.plugin_fetch_modal(),
+        Some(PluginFetchModal::Notice { .. })
+    ));
+}

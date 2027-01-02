@@ -331,17 +331,24 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   `[display]` limits. For multiplayer lobbies, Metaserver rooms, and Saved Films referencing plugins
   not present in `plugins/`, `plugin_fetch/{mod,http,resolve,install,wasm,console}.rs` queries direct
   peer hosts first via the `M2PT`
-  side-channel (when joining a Mandrake host or Metaserver game with `port != 0`) and falls back to
-  the configured HTTPS registry manifest (and optional `<config_dir>/plugin-registry.toml` sidecar +
-  file cache); browser builds query same-origin `/plugins/<8-hex>` and `/api/plugins/<8-hex>`. Both
-  paths enforce HTTPS + `[plugins]` `allowed_hosts` on registry/HTTP URLs and redirects, block
-  private/special DNS IPs via `SsrfSafeResolver`, always require explicit player confirmation
-  (`PluginFetchModal::Confirm`) before downloading, stream bounded downloads, refuse stock/patch
-  archives and path-traversal or overwrite targets, verify SHA-256 + `TYPE_PLUGIN` headers and
-  checksums via `install_staged_myth2_download_with_options(..., allow_overwrite = false)`, and call
-  `Menu::refresh_plugins` to hot-mount and resume the blocked join or replay immediately. Host-side
-  peer sharing is strictly opt-in via `--allow-peer-plugin-uploads`, `[plugins] allow_peer_uploads`,
-  the launcher Plugins tab toggle, or `plugins.peer_uploads on`.
+  side-channel (when joining a Mandrake host or Metaserver game with `port != 0`), then checks the
+  configured HTTPS registry manifest (and optional `<config_dir>/plugin-registry.toml` sidecar +
+  file cache), and finally falls back to direct Tain download URLs
+  (`https://tain.totalcodex.net/items/download/<slug>`) for plugins carrying a Tain URL; browser
+  builds query same-origin `/plugins/<8-hex>` and `/api/plugins/<8-hex>`. Manifest and curated
+  registry fetches enforce HTTPS + `[plugins]` `allowed_hosts` on both initial URLs and redirects;
+  direct Tain downloads validate the initial `tain.totalcodex.net` origin against `allowed_hosts`
+  and permit HTTPS redirects to external CDN/object-storage hosts while still blocking HTTP
+  downgrades and private/special DNS IPs via `SsrfSafeResolver`. All paths require explicit player
+  confirmation (`PluginFetchModal::Confirm`, surfacing unhashed direct downloads and unknown sizes
+  clearly) before downloading, stream bounded downloads, refuse stock/patch archives and
+  path-traversal or overwrite targets, verify SHA-256 + `TYPE_PLUGIN` headers and checksums for
+  M2PT/registry installs (and `TYPE_PLUGIN` + expected-checksum single-entry ZIP filtering for
+  unhashed direct Tain downloads) via
+  `install_staged_myth2_download_with_options(..., allow_overwrite = false, require_plugin_type = true)`,
+  and call `Menu::refresh_plugins` to hot-mount and resume the blocked join or replay immediately.
+  Host-side peer sharing is strictly opt-in via `--allow-peer-plugin-uploads`,
+  `[plugins] allow_peer_uploads`, the launcher Plugins tab toggle, or `plugins.peer_uploads on`.
 - **During play.** A network game pauses only by a stamped command. A dialog doesn't pause it. When
   the local team is eliminated in a live multiplayer match across Myth II, The Fallen Lords, and
   Myth III, the client transitions automatically to observer/film view: the overhead minimap reveals

@@ -1446,3 +1446,193 @@ fn direct_tain_resolution_and_checksum_verified_zip_and_raw_install() {
     let _ = cdn_server.join();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn curated_registry_and_m2pt_take_precedence_over_direct_tain_and_unsanitizable_name_falls_back() {
+    let dir = temp_dir("tain-precedence");
+    let sidecar_path = dir.join("plugin-registry.toml");
+    let sha_reg = "a".repeat(64);
+    fs::write(
+        &sidecar_path,
+        format!(
+            r#"schema_version = 1
+
+[[entries]]
+name = "Registry Preferred"
+checksum = "0x11223344"
+url = "https://tain.totalcodex.net/items/download/registry-preferred"
+sha256 = "{sha_reg}"
+size_bytes = 4096
+archive_kind = "raw"
+filename = "Registry Preferred"
+"#
+        ),
+    )
+    .unwrap();
+
+    let policy =
+        FetchSecurityPolicy::production(mandrake_common::plugin_registry::default_allowed_hosts());
+    let outcome = resolve_missing_plugins_with_peer_and_policy(
+        None,
+        "",
+        None,
+        Some(&sidecar_path),
+        &[
+            MissingPluginSpec {
+                name: b"Registry Preferred".to_vec(),
+                checksum: 0x1122_3344,
+                url: b"https://tain.totalcodex.net/items/show/registry-preferred".to_vec(),
+            },
+            MissingPluginSpec {
+                name: b"../weird:name".to_vec(),
+                checksum: 0x5566_7788,
+                url: b"https://tain.totalcodex.net/items/show/tain-only-mod".to_vec(),
+            },
+        ],
+        TEST_CAP,
+        &policy,
+    )
+    .expect("precedence resolution should succeed");
+
+    assert!(outcome.unavailable.is_empty());
+    assert!(outcome.error.is_none());
+    assert_eq!(outcome.items.len(), 2);
+
+    let reg_item = outcome
+        .items
+        .iter()
+        .find(|i| i.plugin_checksum == 0x1122_3344)
+        .expect("registry item");
+    assert_eq!(
+        reg_item.sha256, sha_reg,
+        "curated SHA-256 registry entry must take precedence over unhashed direct Tain"
+    );
+    assert_eq!(reg_item.size_bytes, 4096);
+
+    let tain_item = outcome
+        .items
+        .iter()
+        .find(|i| i.plugin_checksum == 0x5566_7788)
+        .expect("direct Tain fallback item");
+    assert!(tain_item.sha256.is_empty());
+    assert_eq!(
+        tain_item.source_url,
+        "https://tain.totalcodex.net/items/download/tain-only-mod"
+    );
+    assert_eq!(
+        tain_item.target_filename, "plugin-55667788",
+        "unsanitizable non-empty name must fall back to safe plugin-<checksum> target"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_tain_zip_only_installs_matching_type_plugin_and_manifest_redirects_stay_allowlisted() {
+    let dir = temp_dir("tain-zip-filter");
+    let game_dir = dir.join("game");
+    fs::create_dir_all(game_dir.join("plugins")).unwrap();
+
+    let wanted_plug = synthetic_myth2_plugin("Wanted Mod", 0xCAFE_1111);
+    let extra_plug = synthetic_myth2_plugin("Unverified Extra", 0xCAFE_2222);
+    let zip_bytes = build_stored_zip(&[
+        ("Wanted Mod", &wanted_plug),
+        ("Unverified Extra", &extra_plug),
+    ]);
+
+    let mut non_plugin = synthetic_myth2_plugin("Interface Only", 0xCAFE_3333);
+    // Header type is a big-endian i16 at offset 0 (5 = TYPE_INTERFACE).
+    non_plugin[0] = 0;
+    non_plugin[1] = 5;
+
+    let (origin_base, origin_server) = spawn_mock_server(
+        vec![
+            MockRoute {
+                path: "/items/download/multi-zip".to_owned(),
+                status: 200,
+                body: zip_bytes,
+                headers: Vec::new(),
+                omit_content_length: false,
+            },
+            MockRoute {
+                path: "/items/download/iface-only".to_owned(),
+                status: 200,
+                body: non_plugin,
+                headers: Vec::new(),
+                omit_content_length: false,
+            },
+            MockRoute {
+                path: "/manifest.json".to_owned(),
+                status: 302,
+                body: Vec::new(),
+                headers: vec![(
+                    "Location".to_owned(),
+                    "https://untrusted.example/manifest.json".to_owned(),
+                )],
+                omit_content_length: false,
+            },
+        ],
+        3,
+    );
+
+    let policy = FetchSecurityPolicy::for_loopback_tests(vec!["127.0.0.1".to_owned()]);
+    let cancel = AtomicBool::new(false);
+
+    let installed = download_and_install_item_with_policy(
+        &game_dir,
+        &PluginFetchConfirmItem {
+            plugin_name: "Wanted Mod".to_owned(),
+            plugin_checksum: 0xCAFE_1111,
+            source_url: format!("{origin_base}/items/download/multi-zip"),
+            sha256: String::new(),
+            size_bytes: 0,
+            archive_kind: ArchiveKind::Zip,
+            checksum_mismatch_warning: None,
+            target_filename: "Wanted Mod".to_owned(),
+        },
+        TEST_CAP,
+        &policy,
+        &cancel,
+        &mut |_, _| {},
+    )
+    .expect("direct Tain ZIP should install matching TYPE_PLUGIN");
+    assert_eq!(installed.len(), 1);
+    assert!(game_dir.join("plugins/Wanted Mod").is_file());
+    assert!(
+        !game_dir.join("plugins/Unverified Extra").exists(),
+        "direct Tain ZIP must not install unverified extra monoliths"
+    );
+
+    let iface_err = download_and_install_item_with_policy(
+        &game_dir,
+        &PluginFetchConfirmItem {
+            plugin_name: "Interface Only".to_owned(),
+            plugin_checksum: 0xCAFE_3333,
+            source_url: format!("{origin_base}/items/download/iface-only"),
+            sha256: String::new(),
+            size_bytes: 0,
+            archive_kind: ArchiveKind::Raw,
+            checksum_mismatch_warning: None,
+            target_filename: "Interface Only".to_owned(),
+        },
+        TEST_CAP,
+        &policy,
+        &cancel,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(iface_err.contains("non-plugin"), "{iface_err}");
+    assert!(!game_dir.join("plugins/Interface Only").exists());
+
+    let agent = build_fetch_agent(&policy, 10);
+    let manifest_redir_err =
+        http_get_with_redirects(&agent, &format!("{origin_base}/manifest.json"), &policy)
+            .unwrap_err();
+    assert!(
+        manifest_redir_err.contains("allowed_hosts"),
+        "manifest redirect to non-allowlisted host must fail: {manifest_redir_err}"
+    );
+
+    let _ = origin_server.join();
+    let _ = fs::remove_dir_all(&dir);
+}

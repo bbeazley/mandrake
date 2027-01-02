@@ -615,7 +615,16 @@ fn download_weights_from(
     let bytes = if is_https {
         download_https_via_curl(url, cache_dir, progress)?
     } else {
-        let mut resp = ureq::get(url)
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .max_redirects(0)
+                .timeout_connect(Some(std::time::Duration::from_secs(10)))
+                .timeout_recv_response(Some(std::time::Duration::from_secs(15)))
+                .timeout_recv_body(Some(std::time::Duration::from_secs(120)))
+                .build(),
+        );
+        let mut resp = agent
+            .get(url)
             .call()
             .map_err(|e| format!("failed to download RIFE v4.6 weights: {e}"))?;
         if let Some(len) = resp

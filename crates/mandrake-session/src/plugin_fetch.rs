@@ -174,9 +174,15 @@ pub fn format_confirm_message(items: &[PluginFetchConfirmItem], unavailable: &[S
                 item.plugin_name
             ));
         } else if short_sha.is_empty() && item.size_bytes == 0 {
-            lines.push(item.plugin_name.clone());
+            lines.push(format!(
+                "{} (size unknown, checksum 0x{:08x}, unhashed direct download)",
+                item.plugin_name, item.plugin_checksum
+            ));
         } else if short_sha.is_empty() {
-            lines.push(format!("{} ({size})", item.plugin_name));
+            lines.push(format!(
+                "{} ({size}, checksum 0x{:08x}, unhashed direct download)",
+                item.plugin_name, item.plugin_checksum
+            ));
         } else {
             lines.push(format!("{} ({size}, sha256:{short_sha})", item.plugin_name));
         }

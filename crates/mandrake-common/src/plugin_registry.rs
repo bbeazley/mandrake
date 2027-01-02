@@ -865,10 +865,17 @@ pub fn browser_url_for_missing_plugin(plugin_name: &str, raw_url: &str) -> Optio
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
         if has_http || has_https {
             if let Ok(parsed) = parse_http_url(trimmed) {
-                if has_http && parsed.host == TAIN_HOST {
-                    return Some(format!("https://{}", &trimmed[7..]));
-                }
-                return Some(trimmed.to_owned());
+                let rest = if has_https {
+                    &trimmed[8..]
+                } else {
+                    &trimmed[7..]
+                };
+                let scheme = if has_https || parsed.host == TAIN_HOST {
+                    "https"
+                } else {
+                    "http"
+                };
+                return Some(format!("{scheme}://{rest}"));
             }
         } else if !trimmed.contains("://") {
             let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
@@ -1225,6 +1232,18 @@ mod tests {
         assert_eq!(
             browser_url_for_missing_plugin("Mod", "https://example.org/maps/mod"),
             Some("https://example.org/maps/mod".to_owned())
+        );
+        assert_eq!(
+            browser_url_for_missing_plugin("Mod", "HTTP://example.org/maps/mod"),
+            Some("http://example.org/maps/mod".to_owned())
+        );
+        assert_eq!(
+            browser_url_for_missing_plugin("Mod", "HTTPS://tain.totalcodex.net/items/show/mazz"),
+            Some("https://tain.totalcodex.net/items/show/mazz".to_owned())
+        );
+        assert_eq!(
+            browser_url_for_missing_plugin("Mazz", "HTTP://tain.totalcodex.net/items/show/mazz"),
+            Some("https://tain.totalcodex.net/items/show/mazz".to_owned())
         );
         assert_eq!(
             browser_url_for_missing_plugin("Mazzarin's Demise VI", ""),

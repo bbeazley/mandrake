@@ -66,13 +66,34 @@ impl Session {
         } else if let State::Net(NetState::Active(_, LobbyView::MissingPlugins(cur))) =
             &mut self.state
         {
-            *cur = missing;
+            *cur = missing.clone();
+            if self.start_server_download(missing) {
+                return;
+            }
             self.plugin_fetch_state.modal = Some(crate::plugin_fetch::PluginFetchModal::Notice {
                 message: crate::text::Text(
                     b"Installed plugin(s), but the lobby still requires additional missing plugins.".to_vec(),
                 ),
             });
         }
+    }
+
+    pub(in crate::session) fn try_fallback_server_download_for_lobby(&mut self) -> bool {
+        if !matches!(
+            self.state,
+            State::Net(NetState::Active(_, LobbyView::MissingPlugins(_)))
+        ) {
+            return false;
+        }
+        let installed = self.effective_installed_plugins();
+        let missing = self
+            .net_game()
+            .map(|n| missing_plugins(&n.lobby.description, &installed))
+            .unwrap_or_default();
+        if missing.is_empty() {
+            return false;
+        }
+        self.start_server_download(missing)
     }
 
     pub(in crate::session) fn resume_net_lobby_after_fetch(&mut self) {
@@ -152,13 +173,16 @@ impl Session {
             .iter()
             .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
             .collect();
-        let any_direct_tain = specs.iter().any(|spec| {
-            spec.checksum != 0
-                && spec.checksum != u32::MAX
-                && mandrake_common::plugin_registry::tain_direct_download_url(&spec.display_url())
+        let all_direct_tain = !specs.is_empty()
+            && specs.iter().all(|spec| {
+                spec.checksum != 0
+                    && spec.checksum != u32::MAX
+                    && mandrake_common::plugin_registry::tain_direct_download_url(
+                        &spec.display_url(),
+                    )
                     .is_some()
-        });
-        if (!any_direct_tain || !self.plugin_fetch_state.auto_fetch)
+            });
+        if (!all_direct_tain || !self.plugin_fetch_state.auto_fetch)
             && self.start_server_download(missing)
         {
             return;

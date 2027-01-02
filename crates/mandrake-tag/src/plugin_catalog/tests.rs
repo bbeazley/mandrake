@@ -880,6 +880,8 @@ fn staged_install_preserves_zip_member_name_handles_ci_collisions_and_shared_ver
         target_filename: "",
         max_bytes: 1024 * 1024,
         allow_overwrite: false,
+        require_plugin_type: false,
+        only_expected_checksum_entry: false,
     })
     .expect("zip install without override filename");
     assert_eq!(installed.len(), 1);
@@ -906,6 +908,8 @@ fn staged_install_preserves_zip_member_name_handles_ci_collisions_and_shared_ver
         target_filename: "chimera",
         max_bytes: 1024 * 1024,
         allow_overwrite: false,
+        require_plugin_type: false,
+        only_expected_checksum_entry: false,
     })
     .expect_err("case-colliding different checksum must not overwrite when allow_overwrite=false");
     assert!(err.contains("refused to overwrite existing plugin"));
@@ -919,6 +923,8 @@ fn staged_install_preserves_zip_member_name_handles_ci_collisions_and_shared_ver
         target_filename: "chimera",
         max_bytes: 1024 * 1024,
         allow_overwrite: true,
+        require_plugin_type: false,
+        only_expected_checksum_entry: false,
     })
     .expect("explicit overwrite reuses existing casing");
     assert_eq!(overwritten[0].installed_path, plugins_dir.join("Chimera"));
@@ -1250,6 +1256,8 @@ fn multi_plugin_zip_install_rolls_back_earlier_targets_on_failure() {
         target_filename: "",
         max_bytes: 1024 * 1024,
         allow_overwrite: true,
+        require_plugin_type: false,
+        only_expected_checksum_entry: false,
     })
     .expect_err("directory at third target must fail multi-plugin zip install");
     assert!(err.contains("failed to install"), "{err}");
@@ -1273,5 +1281,106 @@ fn multi_plugin_zip_install_rolls_back_earlier_targets_on_failure() {
     assert!(
         leftover_temps.is_empty(),
         "rollback must leave no temp files: {leftover_temps:?}"
+    );
+}
+
+#[test]
+fn install_options_enforce_type_plugin_and_single_checksum_entry_when_requested() {
+    let tmp = TempDir::new("install-options-hardening");
+    let plugins_dir = tmp.0.join("plugins");
+    fs::create_dir_all(&plugins_dir).unwrap();
+
+    let non_plugin = tmp.0.join("interface_pack");
+    write_monolith(
+        &non_plugin,
+        &TestMonolith {
+            file_type: 5,
+            header_name: "Interface Pack",
+            checksum: 0xAAAA_1111,
+            tags: &[(b"unit", b"u001", b"iface")],
+            ..Default::default()
+        },
+    );
+    let (_, non_plugin_sha) = sha256_file_hex_bounded(&non_plugin, 1024 * 1024).unwrap();
+    let err = install_staged_myth2_download_with_options(&PluginInstallOptions {
+        staged_path: &non_plugin,
+        plugins_dir: &plugins_dir,
+        archive_kind: mandrake_common::plugin_registry::ArchiveKind::Raw,
+        expected_sha256: &non_plugin_sha,
+        expected_checksum: Some(0xAAAA_1111),
+        target_filename: "Interface Pack",
+        max_bytes: 1024 * 1024,
+        allow_overwrite: false,
+        require_plugin_type: true,
+        only_expected_checksum_entry: false,
+    })
+    .unwrap_err();
+    assert!(err.contains("non-plugin"), "{err}");
+    assert!(!plugins_dir.join("Interface Pack").exists());
+
+    // Launcher-style installs with require_plugin_type = false still accept non-TYPE_PLUGIN.
+    let (installed_iface, _) = install_staged_myth2_download_with_options(&PluginInstallOptions {
+        staged_path: &non_plugin,
+        plugins_dir: &plugins_dir,
+        archive_kind: mandrake_common::plugin_registry::ArchiveKind::Raw,
+        expected_sha256: &non_plugin_sha,
+        expected_checksum: Some(0xAAAA_1111),
+        target_filename: "Interface Pack",
+        max_bytes: 1024 * 1024,
+        allow_overwrite: false,
+        require_plugin_type: false,
+        only_expected_checksum_entry: false,
+    })
+    .expect("require_plugin_type=false should allow non-TYPE_PLUGIN");
+    assert_eq!(installed_iface.len(), 1);
+
+    let wanted = tmp.0.join("wanted_mod");
+    let extra = tmp.0.join("extra_mod");
+    write_monolith(
+        &wanted,
+        &TestMonolith {
+            header_name: "Wanted Mod",
+            checksum: 0xBBBB_2222,
+            tags: &[(b"unit", b"u001", b"wanted")],
+            ..Default::default()
+        },
+    );
+    write_monolith(
+        &extra,
+        &TestMonolith {
+            header_name: "Extra Mod",
+            checksum: 0xCCCC_3333,
+            tags: &[(b"unit", b"u001", b"extra")],
+            ..Default::default()
+        },
+    );
+    let zip_bytes = build_stored_zip(&[
+        ("Wanted Mod", &fs::read(&wanted).unwrap()),
+        ("Extra Mod", &fs::read(&extra).unwrap()),
+        ("Interface Pack", &fs::read(&non_plugin).unwrap()),
+    ]);
+    let staged_zip = tmp.0.join("bundle.zip.part");
+    fs::write(&staged_zip, &zip_bytes).unwrap();
+    let (_, zip_sha) = sha256_file_hex_bounded(&staged_zip, 1024 * 1024).unwrap();
+
+    let (installed, _) = install_staged_myth2_download_with_options(&PluginInstallOptions {
+        staged_path: &staged_zip,
+        plugins_dir: &plugins_dir,
+        archive_kind: mandrake_common::plugin_registry::ArchiveKind::Zip,
+        expected_sha256: &zip_sha,
+        expected_checksum: Some(0xBBBB_2222),
+        target_filename: "",
+        max_bytes: 1024 * 1024,
+        allow_overwrite: false,
+        require_plugin_type: true,
+        only_expected_checksum_entry: true,
+    })
+    .expect("single-checksum ZIP install should succeed");
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].verified.checksum, 0xBBBB_2222);
+    assert!(plugins_dir.join("Wanted Mod").is_file());
+    assert!(
+        !plugins_dir.join("Extra Mod").exists(),
+        "extra unverified monolith must not be installed when only_expected_checksum_entry=true"
     );
 }

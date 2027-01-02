@@ -110,6 +110,8 @@ pub(crate) fn download_and_install_m2pt_item(
             target_filename: &clean_target,
             max_bytes,
             allow_overwrite: false,
+            require_plugin_type: true,
+            only_expected_checksum_entry: false,
         },
     )?;
     Ok(installed)
@@ -171,9 +173,37 @@ pub(crate) fn download_and_install_item_with_policy(
         }
     }
 
+    let raw_fallback_target = if is_checksum_only {
+        let candidate = if !item.target_filename.is_empty() {
+            item.target_filename.as_str()
+        } else {
+            item.plugin_name.as_str()
+        };
+        let clean = sanitize_peer_plugin_filename(candidate)
+            .unwrap_or_else(|_| format!("plugin-{:08x}", item.plugin_checksum));
+        if is_protected_stock_archive_name(&clean)
+            || mandrake_tag::tag_files::REQUIRED_PATCHES
+                .iter()
+                .any(|patch| patch.eq_ignore_ascii_case(clean.trim()))
+        {
+            return Err(format!(
+                "refused protected stock or patch archive `{clean}`"
+            ));
+        }
+        Some(clean)
+    } else {
+        None
+    };
+
     let (part_guard, part_file) = StagingPartFile::create(&plugins_dir, "plugin-fetch")?;
-    let agent = build_fetch_agent(policy, 300);
-    let (_final_url, mut resp) = http_get_with_redirects(&agent, &item.source_url, policy)?;
+    let effective_policy = if is_checksum_only {
+        policy.clone().with_external_redirects(true)
+    } else {
+        policy.clone()
+    };
+    let agent = build_fetch_agent(&effective_policy, 300);
+    let (_final_url, mut resp) =
+        http_get_with_redirects(&agent, &item.source_url, &effective_policy)?;
     let content_len = resp
         .headers()
         .get("content-length")
@@ -204,10 +234,8 @@ pub(crate) fn download_and_install_item_with_policy(
         };
         let target = if is_zip {
             String::new()
-        } else if !item.target_filename.is_empty() {
-            item.target_filename.clone()
         } else {
-            sanitize_peer_plugin_filename(&item.plugin_name).map_err(|e| e.to_string())?
+            raw_fallback_target.expect("checksum-only downloads validate raw fallback target")
         };
         let (_, actual_sha256) =
             mandrake_tag::plugin_catalog::sha256_file_hex_bounded(part_guard.path(), max_bytes)?;
@@ -231,6 +259,8 @@ pub(crate) fn download_and_install_item_with_policy(
             target_filename: &target_filename,
             max_bytes,
             allow_overwrite: false,
+            require_plugin_type: true,
+            only_expected_checksum_entry: is_checksum_only,
         },
     )?;
     Ok(installed)

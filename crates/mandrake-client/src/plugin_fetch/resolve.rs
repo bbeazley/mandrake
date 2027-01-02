@@ -93,6 +93,7 @@ fn to_confirm_item(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_missing_plugins_with_policy(
     registry_url: &str,
     cache_path: Option<&Path>,
@@ -178,44 +179,6 @@ pub(crate) fn resolve_missing_plugins_with_peer_and_policy(
     let mut items: Vec<PluginFetchConfirmItem> = Vec::new();
     let mut resolved_indices = vec![false; plugins.len()];
     let mut peer_notice: Option<String> = None;
-
-    for (idx, spec) in plugins.iter().enumerate() {
-        if spec.checksum == 0 || spec.checksum == u32::MAX {
-            continue;
-        }
-        let name = spec.display_name();
-        let raw_url = spec.display_url();
-        if mandrake_m3_in_m2::is_m3_virtual_url(&raw_url) || is_protected_stock_archive_name(&name)
-        {
-            continue;
-        }
-        if let Some(download_url) = tain_direct_download_url(&raw_url)
-            && policy.validate_url(&download_url).is_ok()
-        {
-            resolved_indices[idx] = true;
-            let plugin_name = if name.trim().is_empty() {
-                format!("plugin-{:08x}", spec.checksum)
-            } else {
-                name.clone()
-            };
-            let target_filename = sanitize_peer_plugin_filename(&name).unwrap_or_default();
-            if !items.iter().any(|existing| {
-                existing.plugin_name.eq_ignore_ascii_case(&plugin_name)
-                    && existing.plugin_checksum == spec.checksum
-            }) {
-                items.push(PluginFetchConfirmItem {
-                    plugin_name,
-                    plugin_checksum: spec.checksum,
-                    source_url: download_url,
-                    sha256: String::new(),
-                    size_bytes: 0,
-                    archive_kind: ArchiveKind::Zip,
-                    checksum_mismatch_warning: None,
-                    target_filename,
-                });
-            }
-        }
-    }
 
     if let Some(target) = peer {
         if let Some(addr) = resolve_peer_socket(target) {
@@ -307,13 +270,13 @@ pub(crate) fn resolve_missing_plugins_with_peer_and_policy(
         }
     }
 
-    let remaining: Vec<MissingPluginSpec> = plugins
+    let remaining_for_registry: Vec<(usize, MissingPluginSpec)> = plugins
         .iter()
         .enumerate()
         .filter(|(idx, _)| !resolved_indices[*idx])
-        .map(|(_, s)| s.clone())
+        .map(|(idx, s)| (idx, s.clone()))
         .collect();
-    if remaining.is_empty() {
+    if remaining_for_registry.is_empty() {
         return Ok(ResolvePluginsOutcome {
             items,
             unavailable: Vec::new(),
@@ -322,11 +285,122 @@ pub(crate) fn resolve_missing_plugins_with_peer_and_policy(
     }
 
     let has_registry = !registry_url.trim().is_empty() || sidecar_path.is_some_and(Path::is_file);
+    let mut reg_unavailable: Vec<Option<String>> = vec![None; plugins.len()];
+    let mut reg_entry_err: Option<String> = None;
+    let mut reg_fetch_err: Option<String> = None;
+
+    if has_registry {
+        match fetch_manifest_with_policy(registry_url, cache_path, sidecar_path, policy, false) {
+            Ok(manifest) => {
+                for (orig_idx, spec) in &remaining_for_registry {
+                    let name = spec.display_name();
+                    if let Some(found) = manifest.lookup(&name, spec.checksum) {
+                        match to_confirm_item(spec, found.entry, found.quality, max_bytes, policy) {
+                            Ok(item) => {
+                                resolved_indices[*orig_idx] = true;
+                                if !items.iter().any(|existing| {
+                                    existing.plugin_name.eq_ignore_ascii_case(&item.plugin_name)
+                                        && existing.plugin_checksum == item.plugin_checksum
+                                }) {
+                                    items.push(item);
+                                }
+                            }
+                            Err(EntryReject::Unavailable { label, reason }) => {
+                                reg_unavailable[*orig_idx] = Some(label);
+                                if reg_entry_err.is_none() {
+                                    reg_entry_err = Some(reason);
+                                }
+                            }
+                        }
+                    } else {
+                        reg_unavailable[*orig_idx] = Some(name);
+                    }
+                }
+            }
+            Err(err) => {
+                reg_fetch_err = Some(err);
+            }
+        }
+    }
+
+    for (idx, spec) in plugins.iter().enumerate() {
+        if resolved_indices[idx] || spec.checksum == 0 || spec.checksum == u32::MAX {
+            continue;
+        }
+        let name = spec.display_name();
+        let raw_url = spec.display_url();
+        if mandrake_m3_in_m2::is_m3_virtual_url(&raw_url)
+            || is_protected_stock_archive_name(&name)
+            || mandrake_tag::tag_files::REQUIRED_PATCHES
+                .iter()
+                .any(|patch| patch.eq_ignore_ascii_case(name.trim()))
+        {
+            continue;
+        }
+        if let Some(download_url) = tain_direct_download_url(&raw_url)
+            && policy.validate_url(&download_url).is_ok()
+        {
+            resolved_indices[idx] = true;
+            reg_unavailable[idx] = None;
+            let fallback_name = format!("plugin-{:08x}", spec.checksum);
+            let plugin_name = if name.trim().is_empty() {
+                fallback_name.clone()
+            } else {
+                name.clone()
+            };
+            let target_filename = if name.trim().is_empty() {
+                fallback_name
+            } else {
+                match sanitize_peer_plugin_filename(&name) {
+                    Ok(clean)
+                        if !is_protected_stock_archive_name(&clean)
+                            && !mandrake_tag::tag_files::REQUIRED_PATCHES
+                                .iter()
+                                .any(|patch| patch.eq_ignore_ascii_case(clean.trim())) =>
+                    {
+                        clean
+                    }
+                    _ => fallback_name,
+                }
+            };
+            if !items.iter().any(|existing| {
+                existing.plugin_name.eq_ignore_ascii_case(&plugin_name)
+                    && existing.plugin_checksum == spec.checksum
+            }) {
+                items.push(PluginFetchConfirmItem {
+                    plugin_name,
+                    plugin_checksum: spec.checksum,
+                    source_url: download_url,
+                    sha256: String::new(),
+                    size_bytes: 0,
+                    archive_kind: ArchiveKind::Zip,
+                    checksum_mismatch_warning: None,
+                    target_filename,
+                });
+            }
+        }
+    }
+
+    let unavailable: Vec<String> = plugins
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !resolved_indices[*idx])
+        .map(|(idx, spec)| {
+            reg_unavailable[idx]
+                .clone()
+                .unwrap_or_else(|| spec.display_name())
+        })
+        .collect();
+
+    if unavailable.is_empty() {
+        return Ok(ResolvePluginsOutcome {
+            items,
+            unavailable,
+            error: None,
+        });
+    }
+
     if !has_registry {
-        let unavailable = remaining
-            .iter()
-            .map(MissingPluginSpec::display_name)
-            .collect();
         let error = if items.is_empty() {
             Some(peer_notice.unwrap_or_else(|| EMPTY_REGISTRY_URL_ERR.to_owned()))
         } else {
@@ -339,47 +413,23 @@ pub(crate) fn resolve_missing_plugins_with_peer_and_policy(
         });
     }
 
-    match resolve_missing_plugins_with_policy(
-        registry_url,
-        cache_path,
-        sidecar_path,
-        &remaining,
-        max_bytes,
-        policy,
-    ) {
-        Ok(reg_outcome) => {
-            for item in reg_outcome.items {
-                if !items.iter().any(|existing| {
-                    existing.plugin_name.eq_ignore_ascii_case(&item.plugin_name)
-                        && existing.plugin_checksum == item.plugin_checksum
-                }) {
-                    items.push(item);
-                }
+    if let Some(reg_err) = reg_fetch_err {
+        if items.is_empty() {
+            if let Some(p_err) = peer_notice {
+                return Err(format!("{p_err} ({reg_err})"));
             }
-            let err = reg_outcome.error.or(peer_notice);
-            Ok(ResolvePluginsOutcome {
-                items,
-                unavailable: reg_outcome.unavailable,
-                error: err,
-            })
+            return Err(reg_err);
         }
-        Err(reg_err) => {
-            if items.is_empty() {
-                if let Some(p_err) = peer_notice {
-                    Err(format!("{p_err} ({reg_err})"))
-                } else {
-                    Err(reg_err)
-                }
-            } else {
-                Ok(ResolvePluginsOutcome {
-                    items,
-                    unavailable: remaining
-                        .iter()
-                        .map(MissingPluginSpec::display_name)
-                        .collect(),
-                    error: Some(reg_err),
-                })
-            }
-        }
+        return Ok(ResolvePluginsOutcome {
+            items,
+            unavailable,
+            error: Some(reg_err),
+        });
     }
+
+    Ok(ResolvePluginsOutcome {
+        items,
+        unavailable,
+        error: reg_entry_err.or(peer_notice),
+    })
 }

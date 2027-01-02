@@ -91,21 +91,24 @@ Stored or Deflate streams within the declared byte cap, and verifies the IEEE CR
 `plugin_registry` holds the curated Myth II plugin registry schema (`PluginRegistryManifest`,
 `PluginRegistryEntry`, `ArchiveKind`, `REGISTRY_SCHEMA_VERSION = 1`), lookup matching by Myth II
 header checksum and name (`lookup_registry_entry`, `RegistryMatchQuality`), HTTPS host-allowlist and
-redirect validation (`validate_fetch_url`, `resolve_redirect_url`, `validate_resolved_addrs`),
-dedicated-server download URL and SSRF checks (`validate_server_download_url`,
-`validate_resolved_download_addrs`), and safe target filename derivation (`target_filename_for_entry`,
-`target_filename_for_raw_entry`, `sanitize_peer_plugin_filename`, `is_protected_stock_archive_name` —
-percent-decoding URL path segments before validation, rejecting ASCII control characters before
-trimming, and preserving extracted ZIP member names when `entry.filename` is omitted).
+redirect validation (`validate_fetch_url`, `validate_redirect_target_url`, `resolve_redirect_url`,
+`validate_resolved_addrs`), Tain download and browser URL normalization (`tain_direct_download_url`,
+`browser_url_for_missing_plugin`), dedicated-server download URL and SSRF checks
+(`validate_server_download_url`, `validate_resolved_download_addrs`), and safe target filename
+derivation (`target_filename_for_entry`, `target_filename_for_raw_entry`,
+`sanitize_peer_plugin_filename`, `is_protected_stock_archive_name` — percent-decoding URL path
+segments before validation, rejecting ASCII control characters before trimming, and preserving
+extracted ZIP member names when `entry.filename` is omitted).
 
 `plugin_fetch_io` provides shared transport-agnostic helpers used by both `mandrake-client` and
 `mandrake-launcher`: local sidecar discovery (`resolve_plugin_registry_sidecar`, checking
 `plugin-registry.toml`, `plugin-registry.json`, then `plugin_registry.json`), disk manifest caching
 (`plugin_registry_cache_path_in_dir`, `fetch_manifest_with_sidecar_and_cache`), validated HTTP
-redirect traversal (`http_get_with_validated_redirects`), bounded body/staging streams with
-cancellation (`read_bounded_stream`, `StagingPartFile`, `stream_to_staging_file`), and
-case-insensitive destination filename lookup (`resolve_existing_ci_path`,
-`resolve_existing_ci_vfs_path`).
+redirect traversal (`FetchUrlPolicy`, enforcing `allowed_hosts` on redirects by default with opt-in
+`allow_external_redirects` for direct Tain CDN downloads, and `http_get_with_validated_redirects`),
+bounded body/staging streams with cancellation (`read_bounded_stream`, `StagingPartFile`,
+`stream_to_staging_file`), and case-insensitive destination filename lookup
+(`resolve_existing_ci_path`, `resolve_existing_ci_vfs_path`).
 
 ### 1.7 `mandrake_common::invite_url`
 

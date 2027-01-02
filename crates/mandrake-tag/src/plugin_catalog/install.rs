@@ -27,6 +27,8 @@ pub struct PluginInstallOptions<'a> {
     pub target_filename: &'a str,
     pub max_bytes: u64,
     pub allow_overwrite: bool,
+    pub require_plugin_type: bool,
+    pub only_expected_checksum_entry: bool,
 }
 
 pub fn sha256_file_hex_bounded(path: &Path, max_bytes: u64) -> Result<(u64, String), String> {
@@ -195,6 +197,8 @@ pub fn install_staged_myth2_download(
         target_filename,
         max_bytes,
         allow_overwrite: true,
+        require_plugin_type: false,
+        only_expected_checksum_entry: false,
     })
 }
 
@@ -270,6 +274,12 @@ fn install_raw_plugin(
         opts.expected_checksum,
         opts.max_bytes,
     )?;
+    if opts.require_plugin_type && verified.header_type != crate::tag_files::TYPE_PLUGIN {
+        return Err(format!(
+            "refused non-plugin archive type {} (`{raw_target}`)",
+            verified.header_type
+        ));
+    }
     let dst_path = resolve_existing_ci_path(opts.plugins_dir, raw_target);
     if !opts.allow_overwrite && dst_path.exists() {
         if let Ok(existing_file) = std::fs::File::open(&dst_path)
@@ -362,7 +372,20 @@ fn install_zip_plugins(
         let check_file =
             std::fs::File::open(&tmp_path).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
         match verify_myth2_plugin_reader(Box::new(check_file), &base_name, None, opts.max_bytes) {
-            Ok(verified) => candidates.push((tmp_path, base_name, verified)),
+            Ok(verified) => {
+                if opts.require_plugin_type && verified.header_type != crate::tag_files::TYPE_PLUGIN
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if first_verify_err.is_none() {
+                        first_verify_err = Some(format!(
+                            "refused non-plugin archive type {} (`{base_name}`)",
+                            verified.header_type
+                        ));
+                    }
+                } else {
+                    candidates.push((tmp_path, base_name, verified));
+                }
+            }
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 if first_verify_err.is_none() {
@@ -387,6 +410,21 @@ fn install_zip_plugins(
             "Myth II plugin checksum mismatch: expected 0x{expected:08x}, ZIP contained {}",
             found.join(", ")
         ));
+    }
+
+    if opts.only_expected_checksum_entry {
+        let expected = opts.expected_checksum.filter(|&c| c != 0).ok_or_else(|| {
+            "expected_checksum is required when only_expected_checksum_entry is enabled".to_owned()
+        })?;
+        let mut kept = Vec::new();
+        for candidate in candidates {
+            if candidate.2.checksum == expected && kept.is_empty() {
+                kept.push(candidate);
+            } else {
+                let _ = std::fs::remove_file(&candidate.0);
+            }
+        }
+        candidates = kept;
     }
 
     let primary_idx = opts
@@ -453,7 +491,6 @@ fn install_zip_plugins(
                     rollback_zip_targets(committed);
                     return Err(err);
                 }
-                cleanup.0.push(backup.clone());
                 Some(backup)
             } else {
                 None
@@ -479,5 +516,43 @@ fn install_zip_plugins(
             installed_path: dst_path,
         });
     }
+    for action in committed {
+        if let CommittedZipTarget::Replaced { backup, .. } = action {
+            let _ = std::fs::remove_file(&backup);
+        }
+    }
     Ok(installed)
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_preserves_backup_when_restore_rename_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-rollback-backup-preserve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let backup = dir.join(".plugin-rollback.backup");
+        std::fs::write(&backup, b"original-plugin-bytes").unwrap();
+        let blocked_dst = dir.join("BlockedPlugin");
+        std::fs::create_dir_all(&blocked_dst).unwrap();
+        std::fs::write(blocked_dst.join("keep"), b"dir").unwrap();
+
+        rollback_zip_targets(vec![CommittedZipTarget::Replaced {
+            dst: blocked_dst,
+            backup: backup.clone(),
+        }]);
+
+        assert!(
+            backup.is_file(),
+            "backup must not be deleted when restore rename fails"
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original-plugin-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

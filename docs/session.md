@@ -146,7 +146,7 @@ front end that does not render the original font, and `Text::from_plain_utf8` go
 | `NetChatTo(ChatTo, Text)` | chat to one player or team | |
 | `OpenUrl(Text)` | open an HTTP(S) plugin or Tain link in the user's browser | |
 | `ReloadPlugins` | rescan `<game>/plugins/` (and downloads), rebuild dialog/menu catalogs, and call `Session::refresh_plugins` | |
-| `ResolveMissingPlugins { source, explicit, plugins }` | resolve missing plugins from direct Tain download URLs (`tain.totalcodex.net/items/show/<slug>` -> `https://tain.totalcodex.net/items/download/<slug>`), M2PT peer offers, or the curated registry | `GameEvent::PluginFetch(PluginFetchEvent::Resolved { .. })` |
+| `ResolveMissingPlugins { source, explicit, plugins }` | resolve missing plugins from M2PT peer offers, the curated registry, or direct Tain download URLs (`tain.totalcodex.net/items/show/<slug>` -> `https://tain.totalcodex.net/items/download/<slug>`) | `GameEvent::PluginFetch(PluginFetchEvent::Resolved { .. })` |
 | `StartPluginFetch { source, items }` | download, verify, stage, and hot-mount the confirmed plugins | `GameEvent::PluginFetch(PluginFetchEvent::Progress { .. })`, then `GameEvent::PluginFetch(PluginFetchEvent::Done { .. })` |
 | `CancelPluginFetch` | abort any in-flight plugin resolution or download worker | |
 
@@ -350,9 +350,12 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
   `net::description_valid`, `net::missing_plugins` (always opens the 1.8.5 `MissingPlugins`
   dialog first so the user can inspect missing plugins, click per-row Tain browser links via
   `Action::OpenPluginUrl` -> `Request::OpenUrl`, reload from disk via `Action::ReloadPlugins`, or
-  click `Download`, `Action::FindMissingPlugins`, to download directly from Tain — falling back to
-  dedicated server `NetRequest::DownloadPlugins`, M2PT peer transfer, or curated registry — then
-  hot-mount via `Session::refresh_plugins` and automatically resume joining the lobby).
+  click `Download`, `Action::FindMissingPlugins`, which uses dedicated server
+  `NetRequest::DownloadPlugins` when any missing plugin lacks a direct Tain URL or `auto_fetch` is
+  disabled, or resolves via M2PT peer transfer, curated registry, and direct Tain download —
+  falling back to dedicated server `NetRequest::DownloadPlugins` if resolution/download fails or
+  leaves plugins missing — then hot-mounts via `Session::refresh_plugins` and automatically resumes
+  joining the lobby).
 - On configuration code `net::CODE_START` (100) every peer builds the same new-game data
   (`mandrake_net::game_description::new_game_data` from the description, the sorted players with Ready
   set, and the local id) into `NetGameStart`. Both the simulation and the film start from it, so it

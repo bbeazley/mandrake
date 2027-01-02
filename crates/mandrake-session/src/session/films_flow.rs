@@ -503,6 +503,10 @@ impl Session {
                         unavailable,
                         message,
                     });
+                } else if source == PluginFetchSource::NetLobby
+                    && self.try_fallback_server_download_for_lobby()
+                {
+                    self.plugin_fetch_state.modal = None;
                 } else if explicit {
                     self.plugin_fetch_state.modal = Some(PluginFetchModal::Notice {
                         message: format_unavailable_message(&unavailable, error.as_deref()),
@@ -540,6 +544,12 @@ impl Session {
                 error,
             } => {
                 if let Some(err) = error {
+                    if source == PluginFetchSource::NetLobby
+                        && self.try_fallback_server_download_for_lobby()
+                    {
+                        self.plugin_fetch_state.modal = None;
+                        return;
+                    }
                     self.plugin_fetch_state.modal = Some(PluginFetchModal::Notice {
                         message: format_error_message(&err),
                     });

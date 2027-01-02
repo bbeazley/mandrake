@@ -405,10 +405,17 @@ pub fn validate_http_url(raw: &Text) -> Result<String, String> {
             "refusing to open URL containing whitespace or control characters: {trimmed}"
         ));
     }
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| format!("refusing to open non-HTTP URL: {trimmed}"))?;
+    let (scheme, rest) = if let Some(prefix) = trimmed.get(..8)
+        && prefix.eq_ignore_ascii_case("https://")
+    {
+        ("https", &trimmed[8..])
+    } else if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("http://")
+    {
+        ("http", &trimmed[7..])
+    } else {
+        return Err(format!("refusing to open non-HTTP URL: {trimmed}"));
+    };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
@@ -426,7 +433,7 @@ pub fn validate_http_url(raw: &Text) -> Result<String, String> {
     if host.is_empty() {
         return Err(format!("refusing to open URL with empty host: {trimmed}"));
     }
-    Ok(trimmed.to_owned())
+    Ok(format!("{scheme}://{rest}"))
 }
 
 pub fn open_url(raw: &Text) -> Result<(), String> {
@@ -864,5 +871,27 @@ pub fn dispatch_common_metaserver_request(
             let _ = state.conn.send_request(other);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::validate_http_url;
+    use mandrake_session::text::Text;
+
+    #[test]
+    fn validate_http_url_accepts_and_lowercases_uppercase_schemes() {
+        assert_eq!(
+            validate_http_url(&Text(b"HTTP://example.org/mod".to_vec())).unwrap(),
+            "http://example.org/mod"
+        );
+        assert_eq!(
+            validate_http_url(&Text(
+                b"HTTPS://tain.totalcodex.net/items/show/mazz".to_vec()
+            ))
+            .unwrap(),
+            "https://tain.totalcodex.net/items/show/mazz"
+        );
+        assert!(validate_http_url(&Text(b"FTP://example.org/mod".to_vec())).is_err());
     }
 }
